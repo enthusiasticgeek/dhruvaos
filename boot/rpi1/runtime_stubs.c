@@ -994,3 +994,15 @@ long wifi_rxs_last_t_get(void) { return (long)wifi_rxs_last_t_v; }
 long wifi_rxs_mark(long c, long t) { wifi_rxs_last_c_v = (unsigned int)c; wifi_rxs_last_t_v = (unsigned int)t; return 0; }
 long wifi_rxs_recov_bump(void) { wifi_rxs_recov_v++; return 0; }
 long wifi_rxs_recov_get(void) { return (long)wifi_rxs_recov_v; }
+
+/* 2026-11-28: per-TID unicast CCMP replay counters (IEEE 802.11-2016
+ * 12.5.3.4.4): TIDs 0..15 for QoS data, slot 16 for non-QoS. One shared
+ * counter dropped legitimately reordered frames from different access
+ * categories (EAPOL on the voice queue arrives with a lower PN than
+ * best-effort data already received) as replays. */
+static unsigned char wifi_rx_tid_pn_v[17][8];
+static volatile unsigned char wifi_rx_tid_valid_v[17];
+void *wifi_rx_tid_pn_ptr(long long tid) { return wifi_rx_tid_pn_v[(tid < 0 || tid > 16) ? 16 : tid]; }
+long wifi_rx_tid_valid_get(long long tid) { return (tid < 0 || tid > 16) ? 0 : (long)wifi_rx_tid_valid_v[tid]; }
+long wifi_rx_tid_valid_set(long long tid, long v) { if (tid >= 0 && tid <= 16) wifi_rx_tid_valid_v[tid] = (unsigned char)v; return 0; }
+long wifi_rx_tid_reset(void) { for (int i = 0; i < 17; i++) { wifi_rx_tid_valid_v[i] = 0; for (int j = 0; j < 8; j++) wifi_rx_tid_pn_v[i][j] = 0; } return 0; }

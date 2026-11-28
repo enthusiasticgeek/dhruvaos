@@ -263,6 +263,12 @@ gaf_read_not_ready:
     bx lr
 
 gaf_got_response:
+    /* 2026-11-28: keep the rate the firmware actually set (tag value
+     * buf[6] after the response). It clamps to its configured min/max, so
+     * the requested step is not necessarily what the ARM runs at. */
+    ldr r3, [r4, #24]
+    ldr r2, =governor_fw_rate_hz
+    str r3, [r2]
     ldr r2, [r4, #4]                 /* buf[1]: overall response code */
     ldr r3, =0x80000000
     cmp r2, r3
@@ -270,4 +276,17 @@ gaf_got_response:
     movne r0, #1
     mov r1, #0
     ldmia sp!, {r4-r9, lr}
+    bx lr
+
+.section ".data"
+.align 2
+.global governor_fw_rate_hz
+governor_fw_rate_hz: .word 0
+
+.section ".text"
+.global governor_fw_rate_hz_get
+governor_fw_rate_hz_get:
+    ldr r0, =governor_fw_rate_hz
+    ldr r0, [r0]
+    mov r1, #0
     bx lr

@@ -3689,6 +3689,11 @@ extern "C" fn wifi_pw_loaded_set(v: u32) -> i64;
 extern "C" fn kuprof_add(i: u32, v: u32) -> i64;
 extern "C" fn kuprof_get(i: u32) -> u32;
 extern "C" fn kuprof_reset() -> i64;
+extern "C" fn wifi_rx_tid_pn_ptr(tid: i64) -> mut ref i64;
+extern "C" fn wifi_rx_tid_valid_get(tid: i64) -> u32;
+extern "C" fn wifi_rx_tid_valid_set(tid: i64, v: u32) -> i64;
+extern "C" fn wifi_rx_tid_reset() -> i64;
+extern "C" fn governor_fw_rate_hz_get() -> u32;
 extern "C" fn wifi_bulkin_ok_bump() -> i64;
 extern "C" fn wifi_bulkin_ok_get() -> u32;
 extern "C" fn wifi_rxs_last_c_get() -> u32;
@@ -49504,6 +49509,8 @@ fn shell_dispatch() -> i64 {
     let cur_mhz: i64 = governor_get_last_applied_mhz();
     let _ = uart_puts("  cpu freq: ");
     let _ = uart_put_i64(cur_mhz);
+    let _ = uart_puts(" MHz requested, firmware set ");
+    let _ = uart_put_i64((governor_fw_rate_hz_get() / (1000000 as u32)) as i64);
     let _ = uart_puts(" MHz (cpu busy ");
     let _ = uart_put_i64(gov_util_busy_pct_get() as i64);
     let _ = uart_puts("%; recent history: ");
@@ -56813,6 +56820,7 @@ fn wifi_rtl_cam_install(devaddr: u32, bssid: mut ref i64, tk: mut ref i64, gtk: 
 fn wifi_link_install(link: mut ref i64, bssid: ref [u8; 6], own_mac: ref [u8; 6], tk: mut ref i64, gtk: mut ref i64, gtk_len: i64, next_seq: i64) -> i64 {
   let i: i64 = 0;
   while i < WIFI_LINK_STATE_SIZE { let _ = buf_write_byte(link, i as u32, 0 as u32); i = i + 1; }
+  let _ = wifi_rx_tid_reset();
   i = 0;
   while i < 6 {
     let _ = buf_write_byte(link, (WIFI_LINK_BSSID_OFF + i) as u32, bssid[i] as u32);
@@ -57075,10 +57083,16 @@ fn wifi_link_parse_mpdu(link: mut ref i64, frame: mut ref i64, frame_len: i64, e
   // Replay check before spending any AES work on the frame. pn_tmp is
   // the nonce scratch -- wifi_ccmp_build_aad_nonce below overwrites
   // it, which is why the PN is re-read after the MIC verifies.
+  // Replay state: group frames use the link's group counter; unicast
+  // frames use the per-TID counter (QoS TID, or slot 16 for non-QoS).
+  let tid: i64 = if is_qos == 1 { (buf_read_byte(frame, 24 as u32) & (0x0f as u32)) as i64 } else { 16 };
+  let rp_buf: mut ref i64 = if a1_group == 1 { link } else { wifi_rx_tid_pn_ptr(tid) };
+  let rp_off: i64 = if a1_group == 1 { pn_off } else { 0 };
+  let rp_valid: u32 = if a1_group == 1 { buf_read_byte(link, valid_off as u32) } else { wifi_rx_tid_valid_get(tid) };
   let pn_tmp: mut ref i64 = wifi_link_nonce_scratch_get();
   let _ = wifi_ccmp_read_pn(frame, hdr_len, pn_tmp);
-  if buf_read_byte(link, valid_off as u32) == (1 as u32) {
-    if wifi_pn_greater(pn_tmp, 0, link, pn_off) == 0 {
+  if rp_valid == (1 as u32) {
+    if wifi_pn_greater(pn_tmp, 0, rp_buf, rp_off) == 0 {
       let _ = wifi_link_count_inc(link, WIFI_LINK_CNT_REPLAY_OFF);
       return 0 - 1;
     }
@@ -57127,8 +57141,8 @@ fn wifi_link_parse_mpdu(link: mut ref i64, frame: mut ref i64, frame_len: i64, e
   // MIC verified: only now may this PN advance the replay window.
   let _ = wifi_ccmp_read_pn(frame, hdr_len, pn_tmp);
   i = 0;
-  while i < 6 { let _ = buf_write_byte(link, (pn_off + i) as u32, buf_read_byte(pn_tmp, i as u32)); i = i + 1; }
-  let _ = buf_write_byte(link, valid_off as u32, 1 as u32);
+  while i < 6 { let _ = buf_write_byte(rp_buf, (rp_off + i) as u32, buf_read_byte(pn_tmp, i as u32)); i = i + 1; }
+  if a1_group == 1 { let _ = buf_write_byte(link, valid_off as u32, 1 as u32); } else { let _ = wifi_rx_tid_valid_set(tid, 1 as u32); }
 
   // LLC/SNAP: RFC 1042 (00-00-00) or 802.1H bridge-tunnel (00-00-F8).
   if (buf_read_byte(body, 0 as u32) != (0xaa as u32)) || (buf_read_byte(body, 1 as u32) != (0xaa as u32)) || (buf_read_byte(body, 2 as u32) != (0x03 as u32)) { return 0 - 1; }
@@ -57138,7 +57152,9 @@ fn wifi_link_parse_mpdu(link: mut ref i64, frame: mut ref i64, frame_len: i64, e
   // EAPOL after the link is up means a group rekey (or a PTK rekey) --
   // not supported yet (see this section's header); never hand it to
   // the IP stack.
-  if (buf_read_byte(body, 6 as u32) == (0x88 as u32)) && (buf_read_byte(body, 7 as u32) == (0x8e as u32)) { return 0 - 1; }
+  // EAPOL (0x888E) is now passed up: wifi_link_recv_eth intercepts it for
+  // the Group Key Handshake before it can reach the IP stack. (Dropping it
+  // here is why the AP's GTK rekey was never answered -> deauth reason 16.)
 
   let payload_len: i64 = body_len - 8;
   let eth_len: i64 = 14 + payload_len;
@@ -57342,7 +57358,8 @@ fn wifi_ccmp_self_test() -> i64 {
   let _ = buf_write_byte(rxf, 24 as u32, 0x08 as u32); // PN0 7 -> 8
   let _ = buf_write_byte(rxf, 40 as u32, buf_read_byte(rxf, 40 as u32) ^ (1 as u32));
   if wifi_link_parse_mpdu(link, rxf, 58, eth_out, 64) != (0 - 1) { ok = 0; }
-  if buf_read_byte(link, WIFI_LINK_RX_UC_PN_OFF as u32) != (7 as u32) { ok = 0; }
+  // non-QoS unicast replay state now lives in per-TID slot 16
+  if buf_read_byte(wifi_rx_tid_pn_ptr(16), 0 as u32) != (7 as u32) { ok = 0; }
   // A deauth from our AP to us is reported as such.
   let deauth: mut ref i64 = dhruva_alloc_bytes(32);
   i = 0;
