@@ -3689,6 +3689,10 @@ extern "C" fn wifi_pw_loaded_set(v: u32) -> i64;
 extern "C" fn kuprof_add(i: u32, v: u32) -> i64;
 extern "C" fn kuprof_get(i: u32) -> u32;
 extern "C" fn kuprof_reset() -> i64;
+extern "C" fn wifi_txhw_get() -> u32;
+extern "C" fn wifi_txhw_set(v: u32) -> i64;
+extern "C" fn wifi_tx_sectype_next_get() -> u32;
+extern "C" fn wifi_tx_sectype_next_set(v: u32) -> i64;
 extern "C" fn dharafs_stale_index_count_bump() -> i64;
 extern "C" fn dharafs_stale_index_count_get() -> u32;
 extern "C" fn gov_util_idle_get() -> u32;
@@ -31469,7 +31473,11 @@ fn rtl_tx_desc_write(out: mut ref i64, frame_len: i64, is_broadcast: i64, seq_nu
   // computed values exactly -- this was the only real divergence.
   let txdesc_macid: i64 = 0;
   let txdesc_rate_id: i64 = 7;
-  let txdw1: i64 = txdesc_macid | (queue_sel << 8) | RTL_TXDESC32_AGG_BREAK | (txdesc_rate_id << 16);
+  // SEC_TYPE (bits 22-23): 3 = AES-CCMP done by the chip with the CAM key
+  // for A1 (rtl8192cu SET_TX_DESC_SEC_TYPE). Set one-shot by the WiFi data
+  // path only (wifi_link_send_eth); EAPOL/management frames stay 0.
+  let sec_type: i64 = (wifi_tx_sectype_next_get() & (3 as u32)) as i64;
+  let txdw1: i64 = txdesc_macid | (queue_sel << 8) | RTL_TXDESC32_AGG_BREAK | (txdesc_rate_id << 16) | (sec_type << 22);
   let _ = buf_write_u32_le(out, 4, txdw1 as u32);
 
   let _ = buf_write_u32_le(out, 8, 0 as u32);
@@ -41885,7 +41893,12 @@ fn task_e() -> i64 {
     // again to erase, with every write failing ENOSPC meanwhile.
     let log_used_blocks: u32 = dharafs_state_get_next_block() - dharafs_state_get_log_start();
     let gc_urgent: i64 = if (log_used_blocks > ((dharafs_log_max_blk() * 3 / 4) as u32)) || (dharafs_compact_get_resume_block() != (0 as u32)) || (dharafs_gc_get_erase_cursor() != (0 as u32)) { 1 } else { 0 };
-    let task_e_sleep_ticks: i64 = (if (dharafs_recovery_active_get() == (1 as u32)) || (gc_urgent == 1) { sched_ms_to_ticks(500) } else { sched_ms_to_ticks(10000) }) as i64;
+    // 2026-11-28: while the WiFi link is up, also every 500 ms -- the AP's
+    // Group Key Handshake (GTK rekey) must be answered within a few of its
+    // ~1 s retransmissions or the AP drops the station (real HW: deauth
+    // reason 16). Was 300 ms of RX servicing per 10 s.
+    let wifi_bg: i64 = if (wifi_link_is_up() == 1) && (netif_fg_session_get() == (0 as u32)) { 1 } else { 0 };
+    let task_e_sleep_ticks: i64 = (if (dharafs_recovery_active_get() == (1 as u32)) || (gc_urgent == 1) || (wifi_bg == 1) { sched_ms_to_ticks(500) } else { sched_ms_to_ticks(10000) }) as i64;
     let _ = task_sleep_ticks(task_e_sleep_ticks);
     // 2026-10-23 (real-HW kernelupload-stream stall ROOT CAUSE, user
     // request: "scheduler should be smart enough to know precedence
@@ -42131,7 +42144,7 @@ fn task_e() -> i64 {
       // skip
     } else {
       if wifi_link_is_up() == 1 {
-        let _ = dhcp_client_pump(dhcp_my_mac, 300000 as u32);
+        let _ = dhcp_client_pump(dhcp_my_mac, 50000 as u32);   // short burst, every 500 ms (see task_e_sleep_ticks)
       } else {
         let _ = dhcp_client_poll(dhcp_my_mac);
       }
@@ -47773,6 +47786,26 @@ fn shell_dispatch() -> i64 {
     // ping/sshtest/tcpecho/sshd already use, rather than threading the
     // lock through wifi_real_join/wifi_passive_listen's own many
     // internal call sites individually.
+    if shell_word_matches(line_buf, sub_start, sub_end, "txhw") == 1 {
+      let a_start: i64 = sub_end + 1;
+      let a_end: i64 = if a_start < line_len { shell_find_space(line_buf, a_start, line_len) } else { a_start };
+      let want: i64 = if (a_start < line_len) && (shell_word_matches(line_buf, a_start, a_end, "on") == 1) { 1 } else { if (a_start < line_len) && (shell_word_matches(line_buf, a_start, a_end, "off") == 1) { 0 } else { 0 - 1 } };
+      if want < 0 {
+        let _ = uart_puts(if wifi_txhw_get() == (1 as u32) { "wifi txhw: ON (chip encrypts TX CCMP)\n" } else { "wifi txhw: OFF (software TX CCMP)\n" });
+        return 0;
+      }
+      let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+      let dev: u32 = wifi_radio_get_devaddr();
+      let sc: u32 = rtl_reg_read8(dev, 64 as u32, 0x0680 as u32);
+      let nsc: u32 = if want == 1 { sc | ((1 as u32) << (2 as u32)) } else { sc & (0xFB as u32) };   // TXENC
+      let _ = rtl_reg_write8(dev, 64 as u32, 0x0680 as u32, nsc);
+      let _ = wifi_txhw_set(want as u32);
+      let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+      let _ = uart_puts(if want == 1 { "wifi txhw: ON, SECCFG=0x" } else { "wifi txhw: OFF, SECCFG=0x" });
+      let _ = uart_put_hex32(nsc);
+      let _ = uart_puts("\n");
+      return 0;
+    }
     if shell_word_matches(line_buf, sub_start, sub_end, "join") == 1 {
       let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
       let _ = wifi_real_join();
@@ -54519,6 +54552,38 @@ fn wpa_gtk_kde_extract(buf: mut ref i64, key_data_off: i64, key_data_len: i64, g
 // failed its own RFC 3394 integrity check (Message 4 is still built
 // in every case -- MIC/replay are already validated by that point,
 // real progress regardless of whether Key Data itself was usable).
+// 2026-11-28: WPA2 Group Key Handshake, message 1/2 -> 2/2 (IEEE 802.11
+// 12.7.7). The AP rotates the GTK periodically; a station that does not
+// answer is removed -- real HW: "AP sent DEAUTH, reason=16" (group key
+// handshake timeout) 100 s into a WiFi kernel upload, and silent drops
+// while idle. Same keys as the 4-way handshake (KCK for the MIC, KEK for
+// the key data). Returns the new GTK's length (key id via
+// wifi_gtk_keyid_set) and a 99-byte reply in reply_out; < 0 on failure.
+fn wpa_hs_process_group_msg1(m_buf: mut ref i64, m_len: i64, reply_out: mut ref i64, gtk_out: mut ref i64) -> i64 {
+  let parsed: EapolKeyParsed = eapol_key_parse(m_buf, m_len);
+  if parsed.ok != 0 { return WPA_HS_ERR_PARSE; }
+  if (parsed.key_info & EAPOL_KEY_INFO_KEY_TYPE_PAIRWISE) != 0 { return WPA_HS_ERR_PARSE; }   // not a group message
+  if (parsed.key_info & EAPOL_KEY_INFO_MIC) == 0 { return WPA_HS_ERR_PARSE; }
+  if (parsed.key_info & EAPOL_KEY_INFO_ENCR_KEY_DATA) == 0 { return WPA_HS_ERR_PARSE; }
+  let kck: mut ref i64 = wpa_hs_kck_ptr();
+  if eapol_key_verify_mic(m_buf, parsed.frame_len, kck, 16) != 0 { return WPA_HS_ERR_MIC; }
+  let rc: mut ref i64 = wpa_hs_replay_counter_ptr();
+  if wpa_replay_counter_greater(m_buf, EAPOL_KEY_REPLAY_OFF, rc, 0) != 1 { return WPA_HS_ERR_REPLAY; }
+  let i: i64 = 0;
+  while i < 8 { let _ = buf_write_byte(rc, i as u32, buf_read_byte(m_buf, (EAPOL_KEY_REPLAY_OFF + i) as u32)); i = i + 1; }
+  let kek: mut ref i64 = wpa_hs_kek_ptr();
+  let decrypted: mut ref i64 = wpa_hs_decrypted_kd_scratch_ptr();
+  if aes_key_unwrap_heap(kek, m_buf, parsed.key_data_off, parsed.key_data_length, decrypted) != 0 { return WPA_HS_ERR_KEY_UNWRAP; }
+  let gtk_len: i64 = wpa_gtk_kde_extract(decrypted, 0, parsed.key_data_length - 8, gtk_out);
+  if gtk_len < 0 { return WPA_HS_ERR_PARSE; }
+  let key_info2: i64 = EAPOL_KEY_INFO_DESC_V2_HMAC_SHA1_AES | EAPOL_KEY_INFO_MIC | EAPOL_KEY_INFO_SECURE;
+  let _ = eapol_key_build_header(reply_out, 2, key_info2, 0, 0);
+  i = 0;
+  while i < 8 { let _ = buf_write_byte(reply_out, (EAPOL_KEY_REPLAY_OFF + i) as u32, buf_read_byte(rc, i as u32)); i = i + 1; }
+  let _ = eapol_key_set_mic(reply_out, 99, kck, 16);
+  return gtk_len;
+}
+
 fn wpa_hs_process_msg3(msg3_buf: mut ref i64, msg3_len: i64, msg4_out: mut ref i64, gtk_out: mut ref i64) -> i64 {
   let parsed: EapolKeyParsed = eapol_key_parse(msg3_buf, msg3_len);
   if parsed.ok != 0 { return WPA_HS_ERR_PARSE; }
@@ -56693,7 +56758,8 @@ fn wifi_rtl_cam_install(devaddr: u32, bssid: mut ref i64, tk: mut ref i64, gtk: 
   let cr: u32 = rtl_reg_read16(devaddr, 64 as u32, 0x0100 as u32);
   let _ = rtl_reg_write16(devaddr, 64 as u32, 0x0100 as u32, cr | ((1 as u32) << (9 as u32)));            // CR_SECURITY_ENABLE
   // SEC_CFG: RX_USE_DEFKEY | RX_SEC_ENABLE | RXBC_USE_DEFKEY -- no TX bits
-  let _ = rtl_reg_write8(devaddr, 64 as u32, 0x0680 as u32, ((1 as u32) << (1 as u32)) | ((1 as u32) << (3 as u32)) | ((1 as u32) << (7 as u32)));
+  let txenc: u32 = if wifi_txhw_get() == (1 as u32) { (1 as u32) << (2 as u32) } else { 0 as u32 };   // TX CCMP offload (wifi txhw on)
+  let _ = rtl_reg_write8(devaddr, 64 as u32, 0x0680 as u32, ((1 as u32) << (1 as u32)) | ((1 as u32) << (3 as u32)) | ((1 as u32) << (7 as u32)) | txenc);
   let _ = wifi_hwcrypt_on_set(1 as u32);
   let _ = uart_puts("wifi: RX CCMP offloaded to RTL8188CU security engine (CAM entry 0 = PTK, GTK keyid=");
   let _ = uart_put_i64(gtk_keyid as i64);
@@ -56860,6 +56926,19 @@ fn wifi_link_build_mpdu(link: mut ref i64, eth: mut ref i64, eth_len: i64, frame
   i = 0;
   while i < payload_len { let _ = buf_write_byte(body, (8 + i) as u32, buf_read_byte(eth, (14 + i) as u32)); i = i + 1; }
 
+  if wifi_txhw_get() == (1 as u32) {
+    // 2026-11-28: TX CCMP offload. Header (Protected) + CCMP header with
+    // this frame's PN are ours; the chip encrypts the body and appends the
+    // 8-byte MIC on air, so the frame handed to it carries plaintext and
+    // NO MIC. (Software CCMP cost 6.4 ms per frame = 55 s of a WiFi kernel
+    // upload, almost all of it on 64-byte TCP ACKs.)
+    let ct_off_hw: i64 = hdr_len + WIFI_CCMP_HDR_LEN;
+    let hi: i64 = 0;
+    while hi < body_len { let _ = buf_write_byte(frame_out, (ct_off_hw + hi) as u32, buf_read_byte(body, hi as u32)); hi = hi + 1; }
+    let _ = wifi_link_count_inc(link, WIFI_LINK_CNT_TX_OFF);
+    let _ = wifi_tx_sectype_next_set(3 as u32);
+    return ct_off_hw + body_len;
+  }
   let aad: mut ref i64 = wifi_link_aad_scratch_get();
   let nonce: mut ref i64 = wifi_link_nonce_scratch_get();
   let tag: mut ref i64 = wifi_link_tag_scratch_get();
@@ -57051,6 +57130,7 @@ fn wifi_link_send_eth(eth: mut ref i64, eth_len: i64) -> i64 {
   // infrastructure BSS every STA->AP frame is unicast to the AP at the
   // MAC layer (A1=BSSID), so it must be ACKed/retried like one.
   let st: i64 = wifi_radio_tx_frame(wifi_radio_get_devaddr(), wifi_radio_get_mps_out(), frame, mpdu_len, 0, seq);
+  let _ = wifi_tx_sectype_next_set(0 as u32);   // one-shot: never leaks onto EAPOL/management TX
   let _ = kuprof_add(10 as u32, wrapping_sub(mmio_read_u32(TIMER_CLO), pw1));   // TX descriptor + USB bulk OUT
   let _ = kuprof_add(11 as u32, 1 as u32);                                       // TX frames
   if st != 0 { return 0 - 1; }
@@ -57069,7 +57149,54 @@ fn wifi_link_recv_eth(out_buf: mut ref i64, max_len: i64) -> i64 {
     let _ = wifi_link_down(2);
     return 0 - 1;
   }
+  // EAPOL-Key after association = Group Key Handshake (GTK rekey).
+  if (eth_len >= 14 + 95) && (buf_read_u16_be(out_buf, 12) == (0x888E as u32)) {
+    let _ = wifi_group_rekey_handle(link, out_buf, eth_len);
+    return 0 - 1;   // consumed
+  }
   return eth_len;
+}
+
+fn wifi_group_rekey_handle(link: mut ref i64, eth: mut ref i64, eth_len: i64) -> i64 {
+  let eap: mut ref i64 = dhruva_scratch_slot(35, 512);
+  let n: i64 = if (eth_len - 14) > 512 { 512 } else { eth_len - 14 };
+  let _ = buf_copy_bytes(eap, 0 as u32, eth, 14 as u32, n as u32);
+  let reply: mut ref i64 = dhruva_scratch_slot(36, 128);
+  let gtk: mut ref i64 = dhruva_scratch_slot(37, 32);
+  let gl: i64 = wpa_hs_process_group_msg1(eap, n, reply, gtk);
+  if gl <= 0 {
+    let _ = uart_puts("wifi: group key message REJECTED (code ");
+    let _ = uart_put_i64(gl);
+    let _ = uart_puts(") -- not answered\n");
+    return 0 - 1;
+  }
+  let i: i64 = 0;
+  while i < gl { let _ = buf_write_byte(link, (WIFI_LINK_GTK_OFF + i) as u32, buf_read_byte(gtk, i as u32)); i = i + 1; }
+  let _ = buf_write_byte(link, WIFI_LINK_GTK_LEN_OFF as u32, gl as u32);
+  let _ = buf_write_byte(link, WIFI_LINK_RX_GRP_VALID_OFF as u32, 0 as u32);   // new key: group replay tracking restarts
+  let bss: mut ref i64 = dhruva_scratch_slot(38, 8);
+  i = 0;
+  while i < 6 { let _ = buf_write_byte(bss, i as u32, buf_read_byte(link, (WIFI_LINK_BSSID_OFF + i) as u32)); i = i + 1; }
+  if wifi_hwcrypt_on_get() == (1 as u32) {
+    let kid: u32 = wifi_gtk_keyid_get();
+    let _ = wifi_rtl_cam_write_entry(wifi_radio_get_devaddr(), kid, kid, 1 as u32, bss, gtk);
+  }
+  // Reply 2/2 as an Ethernet frame to the AP (sent CCMP-protected).
+  let fr: mut ref i64 = dhruva_scratch_slot(39, 128);
+  i = 0;
+  while i < 6 {
+    let _ = buf_write_byte(fr, i as u32, buf_read_byte(bss, i as u32));
+    let _ = buf_write_byte(fr, (6 + i) as u32, buf_read_byte(link, (WIFI_LINK_OWN_MAC_OFF + i) as u32));
+    i = i + 1;
+  }
+  let _ = buf_write_byte(fr, 12 as u32, 0x88 as u32);
+  let _ = buf_write_byte(fr, 13 as u32, 0x8E as u32);
+  let _ = buf_copy_bytes(fr, 14 as u32, reply, 0 as u32, 99 as u32);
+  let st: i64 = wifi_link_send_eth(fr, 14 + 99);
+  let _ = uart_puts("wifi: group key rekey handled (keyid=");
+  let _ = uart_put_i64(wifi_gtk_keyid_get() as i64);
+  let _ = uart_puts(if st == 0 { ", reply 2/2 sent)\n" } else { ", reply 2/2 TX FAILED)\n" });
+  return 0;
 }
 
 // Known-answer + round-trip tests for the data path. Runs from

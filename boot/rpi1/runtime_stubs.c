@@ -977,3 +977,10 @@ long gov_util_busy_pct_set(long v) { gov_util_busy_pct_v = (unsigned int)v; retu
 static volatile unsigned int dharafs_stale_index_count_v = 0;
 long dharafs_stale_index_count_bump(void) { dharafs_stale_index_count_v++; return 0; }
 long dharafs_stale_index_count_get(void) { return (long)dharafs_stale_index_count_v; }
+
+/* 2026-11-28: WiFi TX CCMP offload (switch + one-shot descriptor sec type). */
+static volatile unsigned int wifi_txhw_v = 0, wifi_tx_sectype_next_v = 0;
+long wifi_txhw_get(void) { return (long)wifi_txhw_v; }
+long wifi_txhw_set(long v) { wifi_txhw_v = (unsigned int)v; return 0; }
+long wifi_tx_sectype_next_get(void) { return (long)wifi_tx_sectype_next_v; }
+long wifi_tx_sectype_next_set(long v) { wifi_tx_sectype_next_v = (unsigned int)v; return 0; }
