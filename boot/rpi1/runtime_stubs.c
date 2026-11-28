@@ -1006,3 +1006,6 @@ void *wifi_rx_tid_pn_ptr(long long tid) { return wifi_rx_tid_pn_v[(tid < 0 || ti
 long wifi_rx_tid_valid_get(long long tid) { return (tid < 0 || tid > 16) ? 0 : (long)wifi_rx_tid_valid_v[tid]; }
 long wifi_rx_tid_valid_set(long long tid, long v) { if (tid >= 0 && tid <= 16) wifi_rx_tid_valid_v[tid] = (unsigned char)v; return 0; }
 long wifi_rx_tid_reset(void) { for (int i = 0; i < 17; i++) { wifi_rx_tid_valid_v[i] = 0; for (int j = 0; j < 8; j++) wifi_rx_tid_pn_v[i][j] = 0; } return 0; }
+
+static volatile unsigned int wifi_replay_log_n_v = 0;
+long wifi_replay_log_bump(void) { return (long)(wifi_replay_log_n_v++); }
