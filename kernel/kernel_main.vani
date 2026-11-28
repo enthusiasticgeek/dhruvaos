@@ -3689,6 +3689,13 @@ extern "C" fn wifi_pw_loaded_set(v: u32) -> i64;
 extern "C" fn kuprof_add(i: u32, v: u32) -> i64;
 extern "C" fn kuprof_get(i: u32) -> u32;
 extern "C" fn kuprof_reset() -> i64;
+extern "C" fn wifi_bulkin_ok_bump() -> i64;
+extern "C" fn wifi_bulkin_ok_get() -> u32;
+extern "C" fn wifi_rxs_last_c_get() -> u32;
+extern "C" fn wifi_rxs_last_t_get() -> u32;
+extern "C" fn wifi_rxs_mark(c: u32, t: u32) -> i64;
+extern "C" fn wifi_rxs_recov_bump() -> i64;
+extern "C" fn wifi_rxs_recov_get() -> u32;
 extern "C" fn wifi_txhw_get() -> u32;
 extern "C" fn wifi_txhw_set(v: u32) -> i64;
 extern "C" fn wifi_tx_sectype_next_get() -> u32;
@@ -33338,6 +33345,7 @@ fn dwc2_wifi_bulk_in(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len: i64
     let next_toggle: u32 = if toggle == (0 as u32) { 1 as u32 } else { 0 as u32 };
     let _ = usb_wifi_set_in_toggle(next_toggle);
   }
+  let _ = wifi_bulkin_ok_bump();
   return actual_len;
 }
 
@@ -42156,6 +42164,36 @@ fn task_e() -> i64 {
     // inside dhcp_client_poll itself (its own very first check) --
     // kept as two separate functions for two separate RFC 2131
     // concerns rather than one function doing both.
+    // 2026-11-28: bulk-IN stall detector. An associated radio hears ~10
+    // beacons/s, so 3 s of background polling with zero bulk-IN data means
+    // the RX pipe is stuck (real HW: counters frozen after a long upload,
+    // nothing heard on any channel, re-join impossible until reboot). Log
+    // the channel state, then re-sync the IN endpoint (CLEAR_FEATURE
+    // ENDPOINT_HALT + DATA0) and see whether reception resumes.
+    if (wifi_link_is_up() == 1) && (netif_fg_session_get() == (0 as u32)) {
+      let rx_c: u32 = wifi_bulkin_ok_get();
+      let rx_now: u32 = mmio_read_u32(TIMER_CLO);
+      if (rx_c != wifi_rxs_last_c_get()) || (wifi_rxs_last_t_get() == (0 as u32)) {
+        let _ = wifi_rxs_mark(rx_c, rx_now);
+      } else {
+        if wrapping_sub(rx_now, wifi_rxs_last_t_get()) > (3000000 as u32) {
+          let _ = uart_puts("wifi: RX STALL (no bulk-IN data for 3 s) HCCHAR0=0x");
+          let _ = uart_put_hex32(mmio_read_u32(dwc2_hcchar0_addr()));
+          let _ = uart_puts(" HCTSIZ0=0x");
+          let _ = uart_put_hex32(mmio_read_u32(dwc2_hctsiz0_addr()));
+          let _ = uart_puts(" HCINT0=0x");
+          let _ = uart_put_hex32(mmio_read_u32(dwc2_hcint0_addr()));
+          let _ = uart_puts(" in_toggle=");
+          let _ = uart_put_i64(usb_wifi_get_in_toggle() as i64);
+          let _ = uart_puts(" -- re-syncing bulk-IN\n");
+          let _ = dwc2_build_clear_feature_endpoint_halt_setup(usb_wifi_get_bulk_in_epaddr() | (0x80 as u32));
+          let _ = dwc2_control_no_data(wifi_radio_get_devaddr(), wifi_radio_get_mps_out());
+          let _ = usb_wifi_set_in_toggle(0 as u32);
+          let _ = wifi_rxs_recov_bump();
+          let _ = wifi_rxs_mark(rx_c, rx_now);
+        }
+      }
+    }
     let dhcp_retried: i64 = if netif_fg_session_get() != (0 as u32) { 0 } else { dhcp_client_check_discover_retry(dhcp_my_mac) };
     // WiFi: catch the reply to a just-(re)sent DISCOVER/REQUEST now,
     // while it's at the front of the RX FIFO (see dhcp_client_pump).
@@ -49431,6 +49469,11 @@ fn shell_dispatch() -> i64 {
     let _ = uart_puts("  boot_count: ");
     let _ = uart_put_i64(buf_read_u32(crashlog_meta_scratch_get(), 4 as u32) as i64);
     let _ = uart_puts(if post_recovery_pending_get() == (1 as u32) { " (this boot's increment pending: recovery scan running)\n" } else { "\n" });
+    let _ = uart_puts("  wifi_bulkin_ok: ");
+    let _ = uart_put_i64(wifi_bulkin_ok_get() as i64);
+    let _ = uart_puts(" rx_stall_recoveries: ");
+    let _ = uart_put_i64(wifi_rxs_recov_get() as i64);
+    let _ = uart_puts("\n");
     let _ = uart_puts("  dharafs_stale_index_repairs: ");
     let _ = uart_put_i64(dharafs_stale_index_count_get() as i64);
     let _ = uart_puts("\n");
@@ -57389,6 +57432,18 @@ fn wifi_real_join() -> i64 {
   let _ = uart_puts("wifi join DIAG: pre-join CLEAR_FEATURE(ENDPOINT_HALT) on bulk-OUT ep, status=");
   let _ = uart_put_hex32(clear_halt_status as u32);
   let _ = uart_puts(" (0=ok, forces DATA0 toggle sync on both host+device)\n");
+  // 2026-11-28: the bulk-IN pipe too. Real HW: after a long WiFi upload,
+  // RX went permanently silent (beacon/rx_ok counters frozen, 0 frames on
+  // every channel, `wifi join` never heard a probe response) while control
+  // and TX still worked -- the signature of an IN data-toggle desync, where
+  // the host discards every packet as a retransmission. Re-sync both ends.
+  let wifi_in_epaddr: u32 = usb_wifi_get_bulk_in_epaddr();
+  let _ = dwc2_build_clear_feature_endpoint_halt_setup(wifi_in_epaddr | (0x80 as u32));
+  let clear_in_status: i64 = dwc2_control_no_data(devaddr, mps_out);
+  let _ = usb_wifi_set_in_toggle(0 as u32);
+  let _ = uart_puts("wifi join DIAG: pre-join CLEAR_FEATURE(ENDPOINT_HALT) on bulk-IN ep, status=");
+  let _ = uart_put_hex32(clear_in_status as u32);
+  let _ = uart_puts("\n");
 
   let _ = uart_puts("wifi join: scanning for configured SSID on channels 1/6/11...\n");
   let bssid: [u8; 6] = [0 as u8; 6];

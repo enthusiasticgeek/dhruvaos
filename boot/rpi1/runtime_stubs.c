@@ -984,3 +984,13 @@ long wifi_txhw_get(void) { return (long)wifi_txhw_v; }
 long wifi_txhw_set(long v) { wifi_txhw_v = (unsigned int)v; return 0; }
 long wifi_tx_sectype_next_get(void) { return (long)wifi_tx_sectype_next_v; }
 long wifi_tx_sectype_next_set(long v) { wifi_tx_sectype_next_v = (unsigned int)v; return 0; }
+
+/* 2026-11-28: WiFi bulk-IN liveness (stall detector in task_e). */
+static volatile unsigned int wifi_bulkin_ok_v = 0, wifi_rxs_last_c_v = 0, wifi_rxs_last_t_v = 0, wifi_rxs_recov_v = 0;
+long wifi_bulkin_ok_bump(void) { wifi_bulkin_ok_v++; return 0; }
+long wifi_bulkin_ok_get(void) { return (long)wifi_bulkin_ok_v; }
+long wifi_rxs_last_c_get(void) { return (long)wifi_rxs_last_c_v; }
+long wifi_rxs_last_t_get(void) { return (long)wifi_rxs_last_t_v; }
+long wifi_rxs_mark(long c, long t) { wifi_rxs_last_c_v = (unsigned int)c; wifi_rxs_last_t_v = (unsigned int)t; return 0; }
+long wifi_rxs_recov_bump(void) { wifi_rxs_recov_v++; return 0; }
+long wifi_rxs_recov_get(void) { return (long)wifi_rxs_recov_v; }
