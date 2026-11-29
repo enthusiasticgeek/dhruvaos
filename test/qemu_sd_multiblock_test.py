@@ -3,7 +3,7 @@
 
 `sdmb test [batch]` writes 256 blocks in the unused tail of kernel slot B,
 reads each back and compares. Checks single-block (multi OFF), multi-block
-(ON, batch 16 and an odd batch 3: no block skipped or duplicated), a
+(default ON, batch 16 and an odd batch 3: no block skipped or duplicated), a
 re-init at 25 MHz via `sdclock`, and that DharaFS still works afterwards.
 
 Usage: python3 test/qemu_sd_multiblock_test.py build/dhruva.elf
@@ -34,6 +34,9 @@ def main() -> int:
     cmd = ev.make_cmd(q, st)
     try:
         cmd("", b"zz", 5)
+        out = cmd("sdmb status", b"fill_stalls=", 30)
+        check("multi-block writes ON" in out, "multi-block writes ON by default")
+        cmd("sdmb off", b"fill_stalls=", 30)
         out = cmd("sdmb test", b"fill_stalls=", 300)
         check("-> PASS" in out and "multi OFF" in out, "single-block test region write/readback")
         cmd("sdmb on", b"fill_stalls=", 30)

@@ -1127,7 +1127,15 @@ sdhost_fill_fsm_retry:
     ldr r5, =0x20003004
     ldr r5, [r5]
     sub r5, r5, r9
-    cmp r5, #2000
+    /* While the block has NOT started on the bus -- at most one FIFO's
+     * worth (16 words) written, i.e. r4 >= 112 remaining -- no underrun is
+     * possible: the card is still busy from the previous block (seen up to
+     * ~17 ms on real HW). Wait up to 30 ms for that. Once data moves the
+     * bound stays 2 ms. */
+    cmp r4, #112
+    ldrhs r3, =30000
+    ldrlo r3, =2000
+    cmp r5, r3
     bhs sdhost_fill_stall_error
     ldr r5, =400
     b sdhost_fill_poll

@@ -976,7 +976,11 @@ long long dh_memcmp_off(const void *a, const void *b, long n)
     for (long i = 0; i < n; i++) if (x[i] != y[i]) return i + 1;
     return 0;
 }
-static volatile unsigned int sd_mb_enabled_v = 0;
+static volatile unsigned int sd_mb_enabled_v = 1;   /* verified on real HW 2026-11-29 */
+/* the data clock the card was last initialized at (sdhost_init_at_speed) */
+static volatile long long sd_cur_hz_v = 0;
+long long sd_cur_hz_get(void) { return sd_cur_hz_v; }
+long long sd_cur_hz_set(long long v) { sd_cur_hz_v = v; return 0; }
 static volatile unsigned int sd_mb_stat_v[8];
 long sd_mb_enabled_get(void) { return (long)sd_mb_enabled_v; }
 long long sd_mb_enabled_set(long v) { sd_mb_enabled_v = (unsigned int)v; return 0; }

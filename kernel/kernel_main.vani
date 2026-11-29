@@ -3558,6 +3558,8 @@ extern "C" fn sd_mb_stat_get(i: u32) -> u32;
 extern "C" fn sd_mb_stat_add(i: u32, v: u32) -> i64;
 extern "C" fn sd_mb_stat_max(i: u32, v: u32) -> i64;
 extern "C" fn sd_mb_stat_reset() -> i64;
+extern "C" fn sd_cur_hz_get() -> i64;
+extern "C" fn sd_cur_hz_set(v: i64) -> i64;
 #[stack_cost(bytes=1)]
 extern "C" fn kernelupload_sha_ctx_get() -> mut ref i64;
 #[stack_cost(bytes=1)]
@@ -7861,6 +7863,7 @@ fn sd_read_scr(rca: u32) -> i64 {
 // untouched) is now a one-line wrapper defaulting to the original
 // 25MHz SD "default speed" target.
 fn sdhost_init_at_speed(target_hz: i64) -> i64 {
+  let _ = sd_cur_hz_set(target_hz);
   let diag_t0: u32 = sd_mmio_read_u32(TIMER_CLO);
   if boot_debug_enabled() == 1 {
     let _ = uart_puts("SD DIAG: sdhost_init entry, TIMER_CLO=0x");
@@ -8687,8 +8690,24 @@ fn sdhost_init_at_speed(target_hz: i64) -> i64 {
 // even 1MHz would point somewhere else entirely (a genuinely marginal
 // physical connection, or a real logic bug this round's other fixes
 // haven't reached yet).
+// 2026-11-29: 25 MHz ("default speed", the SD spec's base rate) -- back
+// from the 1 MHz the 34th SD round set as an experiment (the wedge was
+// later root-caused elsewhere; real U-Boot ran this card+board at 50 MHz).
+// Real HW at 25 MHz: test-region write/readback PASS single and
+// multi-block, a 4 MB kernel upload + readback verified. Boot also
+// self-checks the speed before DharaFS mounts (sd_speed_selfcheck_boot)
+// and drops to SD_SAFE_HZ on any mismatch.
+const SD_DEFAULT_HZ: i64 = 25000000;
+const SD_SAFE_HZ: i64 = 1000000;
 fn sdhost_init() -> i64 {
-  return sdhost_init_at_speed(1000000);
+  return sdhost_init_at_speed(SD_DEFAULT_HZ);
+}
+
+// Re-initialize at the speed the card was last brought up at (error
+// recovery must not silently drop the rest of a transfer to another speed).
+fn sdhost_reinit_current() -> i64 {
+  let hz: i64 = sd_cur_hz_get();
+  return sdhost_init_at_speed(if hz > 0 { hz } else { SD_DEFAULT_HZ });
 }
 
 // CMD17 (READ_SINGLE_BLOCK) / CMD24 (WRITE_BLOCK). block_num is a
@@ -9986,11 +10005,12 @@ fn sdhost_write_multi_once(block_num: i64, nblocks: i64) -> i64 {
       let fsm: u32 = edm & (0xF as u32);
       let fill: u32 = (edm >> (4 as u32)) & (0x1F as u32);
       // ready: FIFO empty and a write state (WRITEDATA/WRITESTART1/2, the
-      // states Linux's PIO write tolerates) -- or DATAMODE, which QEMU's
-      // model reports throughout. If real HW shows DATAMODE because the
-      // transfer ended, the data-only fill cannot drain and stalls (11),
-      // so the range is rewritten single-block.
-      if (fill == (0 as u32)) && ((fsm == (1 as u32)) || (fsm == (3 as u32)) || (fsm == (0xA as u32)) || (fsm == (0xB as u32))) {
+      // states Linux's PIO write tolerates). DATAMODE counts only under
+      // QEMU, whose model reports it throughout: real HW passes through
+      // DATAMODE between blocks too, and filling then stalled (code 1071,
+      // 5 of 495 batches on a 4 MB upload) -- so real HW keeps waiting.
+      let dm_ok: u32 = if hardware_is_real_hw_get() == (1 as u32) { 0 as u32 } else { 1 as u32 };
+      if (fill == (0 as u32)) && (((fsm == (1 as u32)) && (dm_ok == (1 as u32))) || (fsm == (3 as u32)) || (fsm == (0xA as u32)) || (fsm == (0xB as u32))) {
         ready = 1;
       } else {
         if (sd_mmio_read_u32(SDHSTS) & (0xF8 as u32)) != (0 as u32) { ready = 2; }
@@ -10007,16 +10027,21 @@ fn sdhost_write_multi_once(block_num: i64, nblocks: i64) -> i64 {
     } else {
       let f: i64 = sdhost_fill_fifo_from_buffer(sd_mb_block(k as u32), 0x80000000 as u32, 0 as u32);
       if f == 11 { let _ = sd_mb_stat_add(6 as u32, 1 as u32); }
-      if f != 0 { code = 60 + f; }
+      if f != 0 { code = (60 + f) + (k * 1000); }   // k*1000: which block of the batch
     }
     k = k + 1;
   }
-  // drain, settle, collect errors (as the single-block path)
-  let td: u32 = sd_mmio_read_u32(TIMER_CLO);
-  while (((sd_mmio_read_u32(SDEDM) >> (4 as u32)) & (0x1F as u32)) != (0 as u32)) && (wrapping_sub(sd_mmio_read_u32(TIMER_CLO), td) < (500000 as u32)) {
-    let _ = 0;
+  // drain, settle, collect errors (as the single-block path). After an
+  // aborted batch the FIFO cannot drain and the FSM never settles: skip
+  // those waits (they cost ~1.5 s of timeouts); the caller re-inits anyway.
+  let wait_status: i64 = 0;
+  if code == 0 {
+    let td: u32 = sd_mmio_read_u32(TIMER_CLO);
+    while (((sd_mmio_read_u32(SDEDM) >> (4 as u32)) & (0x1F as u32)) != (0 as u32)) && (wrapping_sub(sd_mmio_read_u32(TIMER_CLO), td) < (500000 as u32)) {
+      let _ = 0;
+    }
+    wait_status = sdhost_wait_transfer_complete(0xA as u32);
   }
-  let wait_status: i64 = sdhost_wait_transfer_complete(0xA as u32);
   let errs: u32 = sd_mmio_read_u32(SDHSTS) & (0xF8 as u32);
   let _ = sd_mmio_write_u32(SDHSTS, errs);
   let stop: u32 = sdhost_cmd(12 as u32, 0 as u32);
@@ -10048,8 +10073,16 @@ fn sdhost_write_batch(block_num: i64, nblocks: i64) -> i64 {
     let _ = sd_mb_stat_max(5 as u32, r as u32);
     let _ = uart_puts("SD: multi-block write failed (code ");
     let _ = uart_put_i64(r);
+    let _ = uart_puts(", block ");
+    let _ = uart_put_i64(block_num);
+    let _ = uart_puts("+");
+    let _ = uart_put_i64(nblocks);
+    let _ = uart_puts(", SDEDM=0x");
+    let _ = uart_put_hex32(sd_mmio_read_u32(SDEDM));
+    let _ = uart_puts(" SDHSTS=0x");
+    let _ = uart_put_hex32(sd_mmio_read_u32(SDHSTS));
     let _ = uart_puts(") -- re-init, rewriting with single-block writes\n");
-    let _ = sdhost_init();
+    let _ = sdhost_reinit_current();
   }
   let k: i64 = 0;
   while k < nblocks {
@@ -44995,7 +45028,7 @@ fn sdclock_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   let e: i64 = if a < line_len { shell_find_space(line_buf, a, line_len) } else { a };
   let hz: i64 = shell_parse_decimal(line_buf, a, e);
   if (hz < 100000) || (hz > 50000000) {
-    let _ = uart_puts("usage: sdclock <hz>   (100000..50000000; boot default 1000000)\n");
+    let _ = uart_puts("usage: sdclock <hz>   (100000..50000000; boot default 25000000)\n");
     return 0;
   }
   let t0: u32 = mmio_read_u32(TIMER_CLO);
@@ -45019,15 +45052,38 @@ fn sdclock_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   if ok == 1 {
     let saved: u32 = sd_mb_enabled_get();
     let _ = sd_mb_enabled_set(0 as u32);
-    if sdmb_region_test(1, 32) != 0 { ok = 0; }
+    if sdmb_region_test(1, 32, 1) != 0 { ok = 0; }
     let _ = sd_mb_enabled_set(saved);
   }
   if ok == 0 {
-    let _ = uart_puts("sdclock: self-check FAILED -- reverting to the boot default (1000000 Hz)\n");
-    let _ = sdhost_init();
+    let _ = uart_puts("sdclock: self-check FAILED -- reverting to the safe speed (1000000 Hz)\n");
+    let _ = sdhost_init_at_speed(SD_SAFE_HZ);
   } else {
     let _ = uart_puts("sdclock: self-check PASS\n");
   }
+  return 0;
+}
+
+// Boot: before DharaFS mounts, prove the data clock with a 32-block
+// write/readback in the test region; on failure re-init at SD_SAFE_HZ.
+fn sd_speed_selfcheck_boot() -> i64 {
+  if sd_cur_hz_get() <= SD_SAFE_HZ { return 0; }
+  let saved: u32 = sd_mb_enabled_get();
+  let _ = sd_mb_enabled_set(0 as u32);
+  let r: i64 = sdmb_region_test(1, 32, 0);
+  let _ = sd_mb_enabled_set(saved);
+  if r != 0 {
+    let _ = uart_puts("SD: boot speed self-check FAILED at ");
+    let _ = uart_put_i64(sd_cur_hz_get());
+    let _ = uart_puts(" Hz -- falling back to ");
+    let _ = uart_put_i64(SD_SAFE_HZ);
+    let _ = uart_puts(" Hz\n");
+    let _ = sdhost_init_at_speed(SD_SAFE_HZ);
+    return 1;
+  }
+  let _ = uart_puts("SD: data clock ");
+  let _ = uart_put_i64(sd_cur_hz_get());
+  let _ = uart_puts(" Hz verified (32-block write/readback)\n");
   return 0;
 }
 
@@ -45049,7 +45105,7 @@ const SDMB_TEST_BLOCKS: i64 = 256;
 // Write nblocks blocks of a fresh pattern into the test region (batches of
 // `batch`, current multi-block mode), read each back and compare. Prints
 // one result line; returns 0 on PASS.
-fn sdmb_region_test(batch: i64, nblocks: i64) -> i64 {
+fn sdmb_region_test(batch: i64, nblocks: i64, verbose: i64) -> i64 {
   let seed: u32 = mmio_read_u32(TIMER_CLO);
   let _ = sd_mb_stat_reset();
   let wus: u32 = 0 as u32;
@@ -45086,21 +45142,24 @@ fn sdmb_region_test(batch: i64, nblocks: i64) -> i64 {
     }
     rb = rb + 1;
   }
-  let _ = uart_puts("sdmb test: ");
-  let _ = uart_put_i64(blk);
-  let _ = uart_puts(" blocks, batch ");
-  let _ = uart_put_i64(batch);
-  let _ = uart_puts(", multi ");
-  let _ = uart_puts(if sd_mb_enabled_get() == (1 as u32) { "ON" } else { "OFF" });
-  let _ = uart_puts(": write ");
-  let _ = uart_put_i64(wus as i64);
-  let _ = uart_puts(" us, read ");
-  let _ = uart_put_i64(rus as i64);
-  let _ = uart_puts(" us, write status ");
-  let _ = uart_put_i64(werr);
-  let _ = uart_puts(", mismatches ");
-  let _ = uart_put_i64(bad);
-  let _ = uart_puts(if (werr == 0) && (bad == 0) { " -> PASS\n" } else { " -> FAIL\n" });
+  // verbose=0 (boot): silent on success -- boot harnesses key on "PASS"
+  if (verbose == 1) || (werr != 0) || (bad != 0) {
+    let _ = uart_puts("sdmb test: ");
+    let _ = uart_put_i64(blk);
+    let _ = uart_puts(" blocks, batch ");
+    let _ = uart_put_i64(batch);
+    let _ = uart_puts(", multi ");
+    let _ = uart_puts(if sd_mb_enabled_get() == (1 as u32) { "ON" } else { "OFF" });
+    let _ = uart_puts(": write ");
+    let _ = uart_put_i64(wus as i64);
+    let _ = uart_puts(" us, read ");
+    let _ = uart_put_i64(rus as i64);
+    let _ = uart_puts(" us, write status ");
+    let _ = uart_put_i64(werr);
+    let _ = uart_puts(", mismatches ");
+    let _ = uart_put_i64(bad);
+    let _ = uart_puts(if (werr == 0) && (bad == 0) { " -> PASS\n" } else { " -> FAIL\n" });
+  }
   return if (werr == 0) && (bad == 0) { 0 } else { 1 };
 }
 
@@ -45119,7 +45178,7 @@ fn sdmb_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
     let pb: i64 = shell_parse_decimal(line_buf, a2, e2);
     let batch: i64 = if (pb >= 1) && (pb <= 16) { pb } else { 16 };
     let _ = sd_mb_stat_reset();
-    let _ = sdmb_region_test(batch, SDMB_TEST_BLOCKS);
+    let _ = sdmb_region_test(batch, SDMB_TEST_BLOCKS, 1);
   }
   let _ = uart_puts("sdmb: multi-block writes ");
   let _ = uart_puts(if sd_mb_enabled_get() == (1 as u32) { "ON" } else { "OFF" });
@@ -58412,6 +58471,7 @@ fn wifi_real_join() -> i64 {
   // rx_seen_count, points at a remaining bug in the BSSID/subtype match
   // itself, e.g. the stored BSSID or the frame's own addressing).
   let rx_seen_count: i64 = 0;
+  let auth_tries: i64 = 1;
   while (in_eapol == 0) && (mgmt_iter < WIFI_RX_POLL_CAP) {
     // 2026-10-25 fix: same gap, same reason -- see wifi_scan_for_ssid's
     // own identical fix's header comment above for the full "why".
@@ -58487,6 +58547,19 @@ fn wifi_real_join() -> i64 {
     // for the full "why" (removed a 500ms-per-miss scheduler-tick
     // sleep that had nothing to do with the AP's real response time).
     mgmt_iter = mgmt_iter + 1;
+    // 2026-11-29: retransmit the Authentication request when the AP stays
+    // silent, as Linux mac80211 does (IEEE80211_AUTH_MAX_TRIES = 3). Real
+    // HW: a join right after a reboot got no auth response once and the
+    // single-shot join failed.
+    if (in_eapol == 0) && (mgmt_iter >= WIFI_RX_POLL_CAP) && (mgmt_state_before == WPA2_JOIN_WAIT_AUTH_RESP) && (auth_tries < 3) {
+      auth_tries = auth_tries + 1;
+      let _ = uart_puts("wifi join: no authentication response, retrying (try ");
+      let _ = uart_put_i64(auth_tries);
+      let _ = uart_puts("/3)\n");
+      let _ = wifi_radio_tx_frame(devaddr, mps_out, preq_heap, preq_len, 0, seq);
+      seq = seq + 1;
+      mgmt_iter = 0;
+    }
   }
   if in_eapol == 0 {
     let _ = uart_puts("wifi join DIAG: gave up in state=");
@@ -67747,6 +67820,9 @@ fn kernel_main() -> i64 {
     let _ = uart_puts("SD: sdhost_init FAILED after ");
     let _ = uart_put_i64(SD_MAX_ATTEMPTS);
     let _ = uart_puts(" attempts (see the timeout messages above) -- proceeding anyway, every later SD operation will fail\n");
+  }
+  if sd_status >= 0 {
+    let _ = sd_speed_selfcheck_boot();
   }
   // Task #308 follow-up: kick after the SD bring-up phase -- a board
   // that hangs INSIDE sdhost_init's own identification sequence (the

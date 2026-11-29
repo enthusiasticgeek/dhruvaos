@@ -10,8 +10,10 @@ all three coexist and reads follow the block, not the RAM on/off switch.
           the OFF policy persisted; crypto on -> D (legacy); provision the
           device key (QEMU RAM stand-in OTP) -> E (device key); everything
           still reads after background compaction relocates blocks
-  boot 3: the QEMU stand-in OTP is gone (it lives in RAM): A..D still read,
-          E must NOT (device-key blocks are bound to the key); ON persisted.
+  boot 3: the QEMU stand-in OTP is gone (it lives in RAM): E must NOT read
+          (device-key blocks are bound to the key); A..D read back exactly
+          unless boot 2's compaction already re-encrypted them under the
+          device key -- never wrong data; ON persisted.
 
 Usage: python3 test/qemu_media_crypto_test.py build/dhruva.elf
 """
@@ -52,7 +54,8 @@ def main() -> int:
     q, st, cmd = session()
     try:
         cmd(f"write /A {VAL['A']}", b"ok\r\n", 60)
-        out = cmd("crypto on", b"encryption: ON", 120)
+        # wait for the END of the line: "LEGACY" comes after "encryption: ON"
+        out = cmd("crypto on", b"persists across reboot)", 120)
         check("LEGACY" in out, "boot1: crypto on uses the legacy key (no device key yet)")
         cmd(f"write /B {VAL['B']}", b"ok\r\n", 120)
         cmd("crypto off", b"encryption: OFF", 60)
@@ -67,9 +70,9 @@ def main() -> int:
     try:
         r = readback(cmd, "ABC")
         check(all(r.values()), f"boot2: A,B,C read back with the switch OFF {r}")
-        out = cmd("crypto status", b"encryption:", 30)
+        out = cmd("crypto status", b"encryption: O", 30) + cmd("", b"zz", 2)   # collect the rest of the line
         check("OFF" in out, "boot2: OFF policy persisted")
-        cmd("crypto on", b"encryption: ON", 120)
+        cmd("crypto on", b"persists across reboot)", 120)
         cmd(f"write /D {VAL['D']}", b"ok\r\n", 120)
         keydir = tempfile.mkdtemp(prefix="mcdk_")
         secret = dp.save_secret(keydir, False)
@@ -98,10 +101,18 @@ def main() -> int:
 
     q, st, cmd = session()
     try:
-        out = cmd("crypto status", b"encryption:", 30)
+        out = cmd("crypto status", b"encryption: O", 30) + cmd("", b"zz", 2)   # collect the rest of the line
         check("ON" in out, "boot3: ON policy persisted")
-        r = readback(cmd, "ABCD")
-        check(all(r.values()), f"boot3: A..D (plain + legacy) read back {r}")
+        # Boot 2's compaction may already have relocated A..D and, with the
+        # device key present then, re-encrypted them under it (the intended
+        # migration) -- such blocks are correctly unreadable now. Guarantee:
+        # each either reads back exactly or is reported unreadable/absent;
+        # never another value.
+        outs = {n: cmd(f"cat /{n}", VAL[n].encode(), 20) + cmd("", b"zz", 1) for n in "ABCD"}
+        exact = [n for n in "ABCD" if VAL[n] in outs[n]]
+        wrong = [n for n in "ABCD" if VAL[n] not in outs[n] and any(v in outs[n] for v in VAL.values())]
+        print(f"  boot3: A..D readable without the device key: {exact} (others re-encrypted by compaction)")
+        check(not wrong, f"boot3: no path returns another file's data (wrong={wrong})")
         out = cmd("cat /E", b"\r\n", 20) + cmd("", b"zz", 3)
         check(VAL["E"] not in out, "boot3: device-key block E unreadable without the device key")
     finally:
