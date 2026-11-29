@@ -23790,11 +23790,7 @@ fn tcp_conn_handle_segment(conn_id: u32, frame: mut ref i64, recv_len: i64, my_m
       let ahead: u32 = wrapping_sub(seg_seq, tcp_conn_get_remote_seq(conn_id));
       let keep_ooo: i64 = if (tcp_ooo_en_get(conn_id) == (1 as u32)) && (payload_len > 0) && (payload_len <= max_payload_len) && (ahead < (65536 as u32)) && (has_fin == 0) { 1 } else { 0 };
       if keep_ooo == 1 {
-        let oi: i64 = 0;
-        while oi < payload_len {
-          let _ = buf_write_byte(out_payload, oi as u32, buf_read_byte(frame, (34 + data_offset + oi) as u32));
-          oi = oi + 1;
-        }
+        let _ = dh_memcpy_off(out_payload, 0 as u32, frame, (34 + data_offset) as u32, payload_len as u32);
         let _ = tcp_ooo_note(seg_seq, payload_len as u32);
       }
       let dup_empty: mut ref i64 = tcp_empty_payload_scratch_get();
@@ -23804,12 +23800,7 @@ fn tcp_conn_handle_segment(conn_id: u32, frame: mut ref i64, recv_len: i64, my_m
     if payload_len > max_payload_len {
       return 0 - 1; // caller's buffer too small: not ACKed, peer retransmits
     }
-    let i: i64 = 0;
-    while i < payload_len {
-      let b: u32 = buf_read_byte(frame, (34 + data_offset + i) as u32);
-      let _ = buf_write_byte(out_payload, i as u32, b);
-      i = i + 1;
-    }
+    let _ = dh_memcpy_off(out_payload, 0 as u32, frame, (34 + data_offset) as u32, payload_len as u32);   // 2026-11-29: was per-byte
     let _ = tcp_conn_set_remote_seq(conn_id, seg_seq + (payload_len as u32));
     let empty_payload: mut ref i64 = tcp_empty_payload_scratch_get();
     if has_fin == 1 {
@@ -33937,12 +33928,8 @@ fn rtl8188cu_rx_frame_from_desc(raw: mut ref i64, got: i64, info: RtlRxDescInfo,
   }
   if (info.frame_start_off + info.pkt_len) > got { return RtlRxFrameResult { ok: 0, frame_len: 0 }; }
 
-  let i: i64 = 0;
-  while i < info.pkt_len {
-    let b: u32 = buf_read_byte(raw, (info.frame_start_off + i) as u32);
-    let _ = buf_write_byte(frame_out, i as u32, b);
-    i = i + 1;
-  }
+  // 2026-11-29: one C copy, not two calls per byte (bounds checked above)
+  let _ = dh_memcpy_off(frame_out, 0 as u32, raw, info.frame_start_off as u32, info.pkt_len as u32);
   // DIAGNOSTIC (2026-11-16): see rtl_rx_desc_parse's own header comment
   // -- free RSSI from the PHY-status block every received frame
   // already carries, never read before now. Printed here (the single
@@ -34022,12 +34009,7 @@ fn rtl8188cu_rx_frame(devaddr: u32, mps: u32, frame_out: mut ref i64) -> RtlRxFr
       if (total + got_chunk) > RTL_RX_RAW_MAX {
         return RtlRxFrameResult { ok: 0, frame_len: 0 };
       }
-      let ci: i64 = 0;
-      while ci < got_chunk {
-        let b: u32 = buf_read_byte(chunk_buf, ci as u32);
-        let _ = buf_write_byte(raw, (total + ci) as u32, b);
-        ci = ci + 1;
-      }
+      let _ = dh_memcpy_off(raw, total as u32, chunk_buf, 0 as u32, got_chunk as u32);   // bounds checked above
       total = total + got_chunk;
       if got_chunk < want {
         done = 1;   // short packet: end of this USB transfer
@@ -57948,7 +57930,7 @@ fn wifi_link_parse_mpdu(link: mut ref i64, frame: mut ref i64, frame_len: i64, e
 
   let body: mut ref i64 = wifi_link_rx_body_scratch_get();
   i = 0;
-  while i < body_len { let _ = buf_write_byte(body, i as u32, buf_read_byte(frame, (ct_off + i) as u32)); i = i + 1; }
+  let _ = dh_memcpy_off(body, 0 as u32, frame, ct_off as u32, body_len as u32);   // 2026-11-29: was a per-byte loop
   let tag: mut ref i64 = wifi_link_tag_scratch_get();
   i = 0;
   while i < WIFI_CCMP_MIC_LEN { let _ = buf_write_byte(tag, i as u32, buf_read_byte(frame, (ct_off + body_len + i) as u32)); i = i + 1; }
@@ -58017,7 +57999,7 @@ fn wifi_link_parse_mpdu(link: mut ref i64, frame: mut ref i64, frame_len: i64, e
   let _ = buf_write_byte(eth_out, 12 as u32, buf_read_byte(body, 6 as u32));
   let _ = buf_write_byte(eth_out, 13 as u32, buf_read_byte(body, 7 as u32));
   i = 0;
-  while i < payload_len { let _ = buf_write_byte(eth_out, (14 + i) as u32, buf_read_byte(body, (8 + i) as u32)); i = i + 1; }
+  let _ = dh_memcpy_off(eth_out, 14 as u32, body, 8 as u32, payload_len as u32);   // eth_len <= eth_max checked above
   return eth_len;
 }
 
@@ -64388,11 +64370,11 @@ fn tlsd_st_set(field: i64, v: i64) -> i64 {
 }
 
 fn tlsd_copy(dst: mut ref i64, doff: i64, src: mut ref i64, soff: i64, n: i64) -> i64 {
-  let i: i64 = 0;
-  while i < n {
-    let _ = buf_write_byte(dst, (doff + i) as u32, buf_read_byte(src, (soff + i) as u32));
-    i = i + 1;
-  }
+  // 2026-11-29: C forward byte copy (same semantics as the old per-byte
+  // vani loop, incl. overlap) -- two calls per byte made this the bulk of
+  // tlsd's receive cost. n <= 0 stays a no-op.
+  if n <= 0 { return 0; }
+  let _ = dh_memcpy_off(dst, doff as u32, src, soff as u32, n as u32);
   return 0;
 }
 fn tlsd_rd16(b: mut ref i64, off: i64) -> i64 {
