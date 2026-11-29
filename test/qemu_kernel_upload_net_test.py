@@ -106,9 +106,22 @@ def main() -> int:
             pump(3)
             return r.returncode, r.stdout + r.stderr, state["buf"][mark:].decode(errors="replace")
 
+        rxdrop = int(sys.argv[sys.argv.index("--rxdrop") + 1]) if "--rxdrop" in sys.argv else 0
+        if rxdrop:
+            # 2026-11-29: loss injection -- every Nth received tlsd frame is
+            # dropped, so later segments arrive out of order and must be
+            # reassembled (kernel: tlsd out-of-order slots).
+            cmd(f"tlsd rxdrop {rxdrop}", b"tlsd rxdrop:", 20)
         img = os.path.join(tmp, "new.img")
         open(img, "wb").write(os.urandom(300 * 1024 + 123))   # not block-aligned on purpose
         rc, host, board = upload(img, key, ("--activate",))
+        if rxdrop:
+            import re as _re
+            m = _re.search(r"ooo_kept=(\d+)", board)
+            kept = int(m.group(1)) if m else -1
+            print(f"  reassembly: ooo_kept={kept}")
+            results.append((f"out-of-order segments reassembled under 1/{rxdrop} loss (ooo_kept>0)", kept > 0, board[-600:]))
+            cmd("tlsd rxdrop 0", b"tlsd rxdrop:", 20)
         print(host.strip().splitlines()[-1] if host.strip() else "(no host output)")
         for l in board.splitlines():
             if l.startswith("kernelupload") or l.startswith("kernelsig") or "commit" in l:
@@ -155,7 +168,7 @@ def main() -> int:
         print(("[PASS] " if good else "[FAIL] ") + name)
         if not good:
             print("   ", "\n    ".join(detail.strip().splitlines()[-12:]))
-    ok = len(results) == 3 and all(g for _, g, _ in results)
+    ok = len(results) == (4 if "--rxdrop" in sys.argv else 3) and all(g for _, g, _ in results)
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

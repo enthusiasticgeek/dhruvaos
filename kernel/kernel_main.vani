@@ -3689,6 +3689,34 @@ extern "C" fn wifi_pw_loaded_set(v: u32) -> i64;
 extern "C" fn kuprof_add(i: u32, v: u32) -> i64;
 extern "C" fn kuprof_get(i: u32) -> u32;
 extern "C" fn kuprof_reset() -> i64;
+extern "C" fn tcp_ooo_en_get(c: u32) -> u32;
+extern "C" fn tcp_ooo_en_set(c: u32, v: u32) -> i64;
+extern "C" fn tcp_ooo_seq_get() -> u32;
+extern "C" fn tcp_ooo_len_get() -> u32;
+extern "C" fn tcp_ooo_note(seq: u32, seg_len: u32) -> i64;
+extern "C" fn tlsd_ooo_buf_ptr(i: u32) -> mut ref i64;
+extern "C" fn tlsd_ooo_seq_get(i: u32) -> u32;
+extern "C" fn tlsd_ooo_len_get(i: u32) -> u32;
+extern "C" fn tlsd_ooo_valid_get(i: u32) -> u32;
+extern "C" fn tlsd_ooo_store(i: u32, seq: u32, seg_len: u32) -> i64;
+extern "C" fn tlsd_ooo_drop(i: u32) -> i64;
+extern "C" fn tlsd_ooo_reset() -> i64;
+extern "C" fn tlsd_rxdrop_n_get() -> u32;
+extern "C" fn tlsd_rxdrop_n_set(v: u32) -> i64;
+extern "C" fn tlsd_rxdrop_tick() -> u32;
+extern "C" fn wifi_tx_data_rate_get() -> u32;
+extern "C" fn wifi_tx_data_rate_set(v: u32) -> i64;
+extern "C" fn wifi_tx_is_data_get() -> u32;
+extern "C" fn wifi_tx_is_data_set(v: u32) -> i64;
+extern "C" fn tcp_rcvwin_override_get(c: u32) -> i32;
+extern "C" fn tcp_rcvwin_override_set(c: u32, w: u32) -> i64;
+extern "C" fn tcp_rcvwin_override_clear(c: u32) -> i64;
+extern "C" fn tcp_delack_get(c: u32) -> u32;
+extern "C" fn tcp_delack_set(c: u32, v: u32) -> i64;
+extern "C" fn tcp_ackpend_get(c: u32) -> u32;
+extern "C" fn tcp_ackpend_set(c: u32, v: u32) -> i64;
+extern "C" fn tcp_lastwin_get(c: u32) -> u32;
+extern "C" fn tcp_lastwin_set(c: u32, v: u32) -> i64;
 extern "C" fn devkey_serial_read(out: mut ref i64) -> i64;
 extern "C" fn devkey_otp_read(out: mut ref i64) -> i64;
 extern "C" fn devkey_otp_write(inp: mut ref i64) -> i64;
@@ -23384,6 +23412,23 @@ fn tcp_conn_passive_open(conn_id: u32, local_ip: u32, local_port: u32) -> i64 {
 // flight.
 const TCP_RCV_WINDOW: i64 = 4380;
 
+// 2026-11-29: the window we advertise on conn_id: a per-connection override
+// (set from the receiver's real free buffer space, e.g. tlsd) or the old
+// constant. Records what was advertised, for window updates.
+fn tcp_conn_adv_window(conn_id: u32) -> u32 {
+  let o: i32 = tcp_rcvwin_override_get(conn_id);
+  let w: u32 = if o >= (0 as i32) { o as u32 } else { TCP_RCV_WINDOW as u32 };
+  let _ = tcp_lastwin_set(conn_id, w);
+  return w;
+}
+
+// Send a pure ACK for everything received so far on conn_id (delayed-ACK
+// flush and window updates).
+fn tcp_conn_send_ack_now(conn_id: u32, my_mac: mut ref i64, dst_mac: mut ref i64) -> i64 {
+  let _ = tcp_ackpend_set(conn_id, 0 as u32);
+  return tcp_send_segment(my_mac, dst_mac, tcp_conn_get_local_ip(conn_id), tcp_conn_get_remote_ip(conn_id), tcp_conn_get_local_port(conn_id), tcp_conn_get_remote_port(conn_id), tcp_conn_get_local_seq(conn_id), tcp_conn_get_remote_seq(conn_id), tcp_flag_ack(), tcp_conn_adv_window(conn_id), tcp_empty_payload_scratch_get(), 0);
+}
+
 fn tcp_random_isn() -> u32 {
   let r: mut ref i64 = tcp_isn_scratch_get();
   let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), r, 4);
@@ -23567,9 +23612,22 @@ fn tcp_conn_handle_segment(conn_id: u32, frame: mut ref i64, recv_len: i64, my_m
     }
     if seg_seq != tcp_conn_get_remote_seq(conn_id) {
       let _ = kuprof_add(5 as u32, 1 as u32);   // out-of-order / duplicate segment discarded
+      // 2026-11-29: opt-in reassembly -- a segment AHEAD of rcv_nxt within
+      // 64 KB is handed to the caller (payload + seq) instead of being lost;
+      // the duplicate ACK below still triggers the sender's fast retransmit.
+      let ahead: u32 = wrapping_sub(seg_seq, tcp_conn_get_remote_seq(conn_id));
+      let keep_ooo: i64 = if (tcp_ooo_en_get(conn_id) == (1 as u32)) && (payload_len > 0) && (payload_len <= max_payload_len) && (ahead < (65536 as u32)) && (has_fin == 0) { 1 } else { 0 };
+      if keep_ooo == 1 {
+        let oi: i64 = 0;
+        while oi < payload_len {
+          let _ = buf_write_byte(out_payload, oi as u32, buf_read_byte(frame, (34 + data_offset + oi) as u32));
+          oi = oi + 1;
+        }
+        let _ = tcp_ooo_note(seg_seq, payload_len as u32);
+      }
       let dup_empty: mut ref i64 = tcp_empty_payload_scratch_get();
       let _ = tcp_send_segment(my_mac, dst_mac, local_ip, tcp_conn_get_remote_ip(conn_id), local_port, tcp_conn_get_remote_port(conn_id), tcp_conn_get_local_seq(conn_id), tcp_conn_get_remote_seq(conn_id), tcp_flag_ack(), TCP_RCV_WINDOW as u32, dup_empty, 0);
-      return 0;
+      return if keep_ooo == 1 { 0 - 100 } else { 0 };
     }
     if payload_len > max_payload_len {
       return 0 - 1; // caller's buffer too small: not ACKed, peer retransmits
@@ -23591,7 +23649,17 @@ fn tcp_conn_handle_segment(conn_id: u32, frame: mut ref i64, recv_len: i64, my_m
       let _ = tcp_conn_set_local_seq(conn_id, tcp_conn_get_local_seq(conn_id) + (1 as u32)); // our own FIN
       return payload_len;
     }
-    let _ = tcp_send_segment(my_mac, dst_mac, local_ip, tcp_conn_get_remote_ip(conn_id), local_port, tcp_conn_get_remote_port(conn_id), tcp_conn_get_local_seq(conn_id), tcp_conn_get_remote_seq(conn_id), tcp_flag_ack(), TCP_RCV_WINDOW as u32, empty_payload, 0);
+    // 2026-11-29: delayed ACK (opt-in per connection, RFC 1122 4.2.3.2):
+    // acknowledge every SECOND full-sized segment; the caller flushes a
+    // pending ACK as soon as its next poll finds no frame. Short segments
+    // are acknowledged at once. Each ACK was a full software-CCMP WiFi TX
+    // (~6.4 ms on the Pi 1B) -- this halves them on bulk transfers.
+    if (tcp_delack_get(conn_id) == (1 as u32)) && (payload_len >= 1000) && (tcp_ackpend_get(conn_id) == (0 as u32)) {
+      let _ = tcp_ackpend_set(conn_id, 1 as u32);
+      return payload_len;
+    }
+    let _ = tcp_ackpend_set(conn_id, 0 as u32);
+    let _ = tcp_send_segment(my_mac, dst_mac, local_ip, tcp_conn_get_remote_ip(conn_id), local_port, tcp_conn_get_remote_port(conn_id), tcp_conn_get_local_seq(conn_id), tcp_conn_get_remote_seq(conn_id), tcp_flag_ack(), tcp_conn_adv_window(conn_id), empty_payload, 0);
     return payload_len;
   }
 
@@ -31650,7 +31718,12 @@ fn rtl_tx_desc_write(out: mut ref i64, frame_len: i64, is_broadcast: i64, seq_nu
   // than guessing these bits don't matter).
   let data_rate_fb_limit: i64 = 0x1F << 8;
   let rts_rate_fb_limit: i64 = 0xF << 13;
-  let rate_1mbps_cck: i64 = 0;
+  // 2026-11-29: data-queue frames at a configurable rate (`wifi txrate`;
+  // default 1M CCK until proven). Management/beacon queues stay at 1M.
+  // Fallback is enabled (DISDATAFB clear), so retries can step down.
+  // (All frames use the MGNT queue on this driver, so the choice is by
+  // frame type, set one-shot by rtl8188cu_tx_frame from the 802.11 header.)
+  let rate_1mbps_cck: i64 = if wifi_tx_is_data_get() == (1 as u32) { wifi_tx_data_rate_get() as i64 } else { 0 };
   let txdw5: i64 = rate_1mbps_cck | data_rate_fb_limit | rts_rate_fb_limit;
   let _ = buf_write_u32_le(out, 20, txdw5 as u32);
 
@@ -33507,7 +33580,10 @@ fn rtl8188cu_tx_frame(devaddr: u32, mps: u32, frame_buf: mut ref i64, frame_len:
   // setup for whenever this driver sends real bulk IP data after a
   // join succeeds, just unused by anything today.
   let queue_sel: i64 = RTL_TXDESC_QUEUE_MGNT;
+  // 802.11 frame type from FC byte 0 (bits 2-3): 2 = data
+  let _ = wifi_tx_is_data_set(if (frame_len >= 1) && ((buf_read_byte(frame_buf, 0 as u32) & (0x0C as u32)) == (0x08 as u32)) { 1 as u32 } else { 0 as u32 });
   let _ = rtl_tx_desc_write(tx_buf, frame_len, is_broadcast, seq_num, queue_sel);
+  let _ = wifi_tx_is_data_set(0 as u32);
   let i: i64 = 0;
   while i < frame_len {
     let b: u32 = buf_read_byte(frame_buf, i as u32);
@@ -45362,6 +45438,22 @@ fn kernelupload_net_cmd(line_buf: mut ref i64, port: u32) -> i64 {
   return r;
 }
 
+fn kuprof_label(pk: u32) -> Str {
+  if pk == (0 as u32) { return " rx_frame_us="; }
+  if pk == (1 as u32) { return " rx_empty_us="; }
+  if pk == (2 as u32) { return " frames="; }
+  if pk == (3 as u32) { return " empty_polls="; }
+  if pk == (4 as u32) { return " tcp_us="; }
+  if pk == (5 as u32) { return " ooo_seen="; }
+  if pk == (6 as u32) { return " decrypt_us="; }
+  if pk == (7 as u32) { return " records="; }
+  if pk == (8 as u32) { return " data_segs="; }
+  if pk == (9 as u32) { return " tx_ccmp_us="; }
+  if pk == (10 as u32) { return " tx_usb_us="; }
+  if pk == (11 as u32) { return " tx_frames="; }
+  return " ooo_kept=";
+}
+
 fn kernelupload_net_inner(line_buf: mut ref i64, port: u32) -> i64 {
   let my_mac: mut ref i64 = shell_my_mac_scratch_get();
   let _ = netif_get_mac(my_mac);
@@ -45504,8 +45596,8 @@ fn kernelupload_net_inner(line_buf: mut ref i64, port: u32) -> i64 {
   let _ = uart_puts(" us)\n");
   let _ = uart_puts("kernelupload net profile:");
   let pk: u32 = 0 as u32;
-  while pk < (12 as u32) {
-    let _ = uart_puts(if pk == (0 as u32) { " rx_frame_us=" } else { if pk == (1 as u32) { " rx_empty_us=" } else { if pk == (2 as u32) { " frames=" } else { if pk == (3 as u32) { " empty_polls=" } else { if pk == (4 as u32) { " tcp_us=" } else { if pk == (5 as u32) { " ooo_dropped=" } else { if pk == (6 as u32) { " decrypt_us=" } else { if pk == (7 as u32) { " records=" } else { if pk == (8 as u32) { " data_segs=" } else { if pk == (9 as u32) { " tx_ccmp_us=" } else { if pk == (10 as u32) { " tx_usb_us=" } else { " tx_frames=" } } } } } } } } } } });
+  while pk < (13 as u32) {
+    let _ = uart_puts(kuprof_label(pk));
     let _ = uart_put_i64(kuprof_get(pk) as i64);
     pk = pk + (1 as u32);
   }
@@ -48191,6 +48283,23 @@ fn shell_dispatch() -> i64 {
     // ping/sshtest/tcpecho/sshd already use, rather than threading the
     // lock through wifi_real_join/wifi_passive_listen's own many
     // internal call sites individually.
+    if shell_word_matches(line_buf, sub_start, sub_end, "txrate") == 1 {
+      // wifi txrate [code]: 0-3 = CCK 1/2/5.5/11 Mbps, 4-11 = OFDM 6/9/12/18/24/36/48/54 Mbps
+      let a_start: i64 = sub_end + 1;
+      if a_start < line_len {
+        let a_end: i64 = shell_find_space(line_buf, a_start, line_len);
+        let v: i64 = shell_parse_decimal(line_buf, a_start, a_end);
+        if (v < 0) || (v > 11) {
+          let _ = uart_puts("wifi txrate: code 0..11 (0-3 CCK 1/2/5.5/11M, 4-11 OFDM 6..54M)\n");
+          return 0;
+        }
+        let _ = wifi_tx_data_rate_set(v as u32);
+      }
+      let _ = uart_puts("wifi txrate: data frames at rate code ");
+      let _ = uart_put_i64(wifi_tx_data_rate_get() as i64);
+      let _ = uart_puts(" (0-3 CCK 1/2/5.5/11M, 4-11 OFDM 6/9/12/18/24/36/48/54M; management stays 1M)\n");
+      return 0;
+    }
     if shell_word_matches(line_buf, sub_start, sub_end, "txhw") == 1 {
       let a_start: i64 = sub_end + 1;
       let a_end: i64 = if a_start < line_len { shell_find_space(line_buf, a_start, line_len) } else { a_start };
@@ -57760,7 +57869,40 @@ fn wifi_ccmp_self_test() -> i64 {
   return ok;
 }
 
+// 2026-11-29: leave properly before re-joining. The board used to drop its
+// own link state without telling the AP; the AP still held the old
+// association and ignored the new authentication (real HW: a second `wifi
+// join` failed with "no response from the AP" until reboot). Send an
+// unprotected Deauthentication, reason 3 (STA leaving) -- the board does
+// not negotiate management-frame protection.
+fn wifi_send_deauth_leaving() -> i64 {
+  let st: mut ref i64 = wifi_link_state_scratch_get();
+  if ptr_to_u32(st) == (0 as u32) { return 0; }
+  if buf_read_byte(st, WIFI_LINK_CONNECTED_OFF as u32) != (1 as u32) { return 0; }
+  let f: mut ref i64 = dhruva_scratch_slot(64, 32);
+  let _ = buf_write_byte(f, 0 as u32, 0xC0 as u32);   // FC: management / deauthentication
+  let _ = buf_write_byte(f, 1 as u32, 0 as u32);
+  let _ = buf_write_byte(f, 2 as u32, 0 as u32);      // duration
+  let _ = buf_write_byte(f, 3 as u32, 0 as u32);
+  let i: i64 = 0;
+  while i < 6 {
+    let b: u32 = buf_read_byte(st, (WIFI_LINK_BSSID_OFF + i) as u32);
+    let _ = buf_write_byte(f, (4 + i) as u32, b);                                   // A1 = AP
+    let _ = buf_write_byte(f, (10 + i) as u32, buf_read_byte(st, (WIFI_LINK_OWN_MAC_OFF + i) as u32)); // A2 = us
+    let _ = buf_write_byte(f, (16 + i) as u32, b);                                  // A3 = BSSID
+    i = i + 1;
+  }
+  let seq: i64 = buf_read_u16_le(st, WIFI_LINK_TX_SEQ_OFF) as i64;
+  let _ = buf_write_u16_le(f, 22, ((seq & 0xfff) << 4) as u32);
+  let _ = buf_write_u16_le(st, WIFI_LINK_TX_SEQ_OFF, ((seq + 1) & 0xfff) as u32);
+  let _ = buf_write_u16_le(f, 24, 3 as u32);          // reason 3: deauthenticated because STA is leaving
+  let txst: i64 = wifi_radio_tx_frame(wifi_radio_get_devaddr(), wifi_radio_get_mps_out(), f, 26, 0, seq);
+  let _ = uart_puts(if txst == 0 { "wifi: sent Deauthentication (leaving) to the AP before re-joining\n" } else { "wifi: Deauthentication TX failed (re-joining anyway)\n" });
+  return txst;
+}
+
 fn wifi_real_join() -> i64 {
+  let _ = wifi_send_deauth_leaving();
   let _ = wifi_config_password_ensure();   // lazy: first use decrypts (PBKDF2 once)
   // 2026-11-26: a (re)join tears down any existing data-path link
   // first -- its keys/PNs belong to the old association.
@@ -63928,6 +64070,19 @@ fn tlsd_pump_once(my_mac: mut ref i64) -> i64 {
   if flen <= 0 {
     let _ = kuprof_add(1 as u32, wrapping_sub(pf1, pf0));   // empty poll time
     let _ = kuprof_add(3 as u32, 1 as u32);
+    // 2026-11-29: line idle -> flush a delayed ACK, or send a window update
+    // if the window we last advertised was small and the reader has since
+    // freed buffer space (otherwise the sender waits for its persist timer).
+    if tcp_conn_get_state(TLSD_CONN) == tcp_state_established() {
+      let wnow: u32 = tlsd_rx_window_now();
+      let need_upd: i64 = if (tcp_lastwin_get(TLSD_CONN) < (8192 as u32)) && (wnow >= (8192 as u32)) { 1 } else { 0 };
+      if (tcp_ackpend_get(TLSD_CONN) == (1 as u32)) || (need_upd == 1) {
+        let _ = tcp_rcvwin_override_set(TLSD_CONN, wnow);
+        let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+        let _ = tcp_conn_send_ack_now(TLSD_CONN, my_mac, tlsd_s(TS_DSTMAC));
+        let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+      }
+    }
     return 0;
   }
   let _ = kuprof_add(0 as u32, wrapping_sub(pf1, pf0));     // receive time, frame returned
@@ -63935,36 +64090,113 @@ fn tlsd_pump_once(my_mac: mut ref i64) -> i64 {
   if buf_read_u16_be(frame, 12) != (0x0800 as u32) { return 0; }
   if ipv4_get_protocol(frame, 14) != (6 as u32) { return 0; }
   if tcp_get_dst_port(frame, 34) != port { return 0; }
+  if tlsd_rxdrop_tick() == (1 as u32) { return 0; }   // test-only loss injection (`tlsd rxdrop N`)
   let dmac: mut ref i64 = tlsd_s(TS_DSTMAC);
   if tcp_conn_get_state(TLSD_CONN) == tcp_state_closed() {
     let _ = tlsd_copy(dmac, 0, frame, 6, 6);
   }
   let seg: mut ref i64 = tlsd_p(TLSD_SEG_OFF);
+  // advertise only what the RX ring can really take (flow control)
+  let _ = tcp_rcvwin_override_set(TLSD_CONN, tlsd_rx_window_now());
   let pt0: u32 = mmio_read_u32(TIMER_CLO);
   let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
   let n: i64 = tcp_conn_handle_segment(TLSD_CONN, frame, flen, my_mac, dmac, seg, 1514);
   let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
   let _ = kuprof_add(4 as u32, wrapping_sub(mmio_read_u32(TIMER_CLO), pt0));   // TCP handling incl. ACK TX
   if n > 0 { let _ = kuprof_add(8 as u32, 1 as u32); }
-  if n > 0 {
-    let rx_start: i64 = tlsd_st_get(TST_RX_START);
-    let rx_end: i64 = tlsd_st_get(TST_RX_END);
-    if (rx_end + n) > TLSD_RX_CAP {
-      // compact
-      let live: i64 = rx_end - rx_start;
-      let _ = tlsd_copy(tlsd_p(TLSD_RX_OFF), 0, tlsd_p(TLSD_RX_OFF), rx_start, live);
-      rx_end = live;
-      let _ = tlsd_st_set(TST_RX_START, 0);
-      if (rx_end + n) > TLSD_RX_CAP { return 0 - 1; }
+  if n == (0 - 100) {
+    // out-of-order segment: keep it (first free slot; ignore a duplicate)
+    let osq: u32 = tcp_ooo_seq_get();
+    let oln: u32 = tcp_ooo_len_get();
+    let free_k: i64 = 0 - 1;
+    let dup: i64 = 0;
+    let k: u32 = 0 as u32;
+    while k < (8 as u32) {
+      if tlsd_ooo_valid_get(k) == (1 as u32) { if tlsd_ooo_seq_get(k) == osq { dup = 1; } } else { if free_k < 0 { free_k = k as i64; } }
+      k = k + (1 as u32);
     }
-    let _ = tlsd_copy(tlsd_p(TLSD_RX_OFF), rx_end, seg, 0, n);
-    let _ = tlsd_st_set(TST_RX_END, rx_end + n);
+    if (dup == 0) && (free_k >= 0) {
+      let _ = kuprof_add(12 as u32, 1 as u32);   // out-of-order segments kept for reassembly
+      let _ = tlsd_copy(tlsd_ooo_buf_ptr(free_k as u32), 0, seg, 0, oln as i64);
+      let _ = tlsd_ooo_store(free_k as u32, osq, oln);
+    }
+    return 1;
+  }
+  if n > 0 {
+    if tlsd_rx_append(seg, n) != 0 { return 0 - 1; }
+    if tlsd_ooo_drain() == 1 {
+      // rcv_nxt jumped past stored segments: one cumulative ACK for all
+      let _ = tcp_rcvwin_override_set(TLSD_CONN, tlsd_rx_window_now());
+      let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+      let _ = tcp_conn_send_ack_now(TLSD_CONN, my_mac, dmac);
+      let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+    }
   }
   let st: u32 = tcp_conn_get_state(TLSD_CONN);
   if (st == tcp_state_fin_wait()) || (st == tcp_state_closed_final()) || (st == tcp_state_closing()) {
     let _ = tlsd_st_set(TST_CLOSED, 1);
   }
   return 1;
+}
+
+// Receive window from the RX ring's real free space: room for one more
+// full segment is kept back (the segment in flight when the ACK is sent),
+// capped at 16 KB.
+// Append n bytes to the RX ring (compacting if needed); -1 if no room.
+fn tlsd_rx_append(src: mut ref i64, n: i64) -> i64 {
+  let rx_start: i64 = tlsd_st_get(TST_RX_START);
+  let rx_end: i64 = tlsd_st_get(TST_RX_END);
+  if (rx_end + n) > TLSD_RX_CAP {
+    let live: i64 = rx_end - rx_start;
+    let _ = tlsd_copy(tlsd_p(TLSD_RX_OFF), 0, tlsd_p(TLSD_RX_OFF), rx_start, live);
+    rx_end = live;
+    let _ = tlsd_st_set(TST_RX_START, 0);
+    if (rx_end + n) > TLSD_RX_CAP { return 0 - 1; }
+  }
+  let _ = tlsd_copy(tlsd_p(TLSD_RX_OFF), rx_end, src, 0, n);
+  let _ = tlsd_st_set(TST_RX_END, rx_end + n);
+  return 0;
+}
+
+// After the stream advanced: append every stored out-of-order segment that
+// now starts exactly at rcv_nxt, drop stale ones. Returns 1 if rcv_nxt moved.
+fn tlsd_ooo_drain() -> i64 {
+  let moved: i64 = 0;
+  let again: i64 = 1;
+  while again == 1 {
+    again = 0;
+    let k: u32 = 0 as u32;
+    while k < (8 as u32) {
+      if tlsd_ooo_valid_get(k) == (1 as u32) {
+        let nxt: u32 = tcp_conn_get_remote_seq(TLSD_CONN);
+        let sq: u32 = tlsd_ooo_seq_get(k);
+        let ln: u32 = tlsd_ooo_len_get(k);
+        if sq == nxt {
+          if tlsd_rx_append(tlsd_ooo_buf_ptr(k), ln as i64) != 0 { return moved; }   // no room: keep it
+          let _ = tcp_conn_set_remote_seq(TLSD_CONN, nxt + ln);
+          let _ = tlsd_ooo_drop(k);
+          moved = 1;
+          again = 1;
+        } else {
+          if wrapping_sub(nxt, sq) < (0x80000000 as u32) { let _ = tlsd_ooo_drop(k); }   // already covered
+        }
+      }
+      k = k + (1 as u32);
+    }
+  }
+  return moved;
+}
+
+fn tlsd_rx_window_now() -> u32 {
+  let live: i64 = tlsd_st_get(TST_RX_END) - tlsd_st_get(TST_RX_START);
+  let free: i64 = TLSD_RX_CAP - live - 1600;
+  // Cap: TCP_RCV_WINDOW (4380). Measured on real HW 2026-11-29: a 16 KB
+  // window made uploads SLOWER (148 s -> 225 s, out-of-order drops 398 ->
+  // 2163): the board has no out-of-order reassembly, and while it spends
+  // ~6.4 ms software-encrypting each ACK it can't drain the dongle, so
+  // bigger bursts overflow it. Raise only with reassembly or TX offload.
+  let w: i64 = if free < 0 { 0 } else { if free > 8760 { 8760 } else { free } };   // 6 segments (8 reassembly slots)
+  return w as u32;
 }
 
 fn tlsd_rx_avail() -> i64 {
@@ -64615,6 +64847,11 @@ fn tlsd_accept(my_mac: mut ref i64, port: u32, accept_timeout_us: u32) -> i64 {
   let _ = tlsd_st_set(TST_CLOSED, 0);
   let _ = tlsd_st_set(TST_PORT, port as i64);
   let _ = tcp_conn_passive_open(TLSD_CONN, dhcp_state_get_leased_ip(), port);
+  let _ = tcp_delack_set(TLSD_CONN, 1 as u32);     // delayed ACK + flow-controlled window (tlsd_pump_once)
+  let _ = tcp_ooo_en_set(TLSD_CONN, 1 as u32);     // out-of-order reassembly
+  let _ = tlsd_ooo_reset();
+  let _ = tcp_ackpend_set(TLSD_CONN, 0 as u32);
+  let _ = tcp_rcvwin_override_clear(TLSD_CONN);
   let t0: u32 = mmio_read_u32(TIMER_CLO);
   while tcp_conn_get_state(TLSD_CONN) != tcp_state_established() {
     let _ = watchdog_kick();
@@ -64685,6 +64922,11 @@ fn tlsd_app_write(my_mac: mut ref i64, data: mut ref i64, data_off: i64, n: i64)
   return 0;
 }
 fn tlsd_close(my_mac: mut ref i64) -> i64 {
+  let _ = tcp_ooo_en_set(TLSD_CONN, 0 as u32);
+  let _ = tlsd_ooo_reset();
+  let _ = tcp_delack_set(TLSD_CONN, 0 as u32);
+  let _ = tcp_ackpend_set(TLSD_CONN, 0 as u32);
+  let _ = tcp_rcvwin_override_clear(TLSD_CONN);
   let a: mut ref i64 = tlsd_s(TS_TMP);
   let _ = buf_write_byte(a, 0 as u32, 1 as u32);   // warning
   let _ = buf_write_byte(a, 1 as u32, 0 as u32);   // close_notify
@@ -64832,6 +65074,17 @@ fn shell_dispatch_tlsd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i6
     let _ = uart_puts("ok, ");
     let _ = uart_put_i64(cur + hl / 2);
     let _ = uart_puts("\n");
+    return 0;
+  }
+  if shell_word_matches(line_buf, ss, se, "rxdrop") == 1 {
+    // test-only: `tlsd rxdrop N` drops every Nth received tlsd frame (0 = off)
+    let a0: i64 = se + 1;
+    let a1: i64 = if a0 < line_len { shell_find_space(line_buf, a0, line_len) } else { a0 };
+    let v: i64 = if a0 < line_len { shell_parse_decimal(line_buf, a0, a1) } else { 0 };
+    let _ = tlsd_rxdrop_n_set(if v < 0 { 0 as u32 } else { v as u32 });
+    let _ = uart_puts("tlsd rxdrop: every ");
+    let _ = uart_put_i64(tlsd_rxdrop_n_get() as i64);
+    let _ = uart_puts(" th frame dropped (0 = off)\n");
     return 0;
   }
   if shell_word_matches(line_buf, ss, se, "certend") == 1 {

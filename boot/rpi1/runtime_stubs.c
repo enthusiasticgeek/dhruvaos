@@ -698,7 +698,7 @@ long dhruva_stack_cache_get(void) { return (long)dhruva_stack_cache_on; }
  * site runs from a single task context, so a slot is never shared by two
  * concurrent callers. Arguments are long long: vani passes i64 in register
  * pairs. */
-#define DHRUVA_SCRATCH_SLOTS 64
+#define DHRUVA_SCRATCH_SLOTS 96
 static void *dhruva_scratch_ptr[DHRUVA_SCRATCH_SLOTS];
 static long long dhruva_scratch_len[DHRUVA_SCRATCH_SLOTS];
 extern void *dhruva_alloc_bytes(long n);
@@ -1113,3 +1113,51 @@ long media_crypto_ever_set(long v) { media_crypto_ever_v = (unsigned int)v; retu
 static volatile long long media_meta_cached_sector_v = -1;
 long long media_meta_cached_get(void) { return media_meta_cached_sector_v; }
 long media_meta_cached_set(long long s) { media_meta_cached_sector_v = s; return 0; }
+
+/* 2026-11-29: per-connection TCP receive policy (opt-in; default = the
+ * old behaviour: constant window, ACK every segment). */
+static volatile unsigned int tcp_rcvwin_v[8], tcp_rcvwin_set_v[8], tcp_delack_v[8], tcp_ackpend_v[8], tcp_lastwin_v[8];
+long tcp_rcvwin_override_get(long c) { return (c >= 0 && c < 8 && tcp_rcvwin_set_v[c]) ? (long)tcp_rcvwin_v[c] : -1; }
+long tcp_rcvwin_override_set(long c, long w) { if (c >= 0 && c < 8) { tcp_rcvwin_v[c] = (unsigned int)w; tcp_rcvwin_set_v[c] = 1; } return 0; }
+long tcp_rcvwin_override_clear(long c) { if (c >= 0 && c < 8) tcp_rcvwin_set_v[c] = 0; return 0; }
+long tcp_delack_get(long c) { return (c >= 0 && c < 8) ? (long)tcp_delack_v[c] : 0; }
+long tcp_delack_set(long c, long v) { if (c >= 0 && c < 8) tcp_delack_v[c] = (unsigned int)v; return 0; }
+long tcp_ackpend_get(long c) { return (c >= 0 && c < 8) ? (long)tcp_ackpend_v[c] : 0; }
+long tcp_ackpend_set(long c, long v) { if (c >= 0 && c < 8) tcp_ackpend_v[c] = (unsigned int)v; return 0; }
+long tcp_lastwin_get(long c) { return (c >= 0 && c < 8) ? (long)tcp_lastwin_v[c] : 0; }
+long tcp_lastwin_set(long c, long v) { if (c >= 0 && c < 8) tcp_lastwin_v[c] = (unsigned int)v; return 0; }
+
+/* 2026-11-29: WiFi data-queue TX rate (RTL8192C DESC rate code; 0 = 1M). */
+static volatile unsigned int wifi_tx_data_rate_v = 0;
+long wifi_tx_data_rate_get(void) { return (long)wifi_tx_data_rate_v; }
+long wifi_tx_data_rate_set(long v) { wifi_tx_data_rate_v = (unsigned int)(v & 0x1F); return 0; }
+static volatile unsigned int wifi_tx_is_data_v = 0;
+long wifi_tx_is_data_get(void) { return (long)wifi_tx_is_data_v; }
+long wifi_tx_is_data_set(long v) { wifi_tx_is_data_v = (unsigned int)v; return 0; }
+
+/* 2026-11-29: TCP out-of-order reassembly (opt-in per connection; tlsd).
+ * The TCP layer reports a segment that arrived AHEAD of rcv_nxt (within
+ * the window) instead of dropping it; tlsd keeps up to 8 of them and
+ * drains them once the hole is filled, then ACKs cumulatively. */
+static volatile unsigned int tcp_ooo_en_v[8];
+static volatile unsigned int tcp_ooo_seq_v = 0, tcp_ooo_len_v = 0;
+long tcp_ooo_en_get(long c) { return (c >= 0 && c < 8) ? (long)tcp_ooo_en_v[c] : 0; }
+long tcp_ooo_en_set(long c, long v) { if (c >= 0 && c < 8) tcp_ooo_en_v[c] = (unsigned int)v; return 0; }
+long tcp_ooo_seq_get(void) { return (long)tcp_ooo_seq_v; }
+long tcp_ooo_len_get(void) { return (long)tcp_ooo_len_v; }
+long tcp_ooo_note(long seq, long len) { tcp_ooo_seq_v = (unsigned int)seq; tcp_ooo_len_v = (unsigned int)len; return 0; }
+static unsigned char tlsd_ooo_buf_v[8][1472];
+static volatile unsigned int tlsd_ooo_seq_v[8], tlsd_ooo_len_v[8], tlsd_ooo_valid_v[8];
+void *tlsd_ooo_buf_ptr(long i) { return tlsd_ooo_buf_v[(i < 0 || i > 7) ? 0 : i]; }
+long tlsd_ooo_seq_get(long i) { return (i >= 0 && i < 8) ? (long)tlsd_ooo_seq_v[i] : 0; }
+long tlsd_ooo_len_get(long i) { return (i >= 0 && i < 8) ? (long)tlsd_ooo_len_v[i] : 0; }
+long tlsd_ooo_valid_get(long i) { return (i >= 0 && i < 8) ? (long)tlsd_ooo_valid_v[i] : 0; }
+long tlsd_ooo_store(long i, long seq, long len) { if (i >= 0 && i < 8) { tlsd_ooo_seq_v[i] = (unsigned int)seq; tlsd_ooo_len_v[i] = (unsigned int)len; tlsd_ooo_valid_v[i] = 1; } return 0; }
+long tlsd_ooo_drop(long i) { if (i >= 0 && i < 8) tlsd_ooo_valid_v[i] = 0; return 0; }
+long tlsd_ooo_reset(void) { for (int i = 0; i < 8; i++) tlsd_ooo_valid_v[i] = 0; return 0; }
+
+/* test-only: drop every Nth frame received on the tlsd connection (0 = off) */
+static volatile unsigned int tlsd_rxdrop_n_v = 0, tlsd_rxdrop_ctr_v = 0;
+long tlsd_rxdrop_n_get(void) { return (long)tlsd_rxdrop_n_v; }
+long tlsd_rxdrop_n_set(long v) { tlsd_rxdrop_n_v = (unsigned int)v; tlsd_rxdrop_ctr_v = 0; return 0; }
+long tlsd_rxdrop_tick(void) { if (tlsd_rxdrop_n_v == 0) return 0; tlsd_rxdrop_ctr_v++; return (tlsd_rxdrop_ctr_v % tlsd_rxdrop_n_v) == 0 ? 1 : 0; }
