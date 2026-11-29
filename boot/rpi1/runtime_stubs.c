@@ -1200,6 +1200,14 @@ long tlsd_ooo_drop(long i) { if (i >= 0 && i < 8) tlsd_ooo_valid_v[i] = 0; retur
 long tlsd_ooo_reset(void) { for (int i = 0; i < 8; i++) tlsd_ooo_valid_v[i] = 0; return 0; }
 
 /* test-only: drop every Nth frame received on the tlsd connection (0 = off) */
+/* 2026-11-29: runtime switch for tlsd's receive-side TCP tuning (delayed
+ * ACK / free-space window / out-of-order reassembly), and the time the
+ * pending delayed ACK was deferred (it is flushed after 5 ms at most). */
+static volatile unsigned int tlsd_rxtune_v = 0, tcp_ackpend_t_v = 0;
+long tlsd_rxtune_get(void) { return (long)tlsd_rxtune_v; }
+long long tlsd_rxtune_set(long v) { tlsd_rxtune_v = (unsigned int)v; return 0; }
+long tcp_ackpend_t_get(void) { return (long)tcp_ackpend_t_v; }
+long long tcp_ackpend_t_set(long v) { tcp_ackpend_t_v = (unsigned int)v; return 0; }
 static volatile unsigned int tlsd_rxdrop_n_v = 0, tlsd_rxdrop_ctr_v = 0;
 long tlsd_rxdrop_n_get(void) { return (long)tlsd_rxdrop_n_v; }
 long tlsd_rxdrop_n_set(long v) { tlsd_rxdrop_n_v = (unsigned int)v; tlsd_rxdrop_ctr_v = 0; return 0; }

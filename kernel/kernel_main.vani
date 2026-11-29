@@ -3729,6 +3729,10 @@ extern "C" fn tcp_delack_get(c: u32) -> u32;
 extern "C" fn tcp_delack_set(c: u32, v: u32) -> i64;
 extern "C" fn tcp_ackpend_get(c: u32) -> u32;
 extern "C" fn tcp_ackpend_set(c: u32, v: u32) -> i64;
+extern "C" fn tlsd_rxtune_get() -> u32;
+extern "C" fn tlsd_rxtune_set(v: u32) -> i64;
+extern "C" fn tcp_ackpend_t_get() -> u32;
+extern "C" fn tcp_ackpend_t_set(v: u32) -> i64;
 extern "C" fn tcp_lastwin_get(c: u32) -> u32;
 extern "C" fn tcp_lastwin_set(c: u32, v: u32) -> i64;
 extern "C" fn devkey_serial_read(out: mut ref i64) -> i64;
@@ -23824,6 +23828,7 @@ fn tcp_conn_handle_segment(conn_id: u32, frame: mut ref i64, recv_len: i64, my_m
     // (~6.4 ms on the Pi 1B) -- this halves them on bulk transfers.
     if (tcp_delack_get(conn_id) == (1 as u32)) && (payload_len >= 1000) && (tcp_ackpend_get(conn_id) == (0 as u32)) {
       let _ = tcp_ackpend_set(conn_id, 1 as u32);
+      let _ = tcp_ackpend_t_set(mmio_read_u32(TIMER_CLO));   // flushed within 5 ms (tlsd_pump_once)
       return payload_len;
     }
     let _ = tcp_ackpend_set(conn_id, 0 as u32);
@@ -64366,7 +64371,7 @@ const TLSD_CONN: u32 = 1;
 // of unrelated frames starves it). Root limiter: ~6.4 ms software CCMP per
 // TX blocks RX draining, frames are lost, and without SACK the sender
 // recovers each hole slowly. Revisit once TX encryption is offloaded.
-const TLSD_RX_TUNING: i64 = 0;
+const TLSD_RX_TUNING: i64 = 0;   // boot default of the runtime switch `tlsd rxtune on|off`
 const TLSD_MSS: i64 = 536;    // RFC 1122 default; we don't parse the peer's MSS option
 
 fn tlsd_p(off: i64) -> mut ref i64 {
@@ -64438,6 +64443,15 @@ fn tlsd_random(dst: mut ref i64, n: i64) -> i64 {
 fn tlsd_pump_once(my_mac: mut ref i64) -> i64 {
   let frame: mut ref i64 = tlsd_p(TLSD_FRAME_OFF);
   let port: u32 = tlsd_st_get(TST_PORT) as u32;
+  // 2026-11-29: a deferred ACK is flushed after 5 ms whatever the line is
+  // doing (before: only on an empty poll, so steady unrelated traffic
+  // starved it and stalled an upload).
+  if (tcp_ackpend_get(TLSD_CONN) == (1 as u32)) && (wrapping_sub(mmio_read_u32(TIMER_CLO), tcp_ackpend_t_get()) > (5000 as u32)) && (tcp_conn_get_state(TLSD_CONN) == tcp_state_established()) {
+    let _ = tcp_rcvwin_override_set(TLSD_CONN, tlsd_rx_window_now());
+    let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+    let _ = tcp_conn_send_ack_now(TLSD_CONN, my_mac, tlsd_s(TS_DSTMAC));
+    let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+  }
   let pf0: u32 = mmio_read_u32(TIMER_CLO);
   let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
   let flen: i64 = netif_recv_frame(frame, 1514);
@@ -64449,7 +64463,7 @@ fn tlsd_pump_once(my_mac: mut ref i64) -> i64 {
     // 2026-11-29: line idle -> flush a delayed ACK, or send a window update
     // if the window we last advertised was small and the reader has since
     // freed buffer space (otherwise the sender waits for its persist timer).
-    if (TLSD_RX_TUNING == 1) && (tcp_conn_get_state(TLSD_CONN) == tcp_state_established()) {
+    if (tlsd_rxtune_get() == (1 as u32)) && (tcp_conn_get_state(TLSD_CONN) == tcp_state_established()) {
       let wnow: u32 = tlsd_rx_window_now();
       let need_upd: i64 = if (tcp_lastwin_get(TLSD_CONN) < (8192 as u32)) && (wnow >= (8192 as u32)) { 1 } else { 0 };
       if (tcp_ackpend_get(TLSD_CONN) == (1 as u32)) || (need_upd == 1) {
@@ -64473,7 +64487,7 @@ fn tlsd_pump_once(my_mac: mut ref i64) -> i64 {
   }
   let seg: mut ref i64 = tlsd_p(TLSD_SEG_OFF);
   // advertise only what the RX ring can really take (flow control)
-  if TLSD_RX_TUNING == 1 { let _ = tcp_rcvwin_override_set(TLSD_CONN, tlsd_rx_window_now()); }
+  if tlsd_rxtune_get() == (1 as u32) { let _ = tcp_rcvwin_override_set(TLSD_CONN, tlsd_rx_window_now()); }
   let pt0: u32 = mmio_read_u32(TIMER_CLO);
   let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
   let n: i64 = tcp_conn_handle_segment(TLSD_CONN, frame, flen, my_mac, dmac, seg, 1514);
@@ -65223,8 +65237,8 @@ fn tlsd_accept(my_mac: mut ref i64, port: u32, accept_timeout_us: u32) -> i64 {
   let _ = tlsd_st_set(TST_CLOSED, 0);
   let _ = tlsd_st_set(TST_PORT, port as i64);
   let _ = tcp_conn_passive_open(TLSD_CONN, dhcp_state_get_leased_ip(), port);
-  let _ = tcp_delack_set(TLSD_CONN, TLSD_RX_TUNING as u32);     // delayed ACK (see TLSD_RX_TUNING)
-  let _ = tcp_ooo_en_set(TLSD_CONN, TLSD_RX_TUNING as u32);     // out-of-order reassembly
+  let _ = tcp_delack_set(TLSD_CONN, tlsd_rxtune_get());     // delayed ACK (see TLSD_RX_TUNING)
+  let _ = tcp_ooo_en_set(TLSD_CONN, tlsd_rxtune_get());     // out-of-order reassembly
   let _ = tlsd_ooo_reset();
   let _ = tcp_ackpend_set(TLSD_CONN, 0 as u32);
   let _ = tcp_rcvwin_override_clear(TLSD_CONN);
@@ -65450,6 +65464,15 @@ fn shell_dispatch_tlsd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i6
     let _ = uart_puts("ok, ");
     let _ = uart_put_i64(cur + hl / 2);
     let _ = uart_puts("\n");
+    return 0;
+  }
+  if shell_word_matches(line_buf, ss, se, "rxtune") == 1 {
+    // `tlsd rxtune on|off`: receive-side TCP tuning for the next connection
+    let a0: i64 = se + 1;
+    let a1: i64 = if a0 < line_len { shell_find_space(line_buf, a0, line_len) } else { a0 };
+    if (a0 < line_len) && (shell_word_matches(line_buf, a0, a1, "on") == 1) { let _ = tlsd_rxtune_set(1 as u32); }
+    if (a0 < line_len) && (shell_word_matches(line_buf, a0, a1, "off") == 1) { let _ = tlsd_rxtune_set(0 as u32); }
+    let _ = uart_puts(if tlsd_rxtune_get() == (1 as u32) { "tlsd rxtune: ON (delayed ACK <= 5 ms, free-space window, out-of-order reassembly)\n" } else { "tlsd rxtune: OFF\n" });
     return 0;
   }
   if shell_word_matches(line_buf, ss, se, "rxdrop") == 1 {

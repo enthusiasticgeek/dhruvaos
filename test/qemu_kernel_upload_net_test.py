@@ -112,6 +112,10 @@ def main() -> int:
             # dropped, so later segments arrive out of order and must be
             # reassembled (kernel: tlsd out-of-order slots).
             cmd(f"tlsd rxdrop {rxdrop}", b"tlsd rxdrop:", 20)
+        if "--rxtune" in sys.argv or rxdrop:
+            # receive-side TCP tuning (delayed ACK, window, reassembly);
+            # runtime switch, off by default
+            cmd("tlsd rxtune on", b"tlsd rxtune:", 20)
         if "--sdmb" in sys.argv:
             # 2026-11-29: multi-block (CMD25) SD writes for the upload; the
             # commit's full SD readback re-hash verifies what landed.
