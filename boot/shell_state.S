@@ -21,9 +21,14 @@ shell_line_len:
 shell_line_ready:
     .word 0         /* 0 = still being typed; 1 = Enter was pressed,
                      * a complete line is waiting for the shell loop
-                     * to consume it. New input is dropped (not
-                     * buffered) while this is 1, rather than risk
-                     * corrupting a line the shell hasn't read yet. */
+                     * to consume it. (2026-11-29: input arriving while
+                     * this is 1 is queued in shell_rx_pend, not dropped;
+                     * shell_release_line replays it.) */
+.align 2
+shell_rx_pend_head: .word 0
+shell_rx_pend_tail: .word 0
+shell_rx_pend: .space 512
+.align 2
 shell_echo_state:
     .word 0         /* Round 72: input-echo state machine (see
                      * kernel_main.vani's shell_echo_advance) --
@@ -42,7 +47,10 @@ shell_rx_push_char:
     ldr r1, =shell_line_ready
     ldr r2, [r1]
     cmp r2, #0
-    bne shell_rx_done
+    bne shell_rx_enqueue        /* 2026-11-29: was `bne shell_rx_done` -- every
+                                 * byte arriving while a line was pending or its
+                                 * command still running was DISCARDED (scripts'
+                                 * back-to-back commands lost whole lines) */
 
     cmp r0, #13                 /* CR */
     beq shell_rx_newline
@@ -80,6 +88,49 @@ shell_rx_newline:
 
 shell_rx_done:
     mov r0, #0
+    bx lr
+
+/* Pending-input ring (512 bytes, single producer = this IRQ-side path,
+ * single consumer = shell_rx_pend_pop from the shell task inside a
+ * critical section). Full ring: the byte is dropped (rare). */
+shell_rx_enqueue:
+    ldr r1, =shell_rx_pend_head
+    ldr r2, [r1]
+    add r3, r2, #1
+    cmp r3, #512
+    moveq r3, #0
+    ldr r12, =shell_rx_pend_tail
+    ldr r12, [r12]
+    cmp r3, r12
+    beq shell_rx_done
+    ldr r12, =shell_rx_pend
+    strb r0, [r12, r2]
+    str r3, [r1]
+    b shell_rx_done
+
+/* u32 shell_rx_pend_pop(): next queued byte, or 0xFFFFFFFF if empty. */
+.global shell_rx_pend_pop
+shell_rx_pend_pop:
+    ldr r1, =shell_rx_pend_tail
+    ldr r2, [r1]
+    ldr r3, =shell_rx_pend_head
+    ldr r3, [r3]
+    cmp r2, r3
+    mvneq r0, #0
+    bxeq lr
+    ldr r3, =shell_rx_pend
+    ldrb r0, [r3, r2]
+    add r2, r2, #1
+    cmp r2, #512
+    moveq r2, #0
+    str r2, [r1]
+    bx lr
+
+/* u32 shell_line_ready_get() */
+.global shell_line_ready_get
+shell_line_ready_get:
+    ldr r0, =shell_line_ready
+    ldr r0, [r0]
     bx lr
 
 .global shell_get_line_len

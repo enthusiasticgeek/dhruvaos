@@ -4365,6 +4365,10 @@ extern "C" fn dharafs_badblock_bitmap_half1_last_pool_slot_set(v: u32) -> u32;
 // complete line is ready.
 #[stack_cost(bytes=1)]
 extern "C" fn shell_rx_push_char(c: u32) -> u32;
+extern "C" fn shell_rx_pend_pop() -> u32;
+extern "C" fn shell_line_ready_get() -> u32;
+extern "C" fn dhruva_crit_enter() -> u32;
+extern "C" fn dhruva_crit_exit(token: u32) -> i64;
 #[stack_cost(bytes=1)]
 extern "C" fn shell_get_line_len() -> u32;
 #[stack_cost(bytes=1)]
@@ -4373,6 +4377,22 @@ extern "C" fn shell_get_line_ready() -> u32;
 extern "C" fn shell_get_line_byte(offset: u32) -> u32;
 #[stack_cost(bytes=1)]
 extern "C" fn shell_clear_line() -> u32;
+
+// 2026-11-29: release the current line, then feed bytes that arrived
+// meanwhile (queued by shell_rx_push_char instead of being dropped) back
+// through the normal input path until another line is complete. Critical
+// section: the UART IRQ must not interleave with the replay.
+fn shell_release_line() -> i64 {
+  let t: u32 = dhruva_crit_enter();
+  let _ = shell_clear_line();
+  let guard: i64 = 0;
+  while (shell_line_ready_get() == (0 as u32)) && (guard < 512) {
+    let c: u32 = shell_rx_pend_pop();
+    if c == (0xFFFFFFFF as u32) { guard = 512; } else { let _ = shell_rx_push_char(c); guard = guard + 1; }
+  }
+  let _ = dhruva_crit_exit(t);
+  return 0;
+}
 // Round 72: persistent input-echo matcher state -- see shell_echo_advance.
 #[stack_cost(bytes=1)]
 extern "C" fn shell_get_echo_state() -> u32;
@@ -48070,7 +48090,7 @@ fn shell_dispatch() -> i64 {
   // return, which also needs its own clear -- an empty Enter press is
   // real ready==1 state that still needs releasing).
   if line_len == 0 {
-    let _ = shell_clear_line();
+    let _ = shell_release_line();
     return 0;
   }
   let line_buf: mut ref i64 = shell_line_scratch_get();
@@ -48086,7 +48106,7 @@ fn shell_dispatch() -> i64 {
   // shell_get_line_byte again -- everything from here on uses only the
   // local copy. task_f's own former post-dispatch call is now redundant
   // and was removed there.
-  let _ = shell_clear_line();
+  let _ = shell_release_line();
   // 2026-11-08: removed the 2026-10-24 "TEMP DIAGNOSTIC" block that used
   // to sit here (unconditional uart_puts of the raw, freshly-copied
   // line_buf for EVERY dispatch -- see git history for the original
@@ -63991,6 +64011,15 @@ const TST_CERT_LEN: i64 = 44;
 const TST_CERT_CUR: i64 = 48;
 
 const TLSD_CONN: u32 = 1;
+// 2026-11-29: receive-side TCP tuning for tlsd (delayed ACK, free-space
+// window, out-of-order reassembly) -- OFF. Measured on real HW (4 MB WiFi
+// kernel uploads): original ~148 s; delayed ACK alone no gain; 16 KB window
+// 225 s; reassembly + 8.7 KB window 355 s plus one stalled upload (a
+// pending delayed ACK is only flushed on an EMPTY poll, so a steady stream
+// of unrelated frames starves it). Root limiter: ~6.4 ms software CCMP per
+// TX blocks RX draining, frames are lost, and without SACK the sender
+// recovers each hole slowly. Revisit once TX encryption is offloaded.
+const TLSD_RX_TUNING: i64 = 0;
 const TLSD_MSS: i64 = 536;    // RFC 1122 default; we don't parse the peer's MSS option
 
 fn tlsd_p(off: i64) -> mut ref i64 {
@@ -64073,7 +64102,7 @@ fn tlsd_pump_once(my_mac: mut ref i64) -> i64 {
     // 2026-11-29: line idle -> flush a delayed ACK, or send a window update
     // if the window we last advertised was small and the reader has since
     // freed buffer space (otherwise the sender waits for its persist timer).
-    if tcp_conn_get_state(TLSD_CONN) == tcp_state_established() {
+    if (TLSD_RX_TUNING == 1) && (tcp_conn_get_state(TLSD_CONN) == tcp_state_established()) {
       let wnow: u32 = tlsd_rx_window_now();
       let need_upd: i64 = if (tcp_lastwin_get(TLSD_CONN) < (8192 as u32)) && (wnow >= (8192 as u32)) { 1 } else { 0 };
       if (tcp_ackpend_get(TLSD_CONN) == (1 as u32)) || (need_upd == 1) {
@@ -64097,7 +64126,7 @@ fn tlsd_pump_once(my_mac: mut ref i64) -> i64 {
   }
   let seg: mut ref i64 = tlsd_p(TLSD_SEG_OFF);
   // advertise only what the RX ring can really take (flow control)
-  let _ = tcp_rcvwin_override_set(TLSD_CONN, tlsd_rx_window_now());
+  if TLSD_RX_TUNING == 1 { let _ = tcp_rcvwin_override_set(TLSD_CONN, tlsd_rx_window_now()); }
   let pt0: u32 = mmio_read_u32(TIMER_CLO);
   let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
   let n: i64 = tcp_conn_handle_segment(TLSD_CONN, frame, flen, my_mac, dmac, seg, 1514);
@@ -64847,8 +64876,8 @@ fn tlsd_accept(my_mac: mut ref i64, port: u32, accept_timeout_us: u32) -> i64 {
   let _ = tlsd_st_set(TST_CLOSED, 0);
   let _ = tlsd_st_set(TST_PORT, port as i64);
   let _ = tcp_conn_passive_open(TLSD_CONN, dhcp_state_get_leased_ip(), port);
-  let _ = tcp_delack_set(TLSD_CONN, 1 as u32);     // delayed ACK + flow-controlled window (tlsd_pump_once)
-  let _ = tcp_ooo_en_set(TLSD_CONN, 1 as u32);     // out-of-order reassembly
+  let _ = tcp_delack_set(TLSD_CONN, TLSD_RX_TUNING as u32);     // delayed ACK (see TLSD_RX_TUNING)
+  let _ = tcp_ooo_en_set(TLSD_CONN, TLSD_RX_TUNING as u32);     // out-of-order reassembly
   let _ = tlsd_ooo_reset();
   let _ = tcp_ackpend_set(TLSD_CONN, 0 as u32);
   let _ = tcp_rcvwin_override_clear(TLSD_CONN);
