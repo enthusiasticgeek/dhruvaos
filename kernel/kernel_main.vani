@@ -3546,6 +3546,18 @@ extern "C" fn wifi_efuse_mac_get() -> mut ref i64;
 // `kernelslot` -- see boot/kernelupload_state.S's own header comment.
 #[stack_cost(bytes=1)]
 extern "C" fn kernelupload_block_buf_get() -> mut ref i64;
+// 2026-11-29 multi-block SD write batch + fast copy (runtime_stubs.c)
+extern "C" fn sd_mb_block(i: u32) -> mut ref i64;
+extern "C" fn sd_mb_half(i: u32, h: u32) -> mut ref [u8; 256];
+extern "C" fn sd_mb_rbuf_get() -> mut ref i64;
+extern "C" fn dh_memcpy_off(dst: mut ref i64, dst_off: u32, src: mut ref i64, src_off: u32, n: u32) -> i64;
+extern "C" fn dh_memcmp_off(a: mut ref i64, b: mut ref i64, n: u32) -> i64;
+extern "C" fn sd_mb_enabled_get() -> u32;
+extern "C" fn sd_mb_enabled_set(v: u32) -> i64;
+extern "C" fn sd_mb_stat_get(i: u32) -> u32;
+extern "C" fn sd_mb_stat_add(i: u32, v: u32) -> i64;
+extern "C" fn sd_mb_stat_max(i: u32, v: u32) -> i64;
+extern "C" fn sd_mb_stat_reset() -> i64;
 #[stack_cost(bytes=1)]
 extern "C" fn kernelupload_sha_ctx_get() -> mut ref i64;
 #[stack_cost(bytes=1)]
@@ -9945,6 +9957,109 @@ fn sdhost_write_block_once(block_num: i64, buf: mut ref i64) -> i64 {
 // loop here. CMD13 is legal in PRG state, so a transient CMD13
 // failure is retried until the deadline rather than treated as fatal.
 // Returns 0 once the card is ready, 1 on timeout.
+// 2026-11-29: multi-block write (CMD25 ... CMD12), data from the batch
+// buffer sd_mb_block(0..n-1). Model: Linux bcm2835-sdhost (rpi-6.6.y) PIO
+// writes -- SDHBLC = n, IRQs masked per BLOCK only (the FIFO must be fed
+// without gaps once a block is on the bus), and the stop is CMD12; the
+// card's busy after the stop is waited out with CMD13 (as for CMD24).
+// Between blocks we wait with IRQs ENABLED until the FIFO is empty and the
+// controller is in a write state, so the masked fill never waits on the
+// card. Returns 0 or a nonzero code; on failure the caller re-inits the
+// controller and rewrites the range with single-block writes.
+//   stat 0 multi writes, 1 blocks, 2 failures, 3 worst between-block wait
+//   us, 4 between-block waits > 1 ms, 5 last failure code, 6 fill stalls
+fn sdhost_write_multi_once(block_num: i64, nblocks: i64) -> i64 {
+  let addr: u32 = sdhost_card_addr(block_num);
+  let _ = sdhost_fifo_check_before("CMD25", block_num);
+  let _ = sdhost_cmd(16 as u32, 512 as u32);
+  let write_sdhcfg: u32 = if sd_state_get_is_4bit() == 1 { 0x40E as u32 } else { 0x40A as u32 };
+  let _ = sd_mmio_write_u32(SDHCFG, write_sdhcfg);
+  let first: i64 = sdhost_fill_fifo_from_buffer(sd_mb_block(0 as u32), (0x80 as u32) | (25 as u32) | ((nblocks as u32) << (16 as u32)), addr);
+  let code: i64 = if first == 0 { 0 } else { 20 + first };
+  let k: i64 = 1;
+  while (code == 0) && (k < nblocks) {
+    let t0: u32 = sd_mmio_read_u32(TIMER_CLO);
+    let ready: i64 = 0;
+    let it: i64 = 0;
+    while ready == 0 {
+      let edm: u32 = sd_mmio_read_u32(SDEDM);
+      let fsm: u32 = edm & (0xF as u32);
+      let fill: u32 = (edm >> (4 as u32)) & (0x1F as u32);
+      // ready: FIFO empty and a write state (WRITEDATA/WRITESTART1/2, the
+      // states Linux's PIO write tolerates) -- or DATAMODE, which QEMU's
+      // model reports throughout. If real HW shows DATAMODE because the
+      // transfer ended, the data-only fill cannot drain and stalls (11),
+      // so the range is rewritten single-block.
+      if (fill == (0 as u32)) && ((fsm == (1 as u32)) || (fsm == (3 as u32)) || (fsm == (0xA as u32)) || (fsm == (0xB as u32))) {
+        ready = 1;
+      } else {
+        if (sd_mmio_read_u32(SDHSTS) & (0xF8 as u32)) != (0 as u32) { ready = 2; }
+        if wrapping_sub(sd_mmio_read_u32(TIMER_CLO), t0) > (500000 as u32) { ready = 3; }
+        if (hardware_is_real_hw_get() == (1 as u32)) && ((it & 1023) == 0) { let _ = watchdog_kick(); }
+        it = it + 1;
+      }
+    }
+    let waited: u32 = wrapping_sub(sd_mmio_read_u32(TIMER_CLO), t0);
+    let _ = sd_mb_stat_max(3 as u32, waited);
+    if waited > (1000 as u32) { let _ = sd_mb_stat_add(4 as u32, 1 as u32); }
+    if ready != 1 {
+      code = 40 + ready;
+    } else {
+      let f: i64 = sdhost_fill_fifo_from_buffer(sd_mb_block(k as u32), 0x80000000 as u32, 0 as u32);
+      if f == 11 { let _ = sd_mb_stat_add(6 as u32, 1 as u32); }
+      if f != 0 { code = 60 + f; }
+    }
+    k = k + 1;
+  }
+  // drain, settle, collect errors (as the single-block path)
+  let td: u32 = sd_mmio_read_u32(TIMER_CLO);
+  while (((sd_mmio_read_u32(SDEDM) >> (4 as u32)) & (0x1F as u32)) != (0 as u32)) && (wrapping_sub(sd_mmio_read_u32(TIMER_CLO), td) < (500000 as u32)) {
+    let _ = 0;
+  }
+  let wait_status: i64 = sdhost_wait_transfer_complete(0xA as u32);
+  let errs: u32 = sd_mmio_read_u32(SDHSTS) & (0xF8 as u32);
+  let _ = sd_mmio_write_u32(SDHSTS, errs);
+  let stop: u32 = sdhost_cmd(12 as u32, 0 as u32);
+  if (code == 0) && (wait_status != 0) { code = 2; }
+  if (code == 0) && (errs != (0 as u32)) { code = 3; }
+  if (code == 0) && ((sdhost_cmd_timed_out(stop) == 1) || (sdhost_cmd_failed(stop) == 1)) { code = 80; }
+  if sdhost_wait_card_ready(500000 as u32) != 0 {
+    if code == 0 { code = 81; }
+  }
+  return code;
+}
+
+// Write n (1..16) blocks from the batch buffer starting at block_num.
+// Multi-block when enabled and the range is outside the DharaFS ECC scope
+// (ECC parity is per single-block write); otherwise, or after a multi-block
+// failure, plain single-block writes -- the proven path.
+fn sdhost_write_batch(block_num: i64, nblocks: i64) -> i64 {
+  if (nblocks <= 0) || (nblocks > 16) { return 0 - 1; }
+  let in_ecc: i64 = dharafs_ecc_in_scope(block_num) + dharafs_ecc_in_scope(block_num + nblocks - 1);
+  if (nblocks >= 2) && (sd_mb_enabled_get() == (1 as u32)) && (in_ecc == 0) && (fault_write_maybe_inject() == (0 as u32)) {
+    if hardware_is_real_hw_get() == (1 as u32) { let _ = watchdog_kick(); }
+    let r: i64 = sdhost_write_multi_once(block_num, nblocks);
+    if r == 0 {
+      let _ = sd_mb_stat_add(0 as u32, 1 as u32);
+      let _ = sd_mb_stat_add(1 as u32, nblocks as u32);
+      return 0;
+    }
+    let _ = sd_mb_stat_add(2 as u32, 1 as u32);
+    let _ = sd_mb_stat_max(5 as u32, r as u32);
+    let _ = uart_puts("SD: multi-block write failed (code ");
+    let _ = uart_put_i64(r);
+    let _ = uart_puts(") -- re-init, rewriting with single-block writes\n");
+    let _ = sdhost_init();
+  }
+  let k: i64 = 0;
+  while k < nblocks {
+    let w: i64 = sdhost_write_block(block_num + k, sd_mb_block(k as u32));
+    if w != 0 { return w; }
+    k = k + 1;
+  }
+  return 0;
+}
+
 fn sdhost_wait_card_ready(timeout_us: u32) -> i64 {
   let t0: u32 = sd_mmio_read_u32(TIMER_CLO);
   let iter: i64 = 0;
@@ -44871,77 +44986,220 @@ fn kernelupload_ctx_store(ctx: ref Sha256Ctx) -> i64 {
 // path want different handling (the former replies synchronously on
 // the same shell line, the latter is running inside an ISR and can
 // only use uart_putc_nonblocking, never a blocking print).
+// `sdclock <hz>`: re-initialize the SD card with a data clock of <hz>
+// (runtime experiment knob; the boot default is sdhost_init's). Shell
+// commands already run under the DharaFS ceiling (task_f), so no other
+// task touches the card meanwhile.
+fn sdclock_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  let a: i64 = cmd_end + 1;
+  let e: i64 = if a < line_len { shell_find_space(line_buf, a, line_len) } else { a };
+  let hz: i64 = shell_parse_decimal(line_buf, a, e);
+  if (hz < 100000) || (hz > 50000000) {
+    let _ = uart_puts("usage: sdclock <hz>   (100000..50000000; boot default 1000000)\n");
+    return 0;
+  }
+  let t0: u32 = mmio_read_u32(TIMER_CLO);
+  let r: i64 = sdhost_init_at_speed(hz);
+  let _ = uart_puts("sdclock: init at ");
+  let _ = uart_put_i64(hz);
+  let _ = uart_puts(" Hz -> ");
+  let _ = uart_puts(if r >= 0 { "OK" } else { "FAILED" });
+  let _ = uart_puts(" (4-bit=");
+  let _ = uart_put_i64(sd_state_get_is_4bit());
+  let _ = uart_puts(", SDCDIV=0x");
+  let _ = uart_put_hex32(sd_mmio_read_u32(SDCDIV));
+  let _ = uart_puts(", ");
+  let _ = uart_put_i64(wrapping_sub(mmio_read_u32(TIMER_CLO), t0) as i64);
+  let _ = uart_puts(" us)\n");
+  // Self-check before anything else can use the card at this speed: write
+  // and read back 32 test-region blocks (single-block path); on any
+  // failure go straight back to the proven boot default.
+  let ok: i64 = 1;
+  if r < 0 { ok = 0; }
+  if ok == 1 {
+    let saved: u32 = sd_mb_enabled_get();
+    let _ = sd_mb_enabled_set(0 as u32);
+    if sdmb_region_test(1, 32) != 0 { ok = 0; }
+    let _ = sd_mb_enabled_set(saved);
+  }
+  if ok == 0 {
+    let _ = uart_puts("sdclock: self-check FAILED -- reverting to the boot default (1000000 Hz)\n");
+    let _ = sdhost_init();
+  } else {
+    let _ = uart_puts("sdclock: self-check PASS\n");
+  }
+  return 0;
+}
+
+// Fill batch block k with a pattern unique to (pass, block).
+fn sdmb_pattern(k: i64, seed: u32) -> i64 {
+  let b: mut ref i64 = sd_mb_block(k as u32);
+  let i: i64 = 0;
+  while i < 512 {
+    let v: u32 = wrapping_mul(seed, 2654435761 as u32) ^ wrapping_mul(k as u32, 40503 as u32) ^ wrapping_mul(i as u32, 2246822519 as u32);
+    let _ = buf_write_byte(b, i as u32, (v >> (13 as u32)) & (0xFF as u32));
+    i = i + 1;
+  }
+  return 0;
+}
+
+const SDMB_TEST_BASE: i64 = 34304;   // last 512 blocks of kernel slot B (unused by a < 5.75 MB image)
+const SDMB_TEST_BLOCKS: i64 = 256;
+
+// Write nblocks blocks of a fresh pattern into the test region (batches of
+// `batch`, current multi-block mode), read each back and compare. Prints
+// one result line; returns 0 on PASS.
+fn sdmb_region_test(batch: i64, nblocks: i64) -> i64 {
+  let seed: u32 = mmio_read_u32(TIMER_CLO);
+  let _ = sd_mb_stat_reset();
+  let wus: u32 = 0 as u32;
+  let werr: i64 = 0;
+  let blk: i64 = 0;
+  while (blk < nblocks) && (werr == 0) {
+    let k: i64 = 0;
+    while k < batch { let _ = sdmb_pattern(k, wrapping_add(seed, blk as u32)); k = k + 1; }
+    let t0: u32 = mmio_read_u32(TIMER_CLO);
+    let w: i64 = sdhost_write_batch(SDMB_TEST_BASE + blk, batch);
+    wus = wus + wrapping_sub(mmio_read_u32(TIMER_CLO), t0);
+    if w != 0 { werr = w; }
+    blk = blk + batch;
+  }
+  let rbuf: mut ref i64 = sd_mb_rbuf_get();
+  let bad: i64 = 0;
+  let rus: u32 = 0 as u32;
+  let rb: i64 = 0;
+  while (rb < blk) && (werr == 0) {
+    let kk: i64 = rb % batch;
+    let _ = sdmb_pattern(kk, wrapping_add(seed, (rb - kk) as u32));
+    let t1: u32 = mmio_read_u32(TIMER_CLO);
+    let r: i64 = sdhost_read_block(SDMB_TEST_BASE + rb, rbuf);
+    rus = rus + wrapping_sub(mmio_read_u32(TIMER_CLO), t1);
+    if (r != 0) || (dh_memcmp_off(rbuf, sd_mb_block(kk as u32), 512 as u32) != 0) {
+      if bad < 3 {
+        let _ = uart_puts("sdmb test: MISMATCH at block ");
+        let _ = uart_put_i64(SDMB_TEST_BASE + rb);
+        let _ = uart_puts(" (read status ");
+        let _ = uart_put_i64(r);
+        let _ = uart_puts(")\n");
+      }
+      bad = bad + 1;
+    }
+    rb = rb + 1;
+  }
+  let _ = uart_puts("sdmb test: ");
+  let _ = uart_put_i64(blk);
+  let _ = uart_puts(" blocks, batch ");
+  let _ = uart_put_i64(batch);
+  let _ = uart_puts(", multi ");
+  let _ = uart_puts(if sd_mb_enabled_get() == (1 as u32) { "ON" } else { "OFF" });
+  let _ = uart_puts(": write ");
+  let _ = uart_put_i64(wus as i64);
+  let _ = uart_puts(" us, read ");
+  let _ = uart_put_i64(rus as i64);
+  let _ = uart_puts(" us, write status ");
+  let _ = uart_put_i64(werr);
+  let _ = uart_puts(", mismatches ");
+  let _ = uart_put_i64(bad);
+  let _ = uart_puts(if (werr == 0) && (bad == 0) { " -> PASS\n" } else { " -> FAIL\n" });
+  return if (werr == 0) && (bad == 0) { 0 } else { 1 };
+}
+
+// `sdmb on|off|status|test [batch]`
+//   test: writes SDMB_TEST_BLOCKS blocks in the test region with the
+//   current mode (batches of [batch], default 16), reads every block back
+//   and compares, then reports time and the multi-block stats.
+fn sdmb_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  let a: i64 = cmd_end + 1;
+  let e: i64 = if a < line_len { shell_find_space(line_buf, a, line_len) } else { a };
+  if (a < line_len) && (shell_word_matches(line_buf, a, e, "on") == 1) { let _ = sd_mb_enabled_set(1 as u32); }
+  if (a < line_len) && (shell_word_matches(line_buf, a, e, "off") == 1) { let _ = sd_mb_enabled_set(0 as u32); }
+  if (a < line_len) && (shell_word_matches(line_buf, a, e, "test") == 1) {
+    let a2: i64 = e + 1;
+    let e2: i64 = if a2 < line_len { shell_find_space(line_buf, a2, line_len) } else { a2 };
+    let pb: i64 = shell_parse_decimal(line_buf, a2, e2);
+    let batch: i64 = if (pb >= 1) && (pb <= 16) { pb } else { 16 };
+    let _ = sd_mb_stat_reset();
+    let _ = sdmb_region_test(batch, SDMB_TEST_BLOCKS);
+  }
+  let _ = uart_puts("sdmb: multi-block writes ");
+  let _ = uart_puts(if sd_mb_enabled_get() == (1 as u32) { "ON" } else { "OFF" });
+  let _ = uart_puts("; writes=");
+  let _ = uart_put_i64(sd_mb_stat_get(0 as u32) as i64);
+  let _ = uart_puts(" blocks=");
+  let _ = uart_put_i64(sd_mb_stat_get(1 as u32) as i64);
+  let _ = uart_puts(" failures=");
+  let _ = uart_put_i64(sd_mb_stat_get(2 as u32) as i64);
+  let _ = uart_puts(" last_fail_code=");
+  let _ = uart_put_i64(sd_mb_stat_get(5 as u32) as i64);
+  let _ = uart_puts(" worst_gap_us=");
+  let _ = uart_put_i64(sd_mb_stat_get(3 as u32) as i64);
+  let _ = uart_puts(" gaps_over_1ms=");
+  let _ = uart_put_i64(sd_mb_stat_get(4 as u32) as i64);
+  let _ = uart_puts(" fill_stalls=");
+  let _ = uart_put_i64(sd_mb_stat_get(6 as u32) as i64);
+  let _ = uart_puts("\n");
+  return 0;
+}
+
 fn kernelupload_accumulate_bytes(src_buf: mut ref i64, count: i64) -> i64 {
   let total_len: i64 = kernelupload_total_len_get() as i64;
   let target_slot: u32 = kernelupload_target_slot_get();
-  // 2026-10-23 (resumable chunked upload): chunk_base_block_offset is
-  // 0 for the legacy, non-chunked `kernelupload stream` command (see
-  // that handler's own reset of this field) -- this addition is a
-  // no-op there, exactly as before this round. Nonzero only while
-  // `kernelupload resumechunk` has a specific chunk (index > 0)
-  // actively streaming, shifting every block this call writes into
-  // that chunk's own slice of the target slot instead of always
-  // starting at the slot's own base block.
+  // 2026-10-23 (resumable chunked upload): chunk_base_block_offset is 0
+  // for the legacy `kernelupload stream`; nonzero only while
+  // `kernelupload resumechunk` streams a chunk with index > 0.
   let base_block: i64 = (if target_slot == (0 as u32) { kernelslot_a_base_block() } else { kernelslot_b_base_block() }) + (kernelupload_chunk_base_block_offset_get() as i64);
   let block_buf: mut ref i64 = kernelupload_block_buf_get();
   let ctx: Sha256Ctx = kernelupload_ctx_load();
 
+  // 2026-11-29 (upload profile: SD writes 29 s, SHA + copy 5.7 s per 4 MB):
+  // bytes are copied in spans, each completed block is staged in the
+  // multi-block batch (sd_mb_block) and hashed in place there, and the
+  // batch is written with one CMD25 (sdhost_write_batch). The batch is
+  // always flushed before this call returns, so a partial block is the
+  // only state carried across calls -- in block_buf, exactly as before
+  // (kernelupload_commit_cmd writes and hashes that tail).
+  let batch_first: i64 = 0 - 1;
+  let batch_n: i64 = 0;
   let bi: i64 = 0;
-  while bi < count {
+  let status: i64 = 0;
+  while (bi < count) && (status == 0) {
     let off_in_block: i64 = total_len % 512;
-    let _ = buf_write_byte(block_buf, off_in_block as u32, buf_read_byte(src_buf, bi as u32));
-    total_len = total_len + 1;
-    bi = bi + 1;
+    let take0: i64 = 512 - off_in_block;
+    let take: i64 = if (count - bi) < take0 { count - bi } else { take0 };
+    let _ = dh_memcpy_off(block_buf, off_in_block as u32, src_buf, bi as u32, take as u32);
+    total_len = total_len + take;
+    bi = bi + take;
     if (total_len % 512) == 0 {
       let block_index: i64 = (total_len / 512) - 1;
-      // 2026-10-23 follow-up (user question: "is ISR or task
-      // preempting transfer" -- re-testing the SD-write-masks-IRQ+
-      // FIQ-too-long theory with LIVE evidence rather than relying on
-      // an earlier disproof that ran BEFORE the ring-reset bug was
-      // fixed, and so may itself be invalid): bracket this call with
-      // TIMER_CLO and track the worst (max) observed duration during
-      // this stream -- see kernelupload_sd_write_worst_us's own
-      // header comment (boot/kernelupload_state.S). sdhost_write_
-      // block's own masked critical section is documented at ~50ms
-      // worst case on healthy hardware; if the REAL SD card is
-      // intermittently much slower (e.g. internal wear-leveling/GC
-      // under sustained write load), that masked window directly
-      // blocks the UART ISR from running at all for its real
-      // duration -- exactly the symptom under investigation.
+      if batch_n == 0 { batch_first = block_index; }
+      let _ = dh_memcpy_off(sd_mb_block(batch_n as u32), 0 as u32, block_buf, 0 as u32, 512 as u32);
+      let th0: u32 = mmio_read_u32(TIMER_CLO);
+      ctx = sha256_update(ref ctx, sd_mb_half(batch_n as u32, 0 as u32), 256);
+      ctx = sha256_update(ref ctx, sd_mb_half(batch_n as u32, 1 as u32), 256);
+      let _ = kuprof_add(14 as u32, wrapping_sub(mmio_read_u32(TIMER_CLO), th0));   // SHA
+      batch_n = batch_n + 1;
+    }
+    if (batch_n == 16) || ((batch_n > 0) && (bi >= count)) {
       let sdw_t0: u32 = mmio_read_u32(TIMER_CLO);
-      let wstatus: i64 = sdhost_write_block(base_block + block_index, block_buf);
-      let sdw_t1: u32 = mmio_read_u32(TIMER_CLO);
-      // BUG FIX (2026-11-01, real-HW kernelupload panic root-cause):
-      // sibling of the already-fixed f1aae2c bug (kernelupload's own
-      // FIQ-level stall-watchdog TIMER_CLO subtraction) -- same plain
-      // `-` on two TIMER_CLO microsecond snapshots, never converted to
-      // wrapping_sub here. TIMER_CLO wraps every ~71.6 minutes; this
-      // call runs on EVERY SD block write during a stream (once per
-      // 512 bytes), so a sufficiently long real transfer (or simply
-      // enough prior board uptime before the transfer even starts)
-      // will eventually have sdw_t0/sdw_t1 straddle a wrap boundary,
-      // tripping vani's unsigned-subtraction-underflow trap and
-      // panicking mid-upload with exactly the same "integer overflow
-      // in u32 add" message the already-fixed sibling produced.
-      let sdw_us: u32 = wrapping_sub(sdw_t1, sdw_t0);
+      let wstatus: i64 = sdhost_write_batch(base_block + batch_first, batch_n);
+      // TIMER_CLO wraps every ~71.6 min: wrapping_sub, never plain `-`
+      // (2026-11-01 real-HW panic).
+      let sdw_us: u32 = wrapping_sub(mmio_read_u32(TIMER_CLO), sdw_t0);
+      let _ = kuprof_add(13 as u32, sdw_us);   // total SD write time
       if sdw_us > kernelupload_sd_write_worst_us_get() {
         let _ = kernelupload_sd_write_worst_us_set(sdw_us);
       }
       if wstatus != 0 {
-        let _ = kernelupload_total_len_set(total_len as u32);
-        return -1;
+        // report progress only up to the last block known written
+        total_len = batch_first * 512;
+        status = 0 - 1;
       }
-      let chunk1: [u8; 256] = zero256_bytes();
-      let chunk2: [u8; 256] = zero256_bytes();
-      let ci: i64 = 0;
-      while ci < 256 {
-        chunk1[ci] = buf_read_byte(block_buf, ci as u32) as u8;
-        chunk2[ci] = buf_read_byte(block_buf, (256 + ci) as u32) as u8;
-        ci = ci + 1;
-      }
-      ctx = sha256_update(ref ctx, mut ref chunk1, 256);
-      ctx = sha256_update(ref ctx, mut ref chunk2, 256);
+      batch_n = 0;
     }
+  }
+  if status != 0 {
+    let _ = kernelupload_total_len_set(total_len as u32);
+    return 0 - 1;
   }
   let _ = kernelupload_ctx_store(ref ctx);
   let _ = kernelupload_total_len_set(total_len as u32);
@@ -45471,7 +45729,9 @@ fn kuprof_label(pk: u32) -> Str {
   if pk == (9 as u32) { return " tx_ccmp_us="; }
   if pk == (10 as u32) { return " tx_usb_us="; }
   if pk == (11 as u32) { return " tx_frames="; }
-  return " ooo_kept=";
+  if pk == (12 as u32) { return " ooo_kept="; }
+  if pk == (13 as u32) { return " sd_write_us="; }
+  return " sha_copy_us=";
 }
 
 fn kernelupload_net_inner(line_buf: mut ref i64, port: u32) -> i64 {
@@ -45616,7 +45876,7 @@ fn kernelupload_net_inner(line_buf: mut ref i64, port: u32) -> i64 {
   let _ = uart_puts(" us)\n");
   let _ = uart_puts("kernelupload net profile:");
   let pk: u32 = 0 as u32;
-  while pk < (13 as u32) {
+  while pk < (15 as u32) {
     let _ = uart_puts(kuprof_label(pk));
     let _ = uart_put_i64(kuprof_get(pk) as i64);
     pk = pk + (1 as u32);
@@ -50558,6 +50818,12 @@ fn shell_dispatch() -> i64 {
   }
   if shell_word_matches(line_buf, 0, cmd_end, "bench") == 1 {
     return bench_cmd();
+  }
+  if shell_word_matches(line_buf, 0, cmd_end, "sdclock") == 1 {
+    return sdclock_cmd(line_buf, cmd_end, line_len);
+  }
+  if shell_word_matches(line_buf, 0, cmd_end, "sdmb") == 1 {
+    return sdmb_cmd(line_buf, cmd_end, line_len);
   }
   if shell_word_matches(line_buf, 0, cmd_end, "cachectl") == 1 {
     let cs: i64 = cmd_end + 1;

@@ -950,6 +950,41 @@ long kuprof_add(long i, long v) { if (i >= 0 && i < 16) kuprof_v[i] += (unsigned
 long kuprof_get(long i) { return (i >= 0 && i < 16) ? (long)kuprof_v[i] : 0; }
 long kuprof_reset(void) { for (int i = 0; i < 16; i++) kuprof_v[i] = 0; return 0; }
 
+/* i64-returning helpers return long long: a 32-bit long leaves r1
+ * undefined and vani reads r0:r1 as the i64.
+ * 2026-11-29: multi-block SD write batch (CMD25). SD_MB_MAX 512-byte
+ * blocks, word aligned for the FIFO fill. Plus fast copy helpers so the
+ * kernel-upload path stops moving every byte through two calls. */
+#define SD_MB_MAX 16
+static unsigned int sd_mb_buf[SD_MB_MAX * 128] __attribute__((aligned(32)));
+static unsigned int sd_mb_rbuf[128] __attribute__((aligned(32)));
+void *sd_mb_block(long i) { if (i < 0 || i >= SD_MB_MAX) i = 0; return &sd_mb_buf[i * 128]; }
+/* one 256-byte half of batch block i (h = 0 or 1), for in-place SHA */
+void *sd_mb_half(long i, long h) { if (i < 0 || i >= SD_MB_MAX) i = 0; return ((unsigned char *)&sd_mb_buf[i * 128]) + (h ? 256 : 0); }
+void *sd_mb_rbuf_get(void) { return sd_mb_rbuf; }
+long sd_mb_max(void) { return SD_MB_MAX; }
+long long dh_memcpy_off(void *dst, long dst_off, const void *src, long src_off, long n)
+{
+    unsigned char *d = (unsigned char *)dst + dst_off;
+    const unsigned char *s = (const unsigned char *)src + src_off;
+    for (long i = 0; i < n; i++) d[i] = s[i];
+    return 0;
+}
+long long dh_memcmp_off(const void *a, const void *b, long n)
+{
+    const unsigned char *x = a, *y = b;
+    for (long i = 0; i < n; i++) if (x[i] != y[i]) return i + 1;
+    return 0;
+}
+static volatile unsigned int sd_mb_enabled_v = 0;
+static volatile unsigned int sd_mb_stat_v[8];
+long sd_mb_enabled_get(void) { return (long)sd_mb_enabled_v; }
+long long sd_mb_enabled_set(long v) { sd_mb_enabled_v = (unsigned int)v; return 0; }
+long sd_mb_stat_get(long i) { return (i >= 0 && i < 8) ? (long)sd_mb_stat_v[i] : 0; }
+long long sd_mb_stat_add(long i, long v) { if (i >= 0 && i < 8) sd_mb_stat_v[i] += (unsigned int)v; return 0; }
+long long sd_mb_stat_max(long i, long v) { if (i >= 0 && i < 8 && (unsigned int)v > sd_mb_stat_v[i]) sd_mb_stat_v[i] = (unsigned int)v; return 0; }
+long long sd_mb_stat_reset(void) { for (int i = 0; i < 8; i++) sd_mb_stat_v[i] = 0; return 0; }
+
 /* 2026-11-28: DharaFS next_seq at the end of the last compaction pass that
  * left the log fully compacted; a new pass starts only once it moves. */
 static volatile unsigned int dharafs_compact_clean_seq_v = 0;

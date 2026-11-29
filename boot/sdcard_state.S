@@ -922,11 +922,20 @@ sd_scr_diag_lbl_data:
  * the existing 0/1 from the unchanged fill logic below. */
 .global sdhost_fill_fifo_from_buffer_impl
 sdhost_fill_fifo_from_buffer_impl:
-    push {r4, r5, r6, r7}
+    push {r4, r5, r6, r7, r8, r9}
     mov r4, r0                /* r4 = buf, preserved across the command
                                * phase below */
     mov r5, r1                /* r5 = cmd_and_flags */
     mov r6, r2                /* r6 = arg (CMD24's own argument) */
+    /* 2026-11-29 multi-block (CMD25) support, after Linux bcm2835-sdhost
+     * (rpi-6.6.y) PIO writes: IRQs masked per BLOCK only.
+     *   cmd_and_flags bit 31     = DATA-ONLY: the command was already
+     *                              issued; just feed the next 128 words.
+     *   cmd_and_flags bits 16-30 = block count for SDHBLC (0 means 1).
+     * r8 = data-only flag; r9 = TIMER_CLO when the masked fill began. */
+    mov r8, r5, lsr #31
+    cmp r8, #0
+    bne sdhost_fill_data_only
 
     /* 42nd SD round, 5th follow-up -- see sdhost_drain_fifo_to_
      * buffer_impl's own identical block for the full rationale (bundled
@@ -970,13 +979,17 @@ sdhost_fill_prev_cmd_wait_done:
     mov r1, #512
     str r1, [r0]
     ldr r0, =0x20202050        /* SDHBLC */
-    mov r1, #1
+    mov r1, r5, lsr #16        /* block count (bit 31 is clear here) */
+    cmp r1, #0
+    moveq r1, #1
     str r1, [r0]
 
     ldr r0, =0x20202004        /* SDARG */
     str r6, [r0]
     ldr r0, =0x20202000        /* SDCMD */
-    orr r1, r5, #0x8000        /* cmd_and_flags | NEW_FLAG */
+    mov r1, r5, lsl #16        /* SDCMD takes the low 16 bits only */
+    mov r1, r1, lsr #16
+    orr r1, r1, #0x8000        /* cmd_and_flags | NEW_FLAG */
     str r1, [r0]
 
     ldr r2, =1000000
@@ -1004,8 +1017,11 @@ sdhost_fill_cmd_poll_done:
     bne sdhost_fill_cmd_exit
 
     /* SUCCESS: mask and start filling with zero gap. */
+sdhost_fill_data_only:
     mrs r12, cpsr
     cpsid if
+    ldr r9, =0x20003004        /* TIMER_CLO */
+    ldr r9, [r9]
     mov r0, r4                 /* r0 = buf, restored for the fill loop */
     mov r4, #128               /* r4 = word_count remaining */
     ldr r6, =0x20202034      /* SDEDM */
@@ -1102,6 +1118,20 @@ sdhost_fill_poll:
 sdhost_fill_fsm_retry:
     subs r5, r5, #1
     bne sdhost_fill_poll
+    /* Data-only (multi-block) mode never forces a write into a full FIFO:
+     * the controller may be holding for the card's busy between blocks,
+     * so keep polling (as Linux does) but give up after 2 ms masked,
+     * returning 11 -- the caller falls back to single-block writes. */
+    cmp r8, #0
+    beq sdhost_fill_force_one
+    ldr r5, =0x20003004
+    ldr r5, [r5]
+    sub r5, r5, r9
+    cmp r5, #2000
+    bhs sdhost_fill_stall_error
+    ldr r5, =400
+    b sdhost_fill_poll
+sdhost_fill_force_one:
     mov r2, #1                /* retry cap exhausted -- force a 1-word
                                * burst rather than spin forever, matching
                                * this function's own pre-existing "give up
@@ -1139,7 +1169,7 @@ sdhost_fill_burst:
     b sdhost_fill_loop
 sdhost_fill_done:
     msr cpsr_c, r12
-    pop {r4, r5, r6, r7}
+    pop {r4, r5, r6, r7, r8, r9}
     mov r0, #0
     mov r1, #0
     bx lr
@@ -1151,15 +1181,21 @@ sdhost_fill_fifo_error:
      * never sent; the caller already treats any non-zero SDHSTS error
      * as a failed write regardless. */
     msr cpsr_c, r12
-    pop {r4, r5, r6, r7}
+    pop {r4, r5, r6, r7, r8, r9}
     mov r0, #1
+    mov r1, #0
+    bx lr
+sdhost_fill_stall_error:
+    msr cpsr_c, r12
+    pop {r4, r5, r6, r7, r8, r9}
+    mov r0, #11
     mov r1, #0
     bx lr
 sdhost_fill_cmd_exit:
     /* 42nd SD round: command phase (timeout, r0=2, or FAIL_FLAG, r0=3)
      * never reached the mask -- cpsr_c was never saved into r12 on this
      * path, so it must NOT be restored here. */
-    pop {r4, r5, r6, r7}
+    pop {r4, r5, r6, r7, r8, r9}
     mov r1, #0
     bx lr
 

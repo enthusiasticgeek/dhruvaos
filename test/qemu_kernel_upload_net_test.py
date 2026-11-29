@@ -112,6 +112,10 @@ def main() -> int:
             # dropped, so later segments arrive out of order and must be
             # reassembled (kernel: tlsd out-of-order slots).
             cmd(f"tlsd rxdrop {rxdrop}", b"tlsd rxdrop:", 20)
+        if "--sdmb" in sys.argv:
+            # 2026-11-29: multi-block (CMD25) SD writes for the upload; the
+            # commit's full SD readback re-hash verifies what landed.
+            cmd("sdmb on", b"fill_stalls=", 20)
         img = os.path.join(tmp, "new.img")
         open(img, "wb").write(os.urandom(300 * 1024 + 123))   # not block-aligned on purpose
         rc, host, board = upload(img, key, ("--activate",))
@@ -122,6 +126,13 @@ def main() -> int:
             print(f"  reassembly: ooo_kept={kept}")
             results.append((f"out-of-order segments reassembled under 1/{rxdrop} loss (ooo_kept>0)", kept > 0, board[-600:]))
             cmd("tlsd rxdrop 0", b"tlsd rxdrop:", 20)
+        if "--sdmb" in sys.argv:
+            out = cmd("sdmb status", b"fill_stalls=", 20)
+            import re as _re2
+            m = _re2.search(r"writes=(\d+) blocks=(\d+) failures=(\d+)", out)
+            print(f"  sdmb: {m.groups() if m else out[-160:]!r}")
+            results.append(("upload used multi-block writes, 0 failures",
+                            bool(m) and int(m.group(1)) > 0 and int(m.group(3)) == 0, out))
         print(host.strip().splitlines()[-1] if host.strip() else "(no host output)")
         for l in board.splitlines():
             if l.startswith("kernelupload") or l.startswith("kernelsig") or "commit" in l:
@@ -168,7 +179,7 @@ def main() -> int:
         print(("[PASS] " if good else "[FAIL] ") + name)
         if not good:
             print("   ", "\n    ".join(detail.strip().splitlines()[-12:]))
-    ok = len(results) == (4 if "--rxdrop" in sys.argv else 3) and all(g for _, g, _ in results)
+    ok = len(results) == 3 + ("--rxdrop" in sys.argv) + ("--sdmb" in sys.argv) and all(g for _, g, _ in results)
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 
