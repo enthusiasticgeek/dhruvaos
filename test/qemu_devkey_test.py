@@ -40,6 +40,7 @@ def main() -> int:
     try:
         cmd("", b"zz", 5)
         cmd("critconfig set dk_probe topsecret77 --encrypted", b"ok\r\n", 120)
+        cmd("critconfig set wifi_password plainpw123", b"ok\r\n", 120)   # stored PLAIN, as found on the real card
         out = cmd("critconfig get dk_probe", b"topsecret77", 60)
         check("topsecret77" in out, "legacy-encrypted value reads back")
         out = cmd("devkey status", b"legacy key\r\n", 60)
@@ -73,14 +74,18 @@ def main() -> int:
         out = cmd("critconfig get dk_probe", b"topsecret77", 60)
         check("topsecret77" in out, "value identical after migration")
         out = cmd("devkey status", b"legacy key\r\n", 60)
-        check("provisioned, root fingerprint" in out and "1 under the device key, 0 under the legacy key" in out,
-              "status: 1 device-key entry, 0 legacy")
+        check("provisioned, root fingerprint" in out and "2 under the device key, 0 under the legacy key" in out,
+              "status: 2 device-key entries (incl. sealed wifi_password), 0 legacy")
+        out = cmd("critconfig get wifi_password", b"plainpw123", 60)
+        check("plainpw123" in out, "sealed wifi_password reads back identically")
+        out = cmd("critconfig list", b"zzzz", 8)
+        check("wifi_password (encrypted" in out, "wifi_password now listed as encrypted")
         out = cmd("devkey provision BURN-OTP-PERMANENTLY begin", b"devkey provision: ", 30)
         out += cmd("", b"zz", 2)
         check("already provisioned" in out, "second provision refuses")
         cmd("critconfig set dk_new freshvalue9 --encrypted", b"ok\r\n", 120)
         out = cmd("devkey status", b"legacy key\r\n", 60)
-        check("2 under the device key, 0 under the legacy key" in out, "new encrypted write uses the device key")
+        check("3 under the device key, 0 under the legacy key" in out, "new encrypted write uses the device key")
         out = cmd("critconfig get dk_new", b"freshvalue9", 60)
         check("freshvalue9" in out, "new device-key value reads back")
     finally:
