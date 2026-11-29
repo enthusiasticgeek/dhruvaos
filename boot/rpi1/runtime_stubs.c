@@ -1103,3 +1103,13 @@ void *devkey_eph_pk_ptr(void) { return devkey_eph_pk_v; }
 void *devkey_peer_pk_ptr(void) { return devkey_peer_pk_v; }
 long devkey_xfer_state_get(void) { return (long)devkey_xfer_state_v; }
 long devkey_xfer_state_set(long v) { devkey_xfer_state_v = (unsigned int)v; return 0; }
+
+/* 2026-11-28: media encryption has been used on this card (persisted in
+ * critconfig "media_crypto"); reads must then consult per-block metadata. */
+static volatile unsigned int media_crypto_ever_v = 0;
+long media_crypto_ever_get(void) { return (long)media_crypto_ever_v; }
+long media_crypto_ever_set(long v) { media_crypto_ever_v = (unsigned int)v; return 0; }
+
+static volatile long long media_meta_cached_sector_v = -1;
+long long media_meta_cached_get(void) { return media_meta_cached_sector_v; }
+long media_meta_cached_set(long long s) { media_meta_cached_sector_v = s; return 0; }

@@ -3696,6 +3696,10 @@ extern "C" fn devkey_cc_key_ptr() -> mut ref i64;
 extern "C" fn devkey_media_key_ptr() -> mut ref i64;
 extern "C" fn devkey_ready_get() -> u32;
 extern "C" fn devkey_ready_set(v: u32) -> i64;
+extern "C" fn media_crypto_ever_get() -> u32;
+extern "C" fn media_crypto_ever_set(v: u32) -> i64;
+extern "C" fn media_meta_cached_get() -> i64;
+extern "C" fn media_meta_cached_set(s: i64) -> i64;
 extern "C" fn devkey_eph_sk_ptr() -> mut ref i64;
 extern "C" fn devkey_eph_pk_ptr() -> mut ref i64;
 extern "C" fn devkey_peer_pk_ptr() -> mut ref i64;
@@ -10919,7 +10923,7 @@ fn dharafs_block_write_raw(block_num: i64, buf: mut ref i64) -> i64 {
 // status as a read failure, so this is a plain extension of the
 // existing error contract, not a new one.
 fn dharafs_block_read(block_num: i64, buf: mut ref i64) -> i64 {
-  if dharafs_crypto_get_enabled() == (1 as u32) {
+  if (dharafs_crypto_get_enabled() == (1 as u32)) || (media_crypto_ever_get() == (1 as u32)) {
     let scratch: mut ref i64 = dharafs_crypto_scratch_ptr();
     let status: i64 = dharafs_block_read_raw(block_num, scratch);
     if status != 0 {
@@ -10930,11 +10934,44 @@ fn dharafs_block_read(block_num: i64, buf: mut ref i64) -> i64 {
   return dharafs_block_read_raw(block_num, buf);
 }
 
+// 2026-11-28: per-block state lives in the crypto metadata counter:
+// 0 = plaintext, bit 31 set = device-key ciphertext, else legacy-key
+// ciphertext. Reads follow the block's own state (not the RAM on/off
+// switch, which is a write policy), so plaintext, legacy and device-key
+// blocks coexist and a reboot can't turn ciphertext into "data".
+const DHARAFS_MEDIA_DEVKEY_BIT: u32 = 0x80000000;
+
+// Counter for a block, or -1 if its metadata sector can't be read (must
+// not be mistaken for "plaintext" on a card that has used encryption).
+fn dharafs_crypto_meta_read_counter_checked(block_num: i64) -> i64 {
+  let sector: mut ref i64 = dharafs_crypto_meta_sector_scratch_ptr();
+  let msec: i64 = dharafs_crypto_meta_sector_for(block_num);
+  if media_meta_cached_get() != msec {
+    if dharafs_block_read_raw(msec, sector) != 0 { let _ = media_meta_cached_set(0 - 1); return 0 - 1; }
+    let _ = media_meta_cached_set(msec);
+  }
+  let off: i64 = dharafs_crypto_meta_offset_for(block_num);
+  if buf_read_u32_be(sector, off + 4) != (0x44484143 as u32) { return 0; }
+  return buf_read_u32_be(sector, off) as i64;
+}
+
 fn dharafs_block_write(block_num: i64, buf: mut ref i64) -> i64 {
   if dharafs_crypto_get_enabled() == (1 as u32) {
     let scratch: mut ref i64 = dharafs_crypto_scratch_ptr();
     let _ = dharafs_crypto_encrypt_block(block_num, buf, scratch);
     return dharafs_block_write_raw(block_num, scratch);
+  }
+  if media_crypto_ever_get() == (1 as u32) {
+    // plaintext rewrite of a block that may have been encrypted before:
+    // its state must say "plaintext" again
+    let st: i64 = dharafs_block_write_raw(block_num, buf);
+    if (st == 0) && (dharafs_crypto_meta_read_counter_checked(block_num) != 0) {
+      let zt: mut ref i64 = dharafs_crypto_tag_scratch_ptr();
+      let z: i64 = 0;
+      while z < 16 { let _ = buf_write_byte(zt, z as u32, 0 as u32); z = z + 1; }
+      let _ = dharafs_crypto_meta_write_entry(block_num, 0, zt);
+    }
+    return st;
   }
   return dharafs_block_write_raw(block_num, buf);
 }
@@ -47139,6 +47176,25 @@ fn shell_dispatch_fault(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i
 // (0 if never protected) and are read back as plaintext until next
 // written, exactly the same graceful legacy-passthrough behavior
 // documented above dharafs_crypto_decrypt_block.
+fn media_crypto_val_buf(v: Str) -> mut ref i64 {
+  let b: mut ref i64 = dhruva_scratch_slot(62, 8);
+  let _ = str_copy_to_buf(v, b);
+  return b;
+}
+
+// Boot: restore the persisted media-encryption policy (critconfig is
+// outside the DharaFS log, so this is safe before recovery completes).
+fn media_crypto_boot_init() -> i64 {
+  let b: mut ref i64 = dhruva_scratch_slot(63, 16);
+  let n: i64 = critical_config_read("media_crypto", b);
+  if n <= 0 { return 0; }
+  let _ = media_crypto_ever_set(1 as u32);
+  if (n == 2) && (buf_read_byte(b, 0 as u32) == (111 as u32)) && (buf_read_byte(b, 1 as u32) == (110 as u32)) {   // "on"
+    let _ = dharafs_crypto_set_enabled(1 as u32);
+  }
+  return 0;
+}
+
 fn shell_dispatch_crypto(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   let usage: Str = "usage: crypto on|off|status\n";
   if cmd_end >= line_len {
@@ -47149,14 +47205,23 @@ fn shell_dispatch_crypto(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> 
   let sub_end: i64 = shell_find_space(line_buf, sub_start, line_len);
 
   if shell_word_matches(line_buf, sub_start, sub_end, "on") == 1 {
-    let _ = dharafs_crypto_key_ensure();
+    let dev: i64 = devkey_ensure();
+    if dev != 1 { let _ = dharafs_crypto_key_ensure(); }
+    if critical_config_write("media_crypto", media_crypto_val_buf("on"), 2, 0 as u32) < 0 {
+      let _ = uart_puts("crypto: could not persist the setting -- NOT enabled\n");
+      return 0;
+    }
+    let _ = media_crypto_ever_set(1 as u32);
     let _ = dharafs_crypto_set_enabled(1 as u32);
-    let _ = uart_puts("DharaFS media encryption: ON (AEAD, tamper-detected)\n");
+    let _ = uart_puts(if dev == 1 { "DharaFS media encryption: ON (AEAD, device key; persists across reboot)\n" } else { "DharaFS media encryption: ON (AEAD, LEGACY source-constant key -- provision a device key; persists across reboot)\n" });
     return 0;
   }
   if shell_word_matches(line_buf, sub_start, sub_end, "off") == 1 {
+    if media_crypto_ever_get() == (1 as u32) {
+      let _ = critical_config_write("media_crypto", media_crypto_val_buf("off"), 3, 0 as u32);
+    }
     let _ = dharafs_crypto_set_enabled(0 as u32);
-    let _ = uart_puts("DharaFS media encryption: OFF\n");
+    let _ = uart_puts("DharaFS media encryption: OFF for new writes (existing encrypted blocks stay readable)\n");
     return 0;
   }
   if shell_word_matches(line_buf, sub_start, sub_end, "status") == 1 {
@@ -65843,9 +65908,14 @@ fn dharafs_crypto_meta_offset_for(block_num: i64) -> i64 {
 // whose magic doesn't match).
 fn dharafs_crypto_meta_read_counter(block_num: i64) -> i64 {
   let sector: mut ref i64 = dharafs_crypto_meta_sector_scratch_ptr();
-  let status: i64 = dharafs_block_read_raw(dharafs_crypto_meta_sector_for(block_num), sector);
-  if status != 0 {
-    return 0;
+  let msec: i64 = dharafs_crypto_meta_sector_for(block_num);
+  if media_meta_cached_get() != msec {
+    let status: i64 = dharafs_block_read_raw(msec, sector);
+    if status != 0 {
+      let _ = media_meta_cached_set(0 - 1);
+      return 0;
+    }
+    let _ = media_meta_cached_set(msec);
   }
   let off: i64 = dharafs_crypto_meta_offset_for(block_num);
   let magic: u32 = buf_read_u32_be(sector, off + 4);
@@ -65860,9 +65930,14 @@ fn dharafs_crypto_meta_read_counter(block_num: i64) -> i64 {
 // callers must check that first.
 fn dharafs_crypto_meta_read_tag(block_num: i64, out_tag: mut ref i64) -> i64 {
   let sector: mut ref i64 = dharafs_crypto_meta_sector_scratch_ptr();
-  let status: i64 = dharafs_block_read_raw(dharafs_crypto_meta_sector_for(block_num), sector);
-  if status != 0 {
-    return status;
+  let msec: i64 = dharafs_crypto_meta_sector_for(block_num);
+  if media_meta_cached_get() != msec {
+    let status: i64 = dharafs_block_read_raw(msec, sector);
+    if status != 0 {
+      let _ = media_meta_cached_set(0 - 1);
+      return status;
+    }
+    let _ = media_meta_cached_set(msec);
   }
   let off: i64 = dharafs_crypto_meta_offset_for(block_num);
   let i: i64 = 0;
@@ -65881,7 +65956,8 @@ fn dharafs_crypto_meta_read_tag(block_num: i64, out_tag: mut ref i64) -> i64 {
 fn dharafs_crypto_meta_write_entry(block_num: i64, counter: i64, tag: mut ref i64) -> i64 {
   let sector: mut ref i64 = dharafs_crypto_meta_sector_scratch_ptr();
   let sector_num: i64 = dharafs_crypto_meta_sector_for(block_num);
-  let read_status: i64 = dharafs_block_read_raw(sector_num, sector);
+  let read_status: i64 = if media_meta_cached_get() == sector_num { 0 } else { dharafs_block_read_raw(sector_num, sector) };
+  let _ = media_meta_cached_set(0 - 1);
   if read_status != 0 {
     let z: i64 = 0;
     while z < 512 {
@@ -65897,7 +65973,9 @@ fn dharafs_crypto_meta_write_entry(block_num: i64, counter: i64, tag: mut ref i6
     let _ = buf_write_byte(sector, (off + 8 + i) as u32, buf_read_byte(tag, i as u32));
     i = i + 1;
   }
-  return dharafs_block_write_raw(sector_num, sector);
+  let wst: i64 = dharafs_block_write_raw(sector_num, sector);
+  if wst == 0 { let _ = media_meta_cached_set(sector_num); }   // buffer == what's on the card
+  return wst;
 }
 
 // Derives the 32-byte media-encryption key via PBKDF2-HMAC-SHA256 from
@@ -65945,8 +66023,10 @@ fn dharafs_crypto_key_ensure() -> i64 {
 // metadata region as part of this same call; a caller never touches
 // metadata directly.
 fn dharafs_crypto_encrypt_block(block_num: i64, plaintext: mut ref i64, out_ciphertext: mut ref i64) -> i64 {
-  if dharafs_media_key_state_get() == (0 as u32) { let _ = dharafs_crypto_key_ensure(); }
-  let counter: i64 = dharafs_crypto_meta_read_counter(block_num) + 1;
+  let use_dev: i64 = devkey_ensure();
+  if (use_dev != 1) && (dharafs_media_key_state_get() == (0 as u32)) { let _ = dharafs_crypto_key_ensure(); }
+  let prev: i64 = dharafs_crypto_meta_read_counter(block_num);
+  let counter: i64 = (((prev as u32) & (0x7FFFFFFF as u32)) as i64 + 1) | (if use_dev == 1 { DHARAFS_MEDIA_DEVKEY_BIT as i64 } else { 0 });
 
   let nonce: mut ref i64 = dharafs_crypto_nonce_ptr();
   let _ = buf_write_u32_be(nonce, 0, block_num as u32);
@@ -65957,7 +66037,7 @@ fn dharafs_crypto_encrypt_block(block_num: i64, plaintext: mut ref i64, out_ciph
   let _ = buf_write_u32_be(aad, 0, 0 as u32);
   let _ = buf_write_u32_be(aad, 4, block_num as u32);
 
-  let key: mut ref i64 = dharafs_crypto_key_ptr();
+  let key: mut ref i64 = if use_dev == 1 { devkey_media_key_ptr() } else { dharafs_crypto_key_ptr() };
   let tag: mut ref i64 = dharafs_crypto_tag_scratch_ptr();
 
   let _ = chacha20_poly1305_encrypt_heap(key, nonce, aad, 8, plaintext, 512, out_ciphertext, tag);
@@ -65978,8 +66058,16 @@ fn dharafs_crypto_encrypt_block(block_num: i64, plaintext: mut ref i64, out_ciph
 // read/write's own pre-existing "encryption off" passthrough for the
 // not-yet-encrypted portion of a disk.
 fn dharafs_crypto_decrypt_block(block_num: i64, ciphertext: mut ref i64, out_plaintext: mut ref i64) -> i64 {
-  if dharafs_media_key_state_get() == (0 as u32) { let _ = dharafs_crypto_key_ensure(); }
-  let counter: i64 = dharafs_crypto_meta_read_counter(block_num);
+  let counter: i64 = dharafs_crypto_meta_read_counter_checked(block_num);
+  if counter < 0 { return 0 - 1; }   // metadata unreadable: never guess "plaintext"
+  let is_dev: i64 = if ((counter as u32) & DHARAFS_MEDIA_DEVKEY_BIT) != (0 as u32) { 1 } else { 0 };
+  if counter != 0 {
+    if is_dev == 1 {
+      if devkey_ensure() != 1 { return 0 - 1; }   // device-key block, no device key on this board
+    } else {
+      if dharafs_media_key_state_get() == (0 as u32) { let _ = dharafs_crypto_key_ensure(); }
+    }
+  }
   if counter == 0 {
     let i: i64 = 0;
     while i < 512 {
@@ -66004,7 +66092,7 @@ fn dharafs_crypto_decrypt_block(block_num: i64, ciphertext: mut ref i64, out_pla
   let _ = buf_write_u32_be(aad, 0, 0 as u32);
   let _ = buf_write_u32_be(aad, 4, block_num as u32);
 
-  let key: mut ref i64 = dharafs_crypto_key_ptr();
+  let key: mut ref i64 = if is_dev == 1 { devkey_media_key_ptr() } else { dharafs_crypto_key_ptr() };
 
   return chacha20_poly1305_decrypt_heap(key, nonce, aad, 8, ciphertext, 512, tag, out_plaintext);
 }
@@ -67193,6 +67281,7 @@ fn kernel_main() -> i64 {
   let t8_1: u32 = mmio_read_u32(TIMER_CLO);
   let _ = kernlog_config_init();
   let t8_2: u32 = mmio_read_u32(TIMER_CLO);
+  let _ = media_crypto_boot_init();
   let _ = wifi_config_init();
   let t8_3: u32 = mmio_read_u32(TIMER_CLO);
   let _ = ble_config_init();
