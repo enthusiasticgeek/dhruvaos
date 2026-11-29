@@ -979,7 +979,11 @@ long dharafs_stale_index_count_bump(void) { dharafs_stale_index_count_v++; retur
 long dharafs_stale_index_count_get(void) { return (long)dharafs_stale_index_count_v; }
 
 /* 2026-11-28: WiFi TX CCMP offload (switch + one-shot descriptor sec type). */
-static volatile unsigned int wifi_txhw_v = 0, wifi_tx_sectype_next_v = 0;
+/* 2026-11-29: TX CCMP offload defaults ON (verified on real HW: software
+ * CCMP 54.6 s -> 0.23 s per 4 MB upload). The TX path also requires
+ * wifi_hwcrypt_on (keys really in the chip's CAM), so QEMU and pre-key
+ * frames keep using software CCMP. */
+static volatile unsigned int wifi_txhw_v = 1, wifi_tx_sectype_next_v = 0;
 long wifi_txhw_get(void) { return (long)wifi_txhw_v; }
 long wifi_txhw_set(long v) { wifi_txhw_v = (unsigned int)v; return 0; }
 long wifi_tx_sectype_next_get(void) { return (long)wifi_tx_sectype_next_v; }

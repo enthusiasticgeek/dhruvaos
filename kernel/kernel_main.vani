@@ -48331,7 +48331,8 @@ fn shell_dispatch() -> i64 {
       let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
       let dev: u32 = wifi_radio_get_devaddr();
       let sc: u32 = rtl_reg_read8(dev, 64 as u32, 0x0680 as u32);
-      let nsc: u32 = if want == 1 { sc | ((1 as u32) << (2 as u32)) } else { sc & (0xFB as u32) };   // TXENC
+      // TX_SEC_ENABLE (2) + TX_USE_DEFKEY (0) + TXBC_USE_DEFKEY (6), as rtl8xxxu
+      let nsc: u32 = if want == 1 { sc | (0x45 as u32) } else { sc & (0xBA as u32) };
       let _ = rtl_reg_write8(dev, 64 as u32, 0x0680 as u32, nsc);
       let _ = wifi_txhw_set(want as u32);
       let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
@@ -57302,7 +57303,12 @@ fn wifi_rtl_cam_install(devaddr: u32, bssid: mut ref i64, tk: mut ref i64, gtk: 
   let cr: u32 = rtl_reg_read16(devaddr, 64 as u32, 0x0100 as u32);
   let _ = rtl_reg_write16(devaddr, 64 as u32, 0x0100 as u32, cr | ((1 as u32) << (9 as u32)));            // CR_SECURITY_ENABLE
   // SEC_CFG: RX_USE_DEFKEY | RX_SEC_ENABLE | RXBC_USE_DEFKEY -- no TX bits
-  let txenc: u32 = if wifi_txhw_get() == (1 as u32) { (1 as u32) << (2 as u32) } else { 0 as u32 };   // TX CCMP offload (wifi txhw on)
+  // TX CCMP offload (wifi txhw on): as Linux rtl8xxxu_set_key for this chip
+  // -- TX_SEC_ENABLE (bit 2) plus TX_USE_DEFKEY (bit 0) and
+  // TXBC_USE_DEFKEY (bit 6), so the engine encrypts with the default-key
+  // CAM entry (index 0 = the pairwise key) instead of a MAC search. The
+  // first attempt set bit 2 alone and the AP rejected every TX frame.
+  let txenc: u32 = if wifi_txhw_get() == (1 as u32) { (1 as u32) | ((1 as u32) << (2 as u32)) | ((1 as u32) << (6 as u32)) } else { 0 as u32 };
   let _ = rtl_reg_write8(devaddr, 64 as u32, 0x0680 as u32, ((1 as u32) << (1 as u32)) | ((1 as u32) << (3 as u32)) | ((1 as u32) << (7 as u32)) | txenc);
   let _ = wifi_hwcrypt_on_set(1 as u32);
   let _ = uart_puts("wifi: RX CCMP offloaded to RTL8188CU security engine (CAM entry 0 = PTK, GTK keyid=");
@@ -57471,7 +57477,9 @@ fn wifi_link_build_mpdu(link: mut ref i64, eth: mut ref i64, eth_len: i64, frame
   i = 0;
   while i < payload_len { let _ = buf_write_byte(body, (8 + i) as u32, buf_read_byte(eth, (14 + i) as u32)); i = i + 1; }
 
-  if wifi_txhw_get() == (1 as u32) {
+  // Offload only when the keys are really in the chip's CAM
+  // (wifi_hwcrypt_on): otherwise the chip would send this body unencrypted.
+  if (wifi_txhw_get() == (1 as u32)) && (wifi_hwcrypt_on_get() == (1 as u32)) {
     // 2026-11-28: TX CCMP offload. Header (Protected) + CCMP header with
     // this frame's PN are ours; the chip encrypts the body and appends the
     // 8-byte MIC on air, so the frame handed to it carries plaintext and
