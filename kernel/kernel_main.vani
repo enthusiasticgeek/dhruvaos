@@ -3689,6 +3689,18 @@ extern "C" fn wifi_pw_loaded_set(v: u32) -> i64;
 extern "C" fn kuprof_add(i: u32, v: u32) -> i64;
 extern "C" fn kuprof_get(i: u32) -> u32;
 extern "C" fn kuprof_reset() -> i64;
+extern "C" fn devkey_serial_read(out: mut ref i64) -> i64;
+extern "C" fn devkey_otp_read(out: mut ref i64) -> i64;
+extern "C" fn devkey_otp_write(inp: mut ref i64) -> i64;
+extern "C" fn devkey_cc_key_ptr() -> mut ref i64;
+extern "C" fn devkey_media_key_ptr() -> mut ref i64;
+extern "C" fn devkey_ready_get() -> u32;
+extern "C" fn devkey_ready_set(v: u32) -> i64;
+extern "C" fn devkey_eph_sk_ptr() -> mut ref i64;
+extern "C" fn devkey_eph_pk_ptr() -> mut ref i64;
+extern "C" fn devkey_peer_pk_ptr() -> mut ref i64;
+extern "C" fn devkey_xfer_state_get() -> u32;
+extern "C" fn devkey_xfer_state_set(v: u32) -> i64;
 extern "C" fn wifi_replay_log_bump() -> u32;
 extern "C" fn wifi_rx_tid_pn_ptr(tid: i64) -> mut ref i64;
 extern "C" fn wifi_rx_tid_valid_get(tid: i64) -> u32;
@@ -30850,6 +30862,57 @@ fn critical_config_find_free_slot() -> i64 {
 // Lazily derives and caches this store's own independent AEAD key
 // (see this section's own header comment for why it's independent of
 // dharafs_crypto_key_ptr -- boot-ordering, not a security property).
+// 2026-11-28: per-device key root. The legacy critical-config and media
+// keys are PBKDF2 of passphrases that are constants in this source file,
+// so anyone with the SD card can decrypt the WiFi password and the TLS
+// identity seed. The device key is HKDF-SHA256 over 256 random bits fused
+// into the BCM2835 customer OTP once (`devkey provision`) plus the board
+// serial: the card alone no longer decrypts anything. (Code running on the
+// board can still read the OTP -- nothing on a Pi 1 can prevent that.)
+// Entries written with it carry CRITCFG_FLAG_DEVKEY (covered by the record
+// CRC); legacy entries stay readable until `devkey migrate` rewrites them.
+const CRITCFG_FLAG_DEVKEY: u32 = 0x10;
+
+fn devkey_otp_is_blank(otp: mut ref i64) -> i64 {
+  let i: i64 = 0;
+  while i < 32 { if buf_read_byte(otp, i as u32) != (0 as u32) { return 0; } i = i + 1; }
+  return 1;
+}
+
+// 1 = device key derived and ready, 0 = OTP not provisioned (or unreadable).
+fn devkey_ensure() -> i64 {
+  let st: u32 = devkey_ready_get();
+  if st == (1 as u32) { return 1; }
+  if st == (2 as u32) { return 0; }
+  let ikm: mut ref i64 = dhruva_scratch_slot(42, 40);
+  if devkey_otp_read(ikm) != 0 { return 0; }
+  if devkey_otp_is_blank(ikm) == 1 {
+    let _ = devkey_ready_set(2 as u32);
+    return 0;
+  }
+  let ser: mut ref i64 = dhruva_scratch_slot(41, 8);
+  if devkey_serial_read(ser) != 0 { return 0; }
+  let _ = buf_copy_bytes(ikm, 32 as u32, ser, 0 as u32, 8 as u32);
+  let salt: mut ref i64 = dhruva_scratch_slot(43, 32);
+  let _ = str_copy_to_buf("dhruva-devkey-v2", salt);
+  let prk: mut ref i64 = dhruva_scratch_slot(44, 32);
+  let _ = hkdf_extract(salt, 16, ikm, 40, prk);
+  let info: mut ref i64 = dhruva_scratch_slot(47, 32);
+  let t_s: mut ref i64 = dhruva_scratch_slot(45, 32);
+  let hin: mut ref i64 = dhruva_scratch_slot(46, 128);
+  let _ = str_copy_to_buf("dhruva critconfig key v2", info);
+  let _ = hkdf_expand(prk, 32, info, str_len_bytes("dhruva critconfig key v2"), 32, t_s, hin, devkey_cc_key_ptr());
+  let _ = str_copy_to_buf("dhruva media key v2", info);
+  let _ = hkdf_expand(prk, 32, info, str_len_bytes("dhruva media key v2"), 32, t_s, hin, devkey_media_key_ptr());
+  // wipe the root material from scratch
+  let z: i64 = 0;
+  while z < 40 { let _ = buf_write_byte(ikm, z as u32, 0 as u32); z = z + 1; }
+  z = 0;
+  while z < 32 { let _ = buf_write_byte(prk, z as u32, 0 as u32); let _ = buf_write_byte(t_s, z as u32, 0 as u32); z = z + 1; }
+  let _ = devkey_ready_set(1 as u32);
+  return 1;
+}
+
 fn critical_config_crypto_key_ensure() -> i64 {
   if critical_config_crypto_key_ready_get() == (1 as u32) {
     return 0;
@@ -30898,7 +30961,12 @@ fn critical_config_read_raw(key_buf: mut ref i64, key_len: i64, out_buf: mut ref
     let _ = ssh_copy(out_buf, 0, table, slot_off + 56, value_len);
     return value_len;
   }
-  let _ = critical_config_crypto_key_ensure();
+  let uses_devkey: i64 = if (flags & CRITCFG_FLAG_DEVKEY) != (0 as u32) { 1 } else { 0 };
+  if uses_devkey == 1 {
+    if devkey_ensure() != 1 { return 0 - 2; }   // device-key entry, but no device key on this board
+  } else {
+    let _ = critical_config_crypto_key_ensure();
+  }
   let counter: u32 = buf_read_u32_be(table, slot_off + 32);
   let nonce: mut ref i64 = critical_config_nonce_scratch_get();
   let _ = buf_write_u32_be(nonce, 0, slot as u32);
@@ -30911,7 +30979,7 @@ fn critical_config_read_raw(key_buf: mut ref i64, key_len: i64, out_buf: mut ref
   let _ = ssh_copy(value_scratch, 0, table, slot_off + 56, value_len);
   let tag_scratch: mut ref i64 = dhruva_scratch_slot(8, 16)   ;  // persistent slot 8 (was a per-call leak)
   let _ = ssh_copy(tag_scratch, 0, table, slot_off + 36, 16);
-  let key: mut ref i64 = critical_config_crypto_key_get();
+  let key: mut ref i64 = if uses_devkey == 1 { devkey_cc_key_ptr() } else { critical_config_crypto_key_get() };
   let dec_status: i64 = chacha20_poly1305_decrypt_heap(key, nonce, aad, 8, value_scratch, value_len, tag_scratch, out_buf);
   if dec_status != 0 {
     return 0 - 2;
@@ -30965,7 +31033,8 @@ fn critical_config_write_raw(key_buf: mut ref i64, key_len: i64, value_buf: mut 
       z = z + 1;
     }
   } else {
-    let _ = critical_config_crypto_key_ensure();
+    let wr_devkey: i64 = devkey_ensure();
+    if wr_devkey != 1 { let _ = critical_config_crypto_key_ensure(); }
     let nonce: mut ref i64 = critical_config_nonce_scratch_get();
     let _ = buf_write_u32_be(nonce, 0, slot as u32);
     let _ = buf_write_u32_be(nonce, 4, new_counter);
@@ -30975,13 +31044,13 @@ fn critical_config_write_raw(key_buf: mut ref i64, key_len: i64, value_buf: mut 
     let _ = buf_write_u32_be(aad, 4, slot as u32);
     let cipher_scratch: mut ref i64 = dhruva_scratch_slot(9, 200)   ;  // persistent slot 9 (was a per-call leak)
     let tag_scratch: mut ref i64 = dhruva_scratch_slot(10, 16)   ;  // persistent slot 10 (was a per-call leak)
-    let key: mut ref i64 = critical_config_crypto_key_get();
+    let key: mut ref i64 = if wr_devkey == 1 { devkey_cc_key_ptr() } else { critical_config_crypto_key_get() };
     let _ = chacha20_poly1305_encrypt_heap(key, nonce, aad, 8, value_buf, value_len, cipher_scratch, tag_scratch);
     let _ = ssh_copy(table, slot_off + 56, cipher_scratch, 0, value_len);
     let _ = ssh_copy(table, slot_off + 36, tag_scratch, 0, 16);
   }
   let _ = buf_write_u32_be(table, slot_off + 32, new_counter);
-  let flags: u32 = (1 as u32) | (if encrypted != (0 as u32) { 2 as u32 } else { 0 as u32 });
+  let flags: u32 = (1 as u32) | (if encrypted != (0 as u32) { (2 as u32) | (if devkey_ready_get() == (1 as u32) { CRITCFG_FLAG_DEVKEY } else { 0 as u32 }) } else { 0 as u32 });
   let _ = buf_write_u32_be(table, slot_off + 24, flags);
   let _ = buf_write_u32_be(table, slot_off + 28, value_len as u32);
   let crc_scratch: mut ref i64 = dhruva_scratch_slot(11, 52)   ;  // persistent slot 11 (was a per-call leak)
@@ -46586,6 +46655,202 @@ fn wificreds_hash_diag() -> i64 {
   return 0;
 }
 
+fn shell_hex_nibble(c: u32) -> i64 {
+  if (c >= (48 as u32)) && (c <= (57 as u32)) { return (c - (48 as u32)) as i64; }
+  if (c >= (97 as u32)) && (c <= (102 as u32)) { return (c - (87 as u32)) as i64; }
+  if (c >= (65 as u32)) && (c <= (70 as u32)) { return (c - (55 as u32)) as i64; }
+  return 0 - 1;
+}
+
+fn devkey_burn_secret(secret: mut ref i64) -> i64 {
+  let otp: mut ref i64 = dhruva_scratch_slot(49, 32);
+  if devkey_otp_read(otp) != 0 { let _ = uart_puts("devkey burn: OTP unreadable -- refusing\n"); return 0 - 1; }
+  if devkey_otp_is_blank(otp) == 0 { let _ = uart_puts("devkey burn: already provisioned -- refusing (OTP can only be written once)\n"); return 0 - 1; }
+  if devkey_otp_is_blank(secret) == 1 { let _ = uart_puts("devkey burn: secret is all zero -- refusing\n"); return 0 - 1; }
+  if devkey_otp_write(secret) != 0 { let _ = uart_puts("devkey burn: OTP write FAILED (mailbox error) -- run devkey status before anything else\n"); return 0 - 1; }
+  let back: mut ref i64 = dhruva_scratch_slot(51, 32);
+  let _ = devkey_otp_read(back);
+  let same: i64 = 1;
+  let k: i64 = 0;
+  while k < 32 { if buf_read_byte(back, k as u32) != buf_read_byte(secret, k as u32) { same = 0; } k = k + 1; }
+  if same == 0 { let _ = uart_puts("devkey burn: READ-BACK MISMATCH -- OTP state unknown, do not migrate; run devkey status\n"); return 0 - 1; }
+  let _ = devkey_ready_set(0 as u32);
+  let _ = uart_puts("devkey burn: OK, root fingerprint ");
+  let _ = devkey_print_fingerprint(back);
+  let _ = uart_puts(if devkey_ensure() == 1 { " -- keys derived; now run: devkey migrate\n" } else { " -- key derivation FAILED\n" });
+  return 0;
+}
+
+fn devkey_print_fingerprint(otp: mut ref i64) -> i64 {
+  let h: mut ref i64 = dhruva_scratch_slot(48, 32);
+  let _ = sha256_hash(otp, 32, h);
+  let i: i64 = 0;
+  while i < 8 { let _ = uart_put_hex_byte(buf_read_byte(h, i as u32)); i = i + 1; }
+  return 0;
+}
+
+// devkey status | devkey provision BURN-OTP-PERMANENTLY | devkey migrate
+fn shell_dispatch_devkey(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  if dharafs_user_get_uid() != (0 as u32) {
+    let _ = uart_puts("devkey: permission denied (root only)\n");
+    return 0;
+  }
+  let sub_start: i64 = cmd_end + 1;
+  let sub_end: i64 = if sub_start < line_len { shell_find_space(line_buf, sub_start, line_len) } else { sub_start };
+  let otp: mut ref i64 = dhruva_scratch_slot(49, 32);
+  if (sub_start >= line_len) || (shell_word_matches(line_buf, sub_start, sub_end, "status") == 1) {
+    if devkey_otp_read(otp) != 0 {
+      let _ = uart_puts("devkey: customer OTP unreadable (firmware mailbox error)\n");
+      return 0;
+    }
+    if devkey_otp_is_blank(otp) == 1 {
+      let _ = uart_puts("devkey: NOT provisioned (customer OTP blank) -- secrets use the legacy source-constant key\n");
+    } else {
+      let _ = uart_puts("devkey: provisioned, root fingerprint ");
+      let _ = devkey_print_fingerprint(otp);
+      let _ = uart_puts(if devkey_ensure() == 1 { ", keys derived\n" } else { ", key derivation FAILED\n" });
+    }
+    let _ = critical_config_table_load();
+    let table: mut ref i64 = critical_config_table_scratch_get();
+    let legacy: i64 = 0;
+    let v2: i64 = 0;
+    let slot: i64 = 1;
+    while slot < critical_config_slot_count() {
+      let f: u32 = buf_read_u32_be(table, slot * critical_config_slot_size() + 24);
+      if ((f & (1 as u32)) != (0 as u32)) && ((f & (2 as u32)) != (0 as u32)) {
+        if (f & CRITCFG_FLAG_DEVKEY) != (0 as u32) { v2 = v2 + 1; } else { legacy = legacy + 1; }
+      }
+      slot = slot + 1;
+    }
+    let _ = uart_puts("devkey: encrypted critconfig entries: ");
+    let _ = uart_put_i64(v2);
+    let _ = uart_puts(" under the device key, ");
+    let _ = uart_put_i64(legacy);
+    let _ = uart_puts(" under the legacy key\n");
+    return 0;
+  }
+  // Provisioning: the secret is generated and SAVED on the PC
+  // (test/devkey_provision.py) and crosses the UART only encrypted: an
+  // ephemeral X25519 exchange + HKDF + ChaCha20-Poly1305 bound to the
+  // board's ephemeral public key. The UART log therefore never holds it.
+  if shell_word_matches(line_buf, sub_start, sub_end, "provision") == 1 {
+    let t_start: i64 = sub_end + 1;
+    let t_end: i64 = if t_start < line_len { shell_find_space(line_buf, t_start, line_len) } else { t_start };
+    let b_start: i64 = t_end + 1;
+    let b_end: i64 = if b_start < line_len { shell_find_space(line_buf, b_start, line_len) } else { b_start };
+    if (t_start >= line_len) || (shell_word_matches(line_buf, t_start, t_end, "BURN-OTP-PERMANENTLY") == 0) || (b_start >= line_len) || (shell_word_matches(line_buf, b_start, b_end, "begin") == 0) {
+      let _ = uart_puts("devkey provision: writes a 256-bit secret into the BCM2835 customer OTP -- PERMANENT, cannot be undone or changed.\n");
+      let _ = uart_puts("devkey provision: run it from the PC with test/devkey_provision.py (keeps a copy of the secret there)\n");
+      return 0;
+    }
+    if devkey_otp_read(otp) != 0 { let _ = uart_puts("devkey provision: OTP unreadable -- refusing\n"); return 0; }
+    if devkey_otp_is_blank(otp) == 0 { let _ = uart_puts("devkey provision: already provisioned -- refusing (OTP can only be written once)\n"); return 0; }
+    let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), devkey_eph_sk_ptr(), 32);
+    let bp: mut ref i64 = dhruva_scratch_slot(55, 32);
+    let _ = tls_x25519_basepoint_heap(bp);
+    let _ = x25519_scalarmult_heap(devkey_eph_sk_ptr(), bp, devkey_eph_pk_ptr());
+    let _ = devkey_xfer_state_set(1 as u32);
+    let _ = uart_puts("devkey provision: board ephemeral pubkey ");
+    let pi: i64 = 0;
+    while pi < 32 { let _ = uart_put_hex_byte(buf_read_byte(devkey_eph_pk_ptr(), pi as u32)); pi = pi + 1; }
+    let _ = uart_puts("\n");
+    return 0;
+  }
+  if shell_word_matches(line_buf, sub_start, sub_end, "peer") == 1 {
+    if devkey_xfer_state_get() != (1 as u32) { let _ = uart_puts("devkey peer: no provisioning in progress\n"); return 0; }
+    let a_start: i64 = sub_end + 1;
+    let a_end: i64 = if a_start < line_len { shell_find_space(line_buf, a_start, line_len) } else { a_start };
+    if shell_parse_hex_bytes(line_buf, a_start, a_end, devkey_peer_pk_ptr(), 32) != 0 { let _ = uart_puts("devkey peer: expected 64 hex digits\n"); return 0; }
+    let _ = devkey_xfer_state_set(2 as u32);
+    let _ = uart_puts("devkey peer: ok\n");
+    return 0;
+  }
+  if shell_word_matches(line_buf, sub_start, sub_end, "burn") == 1 {
+    if devkey_xfer_state_get() != (2 as u32) { let _ = uart_puts("devkey burn: no provisioning in progress\n"); return 0; }
+    let a_start: i64 = sub_end + 1;
+    let a_end: i64 = if a_start < line_len { shell_find_space(line_buf, a_start, line_len) } else { a_start };
+    let ctb: mut ref i64 = dhruva_scratch_slot(56, 48);
+    if shell_parse_hex_bytes(line_buf, a_start, a_end, ctb, 48) != 0 { let _ = uart_puts("devkey burn: expected 96 hex digits\n"); return 0; }
+    let shared: mut ref i64 = dhruva_scratch_slot(57, 32);
+    let _ = x25519_scalarmult_heap(devkey_eph_sk_ptr(), devkey_peer_pk_ptr(), shared);
+    // wipe the ephemeral secret immediately: one attempt per `begin`
+    let w: i64 = 0;
+    while w < 32 { let _ = buf_write_byte(devkey_eph_sk_ptr(), w as u32, 0 as u32); w = w + 1; }
+    let _ = devkey_xfer_state_set(0 as u32);
+    if devkey_otp_is_blank(shared) == 1 { let _ = uart_puts("devkey burn: degenerate shared secret -- refusing\n"); return 0; }
+    let salt: mut ref i64 = dhruva_scratch_slot(43, 32);
+    let _ = str_copy_to_buf("dhruva devkey transport v1", salt);
+    let prk: mut ref i64 = dhruva_scratch_slot(44, 32);
+    let _ = hkdf_extract(salt, str_len_bytes("dhruva devkey transport v1"), shared, 32, prk);
+    let info: mut ref i64 = dhruva_scratch_slot(47, 32);
+    let _ = str_copy_to_buf("otp", info);
+    let tk: mut ref i64 = dhruva_scratch_slot(58, 32);
+    let _ = hkdf_expand(prk, 32, info, 3, 32, dhruva_scratch_slot(45, 32), dhruva_scratch_slot(46, 128), tk);
+    let nonce: mut ref i64 = dhruva_scratch_slot(59, 12);
+    let secret: mut ref i64 = dhruva_scratch_slot(60, 32);
+    let tag: mut ref i64 = dhruva_scratch_slot(61, 16);
+    let _ = buf_copy_bytes(tag, 0 as u32, ctb, 32 as u32, 16 as u32);
+    let dec: i64 = chacha20_poly1305_decrypt_heap(tk, nonce, devkey_eph_pk_ptr(), 32, ctb, 32, tag, secret);
+    w = 0;
+    while w < 32 { let _ = buf_write_byte(shared, w as u32, 0 as u32); let _ = buf_write_byte(prk, w as u32, 0 as u32); let _ = buf_write_byte(tk, w as u32, 0 as u32); w = w + 1; }
+    if dec != 0 { let _ = uart_puts("devkey burn: ciphertext failed authentication -- nothing written\n"); return 0; }
+    let _ = devkey_burn_secret(secret);
+    w = 0;
+    while w < 32 { let _ = buf_write_byte(secret, w as u32, 0 as u32); w = w + 1; }
+    return 0;
+  }
+  if shell_word_matches(line_buf, sub_start, sub_end, "migrate") == 1 {
+    if devkey_ensure() != 1 {
+      let _ = uart_puts("devkey migrate: no device key (run devkey provision first)\n");
+      return 0;
+    }
+    let _ = critical_config_table_load();
+    let table: mut ref i64 = critical_config_table_scratch_get();
+    let kb: mut ref i64 = dhruva_scratch_slot(52, 24);
+    let vb: mut ref i64 = dhruva_scratch_slot(53, 200);
+    let done: i64 = 0;
+    let failed: i64 = 0;
+    let slot: i64 = 1;
+    while slot < critical_config_slot_count() {
+      let _ = critical_config_table_load();
+      let so: i64 = slot * critical_config_slot_size();
+      let f: u32 = buf_read_u32_be(table, so + 24);
+      if ((f & (1 as u32)) != (0 as u32)) && ((f & (2 as u32)) != (0 as u32)) && ((f & CRITCFG_FLAG_DEVKEY) == (0 as u32)) {
+        let kl: i64 = 0;
+        while (kl < 24) && (buf_read_byte(table, (so + kl) as u32) != (0 as u32)) {
+          let _ = buf_write_byte(kb, kl as u32, buf_read_byte(table, (so + kl) as u32));
+          kl = kl + 1;
+        }
+        let vl: i64 = critical_config_read_raw(kb, kl, vb);
+        let ok: i64 = if vl >= 0 { critical_config_write_raw(kb, kl, vb, vl, 1 as u32) } else { 0 - 1 };
+        // verify: must now read back under the device key, same value
+        let chk: mut ref i64 = dhruva_scratch_slot(54, 200);
+        let vl2: i64 = if ok >= 0 { critical_config_read_raw(kb, kl, chk) } else { 0 - 1 };
+        let same: i64 = if vl2 == vl { 1 } else { 0 };
+        let q: i64 = 0;
+        while (same == 1) && (q < vl) { if buf_read_byte(chk, q as u32) != buf_read_byte(vb, q as u32) { same = 0; } q = q + 1; }
+        q = 0;
+        while q < 200 { let _ = buf_write_byte(vb, q as u32, 0 as u32); let _ = buf_write_byte(chk, q as u32, 0 as u32); q = q + 1; }
+        if (ok >= 0) && (same == 1) { done = done + 1; } else {
+          failed = failed + 1;
+          let _ = uart_puts("devkey migrate: FAILED for ");
+          let _ = dharafs_print_data(kb, kl);
+          let _ = uart_puts("\n");
+        }
+      }
+      slot = slot + 1;
+    }
+    let _ = uart_puts("devkey migrate: ");
+    let _ = uart_put_i64(done);
+    let _ = uart_puts(" entr(ies) re-encrypted under the device key, ");
+    let _ = uart_put_i64(failed);
+    let _ = uart_puts(" failed\n");
+    return 0;
+  }
+  let _ = uart_puts("usage: devkey status | devkey migrate | (provisioning: test/devkey_provision.py on the PC)\n");
+  return 0;
+}
+
 fn shell_dispatch_critconfig(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   if cmd_end >= line_len {
     let _ = uart_puts("usage: critconfig get <key> | critconfig set <key> <value> [--encrypted] | critconfig list\n");
@@ -48730,6 +48995,9 @@ fn shell_dispatch() -> i64 {
   }
   if shell_word_matches(line_buf, 0, cmd_end, "critconfig") == 1 {
     return shell_dispatch_critconfig(line_buf, cmd_end, line_len);
+  }
+  if shell_word_matches(line_buf, 0, cmd_end, "devkey") == 1 {
+    return shell_dispatch_devkey(line_buf, cmd_end, line_len);
   }
   if shell_word_matches(line_buf, 0, cmd_end, "wificreds") == 1 {
     return wificreds_hash_diag();

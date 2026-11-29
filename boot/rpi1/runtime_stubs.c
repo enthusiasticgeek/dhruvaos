@@ -1009,3 +1009,97 @@ long wifi_rx_tid_reset(void) { for (int i = 0; i < 17; i++) { wifi_rx_tid_valid_
 
 static volatile unsigned int wifi_replay_log_n_v = 0;
 long wifi_replay_log_bump(void) { return (long)(wifi_replay_log_n_v++); }
+
+
+/* ===== 2026-11-28: per-device key root (BCM2835 customer OTP) =========
+ * VideoCore property mailbox (channel 8). Generic call on a 16-byte-aligned
+ * buffer; same register sequence the governor/hwdetect asm already uses.
+ * Customer OTP = 8 x 32-bit one-time-programmable fuse words (tags
+ * 0x00030021 get / 0x00038021 set). Writing them is PERMANENT.
+ * Under QEMU (no customer OTP model) a RAM stand-in is used so the full
+ * provision/derive/migrate flow can be tested; it never touches hardware. */
+static volatile unsigned int vc_buf[32] __attribute__((aligned(16)));
+static unsigned int devkey_fake_otp[8];
+static unsigned int devkey_fake_serial[2] = { 0x12345678u, 0x9abcdef0u };
+
+static long long vc_prop_call(void) {
+    volatile unsigned int *status = (volatile unsigned int *)0x2000B898u;
+    volatile unsigned int *rd = (volatile unsigned int *)0x2000B880u;
+    volatile unsigned int *wr = (volatile unsigned int *)0x2000B8A0u;
+    unsigned int addr = ((unsigned int)(unsigned long)vc_buf & ~0xFu) | 8u;
+    __asm__ volatile("mcr p15, 0, %0, c7, c10, 5" :: "r"(0) : "memory");   /* DMB */
+    for (long i = 0; i < 1000000 && (*status & 0x80000000u); i++) { }
+    if (*status & 0x80000000u) return -1;
+    *wr = addr;
+    for (long n = 0; n < 4; n++) {
+        long i = 0;
+        while (i < 2000000 && (*status & 0x40000000u)) i++;
+        if (*status & 0x40000000u) return -1;
+        if (*rd == addr) {
+            __asm__ volatile("mcr p15, 0, %0, c7, c10, 5" :: "r"(0) : "memory");
+            return vc_buf[1] == 0x80000000u ? 0 : -1;
+        }
+    }
+    return -1;
+}
+
+/* out: 8 bytes (serial, little-endian words). 0 on success. */
+long long devkey_serial_read(unsigned char *out) {
+    unsigned int w0, w1;
+    if (hardware_is_real_hw_get() != 1) { w0 = devkey_fake_serial[0]; w1 = devkey_fake_serial[1]; }
+    else {
+        vc_buf[0] = 32; vc_buf[1] = 0; vc_buf[2] = 0x00010004u; vc_buf[3] = 8; vc_buf[4] = 0;
+        vc_buf[5] = 0; vc_buf[6] = 0; vc_buf[7] = 0;
+        if (vc_prop_call() != 0) return -1;
+        w0 = vc_buf[5]; w1 = vc_buf[6];
+    }
+    for (int i = 0; i < 4; i++) { out[i] = (unsigned char)(w0 >> (8 * i)); out[4 + i] = (unsigned char)(w1 >> (8 * i)); }
+    return 0;
+}
+
+/* out: 32 bytes (customer OTP rows 0..7). 0 on success. */
+long long devkey_otp_read(unsigned char *out) {
+    unsigned int w[8];
+    if (hardware_is_real_hw_get() != 1) { for (int i = 0; i < 8; i++) w[i] = devkey_fake_otp[i]; }
+    else {
+        vc_buf[0] = 64;   /* 16 words: hdr(2) tag(3) start,count(2) values(8) end(1) */ vc_buf[1] = 0; vc_buf[2] = 0x00030021u; vc_buf[3] = 8 + 4 * 8; vc_buf[4] = 0;
+        vc_buf[5] = 0; vc_buf[6] = 8;
+        for (int i = 0; i < 8; i++) vc_buf[7 + i] = 0;
+        vc_buf[15] = 0;
+        if (vc_prop_call() != 0) return -1;
+        for (int i = 0; i < 8; i++) w[i] = vc_buf[7 + i];
+    }
+    for (int i = 0; i < 8; i++) for (int b = 0; b < 4; b++) out[4 * i + b] = (unsigned char)(w[i] >> (8 * b));
+    return 0;
+}
+
+/* PERMANENT on real hardware. in: 32 bytes. Caller must have read back
+ * all-zero rows first and must re-read afterwards to verify. */
+long long devkey_otp_write(const unsigned char *in) {
+    unsigned int w[8];
+    for (int i = 0; i < 8; i++) w[i] = (unsigned int)in[4*i] | ((unsigned int)in[4*i+1] << 8) | ((unsigned int)in[4*i+2] << 16) | ((unsigned int)in[4*i+3] << 24);
+    if (hardware_is_real_hw_get() != 1) { for (int i = 0; i < 8; i++) devkey_fake_otp[i] = w[i]; return 0; }
+    vc_buf[0] = 64;   /* 16 words: hdr(2) tag(3) start,count(2) values(8) end(1) */ vc_buf[1] = 0; vc_buf[2] = 0x00038021u; vc_buf[3] = 8 + 4 * 8; vc_buf[4] = 0;
+    vc_buf[5] = 0; vc_buf[6] = 8;
+    for (int i = 0; i < 8; i++) vc_buf[7 + i] = w[i];
+    vc_buf[15] = 0;
+    return vc_prop_call();
+}
+
+/* Derived keys live here (never on the card). */
+static unsigned char devkey_cc_key_v[32], devkey_media_key_v[32];
+static volatile unsigned int devkey_ready_v = 0;   /* 0 = not derived, 1 = derived, 2 = OTP blank */
+void *devkey_cc_key_ptr(void) { return devkey_cc_key_v; }
+void *devkey_media_key_ptr(void) { return devkey_media_key_v; }
+long devkey_ready_get(void) { return (long)devkey_ready_v; }
+long devkey_ready_set(long v) { devkey_ready_v = (unsigned int)v; return 0; }
+
+/* OTP-secret transport (devkey provision ... begin / peer / burn): the
+ * secret crosses the UART only as X25519+ChaCha20-Poly1305 ciphertext. */
+static unsigned char devkey_eph_sk_v[32], devkey_eph_pk_v[32], devkey_peer_pk_v[32];
+static volatile unsigned int devkey_xfer_state_v = 0;   /* 0 idle, 1 begun, 2 peer set */
+void *devkey_eph_sk_ptr(void) { return devkey_eph_sk_v; }
+void *devkey_eph_pk_ptr(void) { return devkey_eph_pk_v; }
+void *devkey_peer_pk_ptr(void) { return devkey_peer_pk_v; }
+long devkey_xfer_state_get(void) { return (long)devkey_xfer_state_v; }
+long devkey_xfer_state_set(long v) { devkey_xfer_state_v = (unsigned int)v; return 0; }
