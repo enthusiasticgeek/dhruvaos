@@ -350,16 +350,24 @@ in the P1 audit:
 The DHCP retry interval was the last raw tick literal (now
 `sched_ms_to_ticks(4000)`). The governor's utilization window is time-based.
 
-**1 kHz result:** with `SCHED_TICK_US = 1000`, `AGING_SHIFT = 13` and
-`SPN_SHADOW_AGING_SHIFT = 13`, QEMU passes (phase4 18/18, net uploads, 3 ms
-shell latency), but the real Pi **silently reset mid-upload twice in a row**
-(about 1.8 and 2.6 MB in). No crash record was written, so it is a hang that
-the 15 s watchdog ended, not an abort. Open. Candidates to check first:
+**1 kHz: now the default (2026-11-30, evening).** `SCHED_TICK_US = 1000`,
+`AGING_SHIFT = SPN_SHADOW_AGING_SHIFT = 13`, `AGING_CAP = 64 << AGING_SHIFT`.
 
-- the SVC-deferral path in `fiq_entry`, which leaves F masked until the
-  SVC code exits — at 1 kHz that is nearly every kernel entry;
-- tick FIQs landing inside SD FIFO fill/drain loops (only real hardware
-  has the timing);
-- the round-robin quantum, which is still one tick (1 ms at 1 kHz).
+- The first real-HW attempt silently reset the Pi mid-upload. A new
+  interrupt BLACKBOX (a RAM ring at 0x009F0000 that survives a watchdog
+  reset; `blackbox`) showed the cause: the tick FIQ, taken right after IRQ
+  exception entry (IRQ mode at vector 0x18, F still clear), returned there
+  with F clear and was re-taken before the vector instruction ran, forever.
+  `fiq_entry` now returns from that race with F masked, the same deferral as
+  the SVC case (`fiq_irq_race_deferred_count`).
+- `AGING_CAP` was a fixed 1024. With shift 13 that made the aging bonus
+  always 0 (no starvation protection), so it now scales with the shift.
+- Real HW at 1 kHz: 6 × 4 MB tcpsink streams, 6 kernel uploads and idle RX
+  with no resets; worst tick 63 µs, CPU busy about 12% under load.
+  Starvation counters (stuck episodes, deadline misses of the demo tasks)
+  match the 500 ms baseline under the same load, so they predate 1 kHz.
+- To go back to 500 ms: `SCHED_TICK_US = 500000` and both aging shifts = 4.
 
-The next step is a breadcrumb record that survives the watchdog reset.
+Still open: a separate round-robin quantum (equal-priority tasks rotate
+every tick, now 1 ms), and the starvation of the low-priority demo tasks
+under sustained load.
