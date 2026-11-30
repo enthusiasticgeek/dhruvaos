@@ -3730,6 +3730,10 @@ extern "C" fn tcp_delack_set(c: u32, v: u32) -> i64;
 extern "C" fn tcp_ackpend_get(c: u32) -> u32;
 extern "C" fn tcp_ackpend_set(c: u32, v: u32) -> i64;
 extern "C" fn tlsd_rxtune_get() -> u32;
+extern "C" fn kunet_pump_get() -> u32;
+extern "C" fn wifi_bulkin_cap_get() -> u32;
+extern "C" fn wifi_bulkin_cap_set(v: u32) -> i64;
+extern "C" fn kunet_pump_set(v: u32) -> i64;
 extern "C" fn tlsd_rxtune_set(v: u32) -> i64;
 extern "C" fn tcp_ackpend_t_get() -> u32;
 extern "C" fn tcp_ackpend_t_set(v: u32) -> i64;
@@ -33653,7 +33657,8 @@ fn dwc2_wifi_bulk_in(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len: i64
   let _ = mmio_write_u32(hcdma0, dwc2_dma_bus_addr(dma));
   let _ = mmio_write_u32(hctsiz0, dwc2_build_hctsiz(pid, pktcnt, want_len as u32));
   let _ = mmio_write_u32(hcchar0, dwc2_build_hcchar(devaddr, 2 as u32, 1 as u32, epnum, mps));
-  let result: u32 = dwc2_wait_chan0_done_bounded(WIFI_BULK_IN_POLL_CAP);
+  let cap_ovr: u32 = wifi_bulkin_cap_get();
+  let result: u32 = dwc2_wait_chan0_done_bounded(if cap_ovr > (0 as u32) { cap_ovr as i64 } else { WIFI_BULK_IN_POLL_CAP });
   // 2026-11-27 (USB/DMA audit): a poll that times out is cancelled HERE,
   // and the halt is inspected, instead of leaving the channel armed for
   // the next transfer's reset to kill blind. A frame that arrived in that
@@ -33687,12 +33692,7 @@ fn dwc2_wifi_bulk_in(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len: i64
   if ((got & (1 as u32)) == (0 as u32)) && (actual_len <= 0) {
     return 0 - 1;   // nothing arrived
   }
-  let i: i64 = 0;
-  while i < actual_len {
-    let b: u32 = buf_read_byte(dma, i as u32);
-    let _ = buf_write_byte(out_buf, i as u32, b);
-    i = i + 1;
-  }
+  let _ = dh_memcpy_off(out_buf, 0 as u32, dma, 0 as u32, actual_len as u32);   // 2026-11-29: was per-byte; actual_len <= want_len <= 2048
   if (hw_pid != (0 as u32)) && (hw_pid != (2 as u32)) {
     let next_toggle: u32 = if toggle == (0 as u32) { 1 as u32 } else { 0 as u32 };
     let _ = usb_wifi_set_in_toggle(next_toggle);
@@ -45187,6 +45187,27 @@ fn sdmb_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   return 0;
 }
 
+// 2026-11-29: while a WiFi upload processes a record (SHA + SD batch
+// writes, ~20 ms), keep pulling frames into tlsd's receive ring so the
+// dongle never overflows and the sender keeps going. Only into free ring
+// space that can hold a full window plus a segment; stops at the first
+// empty poll (one costs ~2.5 ms). The record being processed lives in a
+// separate buffer (TLSD_REC_OFF), which pumping never touches.
+fn kunet_pump_some() -> i64 {
+  let my_mac: mut ref i64 = shell_my_mac_scratch_get();
+  // short bulk-IN polls (~0.25 ms, default ~3 ms): only take frames that
+  // are already waiting in the dongle, never sit idle in here
+  let _ = wifi_bulkin_cap_set(1500 as u32);
+  let k: i64 = 0;
+  let go: i64 = 1;
+  while (go == 1) && (k < 6) {
+    if tlsd_rx_window_now() < (5840 as u32) { go = 0; }
+    else { if tlsd_pump_once(my_mac) <= 0 { go = 0; } else { k = k + 1; } }
+  }
+  let _ = wifi_bulkin_cap_set(0 as u32);
+  return k;
+}
+
 fn kernelupload_accumulate_bytes(src_buf: mut ref i64, count: i64) -> i64 {
   let total_len: i64 = kernelupload_total_len_get() as i64;
   let target_slot: u32 = kernelupload_target_slot_get();
@@ -45232,6 +45253,9 @@ fn kernelupload_accumulate_bytes(src_buf: mut ref i64, count: i64) -> i64 {
       // (2026-11-01 real-HW panic).
       let sdw_us: u32 = wrapping_sub(mmio_read_u32(TIMER_CLO), sdw_t0);
       let _ = kuprof_add(13 as u32, sdw_us);   // total SD write time
+      if kunet_pump_get() == (1 as u32) {
+        let _ = kuprof_add(15 as u32, kunet_pump_some() as u32);   // frames taken mid-processing
+      }
       if sdw_us > kernelupload_sd_write_worst_us_get() {
         let _ = kernelupload_sd_write_worst_us_set(sdw_us);
       }
@@ -45777,7 +45801,8 @@ fn kuprof_label(pk: u32) -> Str {
   if pk == (11 as u32) { return " tx_frames="; }
   if pk == (12 as u32) { return " ooo_kept="; }
   if pk == (13 as u32) { return " sd_write_us="; }
-  return " sha_copy_us=";
+  if pk == (14 as u32) { return " sha_copy_us="; }
+  return " midpump_frames=";
 }
 
 fn kernelupload_net_inner(line_buf: mut ref i64, port: u32) -> i64 {
@@ -45870,6 +45895,7 @@ fn kernelupload_net_inner(line_buf: mut ref i64, port: u32) -> i64 {
     received = first;
   }
   let next_report: i64 = 262144;
+  let _ = kunet_pump_set(1 as u32);
   while received < total {
     let r0: u32 = mmio_read_u32(TIMER_CLO);
     n = tlsd_app_read(my_mac, 30000000 as u32);
@@ -45904,6 +45930,7 @@ fn kernelupload_net_inner(line_buf: mut ref i64, port: u32) -> i64 {
       next_report = next_report + 262144;
     }
   }
+  let _ = kunet_pump_set(0 as u32);
   let stream_us: u32 = wrapping_sub(mmio_read_u32(TIMER_CLO), t_start);
   let _ = uart_puts("kernelupload net: received ");
   let _ = uart_put_i64(received);
@@ -45922,7 +45949,7 @@ fn kernelupload_net_inner(line_buf: mut ref i64, port: u32) -> i64 {
   let _ = uart_puts(" us)\n");
   let _ = uart_puts("kernelupload net profile:");
   let pk: u32 = 0 as u32;
-  while pk < (15 as u32) {
+  while pk < (16 as u32) {
     let _ = uart_puts(kuprof_label(pk));
     let _ = uart_put_i64(kuprof_get(pk) as i64);
     pk = pk + (1 as u32);
@@ -65294,6 +65321,7 @@ fn tlsd_app_write(my_mac: mut ref i64, data: mut ref i64, data_off: i64, n: i64)
   return 0;
 }
 fn tlsd_close(my_mac: mut ref i64) -> i64 {
+  let _ = kunet_pump_set(0 as u32);   // every error exit of a WiFi upload closes here
   let _ = tcp_ooo_en_set(TLSD_CONN, 0 as u32);
   let _ = tlsd_ooo_reset();
   let _ = tcp_delack_set(TLSD_CONN, 0 as u32);

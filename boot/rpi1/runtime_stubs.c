@@ -1204,6 +1204,14 @@ long tlsd_ooo_reset(void) { for (int i = 0; i < 8; i++) tlsd_ooo_valid_v[i] = 0;
  * ACK / free-space window / out-of-order reassembly), and the time the
  * pending delayed ACK was deferred (it is flushed after 5 ms at most). */
 static volatile unsigned int tlsd_rxtune_v = 0, tcp_ackpend_t_v = 0;
+/* 2026-11-29: keep receiving while a WiFi kernel upload processes a record */
+static volatile unsigned int kunet_pump_v = 0;
+/* bulk-IN poll-cap override (0 = default WIFI_BULK_IN_POLL_CAP) */
+static volatile unsigned int wifi_bulkin_cap_v = 0;
+long wifi_bulkin_cap_get(void) { return (long)wifi_bulkin_cap_v; }
+long long wifi_bulkin_cap_set(long v) { wifi_bulkin_cap_v = (unsigned int)v; return 0; }
+long kunet_pump_get(void) { return (long)kunet_pump_v; }
+long long kunet_pump_set(long v) { kunet_pump_v = (unsigned int)v; return 0; }
 long tlsd_rxtune_get(void) { return (long)tlsd_rxtune_v; }
 long long tlsd_rxtune_set(long v) { tlsd_rxtune_v = (unsigned int)v; return 0; }
 long tcp_ackpend_t_get(void) { return (long)tcp_ackpend_t_v; }
