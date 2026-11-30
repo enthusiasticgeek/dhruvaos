@@ -374,6 +374,12 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm -nostdlib -ffreestanding \
 # codegen quality (not measured) for real, load-bearing correctness;
 # worth revisiting if this project's own build ever migrates off this
 # LLVM version or this function ever gets meaningfully smaller.
+# 2026-11-30: plus mem2reg -- promotes vani locals from stack slots to SSA
+# registers (no other optimization). Real HW, 4 MB WiFi kernel upload:
+# TLS decrypt 3.52 -> 2.28 s, SHA-256 2.65 -> 1.89 s, TCP 2.24 -> 1.76 s;
+# kernel text -284 KB. Verified with the full QEMU battery (phase4 18/18 +
+# 13 suites + heap_stress + shell_interactive_check) and on the board. If a
+# miscompile is ever suspected, drop `,mem2reg` first (one-word revert).
 # 2026-11-29: inline ONLY the functions vanic itself marks `alwaysinline`
 # (its runtime bounds-check/trap helpers) before codegen. llc never
 # inlines, so every array access cost a real call (68 in one ChaCha20
@@ -382,7 +388,7 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm -nostdlib -ffreestanding \
 # above (llc -O2 register-allocation mixup) is untouched, and stack
 # depth can only shrink (the inlined helpers are leaf functions with no
 # locals).
-opt -passes=always-inline "${BUILD_DIR}/kernel_main.ll" -S -o "${BUILD_DIR}/kernel_main.inl.ll"
+opt -passes=always-inline,mem2reg "${BUILD_DIR}/kernel_main.ll" -S -o "${BUILD_DIR}/kernel_main.inl.ll"
 llc -mtriple="${TRIPLE}" -mcpu="${CPU}" -filetype=obj -O1 \
   -function-sections -data-sections \
   "${BUILD_DIR}/kernel_main.inl.ll" -o "${BUILD_DIR}/kernel_main.o"
