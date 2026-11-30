@@ -615,7 +615,7 @@ mutex_block_start_tick_table:
  * simply never incremented, permanently pinning its aged priority at
  * its true one (4). */
 .equ IDLE_TASK_INDEX, 3
-.equ AGING_SHIFT, 4        /* 16 ticks of being passed over = 1 priority
+.equ AGING_SHIFT, 4        /* 13 at a 1 ms tick (P2): keep ~8 s per priority level; see SCHED_TICK_US */        /* 16 ticks of being passed over = 1 priority
                             * level of aging credit; tunable, not
                             * derived from any hardware constant */
 .equ AGING_CAP, 1024       /* saturate the raw counter well above any

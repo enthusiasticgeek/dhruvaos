@@ -335,3 +335,31 @@ in the P1 audit:
 | `UART_RX_IRQ_BUDGET_PER_TICK` | per-tick byte budget (sporadic server) | 500× more bytes per second | Bytes **per second**, replenished by elapsed µs |
 | `SPN_SHADOW_AGING_SHIFT = 4` | mirrors `AGING_SHIFT` | same | Keep equal to `AGING_SHIFT` (the shadow predictor must match the real picker) |
 | `task_run_ticks_table`, stuck and deadline counters | tick-granular statistics | finer granularity (fine) | Report in ms in `ps` |
+
+## 11. P2 status (2026-11-30)
+
+**Code in, tick held at 500 ms.** `scheduler_tick_interval_us()` returns
+`SCHED_TICK_US`. `timer_tick_dispatch` now:
+
+- advances `tick_count` by elapsed time when one interrupt stands for
+  several ticks (time-based catch-up, 3.2);
+- runs the per-time duties (UART RX budget refill and re-enable, watchdog
+  kick, kernel-upload stall detector) every `SCHED_SLOW_US` (500 ms) of
+  elapsed time, independent of the tick rate.
+
+The DHCP retry interval was the last raw tick literal (now
+`sched_ms_to_ticks(4000)`). The governor's utilization window is time-based.
+
+**1 kHz result:** with `SCHED_TICK_US = 1000`, `AGING_SHIFT = 13` and
+`SPN_SHADOW_AGING_SHIFT = 13`, QEMU passes (phase4 18/18, net uploads, 3 ms
+shell latency), but the real Pi **silently reset mid-upload twice in a row**
+(about 1.8 and 2.6 MB in). No crash record was written, so it is a hang that
+the 15 s watchdog ended, not an abort. Open. Candidates to check first:
+
+- the SVC-deferral path in `fiq_entry`, which leaves F masked until the
+  SVC code exits — at 1 kHz that is nearly every kernel entry;
+- tick FIQs landing inside SD FIFO fill/drain loops (only real hardware
+  has the timing);
+- the round-robin quantum, which is still one tick (1 ms at 1 kHz).
+
+The next step is a breadcrumb record that survives the watchdog reset.

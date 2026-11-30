@@ -1250,9 +1250,96 @@ static volatile unsigned int rxq_head, rxq_tail;          /* producer / consumer
 static volatile unsigned int rxq_on, rxq_dev, rxq_ep, rxq_mps, rxq_pid;
 static volatile unsigned int rxq_want = 1;                 /* default ON (verified on real HW 2026-11-30) */
 static volatile unsigned int rxq_wake_task = 0xFFu;       /* task_wrx's id, woken by the IRQ */
+static volatile unsigned int rxq_fg_task = 0xFFu;         /* a foreground network waiter (e.g. tlsd accept) */
 extern volatile unsigned int tick_count;
 extern long long sleep_until_table_set_at(unsigned long index, unsigned long v);
 extern long sleep_until_table_get_at(unsigned long index);
+/* 2026-11-30: event-driven wake, callable from IRQ or task context. Wakes
+ * task `id` out of a TIMED sleep only: sleep_until 0x7FFFFFFF parks a task
+ * on a mutex / blocking wait and is never touched. Any IRQ taken while a
+ * user-mode task runs reschedules on exit (scheduler_switch_from_irq), so
+ * the woken task runs right after the IRQ, not at the next 500 ms tick. */
+long long dhruva_wake_task(long id)
+{
+    if (id < 0 || id >= 16) return 0;
+    int su = (int)sleep_until_table_get_at((unsigned long)id);
+    if (su != 0x7FFFFFFF && su > (int)tick_count) {
+        (void)sleep_until_table_set_at((unsigned long)id, tick_count);
+        return 1;
+    }
+    return 0;
+}
+static volatile unsigned int sched_last_tick_clo_v = 0, sched_slow_last_clo_v = 0;
+long sched_last_tick_clo_get(void) { return (long)sched_last_tick_clo_v; }
+long long sched_last_tick_clo_set(long v) { sched_last_tick_clo_v = (unsigned int)v; return 0; }
+long sched_slow_last_clo_get(void) { return (long)sched_slow_last_clo_v; }
+long long sched_slow_last_clo_set(long v) { sched_slow_last_clo_v = (unsigned int)v; return 0; }
+/* ---- Clock readback (2026-11-30). The firmware owns every clock; the
+ * kernel only reads them back. ids: 1 EMMC, 2 UART, 3 ARM, 4 CORE, 8 SDRAM.
+ * Slot index i -> id clk_ids[i]. All mailbox use after boot happens under
+ * the DharaFS mutex (task_e / shell), so calls never interleave. */
+long long mbox_property_call(long long buf_addr);
+static volatile unsigned int clk_mbox[8] __attribute__((aligned(16)));
+static const unsigned int clk_ids[5] = { 3u, 4u, 8u, 2u, 1u };
+static unsigned int clk_tab[5][3];          /* [slot][0 cur,1 min,2 max] Hz */
+static unsigned int clk_arm_meas_x10 = 0;   /* measured ARM MHz x10, 0 = not measured */
+static unsigned int clk_sd_parent_hz = 0, clk_sd_div = 0, clk_sd_target_hz = 0;
+long clk_query(long tag, long id) {
+    clk_mbox[0] = 32u; clk_mbox[1] = 0u; clk_mbox[2] = (unsigned int)tag;
+    clk_mbox[3] = 8u; clk_mbox[4] = 0u; clk_mbox[5] = (unsigned int)id;
+    clk_mbox[6] = 0u; clk_mbox[7] = 0u;
+    if (mbox_property_call((long long)(unsigned int)clk_mbox) != 0) return 0;
+    if ((clk_mbox[4] & 0x80000000u) == 0u || clk_mbox[5] != (unsigned int)id) return 0;
+    return (long)clk_mbox[6];
+}
+long clk_live_hz(long id) { return clk_query(0x00030002, id); }
+/* ARM1176 cycle counter (PMNC/CCNT, cp15 c15 c12) against the 1 MHz system
+ * timer: an independent check that the firmware's reported ARM rate is
+ * real. Real hardware only (QEMU does not model the ARM1176 PMU). */
+static unsigned int clk_measure_arm_x10(void) {
+    volatile unsigned int *clo = (volatile unsigned int *)0x20003004u;
+    unsigned int pmnc = (1u << 0) | (1u << 2);   /* enable, reset CCNT, no /64 divider */
+    unsigned int t0, t1, c0, c1;
+    __asm__ volatile("mcr p15, 0, %0, c15, c12, 0" :: "r"(pmnc));
+    t0 = *clo; while (*clo == t0) { } t0 = *clo;
+    __asm__ volatile("mrc p15, 0, %0, c15, c12, 1" : "=r"(c0));
+    do { t1 = *clo; } while ((t1 - t0) < 2000u);
+    __asm__ volatile("mrc p15, 0, %0, c15, c12, 1" : "=r"(c1));
+    if (t1 == t0) return 0u;
+    /* cycles over a ~2 ms window (actual elapsed used, so a preempting IRQ
+     * cannot skew it): MHz x10 = cycles*10/us; cycles < 4e8/s fits 32 bits */
+    return ((c1 - c0) / (t1 - t0)) * 10u + (((c1 - c0) % (t1 - t0)) * 10u) / (t1 - t0);
+}
+long long clk_boot_readback(long real_hw) {
+    unsigned int i;
+    for (i = 0; i < 5u; i++) {
+        clk_tab[i][0] = (unsigned int)clk_query(0x00030002, (long)clk_ids[i]);
+        clk_tab[i][1] = (unsigned int)clk_query(0x00030007, (long)clk_ids[i]);
+        clk_tab[i][2] = (unsigned int)clk_query(0x00030004, (long)clk_ids[i]);
+    }
+    if (real_hw == 1) clk_arm_meas_x10 = clk_measure_arm_x10();
+    return 0;
+}
+long clk_tab_get(long slot, long kind) {
+    if (slot < 0 || slot >= 5 || kind < 0 || kind >= 3) return 0;
+    return (long)clk_tab[slot][kind];
+}
+long clk_id_at(long slot) { return (slot >= 0 && slot < 5) ? (long)clk_ids[slot] : 0; }
+long clk_arm_meas_x10_get(void) { return (long)clk_arm_meas_x10; }
+long long clk_sd_rec_set(long parent_hz, long div, long target_hz) {
+    clk_sd_parent_hz = (unsigned int)parent_hz; clk_sd_div = (unsigned int)div;
+    clk_sd_target_hz = (unsigned int)target_hz; return 0;
+}
+long clk_sd_parent_get(void) { return (long)clk_sd_parent_hz; }
+long clk_sd_div_get(void) { return (long)clk_sd_div; }
+long clk_sd_target_get(void) { return (long)clk_sd_target_hz; }
+static volatile long dhruva_shell_task_id = -1;
+/* per-task "holds the DharaFS/SD mutex" flags (fs_lock / fs_unlock) */
+static volatile unsigned char fs_held_v[16];
+long fs_held_get(long t) { return (t >= 0 && t < 16) ? (long)fs_held_v[t] : 0; }
+long long fs_held_set(long t, long v) { if (t >= 0 && t < 16) fs_held_v[t] = (unsigned char)v; return 0; }
+long long shell_task_id_set(long id) { dhruva_shell_task_id = id; return 0; }
+long long shell_task_wake(void) { return dhruva_wake_task(dhruva_shell_task_id); }
 static volatile unsigned int rxq_stat[8];                 /* 0 frames 1 ring-full drops 2 errors 3 arms 4 irqs 5 empty-halts */
 static inline void rxq_dmb(void) { __asm__ volatile("mcr p15, 0, %0, c7, c10, 5" :: "r"(0) : "memory"); }
 static void rxq_arm(void)
@@ -1290,11 +1377,8 @@ long long usb_rxq_service(void)
                 /* Event-driven consumer: wake task_wrx now -- but only out
                  * of a timed sleep. 0x7FFFFFFF parks a task on a mutex /
                  * blocking wait; waking that would break its semantics. */
-                if (rxq_wake_task < 16u) {
-                    int su = (int)sleep_until_table_get_at(rxq_wake_task);
-                    if (su != 0x7FFFFFFF && su > (int)tick_count)
-                        (void)sleep_until_table_set_at(rxq_wake_task, tick_count);
-                }
+                (void)dhruva_wake_task((long)rxq_wake_task);
+                (void)dhruva_wake_task((long)rxq_fg_task);
             } else {
                 rxq_stat[1]++;
             }
@@ -1393,6 +1477,7 @@ long long usb_rxq_recv(void *dst, long max, long wait_us)
 long usb_rxq_on_get(void) { return (long)rxq_on; }
 long usb_rxq_want_get(void) { return (long)rxq_want; }
 long long usb_rxq_wake_task_set(long id) { rxq_wake_task = (unsigned int)id; return 0; }
+long long usb_rxq_fg_task_set(long id) { rxq_fg_task = (unsigned int)id; return 0; }
 long usb_rxq_pending(void) { return (long)(rxq_head - rxq_tail); }
 long long usb_rxq_want_set(long v) { rxq_want = (unsigned int)v; return 0; }
 long usb_rxq_stat_get(long i) { return (i >= 0 && i < 8) ? (long)rxq_stat[i] : 0; }

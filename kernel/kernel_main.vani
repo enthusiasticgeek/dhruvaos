@@ -2456,6 +2456,30 @@ extern "C" fn dhruva_mutex_unlock(mutex_id: u32) -> u32;
 // however long the hub takes, instead of the whole system waiting on
 // it.
 const DWC2_MUTEX_ID: u32 = 2;
+// 2026-11-30: DharaFS / SD-card mutex (slot 3), taken ALONGSIDE the
+// existing dhruva_prio_lock(2) ceiling at the task-level wraps (task_e,
+// task_fsq, task_f). The ceiling only means "not preempted while
+// running"; across a sleep inside a long command it enforced nothing, so
+// task_e / task_fsq could enter DharaFS meanwhile (the open "ceiling held
+// across sleep" bug). A real mutex with priority inheritance holds across
+// sleeps. Lock order is always FS before DWC2 (task_e's two sections are
+// sequential, task_wrx takes DWC2 only), so no cycle exists.
+const FS_MUTEX_ID: u32 = 3;
+fn fs_lock() -> i64 {
+  let _ = dhruva_mutex_lock(FS_MUTEX_ID);
+  let _ = fs_held_set(current_task_get(), 1 as u32);
+  return 0;
+}
+// Releases only if this task holds it -- an early release (e.g. sshd,
+// which touches no file state) makes the wrap's final release a no-op.
+fn fs_unlock() -> i64 {
+  let t: u32 = current_task_get();
+  if fs_held_get(t) == (1 as u32) {
+    let _ = fs_held_set(t, 0 as u32);
+    let _ = dhruva_mutex_unlock(FS_MUTEX_ID);
+  }
+  return 0;
+}
 // Reads eff_prio_table[current_task] -- lets a task observe its own
 // effective priority live, e.g. to prove a dhruva_mutex_lock inheritance
 // boost actually happened.
@@ -2906,6 +2930,10 @@ extern "C" fn irq_mask_count_get() -> u32;
 // scheduler_set_tick_count_test_only.
 #[stack_cost(bytes=1)]
 extern "C" fn scheduler_set_tick_count_test_only(value: u32) -> i64;
+extern "C" fn sched_last_tick_clo_get() -> u32;
+extern "C" fn sched_last_tick_clo_set(v: u32) -> i64;
+extern "C" fn sched_slow_last_clo_get() -> u32;
+extern "C" fn sched_slow_last_clo_set(v: u32) -> i64;
 #[stack_cost(bytes=1)]
 extern "C" fn governor_get_last_applied_mhz() -> i64;
 #[stack_cost(bytes=1)]
@@ -3747,6 +3775,21 @@ extern "C" fn usb_rxq_stat_get(i: u32) -> u32;
 extern "C" fn usb_rxq_irq() -> i64;
 extern "C" fn usb_rxq_wake_task_set(id: u32) -> i64;
 extern "C" fn usb_rxq_pending() -> u32;
+extern "C" fn usb_rxq_fg_task_set(id: u32) -> i64;
+extern "C" fn dhruva_wake_task(id: u32) -> i64;
+extern "C" fn shell_task_id_set(id: u32) -> i64;
+extern "C" fn shell_task_wake() -> i64;
+extern "C" fn clk_live_hz(id: u32) -> u32;
+extern "C" fn clk_boot_readback(real_hw: u32) -> i64;
+extern "C" fn clk_tab_get(slot: u32, kind: u32) -> u32;
+extern "C" fn clk_id_at(slot: u32) -> u32;
+extern "C" fn clk_arm_meas_x10_get() -> u32;
+extern "C" fn clk_sd_rec_set(parent_hz: u32, div: u32, target_hz: u32) -> i64;
+extern "C" fn clk_sd_parent_get() -> u32;
+extern "C" fn clk_sd_div_get() -> u32;
+extern "C" fn clk_sd_target_get() -> u32;
+extern "C" fn fs_held_get(t: u32) -> u32;
+extern "C" fn fs_held_set(t: u32, v: u32) -> i64;
 extern "C" fn wifi_bulkin_cap_set(v: u32) -> i64;
 extern "C" fn kunet_pump_set(v: u32) -> i64;
 extern "C" fn tlsd_rxtune_set(v: u32) -> i64;
@@ -5957,7 +6000,10 @@ fn uart_puts(s: Str) -> i64 {
   }
   let n: i64 = str_len_bytes(s);
   let used_dma: i64 = 0;
-  if (UART_DMA_ADOPT_FOR_REAL_HARDWARE == 1) && (uart_dma_ready_get() == (1 as u32)) && (n >= UART_DMA_MIN_LEN) && (n <= UART_DMA_SCRATCH_CAP) {
+  // 2026-11-30: never DMA while a capture is active (`cat /dev/<name>`):
+  // the DMA path bypasses uart_putc's capture hook, so long strings went
+  // straight to the wire while short ones and digits were captured.
+  if (UART_DMA_ADOPT_FOR_REAL_HARDWARE == 1) && (uart_capture_get_active() == (0 as u32)) && (uart_dma_ready_get() == (1 as u32)) && (n >= UART_DMA_MIN_LEN) && (n <= UART_DMA_SCRATCH_CAP) {
     // TASK #357 real-HW follow-up (2026-10-17), fourth attempt: this
     // function's own scratch buffer (uart_dma_scratch_get()) is ONE
     // persistent buffer shared across every call -- dma_uart_tx_start's
@@ -6974,9 +7020,18 @@ extern "C" fn enable_irqs() -> i64;
 // demo-task status-print volume (or move the harness to pattern-based
 // readiness detection instead of blind SETTLE_S) BEFORE the next
 // tick-rate attempt, not concurrently with one.
+// 2026-11-30 Scheduler v2 P2: 1 ms (was 500 ms). Every period/timeout is
+// stated in real time (P1: sched_ms_to_ticks / task_sleep_ms); per-time
+// duties in timer_tick_dispatch run every SCHED_SLOW_US.
 fn scheduler_tick_interval_us() -> u32 {
-  return 500000 as u32;
+  return SCHED_TICK_US;
 }
+// 1 kHz (1000) is the P2 target; held at 500 ms until the real-HW reset seen
+// with it on 2026-11-30 (mid-upload, no FATAL text) is root-caused. Must stay
+// consistent with AGING_SHIFT (context_switch.S) / SPN_SHADOW_AGING_SHIFT:
+// 4 at 500 ms, 13 at 1 ms.
+const SCHED_TICK_US: u32 = 500000;
+const SCHED_SLOW_US: u32 = 500000;
 
 // TASK #357 follow-up (2026-10-18, real-HW SENTINEL corruption
 // investigation): quiesce every interrupt-enable bit across all three
@@ -8596,6 +8651,7 @@ fn sdhost_init_at_speed(target_hz: i64) -> i64 {
     // this when the data-transfer clock switch itself is happening
     // (inside this same `if`, not the `else` fallback branch below).
     let achieved_clock_hz: i64 = core_clock_hz / (div4 + 2);
+    let _ = clk_sd_rec_set(core_clock_hz as u32, div4 as u32, target_hz as u32);   // for clock_watch_core / DHDL
     let _ = sd_mmio_write_u32(sdtout, (achieved_clock_hz / 2) as u32);
     // ROUND 2026-09-18 (SD wedge investigation, fresh real-HW log
     // picocom_20260918_163633.log): a real, new, narrowing finding --
@@ -17062,6 +17118,7 @@ fn task_fsq() -> i64 {
     // generalized, protocol-agnostic flag (2026-10-23 follow-up) --
     // see maintenance_mode_is_active's own header comment.
     if maintenance_mode_is_active() == (0 as u32) {
+    let _ = fs_lock();
     let _ = dhruva_prio_lock(2);
     let drained: i64 = 0;
     let keep_going: i64 = 1;
@@ -17084,6 +17141,7 @@ fn task_fsq() -> i64 {
       }
     }
     let _ = dhruva_prio_unlock(2);
+    let _ = fs_unlock();
     }
   }
   return 0;
@@ -19408,7 +19466,7 @@ fn shell_echo_self_test() -> i64 {
 // switch.S), incremented unconditionally at both syscall-triggered
 // call sites regardless of whether they actually switch -- see
 // scheduling_decision_prelude's own updated comment for the real guard.
-const SPN_SHADOW_AGING_SHIFT: u32 = 4;
+const SPN_SHADOW_AGING_SHIFT: u32 = 4;   // must equal context_switch.S AGING_SHIFT (4 at the 500 ms tick, 13 at 1 ms)
 const SPN_SHADOW_IDLE_FALLBACK: u32 = 3;
 
 #[no_heap]
@@ -20117,6 +20175,23 @@ fn timer_tick_dispatch() -> i64 {
   // silently reintroduced the exact single-byte-never-serviced bug
   // that fix exists to close, just scoped to the much rarer budget-
   // exhaustion path instead of every boot.
+  // 2026-11-30 Scheduler v2 P2: 1 ms tick. Catch-up is derived from time,
+  // not counted -- an SD write can mask interrupts for ~42 ms, so one
+  // interrupt may stand for many ticks (docs/SCHEDULER_V2_DESIGN.md 3.2).
+  let last_tick_clo: u32 = sched_last_tick_clo_get();
+  if last_tick_clo != (0 as u32) {
+    let el: u32 = wrapping_sub(now, last_tick_clo);
+    if el >= (interval * (2 as u32)) {
+      let _ = scheduler_set_tick_count_test_only(wrapping_add(scheduler_get_tick_count(), (el / interval) - (1 as u32)));
+    }
+  }
+  let _ = sched_last_tick_clo_set(now);
+  // Duties that are per-time, not per-tick (UART RX budget per 500 ms --
+  // unchanged bytes/s -- watchdog kick, kernel-upload stall detector) run
+  // every SCHED_SLOW_US of elapsed time.
+  let slow_due: i64 = if wrapping_sub(now, sched_slow_last_clo_get()) >= SCHED_SLOW_US { 1 } else { 0 };
+  if slow_due == 1 {
+  let _ = sched_slow_last_clo_set(now);
   let _ = uart_rx_irq_budget_set(UART_RX_IRQ_BUDGET_PER_TICK as u32);
   if uart_rx_deferred_get() == (1 as u32) {
     let _ = mmio_write_u32(UART_IMSC, 0x50 as u32);
@@ -20231,6 +20306,7 @@ fn timer_tick_dispatch() -> i64 {
       }
     }
   }
+  }   // end slow duties (every SCHED_SLOW_US)
   // Task #323 (2026-10-02, same-day regression fix): pump the TX
   // ring's drain side EVERY tick, unconditionally -- see uart_tx_ring_
   // drain_only's own header comment (boot/uart_tx_ring_state.S) for
@@ -20492,7 +20568,12 @@ fn irq_dispatch() -> i64 {
       // correctly (re-)asserts on its own; the drain loop below still
       // reads out everything currently queued regardless of ack
       // timing, so this changes nothing about the normal/common case.
-      let _ = mmio_write_u32(uart_icr, 0x50 as u32);
+      // 2026-11-30: no ICR write for RX/RT (was 0x50 here). Reading the FIFO
+      // clears both (PL011 TRM). Clearing them up front stranded bytes left
+      // over when the bounded drain loop ends: QEMU's PL011 raises RX only on
+      // the 0->1 FIFO transition and has no RT, so the FIFO filled and input
+      // stopped for good (qemu_shell_input_queue_test hung ~50%). Left pending,
+      // the interrupt re-enters; the per-tick budget still bounds it.
       for i from 0 to 32 {
         let fr: u32 = mmio_read_u32(uart_fr);
         if (fr & (0x10 as u32)) == (0 as u32) {
@@ -20582,7 +20663,12 @@ fn irq_dispatch() -> i64 {
       // sent on top of that, but the hazard is structurally identical,
       // so it gets the identical fix rather than leaving a known-bad
       // ordering in a sibling branch.
-      let _ = mmio_write_u32(uart_icr, 0x50 as u32);
+      // 2026-11-30: no ICR write for RX/RT (was 0x50 here). Reading the FIFO
+      // clears both (PL011 TRM). Clearing them up front stranded bytes left
+      // over when the bounded drain loop ends: QEMU's PL011 raises RX only on
+      // the 0->1 FIFO transition and has no RT, so the FIFO filled and input
+      // stopped for good (qemu_shell_input_queue_test hung ~50%). Left pending,
+      // the interrupt re-enters; the per-tick budget still bounds it.
       for i from 0 to 128 {
         let fr: u32 = mmio_read_u32(uart_fr);
         if (fr & (0x10 as u32)) == (0 as u32) {
@@ -20598,6 +20684,11 @@ fn irq_dispatch() -> i64 {
         }
       }
       let _ = uart_rx_irq_budget_set(rx_budget - (1 as u32));
+      // 2026-11-30: event-driven shell -- a completed line wakes task_f
+      // now (it used to find it on its next 1 s poll).
+      if shell_line_ready_get() == (1 as u32) {
+        let _ = shell_task_wake();
+      }
       // Same overrun-clear as the streaming branch above (task #355/
       // #356 follow-up) -- interactive typing has never sustained
       // enough throughput to actually hit this in practice, but
@@ -24954,7 +25045,7 @@ fn dhcp_client_check_discover_retry(my_mac: mut ref i64) -> i64 {
   if (client_state != dhcp_state_selecting()) && (client_state != dhcp_state_requesting()) {
     return 0;
   }
-  let retry_interval_ticks: u32 = 8 as u32; // ~4s, RFC 2131 s4.1
+  let retry_interval_ticks: u32 = sched_ms_to_ticks(4000); // ~4 s, RFC 2131 s4.1 (was a raw 8 ticks at 2 Hz)
   let now_tick: u32 = scheduler_get_tick_count();
   let last_tick: u32 = dhcp_state_get_last_attempt_tick();
   if wrapping_sub(now_tick, last_tick) < retry_interval_ticks {
@@ -41704,262 +41795,135 @@ fn task_c() -> i64 {
   return 0;
 }
 
-// Phase 5 step 1: classical power governor -- "board-specific: the
-// Phase 5 DVFS frequency/voltage *tables*" per DHRUVA_ARCHITECTURE.md
-// §0's own framing (the algorithm below is the portable baseline; the
-// actual MHz numbers are per-board). Three fixed levels, not a
-// finer-grained table: this is a demonstration governor proving the
-// architecture (deterministic, run-queue-depth-driven, fully
-// QEMU-testable for logic per §7 Phase 5), not a tuned production one.
-// BCM2835's ARM core on a Pi 1 Model B (ARM1176JZF-S) documents a
-// settable range roughly 250-700MHz via the VideoCore mailbox's own
-// "set clock rate" property tag (see governor_apply below).
-fn governor_freq_low() -> i64 {
-  return 250;
-}
-fn governor_freq_mid() -> i64 {
-  return 450;
-}
 fn governor_freq_high() -> i64 {
   return 700;
 }
 
-// Maps run-queue depth (how many of the 5 real tasks -- HIGH/MEDIUM/
-// LOW/GC/SHELL, not counting idle itself -- are ready RIGHT NOW; see
-// scheduler_ready_count's own comment) to a desired frequency level.
-// Deliberately a pure function with no I/O or hardware access at all:
-// fully deterministic and unit-testable under QEMU regardless of
-// whether governor_apply's actual mailbox write has any real effect
-// in emulation (it doesn't -- QEMU doesn't model wattage, only timing;
-// see DHRUVA_ARCHITECTURE.md §7 Phase 5's own caveat about this).
-fn governor_desired_freq_mhz(ready_count: i64) -> i64 {
-  if ready_count <= 1 {
-    return governor_freq_low();
-  }
-  if ready_count <= 3 {
-    return governor_freq_mid();
-  }
-  return governor_freq_high();
-}
 
-// Boot-time self-test, the same discipline as eval_self_test above:
-// deterministic pure logic like this needs no live interactive input
-// to verify, unlike governor_apply's own real-hardware effect.
-fn governor_self_test(ready_count: i64, expected_mhz: i64) -> i64 {
-  let got: i64 = governor_desired_freq_mhz(ready_count);
-  let _ = uart_puts("GOVERNOR: ready_count=");
-  let _ = uart_put_i64(ready_count);
-  let _ = uart_puts(" -> ");
-  let _ = uart_put_i64(got);
-  let _ = uart_puts("MHz");
-  if got == expected_mhz {
-    let _ = uart_puts(" (PASS)\n");
-  } else {
-    let _ = uart_puts(" (FAIL, expected ");
-    let _ = uart_put_i64(expected_mhz);
-    let _ = uart_puts(")\n");
-  }
-  return 0;
-}
-
-// Phase 5 step 2: additive, fixed-cost smoothed scoring function --
-// DHRUVA_ARCHITECTURE.md §7 Phase 5 step 2 ("offline-trained, fixed-
-// cost scoring function re-ranking best-effort tasks and DVFS steps
-// only... always wcet_cycles-bounded itself... deliberately not a
-// neural network"). Weights below were fit OFFLINE (power/
-// train_governor.py, a small integer grid search against a fixed
-// synthetic best-effort workload replay -- run once, at development
-// time, on the host; nothing about this runs, trains, or infers
-// on-device) and hand-copied here as plain constants. At runtime this
-// is 4 multiplies, 3 adds, and one integer divide -- always the same
-// four operations regardless of input, trivially WCET-bounded, and
-// never consulted for hard-RT dispatch (DVFS/best-effort only, exactly
-// like step 1).
-//
-// What it actually buys over step 1's instantaneous-sample governor:
-// step 1 reacts identically to a single-tick noise spike and genuine
-// sustained load, since it only ever looks at the current sample.
-// Averaging over a short history (most recent sample weighted
-// heaviest, oldest lightest) damps a one-tick spike -- by the time a
-// real hardware DVFS transition would complete, a one-tick blip is
-// already over -- while still climbing for load that actually
-// persists across several samples. Verified via power/train_governor.py
-// against DHRUVA_ARCHITECTURE.md §7 Phase 5's own fixed workload
-// replay: 25% fewer DVFS transitions, 16% less total MHz-time, while
-// still reaching the HIGH level during the replay's sustained burst.
-//
-// The honest cost of this, not just the win: smoothing necessarily
-// trades away some responsiveness. The same replay shows a real load
-// plateau (4 ticks at a MEDIUM-triggering level) mostly staying
-// suppressed at LOW, only crossing to MEDIUM on the last of those 4
-// ticks -- a genuine bias/lag any moving-average governor accepts in
-// exchange for not thrashing on noise, not a bug in this
-// implementation specifically. See the boot-time replay self-test
-// below for the exact numbers, reproduced live under QEMU.
-fn governor_v2_weight0() -> i64 {
-  return 6;
-}
-fn governor_v2_weight1() -> i64 {
-  return 6;
-}
-fn governor_v2_weight2() -> i64 {
-  return 3;
-}
-fn governor_v2_weight3() -> i64 {
-  return 1;
-}
-fn governor_v2_divisor() -> i64 {
-  return 16;
-}
-
-// Pure function -- takes the 4 history samples as explicit arguments
-// rather than reading governor_state.S's persistent window itself, so
-// it's directly replay-testable with synthetic inputs exactly like
-// governor_desired_freq_mhz (v1) already is, with no hidden state to
-// reset between test cases.
-fn governor_desired_freq_mhz_v2(h0: i64, h1: i64, h2: i64, h3: i64) -> i64 {
-  let w0: i64 = governor_v2_weight0();
-  let w1: i64 = governor_v2_weight1();
-  let w2: i64 = governor_v2_weight2();
-  let w3: i64 = governor_v2_weight3();
-  let divisor: i64 = governor_v2_divisor();
-  let score: i64 = (w0 * h0 + w1 * h1 + w2 * h2 + w3 * h3) / divisor;
-  return governor_desired_freq_mhz(score);
-}
-
-// Live governor step -- called from task_d (idle) below, deliberately
-// NOT from the timer tick/ISR path: governor_apply_freq_mhz's mailbox
-// round-trip is real hardware I/O with its own (bounded, but nonzero)
-// latency, and this project's whole architecture keeps anything like
-// that off the hard-RT dispatch path on purpose (see
-// DHRUVA_ARCHITECTURE.md §7 Phase 5: "never consulted for hard-RT
-// dispatch"). Tying it to idle specifically is a real, acknowledged
-// simplification, not a full production design: it means an upward
-// frequency step (system suddenly gets busy) only gets applied the
-// next time idle happens to run, not instantly -- acceptable for a
-// step-1 demonstration governor per the architecture doc's own
-// framing ("classical governor first"), less so for a tuned one.
-// BUG (round 13 audit, 2026-08-27): this used to print hex instead of
-// decimal, reasoning that uart_put_i64 "allocates scratch space via
-// dhruva_alloc_bytes" and task_d (this function's only caller) is
-// #[no_heap]. That premise went stale at some point (uart_put_i64
-// hasn't allocated on every call for a while now -- it reads a
-// persistent scratch buffer via uart_digits_scratch_get instead, set
-// up once at boot; see uart_put_i64's own comment) and nobody updated
-// this one to match, leaving the one governor log line that actually
-// matters live (this one) printing hex while every other governor
-// print in this file (governor_self_test, governor_replay_test) uses
-// plain decimal MHz -- forcing a reader to mentally convert hex to
-// make sense of it, the only place in this subsystem that needed to.
-// Confirmed empirically, not just by re-reading uart_put_i64: this
-// file still builds and runs correctly calling it here, proving
-// vani's own #[no_heap] checker doesn't reject it (it wouldn't have
-// compiled at all if it did). Switched to uart_put_i64 for consistency
-// with every other governor print. Only prints on an actual level
-// change, not every idle wake, since governor_get_last_applied_mhz
-// gives a cheap way to skip the mailbox round-trip (and the log spam)
-// entirely when nothing changed.
+// 2026-11-30: CPU frequency is FIXED at 700 MHz (the Pi 1B firmware
+// default; arm_freq_min == arm_freq, so the firmware clamped every lower
+// request to 700 anyway -- the old 250/450/700 stepping never took effect).
+// What remains is the load monitor (busy % and ready-queue history for
+// `status`) plus a clock watch: if the firmware ever moves the CORE clock
+// (e.g. a config.txt core_freq_min change), the SD divider computed at init
+// would silently drift, so it is recomputed here (task_e calls this inside
+// the DharaFS mutex, so no SD transfer is in flight).
 fn governor_step() -> i64 {
-  // BUG FOUND 2026-11-09 (real-HW kernelupload-stream stall
-  // investigation): `governor_desired_freq_mhz`'s own ready_count<=1
-  // branch picks governor_freq_low() (250MHz) -- the single WORST
-  // frequency this governor can ever pick -- exactly whenever a
-  // `kernelupload stream` is the only real work happening (task_f busy-
-  // polls, no sleep; everything else is typically idle), landing on
-  // the one operation in this whole codebase most sensitive to real
-  // IRQ-servicing latency (the PL011's 16-byte hardware RX FIFO drains
-  // in ~1.4ms at 115200 baud). Confirmed live via `diagnose` (cpu freq:
-  // 250 MHz) and `rxdiag` (nonzero overrun_count) immediately after a
-  // string of stream stalls, vs. 0 on an earlier clean run.
-  //
-  // CORRECTION, same day, same investigation: this function's own
-  // check below (added as the first attempted fix) is real but
-  // insufficient ON ITS OWN -- `governor_step` is called from exactly
-  // ONE place, `task_d_wake_body` (the IDLE task's own wake body, see
-  // its own header comment). Task_f's busy-poll loop never sleeps
-  // while a stream is active, so it never yields the CPU to idle --
-  // meaning this whole function, including the check below, almost
-  // never actually RUNS during an active stream at all. Live-confirmed
-  // the hard way: a stream fired immediately after boot (before idle
-  // had any chance to throttle the clock down) ran clean end-to-end
-  // twice in a row; a stream started after even a short idle wait (or
-  // retried mid-session without a fresh reboot) kept stalling -- not
-  // because this check was wrong, but because once idle stops running
-  // (the moment task_f's busy-poll begins), whatever frequency was
-  // already set is what the ENTIRE transfer is stuck with, since
-  // nothing in this function can run again to change it. The real,
-  // authoritative fix is a ONE-TIME boost at the exact moment a stream
-  // actually starts (shell_dispatch_kernelupload's own `stream`/
-  // `resumechunk` call sites, right before kernelupload_stream_active_
-  // set(1)) -- see those call sites' own matching comment. Left here
-  // too, unconditionally harmless, as a secondary catch for the rare
-  // case idle DOES get a chance to run mid-stream (e.g. a transient
-  // gap in task_f's own scheduling) -- but the call sites are what
-  // actually matters now, not this.
-  if kernelupload_stream_active_get() == (1 as u32) {
-    let last_mhz: i64 = governor_get_last_applied_mhz();
-    if last_mhz != governor_freq_high() {
-      let status: i64 = governor_apply_freq_mhz(governor_freq_high());
-      if status == 0 {
-        let _ = governor_set_last_applied_mhz(governor_freq_high());
-      }
-    }
-    return 0;
-  }
   let ready: i64 = scheduler_ready_count();
-  // Step 2 live: push the real sample into the smoothing window and
-  // decide from the smoothed score, not the raw instantaneous sample
-  // -- v1 (governor_desired_freq_mhz) stays fully intact and directly
-  // callable (the self-test above and the replay test below both
-  // still use it), per the architecture's own "additive, not a
-  // replacement" framing; this is just which one actually drives the
-  // live hardware call now that step 2 is proven better on the fixed
-  // replay.
   let _ = governor_history_push(ready);
-  let h0: i64 = governor_history_get0();
-  let h1: i64 = governor_history_get1();
-  let h2: i64 = governor_history_get2();
-  let h3: i64 = governor_history_get3();
-  let desired_by_queue: i64 = governor_desired_freq_mhz_v2(h0, h1, h2, h3);
-  // 2026-11-28: utilization, not just run-queue depth. One CPU-bound task
-  // (e.g. a WiFi kernel upload doing TLS + CCMP) reads ready_count == 1
-  // forever and was held at 250 MHz -- the lowest step -- for the whole
-  // transfer. busy% = 1 - idle task's (task_d, index 3) share of the
-  // ticks since the last 4-tick window.
   let now_tick: u32 = scheduler_get_tick_count();
   let idle_ticks: u32 = task_run_ticks_get_at(3 as u32);
   if gov_util_valid_get() == (0 as u32) {
     let _ = gov_util_mark(idle_ticks, now_tick);
   } else {
     let dt: u32 = wrapping_sub(now_tick, gov_util_tick_get());
-    if dt >= (4 as u32) {
+    if dt >= sched_ms_to_ticks(2000) {   // time-based window (was 4 ticks = 2 s at the old 2 Hz tick)
       let di: u32 = wrapping_sub(idle_ticks, gov_util_idle_get());
       let idle_pct: u32 = if di >= dt { 100 as u32 } else { (di * (100 as u32)) / dt };
       let _ = gov_util_busy_pct_set((100 as u32) - idle_pct);
       let _ = gov_util_mark(idle_ticks, now_tick);
+      let _ = clock_watch_core();
     }
   }
-  let busy_pct: i64 = gov_util_busy_pct_get() as i64;
-  let desired_by_util: i64 = if busy_pct >= 75 { governor_freq_high() } else { if busy_pct >= 40 { governor_freq_mid() } else { governor_freq_low() } };
-  let desired: i64 = if desired_by_util > desired_by_queue { desired_by_util } else { desired_by_queue };
-  let last: i64 = governor_get_last_applied_mhz();
-  if desired != last {
-    let status: i64 = governor_apply_freq_mhz(desired);
-    if status == 0 {
-      let _ = governor_set_last_applied_mhz(desired);
-    }
-    // 2026-10-23: also require the stream to be inactive -- see
-    // task_mutex_demo_high_wake_body's own matching comment.
-    if ((log_state_get_mask() & (4 as u32)) != (0 as u32)) && (kernelupload_stream_active_get() == (0 as u32)) { // LOG_CAT_DEMO
-      let _ = uart_puts_bounded("GOVERNOR: step ready=");
-      let _ = uart_put_i64_bounded(ready);
-      let _ = uart_puts_bounded(" desired_mhz=");
-      let _ = uart_put_i64_bounded(desired);
-      let _ = uart_puts_bounded(" apply_status=");
-      let _ = uart_put_i64_bounded(status);
-      let _ = uart_puts_bounded("\n");
-    }
+  return 0;
+}
+
+fn clock_watch_core() -> i64 {
+  let rec: u32 = clk_sd_parent_get();
+  if rec == (0 as u32) { return 0; }
+  let core: u32 = clk_live_hz(4 as u32);
+  if (core == (0 as u32)) || (core == rec) { return 0; }
+  let _ = uart_puts("CLOCK: core clock changed ");
+  let _ = uart_put_i64(rec as i64);
+  let _ = uart_puts(" -> ");
+  let _ = uart_put_i64(core as i64);
+  let _ = uart_puts(" Hz -- recomputing the SD clock divider\n");
+  let _ = sdhost_retune_divider(core as i64);
+  return 1;
+}
+
+// Same divider math as sdhost_init_at_speed, for a new CORE rate; keeps the
+// recorded target speed. No card re-init needed -- only SDCDIV/SDTOUT depend
+// on the parent clock.
+fn sdhost_retune_divider(core_clock_hz: i64) -> i64 {
+  let target_hz: i64 = clk_sd_target_get() as i64;
+  if (core_clock_hz <= 0) || (target_hz <= 0) { return 0 - 1; }
+  let div0: i64 = core_clock_hz / target_hz;
+  let div1: i64 = if div0 < 2 { 2 } else { div0 };
+  let div2: i64 = if (core_clock_hz / div1) > target_hz { div1 + 1 } else { div1 };
+  let div3: i64 = div2 - 2;
+  let div4: i64 = if div3 > 0x7FF { 0x7FF } else { div3 };
+  let _ = sd_mmio_write_u32(SDCDIV, div4 as u32);
+  let _ = sd_mmio_write_u32(SDTOUT, ((core_clock_hz / (div4 + 2)) / 2) as u32);
+  let _ = clk_sd_rec_set(core_clock_hz as u32, div4 as u32, target_hz as u32);
+  return 0;
+}
+
+// Boot-time clock readback: what the firmware actually set (current, min,
+// max per clock) plus an independent cycle-counter measurement of the ARM
+// clock on real hardware. Exposed live through DHDL as `dhdl query clock` /
+// `cat /dev/clock`.
+fn clock_boot_readback() -> i64 {
+  let _ = governor_apply_freq_mhz(governor_freq_high());   // fixed 700 MHz
+  let _ = governor_set_last_applied_mhz(governor_freq_high());
+  let _ = clk_boot_readback(hardware_is_real_hw_get());
+  let _ = uart_puts("CLOCK: ");
+  let _ = clock_print_table(0);
+  return 0;
+}
+
+fn clock_name(id: u32) -> Str {
+  if id == (3 as u32) { return "arm"; }
+  if id == (4 as u32) { return "core"; }
+  if id == (8 as u32) { return "sdram"; }
+  if id == (2 as u32) { return "uart"; }
+  return "emmc";
+}
+
+fn clock_print_mhz(hz: u32) -> i64 {
+  let _ = uart_put_i64((hz / (1000000 as u32)) as i64);
+  let frac: u32 = (hz % (1000000 as u32)) / (100000 as u32);
+  if frac != (0 as u32) {
+    let _ = uart_puts(".");
+    let _ = uart_put_i64(frac as i64);
   }
+  return 0;
+}
+
+// live == 1 re-queries current rates (DHDL describe); 0 prints the boot table.
+fn clock_print_table(live: i64) -> i64 {
+  let slot: u32 = 0 as u32;
+  while slot < (5 as u32) {
+    let id: u32 = clk_id_at(slot);
+    let cur: u32 = if live == 1 { clk_live_hz(id) } else { clk_tab_get(slot, 0 as u32) };
+    let _ = uart_puts(clock_name(id));
+    let _ = uart_puts("=");
+    let _ = clock_print_mhz(cur);
+    let _ = uart_puts("MHz [");
+    let _ = clock_print_mhz(clk_tab_get(slot, 1 as u32));
+    let _ = uart_puts("-");
+    let _ = clock_print_mhz(clk_tab_get(slot, 2 as u32));
+    let _ = uart_puts("] ");
+    slot = slot + (1 as u32);
+  }
+  let meas: u32 = clk_arm_meas_x10_get();
+  let _ = uart_puts("arm_measured=");
+  if meas == (0 as u32) {
+    let _ = uart_puts("n/a");
+  } else {
+    let _ = uart_put_i64((meas / (10 as u32)) as i64);
+    let _ = uart_puts(".");
+    let _ = uart_put_i64((meas % (10 as u32)) as i64);
+    let _ = uart_puts("MHz");
+  }
+  let core_min: u32 = clk_tab_get(1 as u32, 1 as u32);
+  let core_max: u32 = clk_tab_get(1 as u32, 2 as u32);
+  if (core_min != (0 as u32)) && (core_min != core_max) {
+    let _ = uart_puts(" WARNING: core clock is dynamic (core_freq_min != core_freq); SD divider is re-tuned on change");
+  } else {
+    let _ = uart_puts(" core fixed");
+  }
+  let _ = uart_puts("\n");
   return 0;
 }
 
@@ -42066,98 +42030,6 @@ fn dma_uart_tx_self_test() -> i64 {
   return 0;
 }
 
-fn governor_replay_test() -> i64 {
-  let workload: mut ref i64 = dhruva_alloc_bytes(30);
-  let _ = buf_write_byte(workload, 0 as u32, 0 as u32);
-  let _ = buf_write_byte(workload, 1 as u32, 0 as u32);
-  let _ = buf_write_byte(workload, 2 as u32, 1 as u32);
-  let _ = buf_write_byte(workload, 3 as u32, 0 as u32);
-  let _ = buf_write_byte(workload, 4 as u32, 0 as u32);
-  let _ = buf_write_byte(workload, 5 as u32, 5 as u32);
-  let _ = buf_write_byte(workload, 6 as u32, 0 as u32);
-  let _ = buf_write_byte(workload, 7 as u32, 0 as u32);
-  let _ = buf_write_byte(workload, 8 as u32, 1 as u32);
-  let _ = buf_write_byte(workload, 9 as u32, 1 as u32);
-  let _ = buf_write_byte(workload, 10 as u32, 2 as u32);
-  let _ = buf_write_byte(workload, 11 as u32, 4 as u32);
-  let _ = buf_write_byte(workload, 12 as u32, 5 as u32);
-  let _ = buf_write_byte(workload, 13 as u32, 5 as u32);
-  let _ = buf_write_byte(workload, 14 as u32, 4 as u32);
-  let _ = buf_write_byte(workload, 15 as u32, 3 as u32);
-  let _ = buf_write_byte(workload, 16 as u32, 2 as u32);
-  let _ = buf_write_byte(workload, 17 as u32, 1 as u32);
-  let _ = buf_write_byte(workload, 18 as u32, 0 as u32);
-  let _ = buf_write_byte(workload, 19 as u32, 0 as u32);
-  let _ = buf_write_byte(workload, 20 as u32, 0 as u32);
-  let _ = buf_write_byte(workload, 21 as u32, 2 as u32);
-  let _ = buf_write_byte(workload, 22 as u32, 2 as u32);
-  let _ = buf_write_byte(workload, 23 as u32, 2 as u32);
-  let _ = buf_write_byte(workload, 24 as u32, 2 as u32);
-  let _ = buf_write_byte(workload, 25 as u32, 1 as u32);
-  let _ = buf_write_byte(workload, 26 as u32, 0 as u32);
-  let _ = buf_write_byte(workload, 27 as u32, 0 as u32);
-  let _ = buf_write_byte(workload, 28 as u32, 0 as u32);
-  let _ = buf_write_byte(workload, 29 as u32, 0 as u32);
-
-  let v1_transitions: i64 = 0;
-  let v1_mhz_time: i64 = 0;
-  let v1_prev_level: i64 = 0 - 1; // sentinel: no previous level yet
-  let i: i64 = 0;
-  while i < 30 {
-    let sample: i64 = buf_read_byte(workload, i as u32) as i64;
-    let level: i64 = governor_desired_freq_mhz(sample);
-    v1_mhz_time = v1_mhz_time + level;
-    if (v1_prev_level >= 0) && (level != v1_prev_level) {
-      v1_transitions = v1_transitions + 1;
-    }
-    v1_prev_level = level;
-    i = i + 1;
-  }
-
-  // Uses the SAME persistent history governor_step() will later use
-  // live -- reset before and after so neither the replay's own
-  // synthetic samples leak into real operation, nor (in principle) a
-  // prior live run's state leaks into this test.
-  let _ = governor_history_reset();
-  let v2_transitions: i64 = 0;
-  let v2_mhz_time: i64 = 0;
-  let v2_prev_level: i64 = 0 - 1;
-  let j: i64 = 0;
-  while j < 30 {
-    let sample2: i64 = buf_read_byte(workload, j as u32) as i64;
-    let _ = governor_history_push(sample2);
-    let h0: i64 = governor_history_get0();
-    let h1: i64 = governor_history_get1();
-    let h2: i64 = governor_history_get2();
-    let h3: i64 = governor_history_get3();
-    let level2: i64 = governor_desired_freq_mhz_v2(h0, h1, h2, h3);
-    v2_mhz_time = v2_mhz_time + level2;
-    if (v2_prev_level >= 0) && (level2 != v2_prev_level) {
-      v2_transitions = v2_transitions + 1;
-    }
-    v2_prev_level = level2;
-    j = j + 1;
-  }
-  let _ = governor_history_reset();
-
-  let _ = uart_puts("GOVERNOR REPLAY: v1 transitions=");
-  let _ = uart_put_i64(v1_transitions);
-  let _ = uart_puts(" mhz_time=");
-  let _ = uart_put_i64(v1_mhz_time);
-  let _ = uart_puts("\n");
-  let _ = uart_puts("GOVERNOR REPLAY: v2 transitions=");
-  let _ = uart_put_i64(v2_transitions);
-  let _ = uart_puts(" mhz_time=");
-  let _ = uart_put_i64(v2_mhz_time);
-  let _ = uart_puts("\n");
-
-  if (v2_transitions < v1_transitions) && (v2_mhz_time < v1_mhz_time) {
-    let _ = uart_puts("GOVERNOR REPLAY: v2 improves over v1 (PASS)\n");
-  } else {
-    let _ = uart_puts("GOVERNOR REPLAY: v2 did NOT improve over v1 (FAIL)\n");
-  }
-  return 0;
-}
 
 // 2026-09-26: real-HW investigation -- a fresh picocom capture showed
 // genuine UART bit-level corruption (recognizable text like "idle"/
@@ -42234,8 +42106,6 @@ fn uart_clock_governor_cross_check_self_test() -> i64 {
     }
   }
 
-  let _ = governor_apply_freq_mhz(250);
-  let _ = governor_set_last_applied_mhz(250);
   return 0;
 }
 
@@ -42425,7 +42295,10 @@ fn task_e() -> i64 {
     // while polling continuously) -- frames arriving between bursts were
     // lost, including the AP's Group Key messages, so every hourly rekey
     // ended in DEAUTH 16/7. Short bulk-IN polls keep the idle cost tiny.
-    let task_e_sleep_ticks: i64 = (if wifi_bg == 1 { sched_ms_to_ticks(100) } else { if (dharafs_recovery_active_get() == (1 as u32)) || (gc_urgent == 1) { sched_ms_to_ticks(500) } else { sched_ms_to_ticks(10000) } }) as i64;
+    // (task_wrx owns WiFi RX when the queue is on, so task_e only needs
+    // its timer-driven duties then: DHCP lease, keepalive, stall check)
+    let wifi_poll_bg: i64 = if (wifi_bg == 1) && (usb_rxq_want_get() == (0 as u32)) { 1 } else { 0 };
+    let task_e_sleep_ticks: i64 = (if wifi_poll_bg == 1 { sched_ms_to_ticks(100) } else { if wifi_bg == 1 { sched_ms_to_ticks(500) } else { if (dharafs_recovery_active_get() == (1 as u32)) || (gc_urgent == 1) { sched_ms_to_ticks(500) } else { sched_ms_to_ticks(10000) } } }) as i64;
     let _ = task_sleep_ticks(task_e_sleep_ticks);
     // 2026-10-23 (real-HW kernelupload-stream stall ROOT CAUSE, user
     // request: "scheduler should be smart enough to know precedence
@@ -42473,6 +42346,7 @@ fn task_e() -> i64 {
     // section (see task_fsq's own matching lock below, and
     // shell_dispatch's call site in task_f, for the other two
     // contenders this same ceiling protects against).
+    let _ = fs_lock();   // 2026-11-30: real DharaFS mutex (see FS_MUTEX_ID)
     let _ = dhruva_prio_lock(2);
     // Live proof the boost genuinely happened, not just that the call
     // compiles -- current_eff_prio() is the same real accessor task_c's
@@ -42533,6 +42407,7 @@ fn task_e() -> i64 {
     let _ = governor_step();
     let gc_dharafs_t1: u32 = mmio_read_u32(TIMER_CLO);
     let _ = dhruva_prio_unlock(3);
+    let _ = fs_unlock();
     if gc_log == 1 {
       let _ = uart_puts("GC: left DharaFS critical section, eff_prio=");
       let _ = uart_put_hex32(current_eff_prio());
@@ -43294,6 +43169,32 @@ fn dhdl_subsys_ble_id() -> u32 {
   return 10 as u32;
 }
 
+// 2026-11-30: clock subsystem -- the DHDL equivalent of a device tree's
+// clock bindings. Live firmware rates, the fixed limits, the measured ARM
+// rate, and each clock CONSUMER with the parent rate its divider was
+// computed against (STALE if the parent has since moved).
+fn dhdl_subsys_clock_id() -> u32 {
+  return 11 as u32;
+}
+
+fn clock_describe() -> i64 {
+  let _ = uart_puts("clock: ");
+  let _ = clock_print_table(1);
+  let _ = uart_puts("clock: consumers: sdhost<-core div=");
+  let _ = uart_put_i64(clk_sd_div_get() as i64);
+  let _ = uart_puts(" computed@");
+  let _ = clock_print_mhz(clk_sd_parent_get());
+  let _ = uart_puts("MHz -> ");
+  let par: u32 = clk_sd_parent_get();
+  let _ = clock_print_mhz(if par == (0 as u32) { 0 as u32 } else { par / (clk_sd_div_get() + (2 as u32)) });
+  let live_core: u32 = clk_live_hz(4 as u32);
+  let _ = uart_puts(if (live_core != (0 as u32)) && (live_core != par) { "MHz STALE" } else { "MHz ok" });
+  let _ = uart_puts("; pl011<-uart (fixed by config.txt init_uart_clock); systimer 1MHz fixed; cpu fixed ");
+  let _ = uart_put_i64(governor_freq_high());
+  let _ = uart_puts("MHz (no frequency scaling)\n");
+  return 0;
+}
+
 fn ble_describe() -> i64 {
   let _ = uart_puts("ble: usb_bt_kind=");
   let _ = uart_put_i64(usb_bt_get_kind() as i64);
@@ -43319,6 +43220,7 @@ fn dhdl_init() -> i64 {
   let _ = dhdl_register(dhdl_subsys_ethernet_id(), ethernet_describe);
   let _ = dhdl_register(dhdl_subsys_wifi_id(), wifi_describe);
   let _ = dhdl_register(dhdl_subsys_ble_id(), ble_describe);
+  let _ = dhdl_register(dhdl_subsys_clock_id(), clock_describe);
   let _ = dhdl_register_setter(dhdl_subsys_loglevel_id(), log_level_set);
   return 0;
 }
@@ -44895,6 +44797,38 @@ fn kernelslot_write_record(rec: ref KernelSlotRecord, block_num: i64) -> i64 {
 // side is right is worse than leaving the counter alone until a real
 // stage-0 boot resolves it. A no-op (no SD write) when the counter is
 // already 0, the common case once a slot has been confirmed good once.
+// 2026-11-30: mark the upload's TARGET slot not-ready before any of its
+// blocks are overwritten. Without this a partial upload (link loss, reset)
+// left the slot flagged ready=1 with half-new data; activating it (or a
+// later fallback to it) made stage0 fail its SHA-256 check and halt until
+// the boot limit forced the other slot (seen on real HW 2026-11-30). The
+// final commit sets ready=1 again with the new length/SHA. Idempotent: no
+// write if the slot is already not-ready (resumed uploads).
+fn kernelslot_invalidate_target(target: u32) -> i64 {
+  let lookup: KernelSlotRecord = kernelslot_lookup();
+  if lookup.valid != 1 { return 0 - 1; }
+  if (target as u8) == lookup.active_slot { return 0 - 1; }   // never the running slot
+  let cur_ready: u8 = if target == (0 as u32) { lookup.slot_a_ready } else { lookup.slot_b_ready };
+  if cur_ready == (0 as u8) { return 0; }
+  let stale: i64 = kernelslot_stale_block(ref lookup);
+  let new_rec: KernelSlotRecord = KernelSlotRecord {
+    valid: 1, chosen_block: lookup.chosen_block,
+    generation: lookup.generation + 1,
+    active_slot: lookup.active_slot,
+    preferred_slot: lookup.preferred_slot,
+    last_reset_reason: lookup.last_reset_reason,
+    attempt_count: lookup.attempt_count,
+    bootlimit: lookup.bootlimit,
+    slot_a_ready: if target == (0 as u32) { 0 as u8 } else { lookup.slot_a_ready },
+    slot_b_ready: if target == (1 as u32) { 0 as u8 } else { lookup.slot_b_ready },
+    slot_a_len: lookup.slot_a_len,
+    slot_b_len: lookup.slot_b_len,
+    slot_a_sha256: lookup.slot_a_sha256,
+    slot_b_sha256: lookup.slot_b_sha256,
+  };
+  return kernelslot_write_record(ref new_rec, stale);
+}
+
 fn kernel_slot_mark_boot_good() -> i64 {
   let boot_slot: u32 = boot_diag_get_boot_slot_index();
   let lookup: KernelSlotRecord = kernelslot_lookup();
@@ -46099,6 +46033,7 @@ fn kernelupload_net_inner(line_buf: mut ref i64, port: u32) -> i64 {
   k = 0;
   while k < 32 { let _ = buf_write_byte(sigb, (KERNELSIG_AUTH_DIGEST_OFF + k) as u32, buf_read_byte(line_buf, (12 + k) as u32)); k = k + 1; }
   // ---- stream state: same fields `kernelupload stream` initializes ----
+  let _ = kernelslot_invalidate_target(target);
   let _ = kernelupload_target_slot_set(target);
   let _ = kernelupload_total_len_set(0 as u32);
   let _ = kernelupload_chunk_base_block_offset_set(0 as u32);
@@ -46529,6 +46464,7 @@ fn shell_dispatch_kernelupload(line_buf: mut ref i64, cmd_end: i64, line_len: i6
         return 0;
       }
       let target: u32 = if lookup.active_slot == (0 as u8) { 1 as u32 } else { 0 as u32 };
+      let _ = kernelslot_invalidate_target(target);
       let _ = kernelupload_target_slot_set(target);
       let _ = kernelupload_total_len_set(0 as u32);
       let fresh_ctx: Sha256Ctx = sha256_init();
@@ -46585,6 +46521,7 @@ fn shell_dispatch_kernelupload(line_buf: mut ref i64, cmd_end: i64, line_len: i6
       return 0;
     }
     let target: u32 = if lookup.active_slot == (0 as u8) { 1 as u32 } else { 0 as u32 };
+    let _ = kernelslot_invalidate_target(target);
     let _ = kernelupload_target_slot_set(target);
     let _ = kernelupload_total_len_set(0 as u32);
     // 2026-10-23 (resumable chunked upload): this plain, non-chunked
@@ -46753,6 +46690,7 @@ fn shell_dispatch_kernelupload(line_buf: mut ref i64, cmd_end: i64, line_len: i6
       return 0;
     }
     let target: u32 = if lookup.active_slot == (0 as u8) { 1 as u32 } else { 0 as u32 };
+    let _ = kernelslot_invalidate_target(target);
 
     let prog: KernelUploadChunkProgress = kernelupload_chunk_progress_lookup();
     let mismatch: i64 = if prog.valid == 1 { 0 } else { 1 };
@@ -48109,6 +48047,9 @@ fn dhdl_name_for_id(id: u32) -> Str {
   if id == dhdl_subsys_ble_id() {
     return "ble";
   }
+  if id == dhdl_subsys_clock_id() {
+    return "clock";
+  }
   return "?";
 }
 
@@ -48152,6 +48093,9 @@ fn dhdl_subsys_id_for_name(buf: mut ref i64, start: i64, end: i64) -> u32 {
   }
   if shell_word_matches(buf, start, end, "ble") == 1 {
     return dhdl_subsys_ble_id();
+  }
+  if shell_word_matches(buf, start, end, "clock") == 1 {
+    return dhdl_subsys_clock_id();
   }
   return 0 as u32;
 }
@@ -49346,8 +49290,9 @@ fn shell_dispatch() -> i64 {
         let _ = uart_puts("(not found)\n");
         return 0;
       }
-      let cap_buf: mut ref i64 = dhruva_scratch_slot(28, 256)   ;  // persistent slot 28 (was a per-call leak)
-      let cap_len: i64 = dhdl_call_by_id_captured(name_id, cap_buf, 256 as u32);
+      // 2026-11-30: 1024 (was 256, which truncated longer describes such as clock)
+      let cap_buf: mut ref i64 = dhruva_scratch_slot(28, 1024)   ;  // persistent slot 28 (was a per-call leak)
+      let cap_len: i64 = dhdl_call_by_id_captured(name_id, cap_buf, 1024 as u32);
       let _ = dharafs_print_data(cap_buf, cap_len);
       let _ = uart_puts("\n");
       return 0;
@@ -50599,7 +50544,7 @@ fn shell_dispatch() -> i64 {
     let cur_mhz: i64 = governor_get_last_applied_mhz();
     let _ = uart_puts("  cpu freq: ");
     let _ = uart_put_i64(cur_mhz);
-    let _ = uart_puts(" MHz requested, firmware set ");
+    let _ = uart_puts(" MHz fixed, firmware reports ");
     let _ = uart_put_i64((governor_fw_rate_hz_get() / (1000000 as u32)) as i64);
     let _ = uart_puts(" MHz (cpu busy ");
     let _ = uart_put_i64(gov_util_busy_pct_get() as i64);
@@ -51911,6 +51856,7 @@ fn shell_dispatch() -> i64 {
 // real 262144-byte allocation (task_stack_depth_check gate).
 #[bounded_stack(bytes=20480)]
 fn task_f() -> i64 {
+  let _ = shell_task_id_set(current_task_get());   // 2026-11-30: UART IRQ wakes us on a completed line
   // 2026-11-08: removed the 2026-11-06/2026-11-07 TEMP DIAG machinery
   // that used to live here (kup_last_ack_us/kup_iter_count/
   // kup_last_ack_iter, feeding the "TD3 gap=... acc=... ack=..." print
@@ -52169,9 +52115,11 @@ fn task_f() -> i64 {
           // sdhost_write_block, exactly the kind of shared state this
           // lock already protects for every other kernelupload/
           // DharaFS-touching command.
+          let _ = fs_lock();
           let _ = dhruva_prio_lock(2);
           let accum_status: i64 = kernelupload_accumulate_bytes(batch, consumed);
           let _ = dhruva_prio_unlock(3);
+          let _ = fs_unlock();
           if accum_status != 0 {
             sd_write_failed = 1;
           }
@@ -52268,9 +52216,11 @@ fn task_f() -> i64 {
     let ready: u32 = shell_get_line_ready();
     if ready == (0 as u32) {
       if wifi_aj_due_get() == (1 as u32) {
+        let _ = fs_lock();
         let _ = dhruva_prio_lock(2);
         let _ = wifi_autojoin_run();
         let _ = dhruva_prio_unlock(3);
+        let _ = fs_unlock();
       } else {
         let _ = task_sleep_ms(1000);
       }
@@ -52286,9 +52236,11 @@ fn task_f() -> i64 {
       // at the cost of briefly locking during non-FS commands too
       // (eval/ping/ifconfig/...) -- negligible, since the lock is held
       // only for this one command's own short duration either way.
+      let _ = fs_lock();
       let _ = dhruva_prio_lock(2);
       let _ = shell_dispatch();
       let _ = dhruva_prio_unlock(3);
+      let _ = fs_unlock();
       // shell_dispatch() now releases the raw line buffer itself, right
       // after capturing this command's bytes and before running its own
       // (possibly slow, UART-bound) logic -- see its own header comment
@@ -65586,11 +65538,23 @@ fn tlsd_accept(my_mac: mut ref i64, port: u32, accept_timeout_us: u32) -> i64 {
   let _ = tcp_ackpend_set(TLSD_CONN, 0 as u32);
   let _ = tcp_rcvwin_override_clear(TLSD_CONN);
   let t0: u32 = mmio_read_u32(TIMER_CLO);
-  while tcp_conn_get_state(TLSD_CONN) != tcp_state_established() {
+  // 2026-11-30: event-driven wait -- with nothing queued, sleep; the USB RX
+  // IRQ wakes this task on the next frame (it used to spin for up to the
+  // whole accept timeout, 300 s for kernelupload net). Safe to sleep here:
+  // the DharaFS mutex (FS_MUTEX_ID) keeps file-system exclusion across the
+  // sleep.
+  let _ = usb_rxq_fg_task_set(current_task_get());
+  let timed_out: i64 = 0;
+  while (timed_out == 0) && (tcp_conn_get_state(TLSD_CONN) != tcp_state_established()) {
     let _ = watchdog_kick();
-    let _ = tlsd_pump_once(my_mac);
-    if wrapping_sub(mmio_read_u32(TIMER_CLO), t0) > accept_timeout_us { return 0 - 1; }
+    let got: i64 = tlsd_pump_once(my_mac);
+    if wrapping_sub(mmio_read_u32(TIMER_CLO), t0) > accept_timeout_us { timed_out = 1; }
+    if (timed_out == 0) && (got == 0) && (usb_rxq_on_get() == (1 as u32)) && (usb_rxq_pending() == (0 as u32)) {
+      let _ = task_sleep_ms(1000);
+    }
   }
+  let _ = usb_rxq_fg_task_set(0xFF as u32);
+  if timed_out == 1 { return 0 - 1; }
   let ht0: u32 = mmio_read_u32(TIMER_CLO);
   let r: i64 = tlsd_handshake(my_mac);
   if r == 0 {
@@ -66107,6 +66071,7 @@ fn ssh_real_server_cmd_inner() -> i64 {
   // bookkeeping, not a file operation) -- verified by direct grep
   // before relying on it, not assumed.
   let _ = dhruva_prio_unlock(3);
+  let _ = fs_unlock();   // 2026-11-30: also release the real DharaFS mutex (no file state touched here)
   let my_mac: mut ref i64 = shell_my_mac_scratch_get();
   let _ = netif_get_mac(my_mac);
   let conn_id: u32 = 1 as u32;
@@ -68523,15 +68488,7 @@ fn kernel_main() -> i64 {
   if hardware_is_real_hw_get() == (1 as u32) {
     let _ = watchdog_kick();
   }
-  if boot_debug_enabled() == 1 {
-    let _ = governor_self_test(0, 250);
-    let _ = governor_self_test(1, 250);
-    let _ = governor_self_test(2, 450);
-    let _ = governor_self_test(3, 450);
-    let _ = governor_self_test(4, 700);
-    let _ = governor_self_test(5, 700);
-    let _ = governor_replay_test();
-  }
+  let _ = clock_boot_readback();
   if boot_debug_enabled() == 1 { let _ = uart_clock_governor_cross_check_self_test(); }
   if boot_debug_enabled() == 1 { let _ = dma_ram_copy_self_test(); }
   if boot_debug_enabled() == 1 { let _ = dma_uart_tx_self_test(); }

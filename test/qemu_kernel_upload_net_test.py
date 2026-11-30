@@ -175,6 +175,17 @@ def main() -> int:
         pump(45, b"connection ended after", mark)
         board = state["buf"][mark:].decode(errors="replace")
         results.append(("short stream (len mismatch) not committed", "connection ended after" in board and "OK slot" not in board, board))
+        tm = re.search(r"target slot ([AB])\)", board)
+        tslot = tm.group(1) if tm else "?"
+        # 2026-11-30: the interrupted upload overwrote part of its target slot,
+        # so that slot must no longer be marked ready (stage0 would otherwise
+        # pick half-written data and fail its SHA-256 check).
+        mark = len(state["buf"])
+        cmd("kernelslot status", b"slot B:", 10)
+        pump(2)
+        st = state["buf"][mark:].decode(errors="replace")
+        results.append(("interrupted upload leaves its target slot not-ready",
+                        bool(re.search(r"slot %s: ready=0" % tslot, st)), st))
     finally:
         q.kill()
         shutil.rmtree(tmp, ignore_errors=True)
@@ -183,7 +194,7 @@ def main() -> int:
         print(("[PASS] " if good else "[FAIL] ") + name)
         if not good:
             print("   ", "\n    ".join(detail.strip().splitlines()[-12:]))
-    ok = len(results) == 3 + ("--rxdrop" in sys.argv) + ("--sdmb" in sys.argv) and all(g for _, g, _ in results)
+    ok = len(results) == 4 + ("--rxdrop" in sys.argv) + ("--sdmb" in sys.argv) and all(g for _, g, _ in results)
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 
