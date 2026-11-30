@@ -227,6 +227,11 @@ irq_count:
                          * (both the 500ms timer tick and UART RX) --
                          * incremented from kernel_main.vani's own
                          * irq_dispatch, which runs on every one. */
+rr_quantum_ticks: .word 0          /* 2026-11-30: set at boot, sched_ms_to_ticks(10); 0 = rotate every tick (.bss) */
+rr_slice_start_tick: .word 0       /* tick the current task was switched in */
+.global rr_quantum_ticks_get
+.global rr_quantum_ticks_set
+.global rr_slice_start_tick_get
 rr_last_picked:
     .word 0             /* Round 75: round-robin cursor for fairness
                          * among equal-priority ready tasks -- see
@@ -1526,6 +1531,34 @@ spn_p1_next:
     add r9, r9, #1
     b spn_p1_loop
 spn_p1_done:
+    /* 2026-11-30 round-robin QUANTUM: if the current task is still ready
+     * and ties for the best aged priority, keep it until it has run
+     * rr_quantum_ticks (set at boot from sched_ms_to_ticks(10)) instead of
+     * rotating on every tick -- at the 1 ms tick, equal-priority tasks
+     * otherwise swap 1000x/s. A strictly better task still wins at once
+     * (it would not tie at r7). Mirrored in scheduler_pick_next_shadow_
+     * predict. */
+    ldr r6, [r5, r3, lsl #2]       /* sleep_until[current] */
+    cmp r6, r1
+    bgt spn_rrq_rotate             /* current not ready */
+    ldr r0, [r4, r3, lsl #2]       /* eff_prio[current] */
+    ldr r8, [r12, r3, lsl #2]
+    mov r8, r8, lsr #AGING_SHIFT
+    cmp r8, r0
+    movgt r8, r0
+    sub r0, r0, r8                 /* aged_prio[current] */
+    cmp r0, r7
+    bne spn_rrq_rotate             /* not tied for best */
+    ldr r6, =rr_slice_start_tick
+    ldr r6, [r6]
+    sub r6, r1, r6                 /* ticks in this slice */
+    ldr r0, =rr_quantum_ticks
+    ldr r0, [r0]
+    cmp r6, r0
+    bhs spn_rrq_rotate             /* slice used up */
+    mov r8, r3                     /* keep running the current task */
+    b spn_finish
+spn_rrq_rotate:
     /* Pass 2 -- among ready tasks tied at r7 (the min AGED priority
      * just found), pick whichever comes first when scanning circularly
      * starting just AFTER rr_last_picked, so repeated ties rotate
@@ -1577,6 +1610,8 @@ spn_finish:
                                     * free scratch here -- unused by
                                     * the rest of this function) */
     beq spn_no_switch
+    ldr r10, =rr_slice_start_tick
+    str r1, [r10]                  /* new task: its quantum starts now */
     ldr r10, =context_switch_count
     ldr r11, [r10]
     add r11, r11, #1
@@ -4364,3 +4399,23 @@ start_multitasking:
     ldmia sp!, {r0-r12, lr, pc}^     /* see irq_entry.S's own restore
                                      * comment for why {lr,pc}^ replaces
                                      * the old {lr} + subs pc,lr,#0 */
+
+.section ".text"
+rr_quantum_ticks_get:
+    ldr r0, =rr_quantum_ticks
+    ldr r0, [r0]
+    mov r1, #0
+    bx lr
+rr_quantum_ticks_set:
+    cmp r0, #1
+    movlo r0, #1
+    ldr r1, =rr_quantum_ticks
+    str r0, [r1]
+    mov r0, #0
+    mov r1, #0
+    bx lr
+rr_slice_start_tick_get:
+    ldr r0, =rr_slice_start_tick
+    ldr r0, [r0]
+    mov r1, #0
+    bx lr
