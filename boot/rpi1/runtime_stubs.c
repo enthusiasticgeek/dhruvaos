@@ -970,6 +970,18 @@ long long dh_memcpy_off(void *dst, long dst_off, const void *src, long src_off, 
     for (long i = 0; i < n; i++) d[i] = s[i];
     return 0;
 }
+/* 2026-11-29: typed views into a heap buffer (vani `mut ref [u8; N]`), so
+ * fixed-array crypto cores read heap data in place instead of through
+ * per-byte copies. The callee reads only its length argument's bytes. */
+void *heap_view256(void *base, long off) { return (unsigned char *)base + off; }
+void *heap_view64(void *base, long off) { return (unsigned char *)base + off; }
+long long dh_copy_from_arr(void *dst, long off, const void *src, long n)
+{
+    unsigned char *d = (unsigned char *)dst + off;
+    const unsigned char *s = src;
+    for (long i = 0; i < n; i++) d[i] = s[i];
+    return 0;
+}
 long long dh_memcmp_off(const void *a, const void *b, long n)
 {
     const unsigned char *x = a, *y = b;

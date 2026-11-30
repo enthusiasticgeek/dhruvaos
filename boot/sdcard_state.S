@@ -293,6 +293,12 @@ sdhost_drain_fifo_to_buffer_impl:
     mov r5, r1                /* r5 = cmd_and_flags */
     mov r6, r2                /* r6 = arg (CMD17's own argument, the
                                * already-computed card address) */
+    /* 2026-11-29 multi-block (CMD18) support, as the write side:
+     *   cmd_and_flags bit 31     = DATA-ONLY: command already issued,
+     *                              just drain the next 128 words;
+     *   cmd_and_flags bits 16-30 = block count for SDHBLC (0 means 1). */
+    tst r5, #0x80000000
+    bne sdhost_drain_data_only
 
     /* 42nd SD round, 5th follow-up (2026-09-27): per explicit user
      * direction to bundle every remaining identified gap into this
@@ -358,13 +364,17 @@ sdhost_drain_prev_cmd_wait_done:
     mov r1, #512
     str r1, [r0]
     ldr r0, =0x20202050        /* SDHBLC */
-    mov r1, #1
+    mov r1, r5, lsr #16        /* block count (bit 31 clear here) */
+    cmp r1, #0
+    moveq r1, #1
     str r1, [r0]
 
     ldr r0, =0x20202004        /* SDARG */
     str r6, [r0]
     ldr r0, =0x20202000        /* SDCMD */
-    orr r1, r5, #0x8000        /* cmd_and_flags | NEW_FLAG */
+    mov r1, r5, lsl #16        /* SDCMD takes the low 16 bits only */
+    mov r1, r1, lsr #16
+    orr r1, r1, #0x8000        /* cmd_and_flags | NEW_FLAG */
     str r1, [r0]
 
     ldr r2, =1000000           /* same bound as sdhost_cmd's own poll cap */
@@ -430,6 +440,7 @@ sdhost_drain_cmd_poll_done:
      * interrupts already unmasked (either before that iteration's own
      * mask ever begins, or after its own unmask already ran) -- no
      * exit path needs to restore a saved CPSR anymore. */
+sdhost_drain_data_only:
     mov r0, r4                 /* r0 = buf, restored for the drain loop */
     mov r4, #128               /* r4 = word_count remaining (always one
                                * 512-byte block at every real call site) */

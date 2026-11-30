@@ -3552,6 +3552,9 @@ extern "C" fn sd_mb_half(i: u32, h: u32) -> mut ref [u8; 256];
 extern "C" fn sd_mb_rbuf_get() -> mut ref i64;
 extern "C" fn dh_memcpy_off(dst: mut ref i64, dst_off: u32, src: mut ref i64, src_off: u32, n: u32) -> i64;
 extern "C" fn dh_memcmp_off(a: mut ref i64, b: mut ref i64, n: u32) -> i64;
+extern "C" fn heap_view256(base: mut ref i64, off: u32) -> ref [u8; 256];
+extern "C" fn heap_view64(base: mut ref i64, off: u32) -> ref [u8; 64];
+extern "C" fn dh_copy_from_arr(dst: mut ref i64, off: u32, src: ref [u8; 64], n: u32) -> i64;
 extern "C" fn sd_mb_enabled_get() -> u32;
 extern "C" fn sd_mb_enabled_set(v: u32) -> i64;
 extern "C" fn sd_mb_stat_get(i: u32) -> u32;
@@ -10110,6 +10113,67 @@ fn sdhost_write_batch(block_num: i64, nblocks: i64) -> i64 {
   let k: i64 = 0;
   while k < nblocks {
     let w: i64 = sdhost_write_block(block_num + k, sd_mb_block(k as u32));
+    if w != 0 { return w; }
+    k = k + 1;
+  }
+  return 0;
+}
+
+// 2026-11-29: multi-block read (CMD18 ... CMD12) into sd_mb_block(0..n-1),
+// the read-side counterpart of sdhost_write_multi_once. Reads need no
+// between-block busy wait: the controller stops the clock (READWAIT) while
+// the FIFO is full, and the drain polls unmasked, masking only each burst.
+fn sdhost_read_multi_once(block_num: i64, nblocks: i64) -> i64 {
+  let addr: u32 = sdhost_card_addr(block_num);
+  let _ = sdhost_fifo_check_before("CMD18", block_num);
+  let _ = sdhost_cmd(16 as u32, 512 as u32);
+  let read_sdhcfg: u32 = if sd_state_get_is_4bit() == 1 { 0x40E as u32 } else { 0x40A as u32 };
+  let _ = sd_mmio_write_u32(SDHCFG, read_sdhcfg);
+  let first: i64 = sdhost_drain_fifo_to_buffer(sd_mb_block(0 as u32), (0x40 as u32) | (18 as u32) | ((nblocks as u32) << (16 as u32)), addr);
+  let code: i64 = if first == 0 { 0 } else { 20 + first };
+  let k: i64 = 1;
+  while (code == 0) && (k < nblocks) {
+    let d: i64 = sdhost_drain_fifo_to_buffer(sd_mb_block(k as u32), 0x80000000 as u32, 0 as u32);
+    if d != 0 { code = (60 + d) + (k * 1000); }
+    k = k + 1;
+  }
+  let wait_status: i64 = if code == 0 { sdhost_wait_transfer_complete(4 as u32) } else { 0 };
+  let errs: u32 = sd_mmio_read_u32(SDHSTS) & (0xF8 as u32);
+  let _ = sd_mmio_write_u32(SDHSTS, errs);
+  let stop: u32 = sdhost_cmd(12 as u32, 0 as u32);
+  if (code == 0) && (wait_status != 0) { code = 2; }
+  if (code == 0) && (errs != (0 as u32)) { code = 3; }
+  if (code == 0) && ((sdhost_cmd_timed_out(stop) == 1) || (sdhost_cmd_failed(stop) == 1)) { code = 80; }
+  if sdhost_wait_card_ready(500000 as u32) != 0 {
+    if code == 0 { code = 81; }
+  }
+  return code;
+}
+
+// Read n (1..16) blocks into the batch buffer: multi-block when enabled
+// and outside the DharaFS ECC scope (ECC is verified per single read),
+// else -- or after a multi-block failure -- the proven single-block path.
+fn sdhost_read_batch(block_num: i64, nblocks: i64) -> i64 {
+  if (nblocks <= 0) || (nblocks > 16) { return 0 - 1; }
+  let in_ecc: i64 = dharafs_ecc_in_scope(block_num) + dharafs_ecc_in_scope(block_num + nblocks - 1);
+  if (nblocks >= 2) && (sd_mb_enabled_get() == (1 as u32)) && (in_ecc == 0) {
+    if hardware_is_real_hw_get() == (1 as u32) { let _ = watchdog_kick(); }
+    let r: i64 = sdhost_read_multi_once(block_num, nblocks);
+    if r == 0 { return 0; }
+    let _ = sd_mb_stat_add(2 as u32, 1 as u32);
+    let _ = sd_mb_stat_max(5 as u32, r as u32);
+    let _ = uart_puts("SD: multi-block read failed (code ");
+    let _ = uart_put_i64(r);
+    let _ = uart_puts(", block ");
+    let _ = uart_put_i64(block_num);
+    let _ = uart_puts("+");
+    let _ = uart_put_i64(nblocks);
+    let _ = uart_puts(") -- re-init, reading single-block\n");
+    let _ = sdhost_reinit_current();
+  }
+  let k: i64 = 0;
+  while k < nblocks {
+    let w: i64 = sdhost_read_block(block_num + k, sd_mb_block(k as u32));
     if w != 0 { return w; }
     k = k + 1;
   }
@@ -45137,7 +45201,10 @@ fn sd_speed_selfcheck_boot() -> i64 {
 
 // Fill batch block k with a pattern unique to (pass, block).
 fn sdmb_pattern(k: i64, seed: u32) -> i64 {
-  let b: mut ref i64 = sd_mb_block(k as u32);
+  return sdmb_pattern_into(sd_mb_block(k as u32), k, seed);
+}
+
+fn sdmb_pattern_into(b: mut ref i64, k: i64, seed: u32) -> i64 {
   let i: i64 = 0;
   while i < 512 {
     let v: u32 = wrapping_mul(seed, 2654435761 as u32) ^ wrapping_mul(k as u32, 40503 as u32) ^ wrapping_mul(i as u32, 2246822519 as u32);
@@ -45171,24 +45238,29 @@ fn sdmb_region_test(batch: i64, nblocks: i64, verbose: i64) -> i64 {
   let rbuf: mut ref i64 = sd_mb_rbuf_get();
   let bad: i64 = 0;
   let rus: u32 = 0 as u32;
+  // read back with the current mode (CMD18 batches when multi-block is
+  // ON) into the batch buffer; regenerate each expected block into rbuf
   let rb: i64 = 0;
   while (rb < blk) && (werr == 0) {
-    let kk: i64 = rb % batch;
-    let _ = sdmb_pattern(kk, wrapping_add(seed, (rb - kk) as u32));
     let t1: u32 = mmio_read_u32(TIMER_CLO);
-    let r: i64 = sdhost_read_block(SDMB_TEST_BASE + rb, rbuf);
+    let r: i64 = sdhost_read_batch(SDMB_TEST_BASE + rb, batch);
     rus = rus + wrapping_sub(mmio_read_u32(TIMER_CLO), t1);
-    if (r != 0) || (dh_memcmp_off(rbuf, sd_mb_block(kk as u32), 512 as u32) != 0) {
-      if bad < 3 {
-        let _ = uart_puts("sdmb test: MISMATCH at block ");
-        let _ = uart_put_i64(SDMB_TEST_BASE + rb);
-        let _ = uart_puts(" (read status ");
-        let _ = uart_put_i64(r);
-        let _ = uart_puts(")\n");
+    let kk: i64 = 0;
+    while kk < batch {
+      let _ = sdmb_pattern_into(rbuf, kk, wrapping_add(seed, rb as u32));
+      if (r != 0) || (dh_memcmp_off(rbuf, sd_mb_block(kk as u32), 512 as u32) != 0) {
+        if (bad < 3) && (verbose == 1) {
+          let _ = uart_puts("sdmb test: MISMATCH at block ");
+          let _ = uart_put_i64(SDMB_TEST_BASE + rb + kk);
+          let _ = uart_puts(" (read status ");
+          let _ = uart_put_i64(r);
+          let _ = uart_puts(")\n");
+        }
+        bad = bad + 1;
       }
-      bad = bad + 1;
+      kk = kk + 1;
     }
-    rb = rb + 1;
+    rb = rb + batch;
   }
   // verbose=0 (boot): silent on success -- boot harnesses key on "PASS"
   if (verbose == 1) || (werr != 0) || (bad != 0) {
@@ -46182,49 +46254,34 @@ fn kernelupload_commit_cmd(line_buf: mut ref i64, sub_end: i64, line_len: i64) -
   // alone can't.
   let readback_ctx: Sha256Ctx = sha256_init();
   let nblocks: i64 = (actual_len + 511) / 512;
+  // 2026-11-29: read back 16 blocks per CMD18 into the batch buffer and
+  // hash in place (was one CMD17 plus two per-byte copies per block).
   let rb: i64 = 0;
   while rb < nblocks {
-    // BUG FOUND 2026-11-22 (real-HW investigation: upload succeeded,
-    // then "commit did not report success" with the board going
-    // silent and needing a full re-boot cycle to recover): this
-    // readback-verify loop re-reads every written SD block
-    // sequentially -- 5930 blocks for a 3MB kernel image -- with NO
-    // watchdog_kick() anywhere inside it, unlike every other
-    // long-running real-HW loop in this codebase (wifi scan/join,
-    // the upload's own receive loop, etc.). With a 15s watchdog
-    // timeout and thousands of sequential SD block reads, this
-    // reliably self-resets mid-commit on any upload of meaningful
-    // size, exactly matching the observed symptom. Same one-line
-    // fix as every other long real-HW loop.
+    // BUG FOUND 2026-11-22: this loop re-reads every written block; with
+    // no watchdog_kick() a 15 s watchdog reset the board mid-commit.
     if hardware_is_real_hw_get() == (1 as u32) {
       let _ = watchdog_kick();
     }
-    let rstatus: i64 = sdhost_read_block(base_block + rb, block_buf);
+    let nb: i64 = if (nblocks - rb) < 16 { nblocks - rb } else { 16 };
+    let rstatus: i64 = sdhost_read_batch(base_block + rb, nb);
     if rstatus != 0 {
       let _ = uart_puts("kernelupload: readback failed, not committing\n");
       let _ = kernelupload_active_set(0 as u32);
       return 0;
     }
-    let is_last: i64 = if (rb + 1) == nblocks { 1 } else { 0 };
-    let valid_in_block: i64 = if is_last == 1 { (if partial_bytes == 0 { 512 } else { partial_bytes }) } else { 512 };
-    let rchunk1: [u8; 256] = zero256_bytes();
-    let rchunk2: [u8; 256] = zero256_bytes();
-    let rci: i64 = 0;
-    while rci < 256 {
-      rchunk1[rci] = buf_read_byte(block_buf, rci as u32) as u8;
-      rci = rci + 1;
-    }
-    let rfirst_n: i64 = if valid_in_block < 256 { valid_in_block } else { 256 };
-    readback_ctx = sha256_update(ref readback_ctx, mut ref rchunk1, rfirst_n);
-    if valid_in_block > 256 {
-      let rcj: i64 = 0;
-      while rcj < 256 {
-        rchunk2[rcj] = buf_read_byte(block_buf, (256 + rcj) as u32) as u8;
-        rcj = rcj + 1;
+    let bk: i64 = 0;
+    while bk < nb {
+      let is_last: i64 = if (rb + bk + 1) == nblocks { 1 } else { 0 };
+      let valid_in_block: i64 = if is_last == 1 { (if partial_bytes == 0 { 512 } else { partial_bytes }) } else { 512 };
+      let rfirst_n: i64 = if valid_in_block < 256 { valid_in_block } else { 256 };
+      readback_ctx = sha256_update(ref readback_ctx, sd_mb_half(bk as u32, 0 as u32), rfirst_n);
+      if valid_in_block > 256 {
+        readback_ctx = sha256_update(ref readback_ctx, sd_mb_half(bk as u32, 1 as u32), valid_in_block - 256);
       }
-      readback_ctx = sha256_update(ref readback_ctx, mut ref rchunk2, valid_in_block - 256);
+      bk = bk + 1;
     }
-    rb = rb + 1;
+    rb = rb + nb;
   }
   let readback_digest: [u8; 32] = sha256_finalize(ref readback_ctx);
   let readback_cmp_buf: mut ref i64 = dharafs_sd_scratch_get();
@@ -59456,13 +59513,9 @@ fn chacha20_poly1305_decrypt_heap(key: mut ref i64, nonce: mut ref i64, aad: mut
   while pos < ciphertext_len {
     let remaining2: i64 = ciphertext_len - pos;
     let take: i64 = if remaining2 < 256 { remaining2 } else { 256 };
-    let mchunk: [u8; 256] = cp_zero256_bytes();
-    let mi: i64 = 0;
-    while mi < take {
-      mchunk[mi] = buf_read_byte(ciphertext, (pos + mi) as u32) as u8;
-      mi = mi + 1;
-    }
-    ctx2 = poly1305_update(ref ctx2, ref mchunk, take);
+    // 2026-11-29: in-place view, no per-byte copy (poly1305_update reads
+    // only `take` bytes)
+    ctx2 = poly1305_update(ref ctx2, heap_view256(ciphertext, pos as u32), take);
     pos = pos + take;
   }
   let data_pad_len: i64 = (16 - (ciphertext_len % 16)) % 16;
@@ -59495,18 +59548,10 @@ fn chacha20_poly1305_decrypt_heap(key: mut ref i64, nonce: mut ref i64, aad: mut
   while offset < ciphertext_len {
     let remaining3: i64 = ciphertext_len - offset;
     let this_block: i64 = if remaining3 < 64 { remaining3 } else { 64 };
-    let chunk: [u8; 64] = cp_zero64_bytes();
-    let ci: i64 = 0;
-    while ci < this_block {
-      chunk[ci] = buf_read_byte(ciphertext, (offset + ci) as u32) as u8;
-      ci = ci + 1;
-    }
-    let ks_out: [u8; 64] = chacha20_xor_chunk(ref key_arr, ref nonce_arr, counter, ref chunk, this_block);
-    let cj: i64 = 0;
-    while cj < this_block {
-      let _ = buf_write_byte(out_plaintext, (offset + cj) as u32, ks_out[cj] as u32);
-      cj = cj + 1;
-    }
+    // in-place view in, one C copy out (chacha20_xor_chunk reads only
+    // `this_block` bytes; the block is consumed before it is overwritten)
+    let ks_out: [u8; 64] = chacha20_xor_chunk(ref key_arr, ref nonce_arr, counter, heap_view64(ciphertext, offset as u32), this_block);
+    let _ = dh_copy_from_arr(out_plaintext, offset as u32, ref ks_out, this_block as u32);
     offset = offset + 64;
     counter = wrapping_add(counter, 1 as u32);
   }
