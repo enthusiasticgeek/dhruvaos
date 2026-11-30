@@ -43,6 +43,7 @@ _spec.loader.exec_module(phase4_milestone)
 QEMU_BIN = phase4_milestone.QEMU_BIN
 MACHINE = phase4_milestone.MACHINE
 _wait_for_boot_ready = phase4_milestone._wait_for_boot_ready
+_wait_for_recovery_complete = phase4_milestone._wait_for_recovery_complete
 BOOT_READY_TIMEOUT_S = phase4_milestone.BOOT_READY_TIMEOUT_S
 
 BLOCK_SIZE = 512
@@ -83,7 +84,12 @@ def build_reference_image(elf_path: str, size_mb: int, work_dir: Path) -> Path:
         proc.stdin.flush()
 
     try:
-        _wait_for_boot_ready(proc, BOOT_READY_TIMEOUT_S)
+        buf = _wait_for_boot_ready(proc, BOOT_READY_TIMEOUT_S)
+        # 2026-11-30: DharaFS recovery runs in the background after boot
+        # (since 2026-11-01) and refuses writes until it completes -- the
+        # write used to land in that window and was silently refused, so
+        # the payload never reached the image.
+        _wait_for_recovery_complete(proc, buf, BOOT_READY_TIMEOUT_S)
         send(f"write {WRITE_PATH} {WRITE_PAYLOAD}")
         time.sleep(14)
         # Flushes the ECC cache (dharafs_ecc_cache_flush, called from
@@ -150,7 +156,11 @@ def main() -> int:
     work_dir = Path(tempfile.mkdtemp(prefix="dhruva_ecc_bitflip_"))
     try:
         print(f"[ecc_bit_flip_test.py] Building reference image in {work_dir} ...", file=sys.stderr)
-        ref_path = build_reference_image(elf_path, size_mb=8, work_dir=work_dir)
+        # 64 MB like every other QEMU SD test: since 2026-11-29 boot self-
+        # checks the 25 MHz data clock with writes at block 34304 (~17.5 MB);
+        # on an 8 MB image that fails, boot drops to 1 MHz and the ECC
+        # messages miss the capture window.
+        ref_path = build_reference_image(elf_path, size_mb=64, work_dir=work_dir)
         block_num = find_target_block(ref_path)
         print(f"[ecc_bit_flip_test.py] Target payload landed on block {block_num} "
               f"(0x{block_num:X}). Sweeping 1..8 simultaneous bit errors, then 9.",
