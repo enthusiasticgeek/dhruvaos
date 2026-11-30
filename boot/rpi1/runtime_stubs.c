@@ -1333,6 +1333,38 @@ long long clk_sd_rec_set(long parent_hz, long div, long target_hz) {
 long clk_sd_parent_get(void) { return (long)clk_sd_parent_hz; }
 long clk_sd_div_get(void) { return (long)clk_sd_div; }
 long clk_sd_target_get(void) { return (long)clk_sd_target_hz; }
+/* ---- BLACKBOX (2026-11-30): see BB_RECORD in boot/fiq_entry.S. The ring
+ * at 0x009F0000 survives a watchdog reset; bb_boot_snapshot() copies the
+ * previous boot's ring before interrupts are enabled, then re-arms it. */
+#define BB_ADDR  0x009F0000u
+#define BB_MAGIC 0xB1ACB0C5u
+static unsigned int bb_prev[64][4];
+static unsigned int bb_prev_idx = 0, bb_prev_valid = 0, bb_prev_gen = 0;
+long long bb_boot_snapshot(void) {
+    volatile unsigned int *b = (volatile unsigned int *)BB_ADDR;
+    unsigned int i, j, gen = 1;
+    if (b[0] == BB_MAGIC) {
+        for (i = 0; i < 64u; i++) for (j = 0; j < 4u; j++) bb_prev[i][j] = b[16u + i * 4u + j];
+        bb_prev_idx = b[1] & 63u; bb_prev_gen = b[2]; bb_prev_valid = 1;
+        gen = b[2] + 1u;
+    }
+    for (i = 0; i < 256u; i++) b[16u + i] = 0u;
+    b[1] = 0u; b[2] = gen; b[0] = BB_MAGIC;
+    return 0;
+}
+long bb_prev_valid_get(void) { return (long)bb_prev_valid; }
+long bb_prev_gen_get(void) { return (long)bb_prev_gen; }
+/* k = 0 is the NEWEST entry, k = 63 the oldest. field 0 clo, 1 task|kind<<8, 2 pc, 3 cpsr */
+long bb_prev_get(long k, long field) {
+    if (k < 0 || k > 63 || field < 0 || field > 3) return 0;
+    return (long)bb_prev[(bb_prev_idx + 63u - (unsigned int)k) & 63u][field];
+}
+/* live ring (this boot), same indexing */
+long bb_live_get(long k, long field) {
+    volatile unsigned int *b = (volatile unsigned int *)BB_ADDR;
+    if (k < 0 || k > 63 || field < 0 || field > 3) return 0;
+    return (long)b[16u + (((b[1] & 63u) + 63u - (unsigned int)k) & 63u) * 4u + (unsigned int)field];
+}
 static volatile long dhruva_shell_task_id = -1;
 /* per-task "holds the DharaFS/SD mutex" flags (fs_lock / fs_unlock) */
 static volatile unsigned char fs_held_v[16];

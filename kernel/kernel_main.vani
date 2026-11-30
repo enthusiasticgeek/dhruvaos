@@ -3780,6 +3780,11 @@ extern "C" fn dhruva_wake_task(id: u32) -> i64;
 extern "C" fn shell_task_id_set(id: u32) -> i64;
 extern "C" fn shell_task_wake() -> i64;
 extern "C" fn clk_live_hz(id: u32) -> u32;
+extern "C" fn bb_boot_snapshot() -> i64;
+extern "C" fn bb_prev_valid_get() -> u32;
+extern "C" fn bb_prev_gen_get() -> u32;
+extern "C" fn bb_prev_get(k: u32, field: u32) -> u32;
+extern "C" fn bb_live_get(k: u32, field: u32) -> u32;
 extern "C" fn clk_boot_readback(real_hw: u32) -> i64;
 extern "C" fn clk_tab_get(slot: u32, kind: u32) -> u32;
 extern "C" fn clk_id_at(slot: u32) -> u32;
@@ -41872,6 +41877,64 @@ fn clock_boot_readback() -> i64 {
   return 0;
 }
 
+// 2026-11-30 BLACKBOX: the last interrupt entries (FIQ = timer tick, IRQ =
+// devices) recorded before the previous boot ended. After a watchdog/hang
+// reset this shows where the CPU was when interrupts stopped (or what it was
+// stuck doing while they continued).
+fn blackbox_mode_name(cpsr: u32) -> Str {
+  let m: u32 = cpsr & (0x1F as u32);
+  if m == (0x10 as u32) { return "usr"; }
+  if m == (0x13 as u32) { return "svc"; }
+  if m == (0x12 as u32) { return "irq"; }
+  if m == (0x11 as u32) { return "fiq"; }
+  if m == (0x1F as u32) { return "sys"; }
+  if m == (0x17 as u32) { return "abt"; }
+  if m == (0x1B as u32) { return "und"; }
+  return "???";
+}
+
+// live == 1: this boot's ring; else the previous boot's snapshot. n newest
+// entries, printed oldest first, times relative to the newest entry.
+fn blackbox_print(live: i64, n: i64) -> i64 {
+  let newest: u32 = if live == 1 { bb_live_get(0 as u32, 0 as u32) } else { bb_prev_get(0 as u32, 0 as u32) };
+  let k: i64 = n - 1;
+  while k >= 0 {
+    let clo: u32 = if live == 1 { bb_live_get(k as u32, 0 as u32) } else { bb_prev_get(k as u32, 0 as u32) };
+    let tk: u32 = if live == 1 { bb_live_get(k as u32, 1 as u32) } else { bb_prev_get(k as u32, 1 as u32) };
+    let pc: u32 = if live == 1 { bb_live_get(k as u32, 2 as u32) } else { bb_prev_get(k as u32, 2 as u32) };
+    let ps: u32 = if live == 1 { bb_live_get(k as u32, 3 as u32) } else { bb_prev_get(k as u32, 3 as u32) };
+    if clo != (0 as u32) {
+      let _ = uart_puts("  bb -");
+      let _ = uart_put_i64(wrapping_sub(newest, clo) as i64);
+      let _ = uart_puts("us ");
+      let _ = uart_puts(if (tk >> 8) == (1 as u32) { "FIQ" } else { "IRQ" });
+      let _ = uart_puts(" task=");
+      let _ = uart_put_i64((tk & (0xFF as u32)) as i64);
+      let _ = uart_puts(" ");
+      let _ = uart_puts(blackbox_mode_name(ps));
+      let _ = uart_puts(" pc=0x");
+      let _ = uart_put_hex32(pc);
+      let _ = uart_puts(" cpsr=0x");
+      let _ = uart_put_hex32(ps);
+      let _ = uart_puts("\n");
+    }
+    k = k - 1;
+  }
+  return 0;
+}
+
+// Printed automatically only when stage0 says the previous boot ended in a
+// watchdog/hang reset (2) or a boot-limit fallback (3); `blackbox` any time.
+fn blackbox_boot_report() -> i64 {
+  if bb_prev_valid_get() == (0 as u32) { return 0; }
+  let rec: KernelSlotRecord = kernelslot_lookup();
+  if rec.valid != 1 { return 0; }
+  if (rec.last_reset_reason != (2 as u8)) && (rec.last_reset_reason != (3 as u8)) { return 0; }
+  let _ = uart_puts("BLACKBOX: previous boot ended in a watchdog/hang reset; its last interrupt entries:\n");
+  let _ = blackbox_print(0, 24);
+  return 0;
+}
+
 fn clock_name(id: u32) -> Str {
   if id == (3 as u32) { return "arm"; }
   if id == (4 as u32) { return "core"; }
@@ -49752,6 +49815,17 @@ fn shell_dispatch() -> i64 {
   }
   if shell_word_matches(line_buf, 0, cmd_end, "kernelslot") == 1 {
     return shell_dispatch_kernelslot(line_buf, cmd_end, line_len);
+  }
+  if shell_word_matches(line_buf, 0, cmd_end, "blackbox") == 1 {
+    // `blackbox` = previous boot's ring, `blackbox live` = this boot's
+    let live: i64 = if line_len > cmd_end + 1 { 1 } else { 0 };
+    if (live == 0) && (bb_prev_valid_get() == (0 as u32)) {
+      let _ = uart_puts("blackbox: no record from a previous boot\n");
+      return 0;
+    }
+    let _ = uart_puts(if live == 1 { "blackbox (this boot, newest last):\n" } else { "blackbox (previous boot, newest last):\n" });
+    let _ = blackbox_print(live, 32);
+    return 0;
   }
   if shell_word_matches(line_buf, 0, cmd_end, "kernelsig") == 1 {
     return shell_dispatch_kernelsig(line_buf, cmd_end, line_len);
@@ -67578,6 +67652,7 @@ fn heap_usage_self_test() -> i64 {
 
 #[no_mangle]
 fn kernel_main() -> i64 {
+  let _ = bb_boot_snapshot();   // 2026-11-30: save the previous boot's interrupt black box before anything runs
   let _ = uart_init();
   // TASK #357 follow-up (2026-10-18): as early as possible -- see
   // boot_quiesce_interrupt_controller's own header comment for the
@@ -68489,6 +68564,7 @@ fn kernel_main() -> i64 {
     let _ = watchdog_kick();
   }
   let _ = clock_boot_readback();
+  let _ = blackbox_boot_report();
   if boot_debug_enabled() == 1 { let _ = uart_clock_governor_cross_check_self_test(); }
   if boot_debug_enabled() == 1 { let _ = dma_ram_copy_self_test(); }
   if boot_debug_enabled() == 1 { let _ = dma_uart_tx_self_test(); }

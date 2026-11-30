@@ -555,6 +555,16 @@ void stage0_main(void) {
         u_puts("), continuing anyway\n");
     }
 
+    /* 2026-11-30: load + verify, with ONE immediate fallback. If the active
+     * slot fails its length, read or SHA-256 check and the other slot is
+     * ready, mark the failed slot not-ready, persist that, and boot the
+     * other slot in this same pass -- instead of halting and letting the
+     * watchdog burn the whole boot limit first (seen on real HW 2026-11-30:
+     * a half-overwritten slot cost three dead boots). */
+    {
+    int load_try;
+    for (load_try = 0; load_try < 2; load_try = load_try + 1) {
+    unsigned int fail = 0u;
     if (chosen.active_slot == 0) {
         base_block = SLOT_A_BASE_BLOCK;
         len_bytes = chosen.slot_a_len;
@@ -567,9 +577,10 @@ void stage0_main(void) {
 
     if (len_bytes == 0 || len_bytes > SLOT_SIZE_BYTES) {
         u_puts("stage0: active slot has invalid recorded length\n");
-        stage0_fault(0xDEAD0003u);
+        fail = 0xDEAD0003u;
     }
 
+    if (fail == 0u) {
     u_puts("stage0: loading len=0x");
     u_hex32(len_bytes);
     u_puts("\n");
@@ -616,7 +627,8 @@ void stage0_main(void) {
             u_puts("stage0: read failed at block offset ");
             u_hex32(i);
             u_puts("\n");
-            stage0_fault(0xDEAD0004u);
+            fail = 0xDEAD0004u;
+            break;
         }
         {
             unsigned int b;
@@ -631,7 +643,8 @@ void stage0_main(void) {
         stage0_arm_watchdog();
     }
 
-    {
+    }
+    if (fail == 0u) {
         struct sha256_ctx ctx;
         unsigned char actual[32];
         int match;
@@ -667,8 +680,42 @@ void stage0_main(void) {
         }
         if (!match) {
             u_puts("stage0: payload SHA-256 mismatch, refusing to jump\n");
-            stage0_fault(0xDEAD0006u);
+            fail = 0xDEAD0006u;
         }
+    }
+
+    if (fail == 0u) {
+        break;
+    }
+    {
+        unsigned char other_ready = (chosen.active_slot == 0) ? chosen.slot_b_ready : chosen.slot_a_ready;
+        if (load_try == 0 && other_ready) {
+            u_puts("stage0: slot ");
+            u_putc(chosen.active_slot == 0 ? 'A' : 'B');
+            u_puts(" failed verification, falling back to slot ");
+            u_putc(chosen.active_slot == 0 ? 'B' : 'A');
+            u_puts(" now\n");
+            if (chosen.active_slot == 0) {
+                chosen.slot_a_ready = 0;
+            } else {
+                chosen.slot_b_ready = 0;
+            }
+            chosen.active_slot = (chosen.active_slot == 0) ? 1 : 0;
+            chosen.attempt_count = 0;
+            chosen.last_reset_reason = REASON_AUTO_FALLBACK;
+            chosen.generation = chosen.generation + 1;
+            /* the record written above is now the newest; put this update
+             * in the OTHER (older) state block */
+            stale_block = (stale_block == SLOT_STATE_BLOCK_A) ? SLOT_STATE_BLOCK_B : SLOT_STATE_BLOCK_A;
+            build_slot_state(&chosen, block_buf);
+            if (stage0_sd_write_block(stale_block, block_buf) != 0) {
+                u_puts("stage0: WARNING fallback slot-state write failed, continuing\n");
+            }
+            continue;
+        }
+    }
+    stage0_fault(fail);
+    }
     }
 
     /* TASK #352 FIX (2026-10-12, real-HW dress rehearsal): a fresh

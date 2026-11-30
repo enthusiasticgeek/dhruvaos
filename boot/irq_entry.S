@@ -64,6 +64,34 @@ irq_usr_capture_scratch:
     .word 0, 0
 
 .section ".text"
+/* 2026-11-30 BLACKBOX: record every interrupt entry into a RAM ring at
+ * 0x009F0000 (uncached section 9; unused, above the loaded kernel image),
+ * which survives a watchdog reset. The next boot snapshots it before
+ * enabling interrupts (bb_boot_snapshot) and prints it after a hang
+ * (`blackbox`). Entry (16 bytes): CLO, current_task | kind<<8, interrupted
+ * pc, interrupted cpsr. Expects r0 = spsr, lr = resume pc; clobbers r1-r3
+ * (already saved by the caller). Runs with FIQ masked (FIQ mode, or IRQ
+ * after cpsid f), so writers never race. */
+.macro BB_RECORD kind
+    ldr r1, =0x009F0000
+    ldr r2, [r1, #4]
+    and r2, r2, #63           /* RAM is random on a cold boot */
+    add r3, r2, #1
+    and r3, r3, #63
+    str r3, [r1, #4]
+    add r2, r1, r2, lsl #4
+    add r2, r2, #64
+    ldr r3, =0x20003004
+    ldr r3, [r3]
+    str r3, [r2, #0]
+    str lr, [r2, #8]
+    str r0, [r2, #12]
+    ldr r3, =current_task
+    ldr r3, [r3]
+    orr r3, r3, #(\kind << 8)
+    str r3, [r2, #4]
+.endm
+
 .global irq_entry
 irq_entry:
     /* Round 68 -- ROOT CAUSE FOUND AND FIXED for the "still-open task_f
@@ -141,6 +169,7 @@ irq_entry:
                                    * interrupted task's own r14 -- see
                                    * above. */
     mrs r0, spsr
+    BB_RECORD 2
     stmdb sp!, {r0, r1}           /* spsr + one padding word = 8 bytes;
                                    * 64 bytes staged total, UNCHANGED --
                                    * the true-lr word is appended

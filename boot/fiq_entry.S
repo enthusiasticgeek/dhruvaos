@@ -66,6 +66,34 @@ fiq_usr_capture_scratch:
     .word 0, 0
 
 .section ".text"
+/* 2026-11-30 BLACKBOX: record every interrupt entry into a RAM ring at
+ * 0x009F0000 (uncached section 9; unused, above the loaded kernel image),
+ * which survives a watchdog reset. The next boot snapshots it before
+ * enabling interrupts (bb_boot_snapshot) and prints it after a hang
+ * (`blackbox`). Entry (16 bytes): CLO, current_task | kind<<8, interrupted
+ * pc, interrupted cpsr. Expects r0 = spsr, lr = resume pc; clobbers r1-r3
+ * (already saved by the caller). Runs with FIQ masked (FIQ mode, or IRQ
+ * after cpsid f), so writers never race. */
+.macro BB_RECORD kind
+    ldr r1, =0x009F0000
+    ldr r2, [r1, #4]
+    and r2, r2, #63           /* RAM is random on a cold boot */
+    add r3, r2, #1
+    and r3, r3, #63
+    str r3, [r1, #4]
+    add r2, r1, r2, lsl #4
+    add r2, r2, #64
+    ldr r3, =0x20003004
+    ldr r3, [r3]
+    str r3, [r2, #0]
+    str lr, [r2, #8]
+    str r0, [r2, #12]
+    ldr r3, =current_task
+    ldr r3, [r3]
+    orr r3, r3, #(\kind << 8)
+    str r3, [r2, #4]
+.endm
+
 .global fiq_entry
 fiq_entry:
     sub lr, lr, #4                  /* FIQ's own lr is 4 ahead of the
@@ -83,6 +111,7 @@ fiq_entry:
     mrs r0, spsr                      /* r0 = interrupted cpsr -- r0's own
                                         * real value is already safely
                                         * staged above, free to clobber now */
+    BB_RECORD 1
     /* TASK #357 follow-up (2026-10-18, real-HW root-cause investigation,
      * re-applying an earlier-reverted fix): ARM IRQ exception entry
      * auto-masks I but NOT F -- irq_entry.S's own first real instruction
@@ -122,6 +151,21 @@ fiq_entry:
     and r2, r0, #0x1F
     cmp r2, #0x12
     bne fiq_entry_not_irq_race
+    /* 2026-11-30 ROOT CAUSE of the 1 kHz real-HW reset (BLACKBOX capture:
+     * FIQ re-entered every ~0.5 us in IRQ mode at pc=0x18, forever). This
+     * FIQ arrived in the window right after IRQ exception entry -- IRQ mode
+     * at the vector (0x18), F still clear. Returning there with F still
+     * clear re-takes the still-pending timer FIQ BEFORE the vector's
+     * instruction executes, so irq_entry's `cpsid f` is never reached: a
+     * livelock with no tick and no watchdog kick. Return with F masked
+     * instead (same deferral as the SVC case below): the IRQ handler runs,
+     * and the tick FIQ is taken the moment the IRQ returns to the task. */
+    orr r0, r0, #0x40
+    msr spsr_cxsf, r0
+    ldr r1, =fiq_irq_race_deferred_count
+    ldr r2, [r1]
+    add r2, r2, #1
+    str r2, [r1]
     ldmia sp!, {r0-r7}
     movs pc, lr
 fiq_entry_not_irq_race:
@@ -524,3 +568,8 @@ enable_fiqs:
 fiq_resume_diag_msg:
     .asciz "FIQ: task_a resumed (tick-driven)\n"
 .section ".text"
+
+.section ".data"
+.align 2
+.global fiq_irq_race_deferred_count
+fiq_irq_race_deferred_count: .word 0
