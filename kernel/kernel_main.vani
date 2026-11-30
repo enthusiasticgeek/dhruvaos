@@ -3766,6 +3766,11 @@ extern "C" fn wifi_bulkin_ok_get() -> u32;
 extern "C" fn wifi_rxs_last_c_get() -> u32;
 extern "C" fn wifi_rxs_last_t_get() -> u32;
 extern "C" fn wifi_rxs_mark(c: u32, t: u32) -> i64;
+extern "C" fn wifi_ka_c_get() -> u32;
+extern "C" fn wifi_ka_t_get() -> u32;
+extern "C" fn wifi_ka_sent_get() -> u32;
+extern "C" fn wifi_ka_mark(c: u32, t: u32) -> i64;
+extern "C" fn wifi_ka_sent_bump() -> i64;
 extern "C" fn wifi_rxs_recov_bump() -> i64;
 extern "C" fn wifi_rxs_recov_get() -> u32;
 extern "C" fn wifi_txhw_get() -> u32;
@@ -42540,6 +42545,24 @@ fn task_e() -> i64 {
         }
       }
     }
+    // 2026-11-29: WiFi keepalive. Real HW: after a few idle minutes with
+    // zero TX the AP aged the station out, and the next frame got DEAUTH
+    // reason 7 (class-3 frame from a non-associated station) -- lost an
+    // upload. After 30 s without any TX, send a Null Data frame (ToDS,
+    // no body, unprotected per 802.11), the standard station keepalive.
+    if (wifi_link_is_up() == 1) && (netif_fg_session_get() == (0 as u32)) {
+      let tx_c: u32 = wifi_link_count_get(WIFI_LINK_CNT_TX_OFF);
+      let ka_now: u32 = mmio_read_u32(TIMER_CLO);
+      if (tx_c != wifi_ka_c_get()) || (wifi_ka_t_get() == (0 as u32)) {
+        let _ = wifi_ka_mark(tx_c, ka_now);
+      } else {
+        if wrapping_sub(ka_now, wifi_ka_t_get()) > (30000000 as u32) {
+          let _ = wifi_send_null_keepalive();
+          let _ = wifi_ka_sent_bump();
+          let _ = wifi_ka_mark(tx_c, ka_now);
+        }
+      }
+    }
     let dhcp_retried: i64 = if netif_fg_session_get() != (0 as u32) { 0 } else { dhcp_client_check_discover_retry(dhcp_my_mac) };
     // WiFi: catch the reply to a just-(re)sent DISCOVER/REQUEST now,
     // while it's at the front of the RX FIFO (see dhcp_client_pump).
@@ -48705,6 +48728,8 @@ fn shell_dispatch() -> i64 {
       let _ = uart_put_i64(wifi_link_count_get(WIFI_LINK_CNT_TX_OFF) as i64);
       let _ = uart_puts(" rx_ok=");
       let _ = uart_put_i64(wifi_link_count_get(WIFI_LINK_CNT_RX_OK_OFF) as i64);
+      let _ = uart_puts(" keepalives=");
+      let _ = uart_put_i64(wifi_ka_sent_get() as i64);
       let _ = uart_puts(" replay_drop=");
       let _ = uart_put_i64(wifi_link_count_get(WIFI_LINK_CNT_REPLAY_OFF) as i64);
       let _ = uart_puts(" mic_fail=");
@@ -57548,6 +57573,26 @@ const WIFI_LINK_CNT_HWDEC_OFF: i64 = 120;    // frames decrypted by the RTL8188C
 fn wifi_link_count_inc(link: mut ref i64, off: i64) -> i64 {
   let _ = buf_write_u32_le(link, off, buf_read_u32_le(link, off) + (1 as u32));
   return 0;
+}
+
+// 802.11 Null Data frame to the AP (FC 0x48, ToDS): header only, never
+// encrypted. Caller holds the DWC2 mutex.
+fn wifi_send_null_keepalive() -> i64 {
+  let st: mut ref i64 = wifi_link_state_scratch_get();
+  let f: mut ref i64 = dhruva_scratch_slot(65, 32);
+  let i: i64 = 0;
+  while i < 24 { let _ = buf_write_byte(f, i as u32, 0 as u32); i = i + 1; }
+  let _ = buf_write_byte(f, 0 as u32, 0x48 as u32);   // type data, subtype null
+  let _ = buf_write_byte(f, 1 as u32, 0x01 as u32);   // ToDS
+  let j: i64 = 0;
+  while j < 6 {
+    let bss: u32 = buf_read_byte(st, (WIFI_LINK_BSSID_OFF + j) as u32);
+    let _ = buf_write_byte(f, (4 + j) as u32, bss);
+    let _ = buf_write_byte(f, (10 + j) as u32, buf_read_byte(st, (WIFI_LINK_OWN_MAC_OFF + j) as u32));
+    let _ = buf_write_byte(f, (16 + j) as u32, bss);
+    j = j + 1;
+  }
+  return wifi_radio_tx_frame(wifi_radio_get_devaddr(), wifi_radio_get_mps_out(), f, 24, 0, 0);
 }
 
 fn wifi_link_count_get(off: i64) -> u32 {

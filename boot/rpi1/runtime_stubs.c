@@ -1171,7 +1171,12 @@ long tcp_lastwin_get(long c) { return (c >= 0 && c < 8) ? (long)tcp_lastwin_v[c]
 long tcp_lastwin_set(long c, long v) { if (c >= 0 && c < 8) tcp_lastwin_v[c] = (unsigned int)v; return 0; }
 
 /* 2026-11-29: WiFi data-queue TX rate (RTL8192C DESC rate code; 0 = 1M). */
-static volatile unsigned int wifi_tx_data_rate_v = 0;
+/* Data-frame TX rate code (0-3 CCK 1/2/5.5/11M, 4-11 OFDM 6..54M).
+ * 2026-11-29: default 8 = 24 Mbps OFDM. Real HW, alternating 4 MB uploads
+ * with TX CCMP offloaded: 1 Mbps 40.6 / 46.2 s, 24 Mbps 35.2 / 34.5 s
+ * (less ACK airtime, fewer losses). Management frames stay at 1 Mbps;
+ * `wifi txrate <code>` overrides at runtime. */
+static volatile unsigned int wifi_tx_data_rate_v = 8;
 long wifi_tx_data_rate_get(void) { return (long)wifi_tx_data_rate_v; }
 long wifi_tx_data_rate_set(long v) { wifi_tx_data_rate_v = (unsigned int)(v & 0x1F); return 0; }
 static volatile unsigned int wifi_tx_is_data_v = 0;
@@ -1208,6 +1213,13 @@ static volatile unsigned int tlsd_rxtune_v = 0, tcp_ackpend_t_v = 0;
 static volatile unsigned int kunet_pump_v = 0;
 /* bulk-IN poll-cap override (0 = default WIFI_BULK_IN_POLL_CAP) */
 static volatile unsigned int wifi_bulkin_cap_v = 0;
+/* 2026-11-29: WiFi keepalive -- link TX count and time last seen moving */
+static volatile unsigned int wifi_ka_c_v = 0, wifi_ka_t_v = 0, wifi_ka_sent_v = 0;
+long wifi_ka_c_get(void) { return (long)wifi_ka_c_v; }
+long wifi_ka_t_get(void) { return (long)wifi_ka_t_v; }
+long wifi_ka_sent_get(void) { return (long)wifi_ka_sent_v; }
+long long wifi_ka_mark(long c, long t) { wifi_ka_c_v = (unsigned int)c; wifi_ka_t_v = (unsigned int)t; return 0; }
+long long wifi_ka_sent_bump(void) { wifi_ka_sent_v++; return 0; }
 long wifi_bulkin_cap_get(void) { return (long)wifi_bulkin_cap_v; }
 long long wifi_bulkin_cap_set(long v) { wifi_bulkin_cap_v = (unsigned int)v; return 0; }
 long kunet_pump_get(void) { return (long)kunet_pump_v; }
