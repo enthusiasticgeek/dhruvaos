@@ -1237,11 +1237,11 @@ static volatile unsigned int kunet_pump_v = 0;
 #define RXQ_REG(o) (*(volatile unsigned int *)(RXQ_DWC2 + (o)))
 #define RXQ_CH     1u
 #define RXQ_HC(o)  RXQ_REG(0x500u + RXQ_CH * 0x20u + (o))
-#define RXQ_SLOTS  32u
+#define RXQ_SLOTS  64u   /* 2026-11-30: 32 dropped ~1% of frames under full upload load; heap-allocated (static would cross the bss guard page) */
 #define RXQ_MAX    2048u
 #define RXQ_TIMER  (*(volatile unsigned int *)0x20003004u)
 static unsigned char rxq_dma[RXQ_MAX] __attribute__((aligned(32)));
-static unsigned char rxq_slot[RXQ_SLOTS][RXQ_MAX] __attribute__((aligned(4)));
+static unsigned char (*rxq_slot)[RXQ_MAX];               /* RXQ_SLOTS x RXQ_MAX, allocated once (never freed) */
 static unsigned short rxq_len[RXQ_SLOTS];
 static volatile unsigned int rxq_head, rxq_tail;          /* producer / consumer counters */
 static volatile unsigned int rxq_on, rxq_dev, rxq_ep, rxq_mps, rxq_pid;
@@ -1307,6 +1307,10 @@ long long usb_rxq_service(void)
 }
 long long usb_rxq_start(long dev, long ep, long mps, long toggle)
 {
+    if (!rxq_slot) {
+        rxq_slot = dhruva_alloc_bytes((long)(RXQ_SLOTS * RXQ_MAX));   /* 4-aligned, persistent */
+        if (!rxq_slot) return -1;
+    }
     rxq_dev = (unsigned int)dev; rxq_ep = (unsigned int)ep & 0xFu;
     rxq_mps = (unsigned int)mps; rxq_pid = toggle ? 2u : 0u;
     rxq_head = rxq_tail = 0;
