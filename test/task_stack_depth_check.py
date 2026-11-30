@@ -45,6 +45,7 @@ TASKS = [
     ("task_e", 16384),
     ("task_f", 262144),
     ("task_fsq", 16384),
+    ("task_wrx", 16384),
     ("task_custom_demo", 4096),
     ("task_mutex_demo_low", 4096),
     ("task_mutex_demo_high", 4096),

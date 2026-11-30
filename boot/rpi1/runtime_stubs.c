@@ -1244,7 +1244,12 @@ static unsigned char rxq_dma[RXQ_MAX] __attribute__((aligned(32)));
 static unsigned char rxq_slot[RXQ_SLOTS][RXQ_MAX] __attribute__((aligned(4)));
 static unsigned short rxq_len[RXQ_SLOTS];
 static volatile unsigned int rxq_head, rxq_tail;          /* producer / consumer counters */
-static volatile unsigned int rxq_on, rxq_dev, rxq_ep, rxq_mps, rxq_pid, rxq_want = 0;
+static volatile unsigned int rxq_on, rxq_dev, rxq_ep, rxq_mps, rxq_pid;
+static volatile unsigned int rxq_want = 1;                 /* default ON (verified on real HW 2026-11-30) */
+static volatile unsigned int rxq_wake_task = 0xFFu;       /* task_wrx's id, woken by the IRQ */
+extern volatile unsigned int tick_count;
+extern long long sleep_until_table_set_at(unsigned long index, unsigned long v);
+extern long sleep_until_table_get_at(unsigned long index);
 static volatile unsigned int rxq_stat[8];                 /* 0 frames 1 ring-full drops 2 errors 3 arms 4 irqs 5 empty-halts */
 static inline void rxq_dmb(void) { __asm__ volatile("mcr p15, 0, %0, c7, c10, 5" :: "r"(0) : "memory"); }
 static void rxq_arm(void)
@@ -1279,6 +1284,14 @@ long long usb_rxq_service(void)
                 rxq_dmb();
                 rxq_head++;
                 rxq_stat[0]++;
+                /* Event-driven consumer: wake task_wrx now -- but only out
+                 * of a timed sleep. 0x7FFFFFFF parks a task on a mutex /
+                 * blocking wait; waking that would break its semantics. */
+                if (rxq_wake_task < 16u) {
+                    int su = (int)sleep_until_table_get_at(rxq_wake_task);
+                    if (su != 0x7FFFFFFF && su > (int)tick_count)
+                        (void)sleep_until_table_set_at(rxq_wake_task, tick_count);
+                }
             } else {
                 rxq_stat[1]++;
             }
@@ -1372,6 +1385,8 @@ long long usb_rxq_recv(void *dst, long max, long wait_us)
 }
 long usb_rxq_on_get(void) { return (long)rxq_on; }
 long usb_rxq_want_get(void) { return (long)rxq_want; }
+long long usb_rxq_wake_task_set(long id) { rxq_wake_task = (unsigned int)id; return 0; }
+long usb_rxq_pending(void) { return (long)(rxq_head - rxq_tail); }
 long long usb_rxq_want_set(long v) { rxq_want = (unsigned int)v; return 0; }
 long usb_rxq_stat_get(long i) { return (i >= 0 && i < 8) ? (long)rxq_stat[i] : 0; }
 

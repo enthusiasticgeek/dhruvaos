@@ -3745,6 +3745,8 @@ extern "C" fn usb_rxq_want_get() -> u32;
 extern "C" fn usb_rxq_want_set(v: u32) -> i64;
 extern "C" fn usb_rxq_stat_get(i: u32) -> u32;
 extern "C" fn usb_rxq_irq() -> i64;
+extern "C" fn usb_rxq_wake_task_set(id: u32) -> i64;
+extern "C" fn usb_rxq_pending() -> u32;
 extern "C" fn wifi_bulkin_cap_set(v: u32) -> i64;
 extern "C" fn kunet_pump_set(v: u32) -> i64;
 extern "C" fn tlsd_rxtune_set(v: u32) -> i64;
@@ -16991,6 +16993,40 @@ fn task_holds_any_mutex_self_test() -> i64 {
   }
   return ok;
 }
+
+// Drain the WiFi RX queue through the normal idle path (DHCP, ARP answers,
+// EAPOL group rekey inside the WiFi layer). Caller context: task_wrx or
+// task_e; takes DWC2_MUTEX_ID itself.
+fn task_wrx_drain(my_mac: mut ref i64) -> i64 {
+  let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+  let _ = netif_get_mac(my_mac);
+  let _ = wifi_bulkin_cap_set(1500 as u32);
+  let _ = dhcp_client_pump(my_mac, 20000 as u32);
+  let _ = wifi_bulkin_cap_set(0 as u32);
+  let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+  return 0;
+}
+
+// 2026-11-30: dedicated WiFi RX task -- event-driven. The USB IRQ moves
+// each completed bulk-IN transfer into the RX ring and wakes this task
+// (usb_rxq_service -> sleep_until = now, only out of a timed sleep), so
+// frames are handled within one scheduler tick instead of the old 500 ms
+// / 100 ms poll. The 1 s sleep is only a safety net for a missed wake.
+// Stays out of foreground network sessions (they consume frames
+// themselves).
+fn task_wrx() -> i64 {
+  let _ = usb_rxq_wake_task_set(current_task_get());
+  let my_mac: mut ref i64 = dhruva_scratch_slot(66, 8);
+  let running: i64 = 1;
+  while running == 1 {
+    if (usb_rxq_want_get() == (1 as u32)) && (wifi_link_is_up() == 1) && (netif_fg_session_get() == (0 as u32)) {
+      let _ = task_wrx_drain(my_mac);
+    }
+    let _ = task_sleep_ms(1000);
+  }
+  return 0;
+}
+
 
 // Round 66 follow-up: dedicated background task draining the priority
 // queue above -- every existing dharafs_* call site is untouched, this
@@ -42631,9 +42667,15 @@ fn task_e() -> i64 {
       // skip
     } else {
       if wifi_link_is_up() == 1 {
-        let _ = wifi_bulkin_cap_set(1500 as u32);              // short polls: take what is waiting, don't sit idle
-        let _ = dhcp_client_pump(dhcp_my_mac, 20000 as u32);   // every 100 ms while the link is up (see task_e_sleep_ticks)
-        let _ = wifi_bulkin_cap_set(0 as u32);
+        if usb_rxq_want_get() == (1 as u32) {
+          // task_wrx owns WiFi RX (woken by the USB IRQ); only make sure
+          // the queue gets armed promptly after a (re-)join
+          if usb_rxq_on_get() == (0 as u32) { let _ = task_wrx_drain(dhcp_my_mac); }
+        } else {
+          let _ = wifi_bulkin_cap_set(1500 as u32);              // short polls: take what is waiting, don't sit idle
+          let _ = dhcp_client_pump(dhcp_my_mac, 20000 as u32);   // every 100 ms while the link is up (see task_e_sleep_ticks)
+          let _ = wifi_bulkin_cap_set(0 as u32);
+        }
       } else {
         let _ = dhcp_client_poll(dhcp_my_mac);
       }
@@ -69478,6 +69520,16 @@ fn kernel_main() -> i64 {
   let _ = usr_sp_table_set_at(fsq_task_id, fsq_stack_usr_top);
   let _ = uart_puts("task_create: fsqueue dispatcher task id=");
   let _ = uart_put_i64(fsq_task_id as i64);
+  let _ = uart_puts("\n");
+  // 2026-11-30: event-driven WiFi RX task (see task_wrx)
+  let wrx_stack_bytes: u32 = 16384 as u32;
+  let wrx_stack: mut ref i64 = dhruva_alloc_stack_domain(wrx_stack_bytes as u32, 10 as u32);
+  let _ = stack_canary_set_base(10 as u32, wrx_stack);
+  let wrx_task_id: u32 = task_create_usr(task_wrx, wrx_stack, wrx_stack_bytes, 3 as u32);
+  let wrx_stack_usr: mut ref i64 = dhruva_alloc_usrstack_domain(wrx_stack_bytes as u32, wrx_task_id);
+  let _ = usr_sp_table_set_at(wrx_task_id, stack_region_top(wrx_stack_usr, wrx_stack_bytes as i64));
+  let _ = uart_puts("task_create: WiFi RX task id=");
+  let _ = uart_put_i64(wrx_task_id as i64);
   let _ = uart_puts("\n");
 
   let _ = uart_puts("BOOT DIAG: checkpoint 15 (pre-PASS), TIMER_CLO=0x");
