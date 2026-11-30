@@ -3735,6 +3735,16 @@ extern "C" fn tcp_ackpend_set(c: u32, v: u32) -> i64;
 extern "C" fn tlsd_rxtune_get() -> u32;
 extern "C" fn kunet_pump_get() -> u32;
 extern "C" fn wifi_bulkin_cap_get() -> u32;
+// 2026-11-30 WiFi RX queue: permanently pending bulk-IN on DWC2 channel 1
+extern "C" fn usb_rxq_service() -> i64;
+extern "C" fn usb_rxq_start(dev: u32, ep: u32, mps: u32, toggle: u32) -> i64;
+extern "C" fn usb_rxq_stop() -> i64;
+extern "C" fn usb_rxq_recv(dst: mut ref i64, max: u32, wait_us: u32) -> i64;
+extern "C" fn usb_rxq_on_get() -> u32;
+extern "C" fn usb_rxq_want_get() -> u32;
+extern "C" fn usb_rxq_want_set(v: u32) -> i64;
+extern "C" fn usb_rxq_stat_get(i: u32) -> u32;
+extern "C" fn usb_rxq_irq() -> i64;
 extern "C" fn wifi_bulkin_cap_set(v: u32) -> i64;
 extern "C" fn kunet_pump_set(v: u32) -> i64;
 extern "C" fn tlsd_rxtune_set(v: u32) -> i64;
@@ -20326,6 +20336,12 @@ fn irq_dispatch() -> i64 {
   let _ = scheduling_decision_prelude();
   let was_timer_tick: i64 = 0;
 
+  // 2026-11-30: USB (IRQ 9) -- only DWC2 channel 1 (the permanently
+  // pending WiFi bulk-IN) is unmasked: move the completed transfer into
+  // the RX ring and re-arm immediately (usb_rxq_irq, runtime_stubs.c).
+  if (mmio_read_u32(IC_PENDING1) & (0x200 as u32)) != (0 as u32) {
+    let _ = usb_rxq_irq();
+  }
   let ic_pending2: i64 = IC_PENDING2;
   let pending2: u32 = mmio_read_u32(ic_pending2);
   if (pending2 & (0x02000000 as u32)) != (0 as u32) {
@@ -25383,8 +25399,14 @@ fn dhcp_client_pump(my_mac: mut ref i64, budget_us: u32) -> i64 {
   let empty_run: i64 = 0;
   let handled: i64 = 0;
   while (empty_run < 3) && (wrapping_sub(mmio_read_u32(TIMER_CLO), t0) < budget_us) {
+    // 2026-11-30: "empty" means no USB transfer arrived -- NOT "nothing
+    // came up the stack". Beacons and other frames the WiFi layer consumes
+    // internally also return < 0; three in a row used to end the drain
+    // with the RX ring still full (real HW: ~8 frames/s taken while ~39/s
+    // arrived, 1259 ring-full drops in 42 s).
+    let rx_c0: u32 = wifi_bulkin_ok_get();
     let r: i64 = dhcp_client_poll(my_mac);
-    if r < 0 { empty_run = empty_run + 1; } else { empty_run = 0; }
+    if (r < 0) && (wifi_bulkin_ok_get() == rx_c0) { empty_run = empty_run + 1; } else { empty_run = 0; }
     if r == 1 { handled = handled + 1; }
   }
   return handled;
@@ -34080,6 +34102,22 @@ fn rtl8188cu_rx_frame(devaddr: u32, mps: u32, frame_out: mut ref i64) -> RtlRxFr
   let chunk_buf: mut ref i64 = rtl_rx_chunk_scratch_get();
   let total: i64 = 0;
   let done: i64 = 0;
+  // 2026-11-30: while the link is up, take received transfers from the
+  // permanently pending bulk-IN queue (DWC2 channel 1) -- no frame is lost
+  // between polls. Waits up to the same budget the polled path blocked for.
+  if (usb_rxq_want_get() == (1 as u32)) && (wifi_link_is_up() == 1) {
+    if usb_rxq_on_get() == (0 as u32) {
+      let _ = usb_rxq_start(devaddr, usb_wifi_get_bulk_in_epaddr() & (0x0F as u32), mps, usb_wifi_get_in_toggle());
+    }
+    let cap_ovr: u32 = wifi_bulkin_cap_get();
+    let qn: i64 = usb_rxq_recv(raw, RTL_RX_RAW_MAX as u32, if cap_ovr > (0 as u32) { 250 as u32 } else { 3000 as u32 });
+    if qn <= 0 {
+      return RtlRxFrameResult { ok: 0, frame_len: 0 };
+    }
+    let _ = wifi_bulkin_ok_bump();
+    total = qn;
+    done = 1;
+  }
   while done == 0 {
     // 2026-11-27: one multi-packet bulk-IN for the whole frame (ends at the
     // device's short packet), as Linux's RX URBs do -- was one transfer per
@@ -42629,6 +42667,7 @@ fn task_e() -> i64 {
           let _ = uart_puts(" in_toggle=");
           let _ = uart_put_i64(usb_wifi_get_in_toggle() as i64);
           let _ = uart_puts(" -- re-syncing bulk-IN\n");
+          let _ = wifi_rxq_release();
           let _ = dwc2_build_clear_feature_endpoint_halt_setup(usb_wifi_get_bulk_in_epaddr() | (0x80 as u32));
           let _ = dwc2_control_no_data(wifi_radio_get_devaddr(), wifi_radio_get_mps_out());
           let _ = usb_wifi_set_in_toggle(0 as u32);
@@ -45340,9 +45379,17 @@ fn kunet_pump_some() -> i64 {
   let _ = wifi_bulkin_cap_set(1500 as u32);
   let k: i64 = 0;
   let go: i64 = 1;
-  while (go == 1) && (k < 6) {
+  let iters: i64 = 0;
+  while (go == 1) && (k < 6) && (iters < 12) {   // bounded even if only non-data frames keep arriving
+    iters = iters + 1;
     if tlsd_rx_window_now() < (5840 as u32) { go = 0; }
-    else { if tlsd_pump_once(my_mac) <= 0 { go = 0; } else { k = k + 1; } }
+    else {
+      // stop only when no USB transfer arrived (a beacon is not "empty")
+      let rx_c0: u32 = wifi_bulkin_ok_get();
+      if tlsd_pump_once(my_mac) <= 0 {
+        if wifi_bulkin_ok_get() == rx_c0 { go = 0; }
+      } else { k = k + 1; }
+    }
   }
   let _ = wifi_bulkin_cap_set(0 as u32);
   return k;
@@ -48811,6 +48858,32 @@ fn shell_dispatch() -> i64 {
       return 0;
     }
     // 2026-11-26: data-path status (wifi_link_*). Read-only.
+    if shell_word_matches(line_buf, sub_start, sub_end, "rxq") == 1 {
+      // `wifi rxq on|off`: permanently pending bulk-IN (DWC2 channel 1)
+      let a0: i64 = sub_end + 1;
+      let a1: i64 = if a0 < line_len { shell_find_space(line_buf, a0, line_len) } else { a0 };
+      if (a0 < line_len) && (shell_word_matches(line_buf, a0, a1, "on") == 1) { let _ = usb_rxq_want_set(1 as u32); }
+      if (a0 < line_len) && (shell_word_matches(line_buf, a0, a1, "off") == 1) {
+        let _ = usb_rxq_want_set(0 as u32);
+        let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+        let _ = wifi_rxq_release();
+        let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+      }
+      let _ = uart_puts(if usb_rxq_want_get() == (1 as u32) { "wifi rxq: ON" } else { "wifi rxq: OFF" });
+      let _ = uart_puts(if usb_rxq_on_get() == (1 as u32) { " (armed)" } else { " (idle)" });
+      let _ = uart_puts(" transfers=");
+      let _ = uart_put_i64(usb_rxq_stat_get(0 as u32) as i64);
+      let _ = uart_puts(" ring_full_drops=");
+      let _ = uart_put_i64(usb_rxq_stat_get(1 as u32) as i64);
+      let _ = uart_puts(" errors=");
+      let _ = uart_put_i64(usb_rxq_stat_get(2 as u32) as i64);
+      let _ = uart_puts(" arms=");
+      let _ = uart_put_i64(usb_rxq_stat_get(3 as u32) as i64);
+      let _ = uart_puts(" irqs=");
+      let _ = uart_put_i64(usb_rxq_stat_get(4 as u32) as i64);
+      let _ = uart_puts("\n");
+      return 0;
+    }
     if shell_word_matches(line_buf, sub_start, sub_end, "drop") == 1 {
       // test aid: leave the AP (Deauthentication, reason 3) and mark the
       // link down, as an AP deauth would -- the automatic re-join follows
@@ -57734,6 +57807,16 @@ fn wifi_autojoin_run() -> i64 {
   return r;
 }
 
+// Halt the RX queue (if running) and hand its data toggle back to the
+// polled channel-0 path.
+fn wifi_rxq_release() -> i64 {
+  if usb_rxq_on_get() == (1 as u32) {
+    let tg: i64 = usb_rxq_stop();
+    let _ = usb_wifi_set_in_toggle(if tg == 1 { 1 as u32 } else { 0 as u32 });
+  }
+  return 0;
+}
+
 fn wifi_send_null_keepalive() -> i64 {
   let st: mut ref i64 = wifi_link_state_scratch_get();
   let f: mut ref i64 = dhruva_scratch_slot(65, 32);
@@ -57783,6 +57866,7 @@ fn wifi_link_get_mac(out_buf: mut ref i64) -> i64 {
 }
 
 fn wifi_link_down(reason: i64) -> i64 {
+  let _ = wifi_rxq_release();   // channel 0 owns bulk-IN again (join, re-sync)
   let st: mut ref i64 = wifi_link_state_scratch_get();
   if ptr_to_u32(st) == (0 as u32) { return 0; }
   let was_up: u32 = buf_read_byte(st, WIFI_LINK_CONNECTED_OFF as u32);
@@ -58484,6 +58568,7 @@ fn wifi_send_deauth_leaving() -> i64 {
 }
 
 fn wifi_real_join() -> i64 {
+  let _ = wifi_rxq_release();   // 2026-11-30: the join polls bulk-IN on channel 0
   let _ = wifi_send_deauth_leaving();
   let _ = wifi_config_password_ensure();   // lazy: first use decrypts (PBKDF2 once)
   // 2026-11-26: a (re)join tears down any existing data-path link

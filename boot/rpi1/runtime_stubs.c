@@ -1223,6 +1223,158 @@ long tlsd_ooo_reset(void) { for (int i = 0; i < 8; i++) tlsd_ooo_valid_v[i] = 0;
 static volatile unsigned int tlsd_rxtune_v = 0, tcp_ackpend_t_v = 0;
 /* 2026-11-29: keep receiving while a WiFi kernel upload processes a record */
 static volatile unsigned int kunet_pump_v = 0;
+/* 2026-11-30: WiFi RX queue -- a PERMANENTLY pending bulk-IN transfer on
+ * DWC2 host channel 1, as Linux keeps RX URBs queued. Measured on real HW:
+ * with bulk-IN armed only during short polls, an idle board received 28-43
+ * of 100 unicast packets (all of them while armed continuously) -- frames
+ * arriving with no transfer pending are mostly lost, which broke every
+ * hourly WPA2 group rekey. usb_rxq_service() moves a completed transfer
+ * into a ring and re-arms at once; it is written to be called from the
+ * USB interrupt (event-driven) as well as from task context. Channel 0
+ * stays the control / bulk-OUT channel. DMA buffers are in non-cacheable
+ * memory (MMU maps all non-stack data non-cacheable), bus alias 0x4xxxxxxx. */
+#define RXQ_DWC2   0x20980000u
+#define RXQ_REG(o) (*(volatile unsigned int *)(RXQ_DWC2 + (o)))
+#define RXQ_CH     1u
+#define RXQ_HC(o)  RXQ_REG(0x500u + RXQ_CH * 0x20u + (o))
+#define RXQ_SLOTS  32u
+#define RXQ_MAX    2048u
+#define RXQ_TIMER  (*(volatile unsigned int *)0x20003004u)
+static unsigned char rxq_dma[RXQ_MAX] __attribute__((aligned(32)));
+static unsigned char rxq_slot[RXQ_SLOTS][RXQ_MAX] __attribute__((aligned(4)));
+static unsigned short rxq_len[RXQ_SLOTS];
+static volatile unsigned int rxq_head, rxq_tail;          /* producer / consumer counters */
+static volatile unsigned int rxq_on, rxq_dev, rxq_ep, rxq_mps, rxq_pid, rxq_want = 0;
+static volatile unsigned int rxq_stat[8];                 /* 0 frames 1 ring-full drops 2 errors 3 arms 4 irqs 5 empty-halts */
+static inline void rxq_dmb(void) { __asm__ volatile("mcr p15, 0, %0, c7, c10, 5" :: "r"(0) : "memory"); }
+static void rxq_arm(void)
+{
+    unsigned int pk = RXQ_MAX / (rxq_mps ? rxq_mps : 512u);
+    RXQ_HC(0x08) = 0xFFFFFFFFu;                            /* clear HCINT */
+    RXQ_HC(0x04) = 0;                                      /* HCSPLT: no split */
+    RXQ_HC(0x10) = (rxq_pid << 29) | (pk << 19) | RXQ_MAX; /* HCTSIZ */
+    RXQ_HC(0x14) = (unsigned int)(unsigned long)rxq_dma | 0x40000000u;
+    rxq_dmb();
+    RXQ_HC(0x00) = (1u << 31) | (rxq_dev << 22) | (1u << 20) | (2u << 18) | (1u << 15) | (rxq_ep << 11) | rxq_mps;
+    rxq_stat[3]++;
+}
+/* Completed transfer -> ring, re-arm. Returns 1 if something completed. */
+long long usb_rxq_service(void)
+{
+    if (!rxq_on) return 0;
+    unsigned int hi = RXQ_HC(0x08);
+    if (!(hi & 0x2u)) return 0;                            /* not halted: still pending */
+    unsigned int tsz = RXQ_HC(0x10);
+    if (hi & 0x1u) {                                       /* XFERCOMPL */
+        unsigned int got = RXQ_MAX - (tsz & 0x7FFFFu);
+        unsigned int npid = (tsz >> 29) & 3u;
+        if (npid == 0u || npid == 2u) rxq_pid = npid;      /* hardware's next DATA0/DATA1 */
+        if (got > 0 && got <= RXQ_MAX) {
+            if (rxq_head - rxq_tail < RXQ_SLOTS) {
+                unsigned int h = rxq_head % RXQ_SLOTS;
+                const unsigned int *sw = (const unsigned int *)rxq_dma;
+                unsigned int *dw = (unsigned int *)rxq_slot[h];
+                for (unsigned int i = 0; i < (got + 3u) / 4u; i++) dw[i] = sw[i];   /* both 4-aligned */
+                rxq_len[h] = (unsigned short)got;
+                rxq_dmb();
+                rxq_head++;
+                rxq_stat[0]++;
+            } else {
+                rxq_stat[1]++;
+            }
+        }
+    } else if (hi & 0x7BCu) {                              /* AHB/STALL/XACT/BBL/FRMOVR/DATATGL error */
+        rxq_stat[2]++;
+        if (hi & 0x400u) rxq_pid = (rxq_pid == 0u) ? 2u : 0u;
+    } else {
+        rxq_stat[5]++;                                     /* halted for no reason (e.g. CHDIS) */
+    }
+    if (rxq_on) rxq_arm();
+    return 1;
+}
+long long usb_rxq_start(long dev, long ep, long mps, long toggle)
+{
+    rxq_dev = (unsigned int)dev; rxq_ep = (unsigned int)ep & 0xFu;
+    rxq_mps = (unsigned int)mps; rxq_pid = toggle ? 2u : 0u;
+    rxq_head = rxq_tail = 0;
+    rxq_on = 1;
+    /* Event-driven completion: ONLY channel 1's halt reaches the USB IRQ
+     * line (GINTMSK = HCINT only, HAINTMSK = channel 1 only), so no other
+     * DWC2 source can storm it; channel 0 stays polled via raw status. */
+    RXQ_HC(0x0C) = 0x2u;                                   /* HCINTMSK1: CHHLTD */
+    RXQ_REG(0x418) = 1u << RXQ_CH;                         /* HAINTMSK */
+    RXQ_REG(0x018) = 1u << 25;                             /* GINTMSK: HCINT */
+    RXQ_REG(0x008) |= 1u;                                  /* GAHBCFG: GLBL_INTR_EN */
+    *(volatile unsigned int *)0x2000B210u = 1u << 9;       /* IC_ENABLE1: USB (IRQ 9) */
+    rxq_arm();
+    return 0;
+}
+/* USB IRQ (irq_dispatch, IRQ mode): channel-1 completion -> ring, re-arm. */
+long long usb_rxq_irq(void)
+{
+    rxq_stat[4]++;
+    if (RXQ_REG(0x414) & (1u << RXQ_CH)) (void)usb_rxq_service();   /* HAINT */
+    if (!rxq_on) RXQ_HC(0x08) = 0xFFFFFFFFu;               /* never leave the line asserted */
+    return 0;
+}
+/* Halt the channel; returns the data toggle to resume with (0/1). */
+long long usb_rxq_stop(void)
+{
+    if (!rxq_on) return (long long)(rxq_pid == 2u);
+    unsigned long crit = dhruva_crit_enter();
+    RXQ_REG(0x418) &= ~(1u << RXQ_CH);                     /* mask channel 1 first */
+    rxq_on = 0;
+    dhruva_crit_exit(crit);
+    unsigned int c = RXQ_HC(0x00);
+    if (c & (1u << 31)) {
+        RXQ_HC(0x00) = c | (1u << 31) | (1u << 30);       /* CHENA|CHDIS */
+        unsigned int t0 = RXQ_TIMER;
+        while (!(RXQ_HC(0x08) & 0x2u) && (RXQ_TIMER - t0) < 250000u) { }
+    }
+    unsigned int hi = RXQ_HC(0x08), tsz = RXQ_HC(0x10);
+    if (hi & 0x1u) { unsigned int npid = (tsz >> 29) & 3u; if (npid == 0u || npid == 2u) rxq_pid = npid; }
+    RXQ_HC(0x08) = 0xFFFFFFFFu;
+    rxq_head = rxq_tail = 0;
+    return (long long)(rxq_pid == 2u);
+}
+/* Next received USB transfer into dst; waits up to wait_us for one. */
+long long usb_rxq_recv(void *dst, long max, long wait_us)
+{
+    unsigned int t0 = RXQ_TIMER, last_svc = t0 - 1000u;
+    for (;;) {
+        /* The IRQ normally services the channel; this fallback (e.g. if the
+         * interrupt enable was lost) runs at most every 200 us, masked so it
+         * cannot interleave with the IRQ's own service. */
+        if (rxq_tail == rxq_head && (RXQ_TIMER - last_svc) >= 200u) {
+            unsigned long crit = dhruva_crit_enter();
+            (void)usb_rxq_service();
+            dhruva_crit_exit(crit);
+            last_svc = RXQ_TIMER;
+        }
+        if (rxq_tail != rxq_head) {
+            unsigned int t = rxq_tail % RXQ_SLOTS, n = rxq_len[t];
+            if ((long)n > max) n = (unsigned int)max;
+            unsigned char *d = dst;
+            if (((unsigned long)d & 3u) == 0u) {
+                unsigned int *dw = (unsigned int *)d;
+                const unsigned int *sw = (const unsigned int *)rxq_slot[t];
+                for (unsigned int i = 0; i < n / 4u; i++) dw[i] = sw[i];
+                for (unsigned int i = n & ~3u; i < n; i++) d[i] = rxq_slot[t][i];
+            } else {
+                for (unsigned int i = 0; i < n; i++) d[i] = rxq_slot[t][i];
+            }
+            rxq_dmb();
+            rxq_tail++;
+            return (long long)n;
+        }
+        if ((RXQ_TIMER - t0) >= (unsigned int)wait_us) return -1;
+    }
+}
+long usb_rxq_on_get(void) { return (long)rxq_on; }
+long usb_rxq_want_get(void) { return (long)rxq_want; }
+long long usb_rxq_want_set(long v) { rxq_want = (unsigned int)v; return 0; }
+long usb_rxq_stat_get(long i) { return (i >= 0 && i < 8) ? (long)rxq_stat[i] : 0; }
+
 /* bulk-IN poll-cap override (0 = default WIFI_BULK_IN_POLL_CAP) */
 static volatile unsigned int wifi_bulkin_cap_v = 0;
 /* 2026-11-29: WiFi keepalive -- link TX count and time last seen moving */
