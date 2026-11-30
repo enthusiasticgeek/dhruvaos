@@ -1215,6 +1215,20 @@ static volatile unsigned int kunet_pump_v = 0;
 static volatile unsigned int wifi_bulkin_cap_v = 0;
 /* 2026-11-29: WiFi keepalive -- link TX count and time last seen moving */
 static volatile unsigned int wifi_ka_c_v = 0, wifi_ka_t_v = 0, wifi_ka_sent_v = 0;
+/* 2026-11-29: automatic re-join after the link drops (want = a join
+ * succeeded once; next = TIMER_CLO of the next attempt, 0 = none yet) */
+static volatile unsigned int wifi_aj_want_v = 0, wifi_aj_next_v = 0, wifi_aj_backoff_v = 5000000, wifi_aj_count_v = 0;
+long wifi_aj_want_get(void) { return (long)wifi_aj_want_v; }
+long long wifi_aj_want_set(long v) { wifi_aj_want_v = (unsigned int)v; return 0; }
+long wifi_aj_next_get(void) { return (long)wifi_aj_next_v; }
+long long wifi_aj_next_set(long v) { wifi_aj_next_v = (unsigned int)v; return 0; }
+long wifi_aj_backoff_get(void) { return (long)wifi_aj_backoff_v; }
+long long wifi_aj_backoff_set(long v) { wifi_aj_backoff_v = (unsigned int)v; return 0; }
+long wifi_aj_count_get(void) { return (long)wifi_aj_count_v; }
+long long wifi_aj_count_bump(void) { wifi_aj_count_v++; return 0; }
+static volatile unsigned int wifi_aj_due_v = 0;
+long wifi_aj_due_get(void) { return (long)wifi_aj_due_v; }
+long long wifi_aj_due_set(long v) { wifi_aj_due_v = (unsigned int)v; return 0; }
 long wifi_ka_c_get(void) { return (long)wifi_ka_c_v; }
 long wifi_ka_t_get(void) { return (long)wifi_ka_t_v; }
 long wifi_ka_sent_get(void) { return (long)wifi_ka_sent_v; }

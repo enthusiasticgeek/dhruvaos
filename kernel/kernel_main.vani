@@ -3771,6 +3771,16 @@ extern "C" fn wifi_ka_t_get() -> u32;
 extern "C" fn wifi_ka_sent_get() -> u32;
 extern "C" fn wifi_ka_mark(c: u32, t: u32) -> i64;
 extern "C" fn wifi_ka_sent_bump() -> i64;
+extern "C" fn wifi_aj_want_get() -> u32;
+extern "C" fn wifi_aj_want_set(v: u32) -> i64;
+extern "C" fn wifi_aj_next_get() -> u32;
+extern "C" fn wifi_aj_next_set(v: u32) -> i64;
+extern "C" fn wifi_aj_backoff_get() -> u32;
+extern "C" fn wifi_aj_backoff_set(v: u32) -> i64;
+extern "C" fn wifi_aj_count_get() -> u32;
+extern "C" fn wifi_aj_count_bump() -> i64;
+extern "C" fn wifi_aj_due_get() -> u32;
+extern "C" fn wifi_aj_due_set(v: u32) -> i64;
 extern "C" fn wifi_rxs_recov_bump() -> i64;
 extern "C" fn wifi_rxs_recov_get() -> u32;
 extern "C" fn wifi_txhw_get() -> u32;
@@ -23273,18 +23283,29 @@ fn tcp_checksum(src_ip: u32, dst_ip: u32, frame: mut ref i64, tcp_offset: i64, t
 }
 
 fn tcp_build_header(frame: mut ref i64, tcp_offset: i64, src_port: u32, dst_port: u32, seq: u32, ack: u32, flags: u32, window: u32, payload: mut ref i64, payload_len: i64, src_ip: u32, dst_ip: u32) -> i64 {
-  let tcp_len: i64 = 20 + payload_len;
+  // 2026-11-29: every SYN / SYN-ACK carries the MSS option (RFC 9293
+  // 3.7.1). Without it the peer must assume 536: a 4 MB WiFi kernel upload
+  // arrived as ~8,500 frames of ~480 bytes, and every per-frame cost (USB
+  // transfer, TCP, one ACK each) was paid ~2.7x too often.
+  let is_syn: i64 = if (flags & tcp_flag_syn()) != (0 as u32) { 1 } else { 0 };
+  let opt_len: i64 = if is_syn == 1 { 4 } else { 0 };
+  let tcp_len: i64 = 20 + opt_len + payload_len;
   let hdr: [u8; 20] = netstack_tcp_header_only(src_port, dst_port, seq, ack, flags, window);
   let hi: i64 = 0;
   while hi < 20 {
     let _ = buf_write_byte(frame, (tcp_offset + hi) as u32, hdr[hi] as u32);
     hi = hi + 1;
   }
-  let i: i64 = 0;
-  while i < payload_len {
-    let b: u32 = buf_read_byte(payload, i as u32);
-    let _ = buf_write_byte(frame, (tcp_offset + 20 + i) as u32, b);
-    i = i + 1;
+  if is_syn == 1 {
+    let mtu_mss: i64 = netif_get_mtu() - 40;
+    let mss: i64 = if mtu_mss > 1460 { 1460 } else { if mtu_mss < 536 { 536 } else { mtu_mss } };
+    let _ = buf_write_byte(frame, (tcp_offset + 12) as u32, 0x60 as u32);   // data offset 6 words
+    let _ = buf_write_byte(frame, (tcp_offset + 20) as u32, 2 as u32);      // kind MSS
+    let _ = buf_write_byte(frame, (tcp_offset + 21) as u32, 4 as u32);      // length
+    let _ = buf_write_u16_be(frame, tcp_offset + 22, mss as u32);
+  }
+  if payload_len > 0 {
+    let _ = dh_memcpy_off(frame, (tcp_offset + 20 + opt_len) as u32, payload, 0 as u32, payload_len as u32);
   }
   let checksum: u32 = tcp_checksum(src_ip, dst_ip, frame, tcp_offset, tcp_len);
   let _ = buf_write_u16_be(frame, tcp_offset + 16, checksum);
@@ -42563,6 +42584,23 @@ fn task_e() -> i64 {
         }
       }
     }
+    // 2026-11-29: automatic re-join. A station that loses its association
+    // (AP deauth, e.g. reason 16 on a failed group rekey; or link loss)
+    // used to stay down until someone typed `wifi join` -- an upload was
+    // lost that way. After a successful `wifi join`, task_e re-joins:
+    // first try 5 s after the drop, then doubling backoff up to 5 min.
+    if (wifi_aj_want_get() == (1 as u32)) && (wifi_link_is_up() == 0) && (netif_fg_session_get() == (0 as u32)) {
+      let aj_now: u32 = mmio_read_u32(TIMER_CLO);
+      if wifi_aj_next_get() == (0 as u32) {
+        let _ = wifi_aj_next_set(wrapping_add(aj_now, wifi_aj_backoff_get()) | (1 as u32));
+      } else {
+        if (wrapping_sub(aj_now, wifi_aj_next_get()) < (0x80000000 as u32)) && (wifi_aj_due_get() == (0 as u32)) {
+          // the join itself (seconds, deep stack: join + DHCP) runs in the
+          // shell task when it is idle -- see wifi_autojoin_run
+          let _ = wifi_aj_due_set(1 as u32);
+        }
+      }
+    }
     let dhcp_retried: i64 = if netif_fg_session_get() != (0 as u32) { 0 } else { dhcp_client_check_discover_retry(dhcp_my_mac) };
     // WiFi: catch the reply to a just-(re)sent DISCOVER/REQUEST now,
     // while it's at the front of the RX FIFO (see dhcp_client_pump).
@@ -48699,11 +48737,27 @@ fn shell_dispatch() -> i64 {
     }
     if shell_word_matches(line_buf, sub_start, sub_end, "join") == 1 {
       let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
-      let _ = wifi_real_join();
+      let jr: i64 = wifi_real_join();
       let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+      if jr == 0 {
+        let _ = wifi_aj_want_set(1 as u32);   // from now on, re-join automatically if the link drops
+        let _ = wifi_aj_next_set(0 as u32);
+        let _ = wifi_aj_backoff_set(5000000 as u32);
+      }
       return 0;
     }
     // 2026-11-26: data-path status (wifi_link_*). Read-only.
+    if shell_word_matches(line_buf, sub_start, sub_end, "drop") == 1 {
+      // test aid: leave the AP (Deauthentication, reason 3) and mark the
+      // link down, as an AP deauth would -- the automatic re-join follows
+      let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+      let _ = wifi_send_deauth_leaving();
+      let _ = wifi_link_down(2);
+      let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+      let _ = uart_puts("wifi drop: left the AP; automatic re-join is ");
+      let _ = uart_puts(if wifi_aj_want_get() == (1 as u32) { "armed\n" } else { "not armed (no successful wifi join yet)\n" });
+      return 0;
+    }
     if shell_word_matches(line_buf, sub_start, sub_end, "link") == 1 {
       let st: mut ref i64 = wifi_link_state_scratch_get();
       if wifi_link_is_up() == 0 {
@@ -52030,7 +52084,13 @@ fn task_f() -> i64 {
     } else {
     let ready: u32 = shell_get_line_ready();
     if ready == (0 as u32) {
-      let _ = task_sleep_ms(1000);
+      if wifi_aj_due_get() == (1 as u32) {
+        let _ = dhruva_prio_lock(2);
+        let _ = wifi_autojoin_run();
+        let _ = dhruva_prio_unlock(3);
+      } else {
+        let _ = task_sleep_ms(1000);
+      }
     } else {
       // Round 76: shell_dispatch handles every command, most of which
       // touch DharaFS's shared state (ls/cat/write/rm/mkdir/stat/...)
@@ -57577,6 +57637,29 @@ fn wifi_link_count_inc(link: mut ref i64, off: i64) -> i64 {
 
 // 802.11 Null Data frame to the AP (FC 0x48, ToDS): header only, never
 // encrypted. Caller holds the DWC2 mutex.
+// Runs a due automatic re-join (task_f, idle, same locks as `wifi join`).
+fn wifi_autojoin_run() -> i64 {
+  let _ = wifi_aj_due_set(0 as u32);
+  if (wifi_aj_want_get() != (1 as u32)) || (wifi_link_is_up() == 1) { let _ = wifi_aj_next_set(0 as u32); return 0; }
+  let _ = wifi_aj_count_bump();
+  let _ = uart_puts("wifi: link lost -- re-joining automatically (attempt ");
+  let _ = uart_put_i64(wifi_aj_count_get() as i64);
+  let _ = uart_puts(")\n");
+  let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+  let r: i64 = wifi_real_join();
+  let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+  if r == 0 {
+    let _ = wifi_aj_backoff_set(5000000 as u32);
+    let _ = wifi_aj_next_set(0 as u32);
+  } else {
+    let nb0: u32 = wifi_aj_backoff_get();
+    let nb: u32 = if nb0 >= (150000000 as u32) { 300000000 as u32 } else { nb0 * (2 as u32) };
+    let _ = wifi_aj_backoff_set(nb);
+    let _ = wifi_aj_next_set(wrapping_add(mmio_read_u32(TIMER_CLO), nb) | (1 as u32));
+  }
+  return r;
+}
+
 fn wifi_send_null_keepalive() -> i64 {
   let st: mut ref i64 = wifi_link_state_scratch_get();
   let f: mut ref i64 = dhruva_scratch_slot(65, 32);
@@ -58154,6 +58237,19 @@ fn wifi_group_rekey_handle(link: mut ref i64, eth: mut ref i64, eth_len: i64) ->
   let _ = buf_write_byte(fr, 13 as u32, 0x8E as u32);
   let _ = buf_copy_bytes(fr, 14 as u32, reply, 0 as u32, 99 as u32);
   let st: i64 = wifi_link_send_eth(fr, 14 + 99);
+  // 2026-11-29 diagnostics: the first real-HW rekey ended in DEAUTH reason
+  // 16 although both replies were sent -- log what came in and went out.
+  let _ = uart_puts("wifi: rekey DIAG msg1 key_info=0x");
+  let _ = uart_put_hex32(buf_read_u16_be(eap, 5 as u32));
+  let _ = uart_puts(" replay=");
+  let ri: i64 = 0;
+  while ri < 8 { let _ = uart_put_hex_byte(buf_read_byte(eap, (9 + ri) as u32)); ri = ri + 1; }
+  let _ = uart_puts(" eapol_ver=");
+  let _ = uart_put_i64(buf_read_byte(eap, 0 as u32) as i64);
+  let _ = uart_puts(" reply2/2=");
+  ri = 0;
+  while ri < 99 { let _ = uart_put_hex_byte(buf_read_byte(reply, ri as u32)); ri = ri + 1; }
+  let _ = uart_puts("\n");
   let _ = uart_puts("wifi: group key rekey handled (keyid=");
   let _ = uart_put_i64(wifi_gtk_keyid_get() as i64);
   let _ = uart_puts(if st == 0 { ", reply 2/2 sent)\n" } else { ", reply 2/2 TX FAILED)\n" });
