@@ -2257,7 +2257,10 @@ sleep_ticks_diag_skip:
 .global sched_diag_putc
 sched_diag_putc:
     push {r0-r3, lr}
-    bl uart_tx_ring_push_and_drain_impl
+    bl uart_txq_push_impl          /* 2026-12-01: TX queue (boot/uart_txq.S) */
+    mrs r0, cpsr
+    tst r0, #0x80                  /* IRQs masked (fatal / halt paths): no TX */
+    blne uart_txq_flush_sync       /* interrupt will come -- drain by polling */
     pop {r0-r3, lr}
     bx lr
 
@@ -2469,8 +2472,7 @@ resume_pc_sentinel_bad:
      * "restore the caller's expectation" concern the way there would
      * be anywhere else this flag is touched -- only getting this
      * diagnostic itself OUT over the wire matters from this point on. */
-    mov r0, #0
-    bl uart_pio_busy_set
+    /* (2026-12-01: the uart_pio_busy flag is gone with the old ring) */
     ldr r0, =resume_pc_sentinel_msg1
     bl sched_diag_puts
     mov r0, r4

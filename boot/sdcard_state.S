@@ -1252,7 +1252,10 @@ sdhost_fill_cmd_exit:
  * from the caller's point of view. */
 sdhost_diag_putc:
     push {r0-r3, lr}
-    bl uart_tx_ring_push_and_drain_impl
+    bl uart_txq_push_impl          /* 2026-12-01: TX queue (boot/uart_txq.S) */
+    mrs r0, cpsr
+    tst r0, #0x80                  /* IRQs masked (fatal / halt paths): no TX */
+    blne uart_txq_flush_sync       /* interrupt will come -- drain by polling */
     pop {r0-r3, lr}
     bx lr
 

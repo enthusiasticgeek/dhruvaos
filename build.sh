@@ -336,7 +336,7 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/csprng_state.S" -o "${BUILD_DIR}/csprng_state.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/uart_tx_ring_state.S" -o "${BUILD_DIR}/uart_tx_ring_state.o"
+  "${ROOT}/boot/uart_txq.S" -o "${BUILD_DIR}/uart_txq.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/uart_capture_state.S" -o "${BUILD_DIR}/uart_capture_state.o"
@@ -416,7 +416,7 @@ arm-none-eabi-gcc -nostdlib -ffreestanding \
   "${BUILD_DIR}/fb_state.o" \
   "${BUILD_DIR}/crashlog_scratch.o" \
   "${BUILD_DIR}/csprng_state.o" \
-  "${BUILD_DIR}/uart_tx_ring_state.o" \
+  "${BUILD_DIR}/uart_txq.o" \
   "${BUILD_DIR}/uart_capture_state.o" \
   "${BUILD_DIR}/dma_uart_state.o" \
   "${BUILD_DIR}/kernel_main.o" "${BUILD_DIR}/runtime_stubs.o" \

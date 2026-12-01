@@ -2786,9 +2786,7 @@ extern "C" fn dma_uart_tx_start(buf: mut ref i64, byte_count: u32) -> u32;
 // by uart_putc around its own hardware touch; checked (never waited
 // on) by the two ring-drain functions before THEY touch hardware.
 #[stack_cost(bytes=1)]
-extern "C" fn uart_pio_busy_set(v: u32) -> i64;
 #[stack_cost(bytes=1)]
-extern "C" fn uart_pio_busy_get() -> u32;
 #[stack_cost(bytes=8)]
 extern "C" fn dma_uart_tx_busy() -> u32;
 // Diagnostic only (TASK #357 real-HW follow-up, fifth attempt) -- see
@@ -3783,6 +3781,8 @@ extern "C" fn usb_rxq_fg_task_set(id: u32) -> i64;
 // HDMI console / desktop with keyboard and mouse -- both in vani:
 use "usb_hidq.vani";
 use "ui/ui.vani";
+// 2026-12-01: wake-up latency probe (`latency` command)
+use "rtprobe.vani";
 // the only non-vani pieces: an LDREX/STREX slot reservation for the
 // console mirror ring (boot/ui_state.S) and the font bitmap (boot/font8x16.S)
 #[stack_cost(bytes=4)]
@@ -3940,7 +3940,6 @@ extern "C" fn usb_wifi_set_ap_short_preamble(value: u32) -> u32;
 // (the first attempt, at 6 separate extern round-trips per byte,
 // blew irq_dispatch's own WCET budget from real ARM call overhead).
 #[stack_cost(bytes=12)]
-extern "C" fn uart_tx_ring_push_and_drain(c: u32) -> u32;
 
 // Task #319 regression fix (2026-10-02): gating the tick-dot's own
 // uart_putc_nonblocking(46) call behind boot_debug_enabled() silently
@@ -3952,7 +3951,25 @@ extern "C" fn uart_tx_ring_push_and_drain(c: u32) -> u32;
 // called directly from already-privileged FIQ context, same as uart_
 // tx_ring_push_and_drain_impl's own "already privileged" path.
 #[stack_cost(bytes=20)]
-extern "C" fn uart_tx_ring_drain_only() -> i64;
+// 2026-12-01: interrupt-driven UART TX queue (boot/uart_txq.S)
+#[stack_cost(bytes=16)]
+extern "C" fn uart_txq_push(c: u32) -> u32;
+#[stack_cost(bytes=40)]
+extern "C" fn uart_txq_puts_from(s: Str, off: u32) -> u32;
+#[stack_cost(bytes=16)]
+extern "C" fn uart_txq_isr() -> i64;
+#[stack_cost(bytes=16)]
+extern "C" fn uart_txq_tick() -> i64;
+#[stack_cost(bytes=24)]
+extern "C" fn uart_txq_flush_sync() -> i64;
+extern "C" fn uart_txq_init() -> i64;
+#[stack_cost(bytes=16)]
+extern "C" fn uart_txq_set_ready(v: u32) -> i64;
+extern "C" fn uart_txq_drop_count_bump() -> i64;
+#[stack_cost(bytes=16)]
+extern "C" fn uart_txq_push_nb(c: u32) -> i64;
+extern "C" fn uart_txq_stat(i: u32) -> u32;
+extern "C" fn uart_cpu_is_usr() -> u32;
 
 // Task #317 follow-up ("implement it. fix limitation", 2026-10-02):
 // generic UART-output capture, fixing the DHDL roadmap's own long-
@@ -5590,6 +5607,7 @@ fn fb_self_check() -> i64 {
 }
 
 fn uart_init() -> i64 {
+  let _ = uart_txq_init();   // 2026-12-01: empty TX queue, polled until uart_rx_irq_init
   let _ = gpio_uart_alt_init();
 
   // BUG (round 18 audit, 2026-08-28): gpio_uart_alt_init() just wrote
@@ -5671,6 +5689,7 @@ fn uart_rx_irq_init() -> i64 {
   // GPU IRQ 57 (UART0) is bit 25 of the controller's second
   // enable/pending register group (IRQs 32-63).
   let _ = mmio_write_u32(ic_enable2, 0x02000000 as u32);
+  let _ = uart_txq_set_ready(1 as u32);   // 2026-12-01: TX queue now interrupt-driven
   return 0;
 }
 
@@ -5694,88 +5713,10 @@ fn uart_putc(c: i64) -> i64 {
     }
     return 0;
   }
-  let _ = con_putc(c as u32);   // 2026-11-30: HDMI console mirror (kernel/ui/ui.vani), no-op when off
-  // TASK #357 real-HW follow-up (2026-10-17), ninth attempt: this
-  // function's own "wait while FIFO full" loop below only waits for
-  // hardware FIFO ROOM, not for any DMA transfer still feeding the
-  // SAME FIFO from uart_puts's own DMA branch (which no longer
-  // busy-waits for full completion before returning -- see that
-  // function's own prior commit). Without this check, a PIO write
-  // from here (the non-DMA fallback loop, or uart_put_hex32's own
-  // digit-by-digit calls -- the exact pattern every "uart_puts(prefix)
-  // + uart_put_hex32(value)" call site in this file uses) can race
-  // straight into the FIFO ahead of bytes the DMA engine hasn't gotten
-  // around to writing yet (DREQ-paced, slower than a direct CPU
-  // write) -- confirmed on real hardware: literal prefixes and their
-  // own immediately-following hex digits came out reordered relative
-  // to each other ("SD DIAG: s" + hex value + "dhost_init entry..."
-  // instead of the correct order) the moment the post-start busy-wait
-  // was removed from uart_puts. Waiting HERE, at the one common
-  // primitive every PIO write path already goes through, restores
-  // correct wire ordering for back-to-back DMA+PIO call sequences
-  // while still letting an uart_puts call's own transfer drain in the
-  // background for as long as nothing else touches the UART --
-  // exactly the overlap dharafs_init()'s real SD I/O needed. Gated
-  // identically to uart_puts's own DMA branch so this adds zero cost
-  // (one cheap, already-false condition check) whenever DMA adoption
-  // itself is off, including every QEMU regression run.
-  if (UART_DMA_ADOPT_FOR_REAL_HARDWARE == 1) && (uart_dma_ready_get() == (1 as u32)) {
-    // 2026-11-09: same root-cause fix as uart_puts's own matching wait
-    // (see that function's own header comment for the full "why") --
-    // this call site is reached from every PIO write path, typically
-    // while a caller higher up (uart_puts, for its CRLF-then-byte
-    // writes; uart_put_hex32's own digit loop, called while ITS caller
-    // already holds ceiling=0) is holding the same most-restrictive
-    // ceiling. An uncapped-in-real-time, zero-kick spin here is exactly
-    // as dangerous as the one already fixed in uart_puts.
-    let putc_pre_busy_t0: u32 = mmio_read_u32(TIMER_CLO);
-    while (dma_uart_tx_busy() == (1 as u32)) && (wrapping_sub(mmio_read_u32(TIMER_CLO), putc_pre_busy_t0) < (200000 as u32)) {
-      if hardware_is_real_hw_get() == (1 as u32) {
-        let _ = watchdog_kick();
-      }
-    }
-  }
-  let uart_fr: i64 = UART_FR;
-  let uart_dr: i64 = UART_DR;
-  // TASK #357 real-HW follow-up (2026-10-17): confirmed as the real
-  // root cause of a scheduler-resume-state corruption reproduced
-  // identically on BOTH a DMA-enabled and a plain-PIO-only build --
-  // see uart_pio_busy_set's own header comment (boot/uart_tx_ring_
-  // state.S) for the full writeup. Set for the whole remainder of this
-  // call (both the CR-before-LF write below and the real byte write),
-  // not just the final write, since the CR write touches the exact
-  // same hardware FIFO a racing tick's own ring-drain could land on.
-  let _ = uart_pio_busy_set(1 as u32);
-  // ROUND 2026-09-16: a raw terminal in the mode picocom uses for real-
-  // hardware debugging does NOT translate a bare LF (\n, 0x0A) into a
-  // full CRLF the way virtually every text-file tool/editor silently
-  // does when reading a SAVED log back afterward -- LF alone just
-  // moves the cursor down one row, without returning it to column 0,
-  // so every one of this kernel's own `uart_puts("...\n")` calls (the
-  // overwhelming majority of them, throughout the whole file) produced
-  // a real, live "staircase" indentation effect on an actual picocom
-  // session that was completely invisible in every saved log this
-  // investigation had looked at up to this point, since `cat`/`grep`/
-  // any ordinary text reader already normalizes a bare LF into a real
-  // newline before a human ever sees it. Fixed at the single lowest
-  // common layer (this function) rather than touching every print
-  // call site across the file: emit a CR (\r, 0x0D) immediately before
-  // any LF, matching the standard "onlcr" behavior a full terminal
-  // driver would normally provide, which this bare UART has none of.
-  // 2026-11-30: both FIFO-space waits are BOUNDED. A 16-byte FIFO drains
-  // in ~1.4 ms at 115200 baud, so UART_TX_WAIT_US (50 ms) never fires on a
-  // working UART; if the transmitter ever stalls, the byte is dropped and
-  // counted (uart_tx_stall_count, shown by `diagnose`) instead of this
-  // task spinning forever -- uart_puts holds dhruva_prio_lock(0), so an
-  // unbounded spin here starves every task in the system.
-  if c == 10 {
-    let _ = uart_tx_wait_space(uart_fr);
-    let _ = mmio_write_u8(uart_dr, 13 as u8);
-  }
-  let _ = uart_tx_wait_space(uart_fr);
-  let _ = mmio_write_u8(uart_dr, c as u8);
-  let _ = uart_pio_busy_set(0 as u32);
-  return 0;
+  // 2026-12-01: bytes go into the interrupt-driven TX queue
+  // (boot/uart_txq.S) -- no PIO wait on the wire, no DMA, no ceiling.
+  let _ = con_putc(c as u32);   // HDMI console mirror (kernel/ui/ui.vani), no-op when off
+  return uart_txq_put(c as u32);
 }
 
 // Best-effort, WCET-safe single-char write for hard-RT contexts.
@@ -5795,22 +5736,28 @@ fn uart_putc(c: i64) -> i64 {
 // cannot block -- still fully WCET-provable, just no longer silently
 // lossy under ordinary contention (only drops if the ring itself is
 // full, a 64-byte buffer versus the hardware FIFO's own 16 bytes).
-const UART_TX_WAIT_US: u32 = 50000;
-const UART_TX_STALL_COUNTER: i64 = 0x006E1800;   // docs/RAM_MAP.md; cleared at boot (kernel_main)
-// Wait (bounded) for TX FIFO space (FR bit 5 TXFF clear). Returns 1 when
-// space appeared, 0 on timeout (stall counted).
-fn uart_tx_wait_space(uart_fr: i64) -> i64 {
-  let t0: u32 = mmio_read_u32(TIMER_CLO);
-  while wrapping_sub(mmio_read_u32(TIMER_CLO), t0) < UART_TX_WAIT_US {
-    if (mmio_read_u32(uart_fr) & (0x20 as u32)) == (0 as u32) {
-      return 1;
-    }
+
+// 2026-12-01: TX queue (boot/uart_txq.S) helpers.
+const UART_TXQ_MAX_WAITS: i64 = 4000;
+// The queue is full: let it drain. A task (USR mode) sleeps one tick so
+// lower-priority work keeps running; privileged code (boot, before the
+// scheduler) drains by polling instead.
+fn uart_txq_wait_room() -> i64 {
+  if uart_cpu_is_usr() == (1 as u32) {
+    return task_sleep_ticks(1);   // direct: keeps 512-byte demo-task stacks within budget
   }
-  let _ = mmio_write_u32(UART_TX_STALL_COUNTER, mmio_read_u32(UART_TX_STALL_COUNTER) + (1 as u32));
-  return 0;
+  return uart_txq_flush_sync();
 }
-fn uart_tx_stall_count() -> u32 {
-  return mmio_read_u32(UART_TX_STALL_COUNTER);
+fn uart_txq_put(c: u32) -> i64 {
+  let tries: i64 = 0;
+  while tries < UART_TXQ_MAX_WAITS {
+    if uart_txq_push(c) == (0 as u32) {
+      return 0;
+    }
+    let _ = uart_txq_wait_room();
+    tries = tries + 1;
+  }
+  return uart_txq_drop_count_bump();
 }
 
 // 2026-11-30: NOT mirrored to the HDMI console -- this is the interrupt-
@@ -5818,8 +5765,10 @@ fn uart_tx_stall_count() -> u32 {
 // echo inside irq_dispatch). Keyboard echo is mirrored by ui_shell_inject
 // in task context instead.
 fn uart_putc_nonblocking(c: i64) -> i64 {
-  let _ = uart_tx_ring_push_and_drain(c as u32);
-  return 0;
+  // 2026-12-01: one push into the TX queue; dropped (and counted) if full.
+  // A single assembly call per byte: irq_dispatch's RX echo runs this up
+  // to 128 x per interrupt under a 130000-cycle WCET budget.
+  return uart_txq_push_nb(c as u32);
 }
 
 // Bounded, non-blocking hex-digit printer for hard-RT contexts (this
@@ -6028,155 +5977,47 @@ const UART_DMA_MIN_LEN: i64 = 8;
 const UART_DMA_SCRATCH_CAP: i64 = 512;
 
 fn uart_puts(s: Str) -> i64 {
-  let saved_prio: u32 = current_eff_prio();
-  let _ = dhruva_prio_lock(0);
+  // 2026-12-01: no dhruva_prio_lock(0) any more. The old version held the
+  // highest ceiling while bytes went out on the wire (~87 us each at
+  // 115200), blocking every task -- hard-RT included -- for milliseconds
+  // per line. Now the whole string is copied into the TX queue inside one
+  // short masked section (boot/uart_txq.S, <= 256 bytes per section) and
+  // the PL011 TX interrupt sends it. A line stays atomic unless the
+  // 16 KB queue is full, in which case the caller waits (outside any
+  // lock) and continues.
   if (shell_get_line_ready() == (0 as u32)) && (shell_get_line_len() > (0 as u32)) {
     let _ = uart_putc(13);
     let _ = uart_putc(10);
   }
   let n: i64 = str_len_bytes(s);
-  let used_dma: i64 = 0;
-  // 2026-11-30: never DMA while a capture is active (`cat /dev/<name>`):
-  // the DMA path bypasses uart_putc's capture hook, so long strings went
-  // straight to the wire while short ones and digits were captured.
-  if (UART_DMA_ADOPT_FOR_REAL_HARDWARE == 1) && (uart_capture_get_active() == (0 as u32)) && (uart_dma_ready_get() == (1 as u32)) && (n >= UART_DMA_MIN_LEN) && (n <= UART_DMA_SCRATCH_CAP) {
-    // TASK #357 real-HW follow-up (2026-10-17), fourth attempt: this
-    // function's own scratch buffer (uart_dma_scratch_get()) is ONE
-    // persistent buffer shared across every call -- dma_uart_tx_start's
-    // own busy-check (see its header comment) only guards against
-    // starting a SECOND transfer while a first is active; it does
-    // nothing to protect the buffer itself, which this function was
-    // about to overwrite via buf_write_byte below BEFORE ever calling
-    // dma_uart_tx_start. If a prior call's own busy-wait below exited
-    // (cap or genuine completion race) while that transfer's DMA engine
-    // was still mid-flight reading this exact buffer, overwriting it
-    // here corrupts BOTH the still-draining prior message and this new
-    // one -- confirmed on real hardware: back-to-back SD DIAG lines
-    // came out with their literal text dropped/garbled while the
-    // separately-PIO'd hex digit insertions stayed intact, exactly the
-    // signature of the scratch buffer being clobbered mid-DMA-read.
-    // Wait for the buffer to be genuinely free FIRST, same iteration
-    // cap reasoning as the post-start wait below.
-    //
-    // ROOT-CAUSE FIX (2026-11-09, real-HW kernelupload-stream stall +
-    // critconfig watchdog-reset investigation): this used to be a bare
-    // 20,000,000-iteration spin cap, no wall-clock bound, no watchdog
-    // kick -- and it runs INSIDE this function's own dhruva_prio_lock(0)
-    // hold (line above), ceiling=0, the single most restrictive level
-    // in the system: literally every other ceiling-protected section
-    // (including kernelupload's own ceiling=2 SD writes) blocks for as
-    // long as this wait runs, regardless of how unrelated the two are.
-    // uart_puts is called from EVERYWHERE in this codebase, completely
-    // unaware of maintenance_mode (unlike task_c/task_e/task_fsq, which
-    // all already defer to it for exactly this class of risk) -- it was
-    // never a candidate for that treatment because nobody expected a
-    // plain print to become a multi-second blocker. Normal case: the
-    // previous DMA transfer finishes within its own real wire time
-    // (worst case ~44.4ms for the longest string this driver ever DMAs,
-    // UART_DMA_SCRATCH_CAP(512) bytes at 115200 baud) -- comfortably
-    // inside a few hundred iterations. But if the DMA engine itself
-    // ever genuinely stops making progress (CS.ACTIVE never clears --
-    // a real hardware-level stall, plausible once real USB/SD traffic
-    // shares the same AHB bus with this engine, which this driver never
-    // had to contend with before real WiFi/BT/Ethernet hardware was
-    // attached this session), the OLD cap had no real-time meaning at
-    // all (20,000,000 iterations could be under a second or many
-    // seconds depending on CPU clock -- this board's own DVFS governor
-    // was separately found this session to throttle to 250MHz) and
-    // fired zero watchdog kicks the entire time -- live-reproduced
-    // twice: kernelupload stream stalls that correlate with nothing in
-    // DharaFS/SD (sd_write_worst_us measured a healthy 10232us during
-    // one such stall -- the SD card itself was never the bottleneck),
-    // and a real hardware watchdog reset during the very first
-    // encrypted critconfig write (heavy, boot-diagnostic-adjacent
-    // uart_puts traffic at the time). Fixed the same way every other
-    // potentially-long masked/spinning loop in this codebase already
-    // is (sdhost_wait_transfer_complete, the SD fifo-drain loop): a
-    // real TIMER_CLO wall-clock bound, generous but finite (200ms,
-    // ~4.5x the worst-case genuine completion time), with the watchdog
-    // kicked every iteration -- this loop is expected to exit almost
-    // immediately in the overwhelming common case, so the extra read
-    // costs nothing there, and it buys a hard ceiling on how long
-    // ceiling=0 can ever be held here instead of an unbounded, clock-
-    // speed-dependent guess.
-    let pre_busy_t0: u32 = mmio_read_u32(TIMER_CLO);
-    while (dma_uart_tx_busy() == (1 as u32)) && (wrapping_sub(mmio_read_u32(TIMER_CLO), pre_busy_t0) < (200000 as u32)) {
-      if hardware_is_real_hw_get() == (1 as u32) {
-        let _ = watchdog_kick();
-      }
+  if uart_capture_get_active() == (1 as u32) {
+    let ci: i64 = 0;
+    while ci < n {
+      let _ = uart_putc(str_byte_at(s, ci));
+      ci = ci + 1;
     }
-    // TASK #357 real-HW follow-up (2026-10-17), seventh attempt: THE
-    // actual data-corruption root cause, found via the D0/D1
-    // diagnostics once the VC-bus DEST_AD fix (above commit) finally
-    // got real bytes reaching the wire at all -- confirmed byte-exact
-    // against raw hardware output, not theorized: this DMA engine has
-    // NO native byte-width mode (see dma_uart_init's own header
-    // comment -- SRC_WIDTH/DEST_WIDTH are only 32-bit or 128-bit), and
-    // SRC_INC increments the source address by the configured WIDTH
-    // (4 bytes here), not by 1 byte, per the datasheet's own SRC_INC
-    // field description. With a densely-packed byte buffer as
-    // SOURCE_AD, each 32-bit source read pulls in 4 real bytes at
-    // once, but the fixed, 8-bit-wide UART0 DR destination (DEST_INC=0)
-    // only latches the LOW byte of each 32-bit bus write and silently
-    // discards the other 3 -- so only every 4th source byte (offsets
-    // 0,4,8,...) ever reached the wire. Confirmed byte-for-byte: for
-    // "SD DIAG: sdhost_init entry, TIMER_CLO=0x", indices 0,4,8,12,...
-    // spell out exactly "SI oi rTRO", the real garbled output captured
-    // on real hardware. This project's own earlier comment ("the DMA
-    // can deal with byte aligned transfers... a plain byte array is
-    // correct") was a genuine misread -- the datasheet's "buffering and
-    // packing misaligned accesses" text describes memory-to-memory
-    // transfers where BOTH ends increment, not a fixed-address 8-bit
-    // peripheral register paired with 32-bit-wide source reads.
-    // Fix: spread each real byte to its own 4-byte-aligned slot (byte i
-    // goes at scratch offset i*4, matching what the hardware already
-    // does with a 32-bit SRC_WIDTH) and tell the DMA engine to move
-    // n*4 bytes (n 32-bit beats) instead of n. The 3 padding bytes
-    // per slot are never inspected by the 8-bit-wide destination, so
-    // they're left as whatever the persistent scratch buffer already
-    // holds -- never a correctness-relevant value.
-    let scratch: mut ref i64 = uart_dma_scratch_get();
-    let i: i64 = 0;
-    while i < n {
-      let b: i64 = str_byte_at(s, i);
-      let _ = buf_write_byte(scratch, (i * 4) as u32, b as u32);
-      let _ = con_putc(b as u32);
-      i = i + 1;
-    }
-    let start_status: u32 = dma_uart_tx_start(scratch, (n * 4) as u32);
-    // TASK #357 real-HW follow-up (2026-10-17), eighth attempt: this
-    // function used to busy-wait HERE for the transfer's full
-    // completion before returning -- confirmed on real hardware to be
-    // a genuine, severe regression, not a correctness requirement:
-    // dharafs_init() (many back-to-back uart_puts calls interleaved
-    // with real SD I/O) took 3.6s with this busy-wait in place, vs
-    // ~230ms on the non-DMA path, long enough to blow the watchdog's
-    // deadline. Plain PIO uart_putc only blocks until the hardware
-    // FIFO has room for ONE more byte, not full drain -- successive
-    // short calls let the tail of each message keep draining in the
-    // background while the CPU moves on to the NEXT call's own work,
-    // overlapping real transmission time with real other work. Fully
-    // blocking here on EVERY call serialized every message's entire
-    // wire time with zero overlap, the opposite of DMA's whole point
-    // (freeing the CPU, not parking it in a spin loop). The ONLY
-    // correctness-critical synchronization is the pre-write busy-wait
-    // above, guarding the shared scratch buffer against a still-in-
-    // flight prior transfer -- this call's own transfer is left
-    // running in the background; the NEXT uart_puts call's own
-    // pre-write wait is what guarantees strict wire ordering.
-    if start_status == (0 as u32) {
-      used_dma = 1;
+    return 0;
+  }
+  if ui_mode_get() != (0 as u32) {
+    let mi: i64 = 0;
+    while mi < n {
+      let _ = con_putc(str_byte_at(s, mi) as u32);
+      mi = mi + 1;
     }
   }
-  if used_dma == 0 {
-    let i2: i64 = 0;
-    while i2 < n {
-      let b2: i64 = str_byte_at(s, i2);
-      let _ = uart_putc(b2);
-      i2 = i2 + 1;
+  let off: u32 = 0 as u32;
+  let tries: i64 = 0;
+  while ((off as i64) < n) && (tries < UART_TXQ_MAX_WAITS) {
+    let next: u32 = uart_txq_puts_from(s, off);
+    if next == off {
+      let _ = uart_txq_wait_room();
+      tries = tries + 1;
     }
+    off = next;
   }
-  let _ = dhruva_prio_unlock(saved_prio as i64);
+  if (off as i64) < n {
+    let _ = uart_txq_drop_count_bump();
+  }
   return 0;
 }
 
@@ -20525,7 +20366,7 @@ fn timer_tick_dispatch() -> i64 {
   let _ = sched_slow_last_clo_set(now);
   let _ = uart_rx_irq_budget_set(UART_RX_IRQ_BUDGET_PER_TICK as u32);
   if uart_rx_deferred_get() == (1 as u32) {
-    let _ = mmio_write_u32(UART_IMSC, 0x50 as u32);
+    let _ = mmio_write_u32(UART_IMSC, (mmio_read_u32(UART_IMSC) & (0x20 as u32)) | (0x50 as u32));   // keep TXIM
     let _ = uart_rx_deferred_set(0 as u32);
   }
 
@@ -20645,7 +20486,7 @@ fn timer_tick_dispatch() -> i64 {
   // this ring's only idle-time drain pump, letting stale backlog bytes
   // from any earlier print splice into later, unrelated output. Drain-
   // only (no push), so a quiet tick enqueues nothing new.
-  let _ = uart_tx_ring_drain_only();
+  let _ = uart_txq_tick();   // 2026-12-01: TX queue safety net (re-arm a lost TX interrupt)
   //
   // '.' instead of "tick\n": uart_puts's own wait loop makes it
   // unboundable under #[wcet(...)] (see uart_putc_nonblocking's
@@ -20788,6 +20629,7 @@ fn irq_dispatch() -> i64 {
   let ic_pending2: i64 = IC_PENDING2;
   let pending2: u32 = mmio_read_u32(ic_pending2);
   if (pending2 & (0x02000000 as u32)) != (0 as u32) {
+    let _ = uart_txq_isr();   // 2026-12-01: TX queue refill (no-op unless TX interrupt)
     let uart_fr: i64 = UART_FR;
     let uart_dr: i64 = UART_DR;
     let uart_icr: i64 = UART_ICR;
@@ -21039,7 +20881,7 @@ fn irq_dispatch() -> i64 {
         let _ = mem_barrier_dmb();
       }
     } else {
-      let _ = mmio_write_u32(UART_IMSC, 0 as u32);
+      let _ = mmio_write_u32(UART_IMSC, mmio_read_u32(UART_IMSC) & (0x20 as u32));   // RX off, keep TXIM
       let _ = uart_rx_deferred_set(1 as u32);
     }
     }
@@ -50836,6 +50678,9 @@ fn shell_dispatch() -> i64 {
     return shell_dispatch_fb(line_buf, cmd_end, line_len);
   }
 
+  if shell_word_matches(line_buf, 0, cmd_end, "latency") == 1 {
+    return shell_dispatch_latency(line_buf, cmd_end, line_len);
+  }
   if shell_word_matches(line_buf, 0, cmd_end, "ui") == 1 {
     return shell_dispatch_ui(line_buf, cmd_end, line_len);
   }
@@ -51491,8 +51336,16 @@ fn shell_dispatch() -> i64 {
     // and printing raw indices without names would be less useful than
     // this, not more -- a future round can extend this if a dynamic
     // task's own accounting is ever actually needed.
-    let _ = uart_puts("  uart tx stalls (byte dropped after 50 ms without FIFO space): ");
-    let _ = uart_put_i64(uart_tx_stall_count() as i64);
+    let _ = uart_puts("  uart tx queue: queued=");
+    let _ = uart_put_i64(uart_txq_stat(0 as u32) as i64);
+    let _ = uart_puts(" high-water=");
+    let _ = uart_put_i64(uart_txq_stat(2 as u32) as i64);
+    let _ = uart_puts("/16383 drops=");
+    let _ = uart_put_i64(uart_txq_stat(1 as u32) as i64);
+    let _ = uart_puts(" re-kicks=");
+    let _ = uart_put_i64(uart_txq_stat(3 as u32) as i64);
+    let _ = uart_puts(" irq-driven=");
+    let _ = uart_put_i64(uart_txq_stat(4 as u32) as i64);
     let _ = uart_puts("\n");
     let _ = uart_puts("  task run-ticks (HIGH/MEDIUM/LOW/IDLE/GC/SHELL): ");
     let _ = uart_put_i64(task_run_ticks_get_at(0 as u32) as i64);
@@ -68386,7 +68239,7 @@ fn kernel_main() -> i64 {
   let _ = bb_boot_snapshot();   // 2026-11-30: save the previous boot's interrupt black box before anything runs
   let _ = usb_hidq_init();   // 2026-11-30: HID poller / split state (before the first tick)
   let _ = ui_init();         // 2026-11-30: UI state (before anything can call con_putc)
-  let _ = mmio_write_u32(UART_TX_STALL_COUNTER, 0 as u32);
+  let _ = rtprobe_init();    // 2026-12-01: latency probe state (off)
   let _ = uart_init();
   // TASK #357 follow-up (2026-10-18): as early as possible -- see
   // boot_quiesce_interrupt_controller's own header comment for the
@@ -70323,6 +70176,18 @@ fn kernel_main() -> i64 {
   let _ = ui_task_label(fsq_task_id, 9 as u32);
   let _ = ui_task_label(wrx_task_id, 10 as u32);
   let _ = ui_task_label(ui_task_id, 11 as u32);
+  // 2026-12-01: wake-up latency probe, priority 0 (highest), parked until
+  // `latency start` (kernel/rtprobe.vani)
+  let rtp_stack_bytes: u32 = 8192 as u32;
+  let rtp_stack: mut ref i64 = dhruva_alloc_stack_domain(rtp_stack_bytes as u32, 12 as u32);
+  let _ = stack_canary_set_base(12 as u32, rtp_stack);
+  let rtp_task_id: u32 = task_create_usr(task_rtprobe, rtp_stack, rtp_stack_bytes, 0 as u32);
+  let rtp_stack_usr: mut ref i64 = dhruva_alloc_usrstack_domain(rtp_stack_bytes as u32, rtp_task_id);
+  let _ = usr_sp_table_set_at(rtp_task_id, stack_region_top(rtp_stack_usr, rtp_stack_bytes as i64));
+  let _ = ui_task_label(rtp_task_id, 12 as u32);
+  let _ = uart_puts("task_create: latency probe task id=");
+  let _ = uart_put_i64(rtp_task_id as i64);
+  let _ = uart_puts("\n");
 
   let _ = uart_puts("BOOT DIAG: checkpoint 15 (pre-PASS), TIMER_CLO=0x");
   let _ = uart_put_hex32(mmio_read_u32(TIMER_CLO));

@@ -248,6 +248,8 @@ swi_entry_skip_usr_sp_capture:
     beq swi_do_crit_exit
     cmp r7, #11
     beq swi_do_fatal_halt
+    cmp r7, #12
+    beq swi_do_uart_txq_puts
     b swi_return_to_usr        /* unknown syscall number -- no-op,
                                * fall straight through to the restore
                                * rather than doing anything undefined */
@@ -385,7 +387,11 @@ swi_fatal_halt_spin:
  * through this trap when called from genuine USR mode, calling
  * uart_tx_ring_push_and_drain_impl directly otherwise. */
 swi_do_uart_tx_ring:
-    bl uart_tx_ring_push_and_drain_impl
+    bl uart_txq_push_impl          /* 2026-12-01: interrupt-driven TX queue (uart_txq.S) */
+    b swi_return_to_usr
+
+swi_do_uart_txq_puts:
+    bl uart_txq_puts_impl          /* r0 = string, r1 = offset -> r0 = new offset */
     b swi_return_to_usr
 
 /* Task #253 Phase 3 instrumentation round (2026-09-19): real,

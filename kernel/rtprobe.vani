@@ -1,0 +1,188 @@
+// kernel/rtprobe.vani -- wake-up latency probe (cyclictest-style), 2026-12-01.
+// Pulled into kernel_main.vani with `use`.
+//
+// A priority-0 task (the highest) repeatedly asks to wake at an absolute
+// time T = now + period and records how late it actually runs:
+//   lateness = (time it runs again) - T
+// With the periodic tick it can only sleep whole ticks, so it sleeps the
+// smallest tick count that never wakes early; the measured lateness then
+// includes the tick quantization (up to one tick) plus every source of
+// scheduling delay (priority ceilings, masked sections, interrupt work).
+// rtprobe_sleep_until_us() is the single place that turns T into a sleep,
+// so a finer-grained timer improves the number without touching the probe.
+//
+// Off by default: the task sleeps indefinitely and costs nothing.
+// Shell: `latency start [period_ms] | stop | reset | show`.
+
+const RTP_G: i64 = 0x006E1A00;   // state block (docs/RAM_MAP.md)
+const RTP_ON: i64 = 0;
+const RTP_TASK: i64 = 4;
+const RTP_PERIOD: i64 = 8;       // us
+const RTP_COUNT: i64 = 12;
+const RTP_SUM: i64 = 16;         // us, saturating
+const RTP_WORST: i64 = 20;
+const RTP_LAST: i64 = 24;
+const RTP_BEST: i64 = 28;
+const RTP_HIST: i64 = 32;        // 8 buckets
+const RTP_END: i64 = 64;
+
+fn rtp(off: i64) -> i64 {
+  return mmio_read_u32(RTP_G + off) as i64;
+}
+fn rtp_w(off: i64, v: i64) -> i64 {
+  let _ = mmio_write_u32(RTP_G + off, (v & 0xFFFFFFFF) as u32);
+  return 0;
+}
+fn rtprobe_init() -> i64 {
+  let a: i64 = 0;
+  while a < RTP_END {
+    let _ = rtp_w(a, 0);
+    a = a + 4;
+  }
+  let _ = rtp_w(RTP_TASK, 0xFF);
+  let _ = rtp_w(RTP_PERIOD, 10000);
+  let _ = rtp_w(RTP_BEST, 0xFFFFFFFF);
+  return 0;
+}
+fn rtprobe_reset() -> i64 {
+  let _ = rtp_w(RTP_COUNT, 0);
+  let _ = rtp_w(RTP_SUM, 0);
+  let _ = rtp_w(RTP_WORST, 0);
+  let _ = rtp_w(RTP_LAST, 0);
+  let _ = rtp_w(RTP_BEST, 0xFFFFFFFF);
+  let b: i64 = 0;
+  while b < 8 {
+    let _ = rtp_w(RTP_HIST + b * 4, 0);
+    b = b + 1;
+  }
+  return 0;
+}
+fn rtp_bucket(us: i64) -> i64 {
+  if us < 20 { return 0; }
+  if us < 50 { return 1; }
+  if us < 100 { return 2; }
+  if us < 250 { return 3; }
+  if us < 500 { return 4; }
+  if us < 1000 { return 5; }
+  if us < 2000 { return 6; }
+  return 7;
+}
+fn rtp_bucket_label(b: i64) -> Str {
+  if b == 0 { return "   <20us"; }
+  if b == 1 { return "   <50us"; }
+  if b == 2 { return "  <100us"; }
+  if b == 3 { return "  <250us"; }
+  if b == 4 { return "  <500us"; }
+  if b == 5 { return "    <1ms"; }
+  if b == 6 { return "    <2ms"; }
+  return "   >=2ms";
+}
+fn rtp_record(late: i64) -> i64 {
+  let _ = rtp_w(RTP_COUNT, rtp(RTP_COUNT) + 1);
+  let sum: i64 = rtp(RTP_SUM) + late;
+  let _ = rtp_w(RTP_SUM, if sum > 0xFFFFFFFF { 0xFFFFFFFF } else { sum });
+  let _ = rtp_w(RTP_LAST, late);
+  if late > rtp(RTP_WORST) {
+    let _ = rtp_w(RTP_WORST, late);
+  }
+  if late < rtp(RTP_BEST) {
+    let _ = rtp_w(RTP_BEST, late);
+  }
+  let a: i64 = RTP_HIST + rtp_bucket(late) * 4;
+  return rtp_w(a, rtp(a) + 1);
+}
+
+// Sleep until absolute CLO time `target` (never early). The one place a
+// finer timer plugs in.
+fn rtprobe_sleep_until_us(target: u32) -> i64 {
+  let now: u32 = mmio_read_u32(TIMER_CLO);
+  let rem: u32 = wrapping_sub(target, now);
+  if rem >= (0x80000000 as u32) {
+    return 0;                         // already past
+  }
+  // k-th tick boundary from now is at now + (0, tick] + (k-1)*tick, so
+  // k = ceil(rem / tick) + 1 never wakes before target
+  let ticks: i64 = ((rem as i64) + (SCHED_TICK_US as i64) - 1) / (SCHED_TICK_US as i64) + 1;
+  return task_sleep_ticks(ticks);
+}
+
+fn task_rtprobe() -> i64 {
+  let _ = rtp_w(RTP_TASK, current_task_get() as i64);
+  while true {
+    if rtp(RTP_ON) == 0 {
+      let _ = task_sleep_ms(3600000);   // woken by `latency start`
+    } else {
+      let period: u32 = rtp(RTP_PERIOD) as u32;
+      let target: u32 = wrapping_add(mmio_read_u32(TIMER_CLO), period);
+      let _ = rtprobe_sleep_until_us(target);
+      let late: u32 = wrapping_sub(mmio_read_u32(TIMER_CLO), target);
+      if (rtp(RTP_ON) == 1) && (late < (0x80000000 as u32)) {
+        let _ = rtp_record(late as i64);
+      }
+    }
+  }
+  return 0;
+}
+
+fn rtprobe_show() -> i64 {
+  let n: i64 = rtp(RTP_COUNT);
+  let _ = uart_puts("latency probe: ");
+  let _ = uart_puts(if rtp(RTP_ON) == 1 { "running" } else { "stopped" });
+  let _ = uart_puts(", period ");
+  let _ = uart_put_i64(rtp(RTP_PERIOD) / 1000);
+  let _ = uart_puts(" ms, samples ");
+  let _ = uart_put_i64(n);
+  if n > 0 {
+    let _ = uart_puts(", wake lateness us: avg ");
+    let _ = uart_put_i64(rtp(RTP_SUM) / n);
+    let _ = uart_puts(" min ");
+    let _ = uart_put_i64(rtp(RTP_BEST));
+    let _ = uart_puts(" max ");
+    let _ = uart_put_i64(rtp(RTP_WORST));
+  }
+  let _ = uart_puts("\n");
+  let b: i64 = 0;
+  while b < 8 {
+    let _ = uart_puts(rtp_bucket_label(b));
+    let _ = uart_puts(" ");
+    let _ = uart_put_i64(rtp(RTP_HIST + b * 4));
+    let _ = uart_puts("\n");
+    b = b + 1;
+  }
+  return 0;
+}
+
+fn shell_dispatch_latency(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  let usage: Str = "usage: latency start [period_ms] | stop | reset | show\n";
+  if cmd_end >= line_len {
+    return rtprobe_show();
+  }
+  let a0: i64 = cmd_end + 1;
+  let a0e: i64 = shell_find_space(line_buf, a0, line_len);
+  if shell_word_matches(line_buf, a0, a0e, "start") == 1 {
+    let a1: i64 = a0e + 1;
+    if a1 < line_len {
+      let ms: i64 = shell_parse_decimal(line_buf, a1, shell_find_space(line_buf, a1, line_len));
+      if (ms >= 1) && (ms <= 1000) {
+        let _ = rtp_w(RTP_PERIOD, ms * 1000);
+      }
+    }
+    let _ = rtprobe_reset();
+    let _ = rtp_w(RTP_ON, 1);
+    let _ = dhruva_wake_task(rtp(RTP_TASK) as u32);
+    return rtprobe_show();
+  }
+  if shell_word_matches(line_buf, a0, a0e, "stop") == 1 {
+    let _ = rtp_w(RTP_ON, 0);
+    return rtprobe_show();
+  }
+  if shell_word_matches(line_buf, a0, a0e, "reset") == 1 {
+    let _ = rtprobe_reset();
+    return rtprobe_show();
+  }
+  if shell_word_matches(line_buf, a0, a0e, "show") == 1 {
+    return rtprobe_show();
+  }
+  let _ = uart_puts(usage);
+  return 0;
+}

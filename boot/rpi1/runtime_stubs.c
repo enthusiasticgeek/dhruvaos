@@ -54,7 +54,9 @@ static void dhruva_dprintf_putc(char c) {
     *uart_dr = (unsigned int)(unsigned char)c;
 }
 
+extern long long uart_txq_flush_sync(void);
 static void dhruva_dprintf_puts(const char *s) {
+    (void)uart_txq_flush_sync();   /* 2026-12-01: send what the TX queue still holds first */
     while (*s != '\0') {
         dhruva_dprintf_putc(*s);
         s = s + 1;
@@ -422,6 +424,7 @@ static void dhruva_oom_putc(char c) {
 }
 
 static void dhruva_oom_puts(const char *s) {
+    (void)uart_txq_flush_sync();   /* 2026-12-01: send what the TX queue still holds first */
     while (*s != '\0') {
         dhruva_oom_putc(*s);
         s = s + 1;
