@@ -103,8 +103,10 @@ mkdir -p "${BUILD_DIR}"
 "${CC}" -c -mgeneral-regs-only -ffreestanding \
   "${ROOT}/boot/rpi4/netconfig_state.S" -o "${BUILD_DIR}/rpi4_netconfig_state.o"
 
-"${CC}" -c -nostdlib -ffreestanding \
-  "${ROOT}/boot/rpi4/runtime_stubs_rpi4.c" -o "${BUILD_DIR}/rpi4_runtime_stubs.o"
+# 2026-12-01: the runtime is vani (kernel/rt/runtime_rpi4.vani); this is
+# only its logic-free primitives
+"${CC}" -c -mgeneral-regs-only -ffreestanding \
+  "${ROOT}/boot/rpi4/rt_prim_rpi4.S" -o "${BUILD_DIR}/rpi4_rt_prim.o"
 
 "${VANIC}" emit "${ROOT}/kernel/kernel_main_rpi4.vani" --backend=llvm \
   --stack-depth-entry=kmain_rpi4_vani --stack-depth-max=57344 \
@@ -124,7 +126,7 @@ llc -mtriple="${TRIPLE}" -filetype=obj \
   "${BUILD_DIR}/rpi4_arp_state.o" "${BUILD_DIR}/rpi4_filter_state.o" \
   "${BUILD_DIR}/rpi4_tcp_state.o" "${BUILD_DIR}/rpi4_dhcp_state.o" \
   "${BUILD_DIR}/rpi4_dhcp_server_state.o" "${BUILD_DIR}/rpi4_netconfig_state.o" \
-  "${BUILD_DIR}/kernel_main_rpi4.o" "${BUILD_DIR}/rpi4_runtime_stubs.o" \
+  "${BUILD_DIR}/kernel_main_rpi4.o" "${BUILD_DIR}/rpi4_rt_prim.o" \
   -o "${BUILD_DIR}/dhruva_rpi4.elf"
 
 echo "Built ${BUILD_DIR}/dhruva_rpi4.elf"

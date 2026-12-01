@@ -1,5 +1,12 @@
 # DharaFS User Manual
 
+> 2026-12-01: `test/host_harness/` (a C test driver around a September
+> snapshot of the kernel) was removed when DhruvaOS and DharaFS moved to
+> vani end to end. Host-side coverage of the filesystem now comes from the
+> standalone DharaFS repo's own vani host suites (round trip, hardening,
+> fsqueue, tier 2, tier 3). References to the harness below are historical.
+
+
 DharaFS ("dhara" — धर, Sanskrit for "bearer/holder") is DhruvaOS's
 log-structured filesystem, implemented entirely in `kernel/
 kernel_main.vani`. This manual describes its on-disk format,
@@ -205,7 +212,7 @@ current file size), tracked automatically:
 |---|---|
 | 0 (default) | SDHOST — the real SD card, used for every real filesystem operation. |
 | 1 | USB mass storage (DWC2 + bulk-only transport), proven as a genuine second backend through the same abstraction. |
-| 2 | `host_virtual_disk_read`/`write` — an in-memory array, used **only** by `test/host_harness/` (the host-side ASAN/UBSAN test driver) to exercise DharaFS's real logic without touching real hardware. Dead code on real hardware; production `runtime_stubs.c` always fails this path if somehow reached. |
+| 2 | `host_virtual_disk_read`/`write` — an in-memory array, used **only** by `test/host_harness/` (the host-side ASAN/UBSAN test driver) to exercise DharaFS's real logic without touching real hardware. Dead code on real hardware; production `kernel/rt/runtime.vani` always fails this path if somehow reached. |
 
 **Media (at-rest) encryption (round 62, AEAD upgrade round 69)**
 applies orthogonally to which backend above is selected — hooked

@@ -1,5 +1,12 @@
 # DharaFS portability: extracting it for use by other kernels
 
+> 2026-12-01: `test/host_harness/` (a C test driver around a September
+> snapshot of the kernel) was removed when DhruvaOS and DharaFS moved to
+> vani end to end. Host-side coverage of the filesystem now comes from the
+> standalone DharaFS repo's own vani host suites (round trip, hardening,
+> fsqueue, tier 2, tier 3). References to the harness below are historical.
+
+
 Scoped out on request (2026-09-05); **Tiers 1, 2, and 3 are now all built,
 standalone, and verified**, in their own repository: `~/source/dharafs`
 (Apache 2.0, kosh package `dharafs`). This document is the feasibility/effort analysis that

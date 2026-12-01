@@ -540,7 +540,7 @@ milestone), `heap_stress.py` (reboot-loop heap growth detection),
 the most sensitive detector this project has for a corrupted UART byte
 stream, since it does a strict decode of the raw serial capture; see
 `feedback_aapcs_callee_saved_registers_asm` in project memory for why
-that matters). `test/host_harness/` runs DharaFS + crypto logic under
+that matters). `test/host_harness/` (removed 2026-12-01; superseded by the DharaFS repo's vani host suites) ran DharaFS + crypto logic under
 ASAN/UBSAN as an ordinary host process — see its own `README.md`.
 
 ## 7. See also
