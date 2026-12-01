@@ -202,8 +202,6 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
 
 
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm ${DMA_UART_STATE_CFLAGS:-} \
-  "${ROOT}/boot/dma_uart_state.S" -o "${BUILD_DIR}/dma_uart_state.o"
 
 # 2026-12-01: the kernel runtime is vani (kernel/rt/runtime.vani); this
 # is only its logic-free machine primitives + the heap arena
@@ -221,7 +219,6 @@ arm-none-eabi-gcc -nostdlib -ffreestanding \
   "${BUILD_DIR}/boot.o" "${BUILD_DIR}/mmu_init.o" "${BUILD_DIR}/context_switch.o" \
   "${BUILD_DIR}/irq_entry.o" "${BUILD_DIR}/fiq_entry.o" "${BUILD_DIR}/swi_entry.o" "${BUILD_DIR}/vectors.o" \
   "${BUILD_DIR}/sdcard_state.o" \
-  "${BUILD_DIR}/dma_uart_state.o" \
   "${BUILD_DIR}/kernel_main.o" "${BUILD_DIR}/rt_prim.o" \
   -lgcc \
   -o "${BUILD_DIR}/dhruva.elf"
