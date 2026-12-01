@@ -76,6 +76,17 @@ boot_entry:
 
     ldr sp, =_stage0_stack_top
 
+    /* 2026-12-01: zero .bss -- the vani stage0 keeps its state in
+     * zero-initialised `static` storage (the C version relied on RAM
+     * happening to be zero for its own `static done = 0`). */
+    ldr r0, =__bss_start
+    ldr r1, =__bss_end
+    mov r2, #0
+stage0_bss_clear:
+    cmp r0, r1
+    strlo r2, [r0], #4
+    blo stage0_bss_clear
+
     bl stage0_main
 
     /* stage0_main() never legitimately returns -- it either jumps into
@@ -88,3 +99,46 @@ boot_entry:
 stage0_fault_from_asm:
     mov r0, #0
     bl stage0_fault
+
+/* ---- 2026-12-01: primitives for the vani stage0 (boot/stage0/stage0.vani) */
+
+/* i64 stage0_dsb(void) / stage0_dmb(void): data synchronization / memory barrier */
+.global stage0_dsb
+stage0_dsb:
+    mov r0, #0
+    mcr p15, 0, r0, c7, c10, 4
+    mov r1, #0
+    bx lr
+
+.global stage0_dmb
+stage0_dmb:
+    mov r0, #0
+    mcr p15, 0, r0, c7, c10, 5
+    mov r1, #0
+    bx lr
+
+/* stage0_jump_kernel(u32 arg): make the loaded image visible to
+ * instruction fetch (DSB, invalidate I+D caches, TLBs, branch predictor,
+ * DSB, prefetch flush), then enter it at 0x00200000 with r0 = arg. */
+.global stage0_jump_kernel
+stage0_jump_kernel:
+    mov r4, r0
+    mov r0, #0
+    mcr p15, 0, r0, c7, c10, 4
+    mcr p15, 0, r0, c7, c7, 0
+    mcr p15, 0, r0, c8, c7, 0
+    mcr p15, 0, r0, c7, c5, 6
+    mcr p15, 0, r0, c7, c10, 4
+    mcr p15, 0, r0, c7, c5, 4
+    mov r0, r4
+    ldr r1, =0x00200000
+    bx r1
+.ltorg
+
+/* void exit(int code): the compiler's trap paths call exit(3) straight
+ * from the trapping function -- pass that call site on to the vani panic
+ * handler (never returns). */
+.global exit
+exit:
+    mov r1, lr
+    b stage0_panic_exit

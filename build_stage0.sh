@@ -16,24 +16,18 @@ mkdir -p "$BUILD_DIR"
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/stage0/stage0_entry.S" -o "${BUILD_DIR}/stage0_entry.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm -nostdlib -ffreestanding -O1 \
-  "${ROOT}/boot/stage0/sdread.c" -o "${BUILD_DIR}/stage0_sdread.o"
-
-# 2026-11-21: stage0_main.c's own real-HW watchdog gate used to need a
-# -D override here (STAGE0_CFLAGS, task #353 follow-up) -- it now
-# self-detects real hardware vs QEMU at runtime (stage0_detect_real_
-# hardware(), same mailbox probe kernel_main.vani's own hardware_is_
-# real_hw_get() uses), so this build is identical for either target.
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm -nostdlib -ffreestanding -O1 \
-  "${ROOT}/boot/stage0/stage0_main.c" -o "${BUILD_DIR}/stage0_main.o"
-
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm -nostdlib -ffreestanding -O1 \
-  "${ROOT}/boot/stage0/sha256.c" -o "${BUILD_DIR}/stage0_sha256.o"
-
+# 2026-12-01: stage0 is vani (boot/stage0/stage0.vani; was stage0_main.c +
+# sdread.c + sha256.c). stage0_entry.S keeps only the vectors, mode/stack
+# setup and machine primitives.
+VANIC="${VANIC:-/home/virgo/source/vani-compiler/target/release/vanic}"
+"${VANIC}" emit "${ROOT}/boot/stage0/stage0.vani" --backend=llvm -o "${BUILD_DIR}/stage0.ll"
+opt -passes=always-inline,mem2reg "${BUILD_DIR}/stage0.ll" -S -o "${BUILD_DIR}/stage0.inl.ll"
+llc -mtriple=armv6-none-eabi -mcpu="${CPU}" -filetype=obj -O1 \
+  -function-sections -data-sections \
+  "${BUILD_DIR}/stage0.inl.ll" -o "${BUILD_DIR}/stage0_vani.o"
 arm-none-eabi-gcc -nostdlib -ffreestanding \
   -Wl,--gc-sections -Wl,-T,"${ROOT}/boot/stage0/link.ld" \
-  "${BUILD_DIR}/stage0_entry.o" "${BUILD_DIR}/stage0_sdread.o" "${BUILD_DIR}/stage0_main.o" \
-  "${BUILD_DIR}/stage0_sha256.o" \
+  "${BUILD_DIR}/stage0_entry.o" "${BUILD_DIR}/stage0_vani.o" \
   -lgcc \
   -o "${BUILD_DIR}/stage0.elf"
 
