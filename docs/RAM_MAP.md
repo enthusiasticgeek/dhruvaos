@@ -9,6 +9,7 @@
 | 0x00600000-0x006CFFFF | DharaFS directory index (boot/dirindex_state.S) | sections 6-9, RW, non-cacheable |
 | 0x006D0000-0x006DFFFF | free | " |
 | 0x006E0000-0x006E13FF | USB split routes, split-control + HID poller state, DMA buffers, report ring (kernel/usb_hidq.vani; cleared by usb_hidq_init at boot) | " |
+| 0x006E1800-0x006E1803 | UART TX stall counter (uart_tx_wait_space; cleared in kernel_main) | " |
 | 0x006F0000-0x006F0FFF | display/input UI state (kernel/ui/ui.vani; cleared by ui_init at boot) | " |
 | 0x00700000-0x009DFFFF | **optional-subsystem arena** (kernel/ui/ui.vani): terminal scrollback 256 KB + console mirror ring 32 KB, carved only when the display is first enabled | " |
 | 0x009F0000-0x009FFFFF | BLACKBOX interrupt ring (survives watchdog reset) | " |
