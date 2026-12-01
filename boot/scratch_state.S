@@ -2779,10 +2779,6 @@ wifi_stat_report_frame_count_get:
     ldr r0, [r0]
     bx lr
 
-.global ptr_to_u32
-ptr_to_u32:
-    bx lr
-
 /* Flush the literal pool for every accessor above, before the
  * 2026-11-26 additions below -- otherwise the file outgrows ldr=
  * literal reach (4 KB) and the assembler rejects the early ones. */

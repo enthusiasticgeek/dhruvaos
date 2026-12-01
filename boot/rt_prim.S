@@ -2,11 +2,10 @@
  * (kernel/rt/runtime.vani) cannot express itself. 2026-12-01: the C
  * runtime (boot/rpi1/runtime_stubs.c) was ported to vani; what remains
  * here is deliberately logic-free -- each routine is one or two
- * instructions, so every decision stays in vani.
+ * instructions, so every decision stays in vani. (2026-12-01: the
+ * address <-> reference identity casts that used to live here are now
+ * the vani builtins addr_ref / addr_bytes / addr_view / ref_addr / str_addr.)
  *
- *   identity casts   address <-> reference views (vani keeps references
- *                    and integers apart; at the machine level both are a
- *                    register holding an address)
  *   CPSR access      read, mask I+F, restore I+F
  *   exit entry       hands the trapping call site (lr) to the vani panic handler
  *   cycle counter    ARM1176 PMU (cp15 c15), clock self-check
@@ -15,25 +14,6 @@
  * AAPCS: r0-r3 arguments/results, nothing callee-saved is touched. */
 
 .section ".text"
-
-/* mut ref i64 / ref [u8; N] / mut ref [u8; N]  <-  u32 address, and back */
-.global u32_to_ptr
-.global u32_to_marr256
-.global arr64_to_u32
-.global str_to_u32
-u32_to_ptr:
-u32_to_marr256:
-arr64_to_u32:
-str_to_u32:
-    bx lr
-
-/* ref [u8; N] view at base + off (a reference derived from a reference) */
-.global ptr_view64
-.global ptr_view256
-ptr_view64:
-ptr_view256:
-    add r0, r0, r1
-    bx lr
 
 /* void exit(int code): the compiler's trap paths end in exit(3), called
  * directly from the trapping function -- pass that call site (lr) on to
