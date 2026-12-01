@@ -144,6 +144,41 @@ def classify(instrs, labels):
     s = list(instrs)
     if not s or s[-1] != "bx lr":
         return None
+    body = [x for x in s[:-1] if x not in ("mov r1, #0",)]
+    # indexed table forms (index in r0, value in r1)
+    m = re.match(r"^ldr (r\d+), =(\w+)$", body[0]) if body else None
+    if m and m.group(2) in labels:
+        reg, lab = m.group(1), m.group(2)
+        rest = body[1:]
+        rest_nz = [x for x in rest if x != "mov r0, #0"]
+        if rest == [f"ldr r0, [{reg}, r0, lsl #2]"] and reg != "r0":
+            return ("load_at", lab, 2)
+        if rest == [f"ldrb r0, [{reg}, r0]"] and reg != "r0":
+            return ("load8_at", lab, 0)
+        if rest_nz == [f"str r1, [{reg}, r0, lsl #2]"] and reg not in ("r0", "r1"):
+            return ("store_at", lab, 2)
+        if rest_nz == [f"strb r1, [{reg}, r0]"] and reg not in ("r0", "r1"):
+            return ("store8_at", lab, 0)
+        # counter increment: ldr rX,=L ; ldr rY,[rX] ; add rY,rY,#k ; str rY,[rX] ; [mov r0, rY | mov r0,#0]
+        if len(rest) in (3, 4) and reg == "r0":
+            a = re.match(r"^ldr (r\d+), \[r0\]$", rest[0])
+            if a:
+                y = a.group(1)
+                b = re.match(rf"^add {y}, {y}, #(\d+)$", rest[1])
+                if b and rest[2] == f"str {y}, [r0]":
+                    tail = rest[3:]
+                    if tail == [f"mov r0, {y}"]:
+                        return ("incr_ret_new", lab, int(b.group(1)))
+                    if tail in ([], ["mov r0, #0"]):
+                        return ("incr", lab, int(b.group(1)))
+        # indexed increment: ldr rX,=L ; ldr rY,[rX, r0, lsl #2] ; add rY,rY,#k ; str rY,[rX, r0, lsl #2] ; mov r0,#0
+        if len(rest_nz) == 3 and reg != "r0":
+            a = re.match(rf"^ldr (r\d+), \[{reg}, r0, lsl #2\]$", rest_nz[0])
+            if a:
+                y = a.group(1)
+                b = re.match(rf"^add {y}, {y}, #(\d+)$", rest_nz[1])
+                if b and rest_nz[2] == f"str {y}, [{reg}, r0, lsl #2]":
+                    return ("incr_at", lab, int(b.group(1)))
     s = s[:-1]
     s = [x for x in s if x not in ("mov r1, #0",)]
     m = re.match(r"^ldr (r\d), =(\w+)$", s[0]) if s else None
@@ -192,13 +227,15 @@ DECL_RE = r'((?:[ \t]*#\[[^\]]*\][ \t]*\n)*)[ \t]*extern "C" fn {name}\s*\(([^)]
 def find_decls(name):
     hits = []
     for f in glob.glob(os.path.join(ROOT, "kernel", "**", "*.vani"), recursive=True):
+        if "rpi4" in os.path.basename(f):   # the Pi 4 build has its own asm
+            continue
         src = open(f).read()
         for m in re.finditer(DECL_RE.format(name=re.escape(name)), src):
             hits.append((f, m))
     return hits
 
 
-def body_for(kind, addr, params, ret):
+def body_for(kind, addr, params, ret, count=0):
     ret = (ret or "i64").strip()
     pnames = [p.split(":")[0].strip() for p in params.split(",") if p.strip()]
     ptypes = [p.split(":", 1)[1].strip() for p in params.split(",") if p.strip()]
@@ -220,6 +257,48 @@ def body_for(kind, addr, params, ret):
         if ret == "bool":
             return "false"
         raise ValueError(f"setter return type {ret}")
+    if kind in ("load_at", "load8_at", "store_at", "store8_at", "incr_at"):
+        if count <= 0:
+            raise ValueError("table size unknown")
+        want = 2 if kind.startswith("store") else 1
+        if len(pnames) != want:
+            raise ValueError(f"{kind} with {len(pnames)} parameters")
+        i, it = pnames[0], ptypes[0]
+        if it not in ("u32", "i64", "i32", "u8", "u16", "u64"):
+            raise ValueError(f"index type {it}")
+        iu = i if it == "u32" else f"({i} as u32)"
+        width = 1 if "8_at" in kind else 4
+        a = f"{addr} + (({iu} as i64) * {width})" if width != 1 else f"{addr} + ({iu} as i64)"
+        guard = f"if {iu} >= ({count} as u32) {{ return {{RET}}; }}  // asm had no bounds check"
+        if kind in ("load_at", "load8_at"):
+            rd = "mmio_read_u32" if width == 4 else "mmio_read_u8"
+            e = f"{rd}({a})" + ("" if width == 4 else " as u32")
+            zero = ret_of("0 as u32")
+            return guard.replace("{RET}", zero) + f"\n  return {ret_of(e)};"
+        if kind == "incr_at":
+            d = done()
+            return (guard.replace("{RET}", d) + f"\n  let _ = mmio_write_u32({a}, wrapping_add(mmio_read_u32({a}), 1 as u32));\n  return {d};")
+        v, vt = pnames[1], ptypes[1]
+        if vt == "u32":
+            v32 = v
+        elif vt == "bool":
+            v32 = f"(if {v} {{ 1 as u32 }} else {{ 0 as u32 }})"
+        elif vt in ("mut ref i64", "ref i64"):
+            v32 = f"ref_addr({v}) as u32"
+        elif vt in ("i64", "i32", "u64", "u16", "u8", "i16", "i8"):
+            v32 = f"{v} as u32"
+        else:
+            raise ValueError(f"value type {vt}")
+        d = done()
+        w = (f"let _ = mmio_write_u32({a}, {v32});" if width == 4 else f"let _ = mmio_write_u8({a}, ({v32}) as u8);")
+        return guard.replace("{RET}", d) + f"\n  {w}\n  return {d};"
+    if kind in ("incr", "incr_ret_new"):
+        if pnames:
+            raise ValueError("increment with parameters")
+        if kind == "incr":
+            return f"let _ = mmio_write_u32({addr}, wrapping_add(mmio_read_u32({addr}), {count} as u32));\n  return {done()};"
+        return (f"let v: u32 = wrapping_add(mmio_read_u32({addr}), {count} as u32);\n  let _ = mmio_write_u32({addr}, v);\n"
+                f"  return {ret_of('v')};")
     if kind in ("load", "load8", "load16"):
         if pnames:
             raise ValueError("getter with parameters")
@@ -285,37 +364,57 @@ def other_asm_refs(path, names):
     return refs
 
 
-def port(path, dry):
+def port(path, dry, hand=()):
     mod = os.path.splitext(os.path.basename(path))[0]
     labels, size, funcs, globals_, errors = parse(path)
     if errors:
         return f"SKIP {mod}: " + "; ".join(errors[:3])
     refs = other_asm_refs(path, list(labels) + list(funcs))
-    if refs:
-        return f"SKIP {mod}: referenced from other asm: " + ", ".join(f"{n}@{f}" for n, f in sorted(refs)[:4])
+    data_refs = sorted((n, f) for n, f in refs if n in labels)
+    if data_refs:
+        return f"SKIP {mod}: storage referenced from other asm: " + ", ".join(f"{n}@{f}" for n, f in data_refs[:4])
+    asm_called = {n for n, _ in refs}          # accessors other asm still calls
     static = "S_" + mod.upper()
-    out_fns, removals, notes = [], [], []
+    out_fns, removals, notes, todo = [], [], [], []
     for name, instrs in funcs.items():
+        decls = find_decls(name)
+        sigs = {(re.sub(r"\s+", " ", m.group(2).strip()), (m.group(3) or "").strip()) for _, m in decls}
+        if len(sigs) > 1:
+            return f"SKIP {mod}: {name} declared with differing signatures {sigs}"
+        if name in hand:
+            if not decls and name not in asm_called:
+                return f"SKIP {mod}: --hand {name} has no vani declaration"
+            params, ret = sigs.pop() if sigs else ("?", "?")
+            todo.append((name, params, ret, name in asm_called))
+            removals += decls
+            continue
+        if not decls:
+            if name in asm_called:
+                return f"SKIP {mod}: {name} is called from other asm but has no vani declaration"
+            notes.append(f"{name} (no vani declaration: dropped)")
+            continue
         c = classify(instrs, labels)
         if c is None:
             return f"SKIP {mod}: routine {name} is not a plain accessor: {' ; '.join(instrs)}"
         kind, lab, k = c
-        decls = find_decls(name)
-        if not decls:
-            notes.append(f"{name} (no vani declaration: dropped)")
-            continue
-        sigs = {(re.sub(r"\s+", " ", m.group(2).strip()), (m.group(3) or "").strip()) for _, m in decls}
-        if len(sigs) != 1:
-            return f"SKIP {mod}: {name} declared with differing signatures {sigs}"
         params, ret = sigs.pop()
-        o = labels[lab] + k
+        if kind.endswith("_at"):
+            o = labels[lab]
+            later = sorted(v for v in labels.values() if v > o) + [size]
+            nbytes = later[0] - o
+            count = nbytes // (1 if kind in ("load8_at", "store8_at") else 4)
+        elif kind.startswith("incr"):
+            o, count = labels[lab], k
+        else:
+            o, count = labels[lab] + k, 0
         addr = f"{static}" + (f" + {o}" if o else "")
         try:
-            body = body_for(kind, addr, params, ret)
+            body = body_for(kind, addr, params, ret, count)
         except ValueError as e:
             return f"SKIP {mod}: {name}: {e}"
         sig = f"fn {name}({params})" + (f" -> {ret}" if ret else "")
-        out_fns.append(f"{sig} {{\n  {body}\n}}")
+        nm = "#[no_mangle]  // called from asm\n" if name in asm_called else ""
+        out_fns.append(f"{nm}{sig} {{\n  {body}\n}}")
         removals += decls
     size = max(16, (size + 15) // 16 * 16)
     hdr = (f"// kernel/state/{mod}.vani -- generated 2026-12-01 by tools/asm_state_to_vani.py\n"
@@ -324,8 +423,23 @@ def port(path, dry):
            f"// Each accessor is one volatile 32-bit load/store, as the asm was.\n\n")
     layout = "\n".join(f"//   +{o:<5d} {n}" for n, o in sorted(labels.items(), key=lambda x: x[1]))
     text = hdr + f"// storage layout ({size} bytes):\n{layout}\nstatic {static}: [u8; {size}];\n\n" + "\n".join(out_fns) + "\n"
+    for name, params, ret, called in todo:
+        text += (f"\n// HAND-PORT: {'#[no_mangle] ' if called else ''}fn {name}({params})"
+                 + (f" -> {ret}" if ret else "") + "\n")
     if dry:
         return f"OK   {mod}: {len(out_fns)} accessors, {size} bytes" + (f" | {'; '.join(notes)}" if notes else "")
+    # every check before any write
+    km = os.path.join(ROOT, "kernel", "kernel_main.vani")
+    ksrc = open(km).read()
+    am = re.search(r'^use "rt/runtime\.vani";[^\n]*\n', ksrc, re.M)
+    if not am:
+        return f"SKIP {mod}: kernel_main.vani has no `use \"rt/runtime.vani\";` line"
+    b = os.path.join(ROOT, "build.sh")
+    bs = open(b).read()
+    pat = re.compile(rf'^[^\n]*\n[^\n]*"\$\{{ROOT\}}/boot/{re.escape(mod)}\.S" -o "\$\{{BUILD_DIR\}}/{re.escape(mod)}\.o"\n', re.M)
+    bm = pat.search(bs)
+    if not bm:
+        return f"SKIP {mod}: build.sh assemble line not found"
     os.makedirs(os.path.join(ROOT, "kernel", "state"), exist_ok=True)
     open(os.path.join(ROOT, "kernel", "state", f"{mod}.vani"), "w").write(text)
     # delete extern declarations (process each file once, all matches)
@@ -337,21 +451,16 @@ def port(path, dry):
         for d in decls:
             src = src.replace(d, "", 1)
         open(f, "w").write(src)
-    km = os.path.join(ROOT, "kernel", "kernel_main.vani")
     src = open(km).read()
     use = f'use "state/{mod}.vani";\n'
     if use not in src:
-        anchor = 'use "rt/runtime.vani";\n'
-        assert anchor in src, "kernel_main.vani has no rt/runtime use line"
-        src = src.replace(anchor, anchor + use, 1)
+        am = re.search(r'^use "rt/runtime\.vani";[^\n]*\n', src, re.M)
+        src = src[:am.end()] + use + src[am.end():]
         open(km, "w").write(src)
-    b = os.path.join(ROOT, "build.sh")
     bs = open(b).read()
-    pat = re.compile(rf'^[^\n]*\n[^\n]*"\$\{{ROOT\}}/boot/{re.escape(mod)}\.S" -o "\$\{{BUILD_DIR\}}/{re.escape(mod)}\.o"\n', re.M)
-    m = pat.search(bs)
-    if not m:
-        return f"WARN {mod}: ported, but build.sh assemble line not found -- fix by hand"
-    bs = bs[:m.start()] + bs[m.end():]
+    bm = pat.search(bs)
+    bs = bs[:bm.start()] + bs[bm.end():]
+    bs = re.sub(rf'^[ \t]*"\$\{{BUILD_DIR\}}/{re.escape(mod)}\.o" \\\n', "", bs, flags=re.M)
     bs = bs.replace(f' "${{BUILD_DIR}}/{mod}.o"', "").replace(f'"${{BUILD_DIR}}/{mod}.o" ', "")
     open(b, "w").write(bs)
     os.remove(path)
@@ -361,8 +470,16 @@ def port(path, dry):
 if __name__ == "__main__":
     args = sys.argv[1:]
     dry = "--dry-run" in args
-    for p in [a for a in args if a != "--dry-run"]:
+    hand = set()
+    rest = []
+    it = iter(args)
+    for a in it:
+        if a == "--hand":       # --hand name,name: routines ported to vani by hand
+            hand |= set(next(it).split(","))
+        elif a != "--dry-run":
+            rest.append(a)
+    for p in rest:
         try:
-            print(port(p, dry))
+            print(port(p, dry, hand))
         except Exception as e:  # report and carry on with the next module
             print(f"SKIP {os.path.basename(p)}: tool error {e!r}")

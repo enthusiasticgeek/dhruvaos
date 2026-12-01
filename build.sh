@@ -142,14 +142,8 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/dharafs_ecc_state.S" -o "${BUILD_DIR}/dharafs_ecc_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/dharafs_wear_state.S" -o "${BUILD_DIR}/dharafs_wear_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/dharafs_suspect_state.S" -o "${BUILD_DIR}/dharafs_suspect_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/dharafs_lscache_state.S" -o "${BUILD_DIR}/dharafs_lscache_state.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/hwdetect_state.S" -o "${BUILD_DIR}/hwdetect_state.o"
@@ -178,14 +172,10 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/dhdl_state.S" -o "${BUILD_DIR}/dhdl_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/wifi_config_state.S" -o "${BUILD_DIR}/wifi_config_state.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/wifi_radio_state.S" -o "${BUILD_DIR}/wifi_radio_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/ble_config_state.S" -o "${BUILD_DIR}/ble_config_state.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/ble_radio_state.S" -o "${BUILD_DIR}/ble_radio_state.o"
@@ -202,35 +192,19 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/tcp_state.S" -o "${BUILD_DIR}/tcp_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/dhcp_state.S" -o "${BUILD_DIR}/dhcp_state.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/dhcp_server_state.S" -o "${BUILD_DIR}/dhcp_server_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/kernlog_state.S" -o "${BUILD_DIR}/kernlog_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/uart_rx_budget_state.S" -o "${BUILD_DIR}/uart_rx_budget_state.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/mailbox_state.S" -o "${BUILD_DIR}/mailbox_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/usb_msd_state.S" -o "${BUILD_DIR}/usb_msd_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/usb_net_state.S" -o "${BUILD_DIR}/usb_net_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/usb_bt_state.S" -o "${BUILD_DIR}/usb_bt_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/usb_wifi_state.S" -o "${BUILD_DIR}/usb_wifi_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/wifi_efuse_state.S" -o "${BUILD_DIR}/wifi_efuse_state.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/wifi_txtrace_state.S" -o "${BUILD_DIR}/wifi_txtrace_state.o"
@@ -238,14 +212,8 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/kernelupload_state.S" -o "${BUILD_DIR}/kernelupload_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/critical_config_state.S" -o "${BUILD_DIR}/critical_config_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/usb_hub_state.S" -o "${BUILD_DIR}/usb_hub_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/usb_hid_state.S" -o "${BUILD_DIR}/usb_hid_state.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/fw_state.S" -o "${BUILD_DIR}/fw_state.o"
@@ -256,11 +224,7 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/ssh_auth_state.S" -o "${BUILD_DIR}/ssh_auth_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/media_crypto_state.S" -o "${BUILD_DIR}/media_crypto_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/fault_inject_state.S" -o "${BUILD_DIR}/fault_inject_state.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/diag_ring_state.S" -o "${BUILD_DIR}/diag_ring_state.o"
@@ -286,26 +250,14 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/ed25519_scratch.S" -o "${BUILD_DIR}/ed25519_scratch.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/pki_state.S" -o "${BUILD_DIR}/pki_state.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/aead_hkdf_scratch.S" -o "${BUILD_DIR}/aead_hkdf_scratch.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/wpa2_hmac_state.S" -o "${BUILD_DIR}/wpa2_hmac_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/aes_ccmp_scratch.S" -o "${BUILD_DIR}/aes_ccmp_scratch.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/eapol_key_scratch.S" -o "${BUILD_DIR}/eapol_key_scratch.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/wpa_ptk_scratch.S" -o "${BUILD_DIR}/wpa_ptk_scratch.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/wpa_handshake_state.S" -o "${BUILD_DIR}/wpa_handshake_state.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/keccak_scratch.S" -o "${BUILD_DIR}/keccak_scratch.o"
@@ -322,8 +274,6 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/stack_canary.S" -o "${BUILD_DIR}/stack_canary.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/dharafs_crypto2_state.S" -o "${BUILD_DIR}/dharafs_crypto2_state.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/fb_state.S" -o "${BUILD_DIR}/fb_state.o"
@@ -331,8 +281,6 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/crashlog_scratch.S" -o "${BUILD_DIR}/crashlog_scratch.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/csprng_state.S" -o "${BUILD_DIR}/csprng_state.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/uart_txq.S" -o "${BUILD_DIR}/uart_txq.o"
@@ -361,38 +309,24 @@ arm-none-eabi-gcc -nostdlib -ffreestanding \
   "${BUILD_DIR}/boot.o" "${BUILD_DIR}/mmu_init.o" "${BUILD_DIR}/context_switch.o" \
   "${BUILD_DIR}/irq_entry.o" "${BUILD_DIR}/fiq_entry.o" "${BUILD_DIR}/swi_entry.o" "${BUILD_DIR}/vectors.o" \
   "${BUILD_DIR}/sdcard_state.o" "${BUILD_DIR}/dharafs_buf.o" \
-  "${BUILD_DIR}/dharafs_state.o" "${BUILD_DIR}/dharafs_ecc_state.o" "${BUILD_DIR}/dharafs_wear_state.o" \
-  "${BUILD_DIR}/dharafs_suspect_state.o" "${BUILD_DIR}/dharafs_lscache_state.o" "${BUILD_DIR}/hwdetect_state.o" "${BUILD_DIR}/shell_state.o" \
+  "${BUILD_DIR}/dharafs_state.o" "${BUILD_DIR}/dharafs_ecc_state.o" \
+  "${BUILD_DIR}/hwdetect_state.o" "${BUILD_DIR}/shell_state.o" \
   "${BUILD_DIR}/governor_state.o" "${BUILD_DIR}/usb_power_state.o" "${BUILD_DIR}/pmccntr_state.o" \
   "${BUILD_DIR}/uart_clock_state.o" "${BUILD_DIR}/throttled_state.o" \
   "${BUILD_DIR}/log_state.o" \
   "${BUILD_DIR}/dhdl_state.o" \
-  "${BUILD_DIR}/wifi_config_state.o" \
   "${BUILD_DIR}/wifi_radio_state.o" \
-  "${BUILD_DIR}/ble_config_state.o" \
   "${BUILD_DIR}/ble_radio_state.o" \
   "${BUILD_DIR}/netif_state.o" \
   "${BUILD_DIR}/arp_state.o" "${BUILD_DIR}/scratch_state.o" \
-  "${BUILD_DIR}/tcp_state.o" "${BUILD_DIR}/dhcp_state.o" \
+  "${BUILD_DIR}/tcp_state.o" \
   "${BUILD_DIR}/dhcp_server_state.o" \
-  "${BUILD_DIR}/kernlog_state.o" \
-  "${BUILD_DIR}/uart_rx_budget_state.o" \
   "${BUILD_DIR}/mailbox_state.o" \
-  "${BUILD_DIR}/usb_msd_state.o" \
-  "${BUILD_DIR}/usb_net_state.o" \
-  "${BUILD_DIR}/usb_bt_state.o" \
-  "${BUILD_DIR}/usb_wifi_state.o" \
-  "${BUILD_DIR}/wifi_efuse_state.o" \
   "${BUILD_DIR}/wifi_txtrace_state.o" \
   "${BUILD_DIR}/kernelupload_state.o" \
-  "${BUILD_DIR}/critical_config_state.o" \
-  "${BUILD_DIR}/usb_hub_state.o" \
-  "${BUILD_DIR}/usb_hid_state.o" \
   "${BUILD_DIR}/fw_state.o" \
   "${BUILD_DIR}/auth_state.o" \
   "${BUILD_DIR}/ssh_auth_state.o" \
-  "${BUILD_DIR}/media_crypto_state.o" \
-  "${BUILD_DIR}/fault_inject_state.o" \
   "${BUILD_DIR}/diag_ring_state.o" \
   "${BUILD_DIR}/gatt_state.o" \
   "${BUILD_DIR}/gatt_server_state.o" \
@@ -401,22 +335,14 @@ arm-none-eabi-gcc -nostdlib -ffreestanding \
   "${BUILD_DIR}/snapshot_state.o" \
   "${BUILD_DIR}/x25519_scratch.o" \
   "${BUILD_DIR}/ed25519_scratch.o" \
-  "${BUILD_DIR}/pki_state.o" \
   "${BUILD_DIR}/aead_hkdf_scratch.o" \
-  "${BUILD_DIR}/wpa2_hmac_state.o" \
-  "${BUILD_DIR}/aes_ccmp_scratch.o" \
-  "${BUILD_DIR}/eapol_key_scratch.o" \
-  "${BUILD_DIR}/wpa_ptk_scratch.o" \
-  "${BUILD_DIR}/wpa_handshake_state.o" \
   "${BUILD_DIR}/keccak_scratch.o" \
   "${BUILD_DIR}/mlkem_scratch.o" \
   "${BUILD_DIR}/tls13_scratch.o" \
   "${BUILD_DIR}/ssh_scratch.o" \
   "${BUILD_DIR}/stack_canary.o" \
-  "${BUILD_DIR}/dharafs_crypto2_state.o" \
   "${BUILD_DIR}/fb_state.o" \
   "${BUILD_DIR}/crashlog_scratch.o" \
-  "${BUILD_DIR}/csprng_state.o" \
   "${BUILD_DIR}/uart_txq.o" \
   "${BUILD_DIR}/uart_capture_state.o" \
   "${BUILD_DIR}/dma_uart_state.o" \
