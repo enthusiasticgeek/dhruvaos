@@ -1,0 +1,767 @@
+// kernel/usb_hidq.vani -- DWC2 split transactions + HID interrupt-IN
+// poller (2026-11-30). Pulled into kernel_main.vani with `use`.
+//
+// Why: on the Pi 1B every external USB port sits behind the LAN9512, a
+// HIGH-speed hub. Keyboards, mice and nearly every Bluetooth dongle are
+// low/full speed, and the host can only reach those through the hub's
+// transaction translator (TT) with split transactions: a START-split
+// (SSPLIT) hands the packet to the TT, a COMPLETE-split (CSPLIT) collects
+// the result. The DWC2 does each half in hardware; software sequences
+// them (the model Linux dwc2 hcd_intr.c and Circle use). QEMU's hcd-dwc2
+// ignores HCSPLT and its hub is full-speed only, so splits are verified
+// on the real board; QEMU exercises the same poller in direct mode.
+//
+// Two users:
+//  1. usb_sx_control(): a complete control transfer (SETUP / DATA /
+//     STATUS) to a split-routed device, synchronous on channel 0 -- used
+//     by enumeration through dwc2_control_in/_out/_no_data.
+//  2. The HID poller: interrupt-IN endpoints of keyboards / mice on DWC2
+//     channel 2, one channel time-multiplexed across up to 4 endpoints.
+//     usb_hq_tick() (1 kHz scheduler tick, FIQ mode) starts a transaction
+//     when one is due; the channel-2 halt interrupt (usb_hq_service, IRQ
+//     mode with FIQ masked) sequences SSPLIT -> CSPLIT -> NYET retries and
+//     queues each report into a ring, waking the UI task. Off (nothing
+//     registered, or usb_hq_enable(0)): the tick hook is one load and a
+//     branch.
+//
+// Channel map: 0 control / bulk-OUT (polled), 1 WiFi bulk-IN queue,
+// 2 HID interrupt-IN (here).
+//
+// State lives in a fixed, otherwise unused RAM block (docs/RAM_MAP.md),
+// mapped read-write non-cacheable, so the DMA buffers need no cache
+// maintenance (bus alias 0x4xxxxxxx). usb_hidq_init() clears it at boot,
+// before the first scheduler tick.
+
+const SX_ROUTES: i64 = 0x006E0000;     // 128 x u32: bit0 split, bit1 low-speed, hub<<8, port<<16
+const SX_STAT: i64 = 0x006E0200;       // u32 x 12 (see usb_sx_stat_get), +44 = current PID
+const SX_SETUP_DMA: i64 = 0x006E0300;  // 8 bytes
+const SX_DATA_DMA: i64 = 0x006E0340;   // 64 bytes
+const HQ_G: i64 = 0x006E0400;          // poller globals (offsets below)
+const HQ_EP: i64 = 0x006E0600;         // 4 x 128-byte endpoint records
+const HQ_DMA: i64 = 0x006E0800;        // 64 bytes
+const HQ_RING: i64 = 0x006E1000;       // 32 x 32-byte report slots
+const HQ_END: i64 = 0x006E1400;
+
+const DWC2_REGS: i64 = 0x20980000;
+const SYS_CLO: i64 = 0x20003004;
+const IRQ_ENABLE1: i64 = 0x2000B210;
+
+// HCINT bits
+const HI_XFERCOMPL: i64 = 0x001;
+const HI_CHHLTD: i64 = 0x002;
+const HI_AHBERR: i64 = 0x004;
+const HI_STALL: i64 = 0x008;
+const HI_NAK: i64 = 0x010;
+const HI_ACK: i64 = 0x020;
+const HI_NYET: i64 = 0x040;
+const HI_XACTERR: i64 = 0x080;
+const HI_BBLERR: i64 = 0x100;
+const HI_FRMOVRUN: i64 = 0x200;
+const HI_DATATGL: i64 = 0x400;
+
+const PID_DATA0: i64 = 0;
+const PID_DATA1: i64 = 2;
+const PID_SETUP: i64 = 3;
+
+const HQ_CH: i64 = 2;
+const HQ_MAX_EP: i64 = 4;
+const HQ_RING_SLOTS: i64 = 32;
+
+// poller globals (byte offsets in HQ_G)
+const HG_ON: i64 = 0;
+const HG_STATE: i64 = 4;     // 0 idle, 1 SSPLIT, 2 CSPLIT, 3 direct
+const HG_CUR: i64 = 8;
+const HG_RR: i64 = 12;
+const HG_T_START: i64 = 16;
+const HG_FRAME_START: i64 = 20;
+const HG_IRQS: i64 = 24;
+const HG_STUCK: i64 = 28;
+const HG_DROPS: i64 = 32;
+const HG_WAKE: i64 = 36;
+const HG_HEAD: i64 = 40;
+const HG_TAIL: i64 = 44;
+const HG_POP_SLOT: i64 = 48;
+
+// endpoint record fields (byte offsets)
+const HE_USED: i64 = 0;
+const HE_ACTIVE: i64 = 4;
+const HE_DEV: i64 = 8;
+const HE_EP: i64 = 12;
+const HE_MPS: i64 = 16;
+const HE_KIND: i64 = 20;
+const HE_IFACE: i64 = 24;
+const HE_INTERVAL: i64 = 28;
+const HE_PID: i64 = 32;
+const HE_STALLED: i64 = 36;
+const HE_XACT: i64 = 40;
+const HE_NYET: i64 = 44;
+const HE_DUE: i64 = 48;
+const HE_POLLS: i64 = 52;
+const HE_REPORTS: i64 = 56;
+const HE_NAKS: i64 = 60;
+const HE_NYETS: i64 = 64;
+const HE_ERRS: i64 = 68;
+const HE_STALLS: i64 = 72;
+
+// ---- memory / register helpers ----
+fn m32(a: i64) -> i64 {
+  return mmio_read_u32(a) as i64;
+}
+fn w32(a: i64, v: i64) -> i64 {
+  let _ = mmio_write_u32(a, (v & 0xFFFFFFFF) as u32);
+  return 0;
+}
+fn dwc(off: i64) -> i64 {
+  return m32(DWC2_REGS + off);
+}
+fn dwc_w(off: i64, v: i64) -> i64 {
+  return w32(DWC2_REGS + off, v);
+}
+fn hc(ch: i64, off: i64) -> i64 {
+  return dwc(0x500 + ch * 0x20 + off);
+}
+fn hc_w(ch: i64, off: i64, v: i64) -> i64 {
+  return dwc_w(0x500 + ch * 0x20 + off, v);
+}
+fn clo_now() -> i64 {
+  return m32(SYS_CLO);
+}
+fn us_since(t0: i64) -> i64 {
+  return (clo_now() - t0) & 0xFFFFFFFF;
+}
+fn hg(off: i64) -> i64 {
+  return m32(HQ_G + off);
+}
+fn hg_w(off: i64, v: i64) -> i64 {
+  return w32(HQ_G + off, v);
+}
+fn he(i: i64, off: i64) -> i64 {
+  return m32(HQ_EP + i * 128 + off);
+}
+fn he_w(i: i64, off: i64, v: i64) -> i64 {
+  return w32(HQ_EP + i * 128 + off, v);
+}
+fn he_inc(i: i64, off: i64) -> i64 {
+  return he_w(i, off, he(i, off) + 1);
+}
+fn sx_stat_inc(i: i64) -> i64 {
+  return w32(SX_STAT + i * 4, m32(SX_STAT + i * 4) + 1);
+}
+fn bus_addr(a: i64) -> i64 {
+  return a | 0x40000000;
+}
+fn pid_toggle(p: i64) -> i64 {
+  return if p == PID_DATA0 { PID_DATA1 } else { PID_DATA0 };
+}
+
+// Clear all state. Boot, before the scheduler tick starts.
+fn usb_hidq_init() -> i64 {
+  let a: i64 = SX_ROUTES;
+  while a < HQ_END {
+    let _ = w32(a, 0);
+    a = a + 4;
+  }
+  let _ = hg_w(HG_WAKE, 0xFF);
+  return 0;
+}
+
+// ------------------------------------------------------------------
+// Split routes
+// ------------------------------------------------------------------
+fn sx_route(dev: i64) -> i64 {
+  return m32(SX_ROUTES + (dev & 0x7F) * 4);
+}
+fn usb_sx_route_set(dev: u32, hub: u32, port: u32, low_speed: u32) -> i64 {
+  if dev >= (128 as u32) {
+    return 0 - 1;
+  }
+  let ls: i64 = if low_speed != (0 as u32) { 2 } else { 0 };
+  return w32(SX_ROUTES + (dev as i64) * 4, 1 | ls | (((hub as i64) & 0x7F) << 8) | (((port as i64) & 0x7F) << 16));
+}
+fn usb_sx_route_clear(dev: u32) -> i64 {
+  if dev >= (128 as u32) {
+    return 0 - 1;
+  }
+  return w32(SX_ROUTES + (dev as i64) * 4, 0);
+}
+fn usb_sx_route_copy(src_dev: u32, dst_dev: u32) -> i64 {
+  if (src_dev >= (128 as u32)) || (dst_dev >= (128 as u32)) {
+    return 0 - 1;
+  }
+  return w32(SX_ROUTES + (dst_dev as i64) * 4, sx_route(src_dev as i64));
+}
+// nonzero = reached through a TT
+fn usb_sx_route_get(dev: u32) -> u32 {
+  if dev >= (128 as u32) {
+    return 0 as u32;
+  }
+  return (sx_route(dev as i64) & 0xFFFFFF) as u32;
+}
+
+fn sx_hcsplt(dev: i64, complete: i64) -> i64 {
+  let r: i64 = sx_route(dev);
+  // XACTPOS = 3 ("all": the whole payload in this one split)
+  return 0x80000000 | (complete << 16) | (3 << 14) | (((r >> 8) & 0x7F) << 7) | ((r >> 16) & 0x7F);
+}
+fn sx_hcchar(dev: i64, ep: i64, kind: i64, dir_in: i64, mps: i64) -> i64 {
+  let ls: i64 = (sx_route(dev) >> 1) & 1;
+  return (dev << 22) | (1 << 20) | (kind << 18) | (ls << 17) | (dir_in << 15) | ((ep & 0xF) << 11) | (mps & 0x7FF);
+}
+// periodic channels run in the (micro)frame whose parity matches ODDFRM:
+// target the NEXT one (Linux dwc2_hc_set_even_odd_frame)
+fn next_oddfrm() -> i64 {
+  return if (dwc(0x408) & 1) != 0 { 0 } else { 0x20000000 };
+}
+
+// ------------------------------------------------------------------
+// Synchronous split control transfer on channel 0
+// ------------------------------------------------------------------
+fn ch_quiesce(ch: i64) -> i64 {
+  let c: i64 = hc(ch, 0x00);
+  if (c & 0x80000000) != 0 {
+    let _ = hc_w(ch, 0x00, c | 0x80000000 | 0x40000000);
+    let t0: i64 = clo_now();
+    while ((hc(ch, 0x08) & HI_CHHLTD) == 0) && (us_since(t0) < 20000) {
+      let _ = 0;
+    }
+  }
+  return hc_w(ch, 0x08, 0xFFFFFFFF);
+}
+// HCINT once the channel halts, 0 on timeout (channel quiesced)
+fn ch_wait_halt(ch: i64, budget_us: i64) -> i64 {
+  let t0: i64 = clo_now();
+  while true {
+    let hi: i64 = hc(ch, 0x08);
+    if (hi & HI_CHHLTD) != 0 {
+      let _ = hc_w(ch, 0x08, hi);
+      return hi;
+    }
+    if us_since(t0) >= budget_us {
+      let _ = ch_quiesce(ch);
+      let _ = sx_stat_inc(7);
+      return 0;
+    }
+  }
+  return 0;
+}
+fn wait_next_uframe() -> i64 {
+  let f: i64 = dwc(0x408) & 0x3FFF;
+  let t0: i64 = clo_now();
+  while ((dwc(0x408) & 0x3FFF) == f) && (us_since(t0) < 200) {
+    let _ = 0;
+  }
+  return 0;
+}
+
+// One packet through the TT. Returns bytes moved (>= 0), -2 STALL, -1
+// error / timeout. The data PID is in SX_STAT+44 and advances on success.
+fn sx_packet(ch: i64, dev: i64, ep: i64, kind: i64, dir_in: i64, mps: i64, dma: i64, data_len: i64, budget_us: i64) -> i64 {
+  let t0: i64 = clo_now();
+  let xact: i64 = 0;
+  let n: i64 = if data_len > mps { mps } else { data_len };
+  while us_since(t0) < budget_us {
+    // START split
+    let _ = ch_quiesce(ch);
+    let pid: i64 = m32(SX_STAT + 44);
+    let _ = hc_w(ch, 0x04, sx_hcsplt(dev, 0));
+    let _ = hc_w(ch, 0x10, (pid << 29) | (1 << 19) | (if dir_in == 1 { mps } else { n }));
+    let _ = hc_w(ch, 0x14, bus_addr(dma));
+    let _ = mem_barrier_dmb();
+    let _ = hc_w(ch, 0x00, 0x80000000 | sx_hcchar(dev, ep, kind, dir_in, mps));
+    let hi: i64 = ch_wait_halt(ch, 20000);
+    if hi == 0 {
+      return 0 - 1;
+    }
+    if (hi & HI_STALL) != 0 {
+      return 0 - 2;
+    }
+    let restart: i64 = 0;
+    if (hi & (HI_NAK | HI_NYET)) != 0 {
+      let _ = sx_stat_inc(5);       // TT busy: re-issue SSPLIT
+      restart = 1;
+    } else if (hi & (HI_XACTERR | HI_BBLERR | HI_AHBERR | HI_FRMOVRUN)) != 0 {
+      let _ = sx_stat_inc(6);
+      xact = xact + 1;
+      if xact >= 3 {
+        let _ = w32(SX_STAT + 32, hi);
+        return 0 - 1;
+      }
+      restart = 1;
+    } else if (hi & HI_ACK) == 0 {
+      let _ = w32(SX_STAT + 32, hi);
+      return 0 - 1;
+    }
+    // COMPLETE split, repeated while the TT answers NYET
+    while (restart == 0) && (us_since(t0) < budget_us) {
+      let _ = hc_w(ch, 0x08, 0xFFFFFFFF);
+      let _ = hc_w(ch, 0x04, sx_hcsplt(dev, 1));
+      let _ = hc_w(ch, 0x10, (pid << 29) | (1 << 19) | (if dir_in == 1 { mps } else { 0 }));
+      let _ = hc_w(ch, 0x14, bus_addr(dma));
+      let _ = mem_barrier_dmb();
+      let _ = hc_w(ch, 0x00, 0x80000000 | sx_hcchar(dev, ep, kind, dir_in, mps));
+      let ci: i64 = ch_wait_halt(ch, 20000);
+      if ci == 0 {
+        return 0 - 1;
+      }
+      if (ci & HI_XFERCOMPL) != 0 {
+        let left: i64 = hc(ch, 0x10) & 0x7FFFF;
+        let _ = w32(SX_STAT + 44, pid_toggle(pid));
+        return if dir_in == 1 { mps - left } else { n };
+      }
+      if (ci & HI_NYET) != 0 {
+        let _ = sx_stat_inc(4);
+        let _ = wait_next_uframe();
+      } else if (ci & HI_STALL) != 0 {
+        return 0 - 2;
+      } else if (ci & HI_NAK) != 0 {
+        let _ = sx_stat_inc(5);     // device NAK: whole transaction again
+        restart = 1;
+      } else if (ci & HI_DATATGL) != 0 {
+        let _ = w32(SX_STAT + 44, pid_toggle(pid));
+        restart = 1;
+      } else {
+        let _ = sx_stat_inc(6);
+        xact = xact + 1;
+        if xact >= 3 {
+          let _ = w32(SX_STAT + 32, ci);
+          return 0 - 1;
+        }
+        restart = 1;
+      }
+    }
+    let _ = wait_next_uframe();
+  }
+  let _ = sx_stat_inc(7);
+  return 0 - 1;
+}
+
+// Full control transfer to split-routed `dev`. setup: 8 bytes. dir_in:
+// data stage direction; data / data_len: IN destination or OUT source
+// (<= 128 bytes). Returns 0 ok, -1 error, -2 STALL.
+fn usb_sx_control(dev: u32, mps: u32, setup: mut ref i64, dir_in: u32, data: mut ref i64, data_len: u32) -> i64 {
+  let d: i64 = dev as i64;
+  let m: i64 = mps as i64;
+  let total: i64 = data_len as i64;
+  let din: i64 = if dir_in != (0 as u32) { 1 } else { 0 };
+  let _ = sx_stat_inc(0);
+  if (usb_sx_route_get(dev) == (0 as u32)) || (m == 0) || (m > 64) || (total > 128) {
+    let _ = sx_stat_inc(2);
+    return 0 - 1;
+  }
+  let i: i64 = 0;
+  while i < 8 {
+    let _ = mmio_write_u8(SX_SETUP_DMA + i, buf_read_byte(setup, i as u32) as u8);
+    i = i + 1;
+  }
+  let _ = w32(SX_STAT + 44, PID_SETUP);
+  let r: i64 = sx_packet(0, d, 0, 0, 0, m, SX_SETUP_DMA, 8, 500000);
+  let stage: i64 = 1;
+  if r == 8 {
+    stage = 2;
+    let _ = w32(SX_STAT + 44, PID_DATA1);
+    let done: i64 = 0;
+    let more: i64 = if total > 0 { 1 } else { 0 };
+    while (more == 1) && (done < total) {
+      let chunk: i64 = if (total - done) > m { m } else { total - done };
+      if din == 0 {
+        let k: i64 = 0;
+        while k < chunk {
+          let _ = mmio_write_u8(SX_DATA_DMA + k, buf_read_byte(data, (done + k) as u32) as u8);
+          k = k + 1;
+        }
+      }
+      r = sx_packet(0, d, 0, 0, din, m, SX_DATA_DMA, chunk, 500000);
+      if r < 0 {
+        more = 0;
+      } else if din == 1 {
+        let got: i64 = if r > (total - done) { total - done } else { r };
+        let _ = mem_barrier_dmb();
+        let k2: i64 = 0;
+        while k2 < got {
+          let _ = buf_write_byte(data, (done + k2) as u32, mmio_read_u8(SX_DATA_DMA + k2) as u32);
+          k2 = k2 + 1;
+        }
+        done = done + got;
+        if r < m {
+          more = 0;                 // short packet ends the data stage
+        }
+      } else {
+        done = done + chunk;
+      }
+    }
+    if r >= 0 {
+      // STATUS: zero-length, opposite direction (IN when no data stage), DATA1
+      stage = 3;
+      let _ = w32(SX_STAT + 44, PID_DATA1);
+      let sdir: i64 = if (total > 0) && (din == 1) { 0 } else { 1 };
+      r = sx_packet(0, d, 0, 0, sdir, m, SX_DATA_DMA, 0, 500000);
+    }
+  }
+  let _ = hc_w(0, 0x04, 0);
+  if r >= 0 {
+    let _ = sx_stat_inc(1);
+    return 0;
+  }
+  let _ = w32(SX_STAT + 36, stage);
+  if r == (0 - 2) {
+    let _ = sx_stat_inc(3);
+    return 0 - 2;
+  }
+  let _ = sx_stat_inc(2);
+  return 0 - 1;
+}
+// 0 xfers 1 ok 2 fail 3 stall 4 nyet 5 nak-retry 6 xacterr 7 timeouts
+// 8 last failing HCINT 9 last failing stage
+fn usb_sx_stat_get(i: u32) -> u32 {
+  if i < (8 as u32) {
+    return m32(SX_STAT + (i as i64) * 4) as u32;
+  }
+  if i == (8 as u32) {
+    return m32(SX_STAT + 32) as u32;
+  }
+  if i == (9 as u32) {
+    return m32(SX_STAT + 36) as u32;
+  }
+  return 0 as u32;
+}
+
+// ------------------------------------------------------------------
+// HID interrupt-IN poller on channel 2
+// ------------------------------------------------------------------
+fn usb_hq_reset() -> i64 {
+  let c: u32 = dhruva_crit_enter();
+  let _ = hg_w(HG_ON, 0);
+  let _ = dwc_w(0x418, dwc(0x418) & (0xFFFFFFFF ^ (1 << HQ_CH)));
+  let _ = dhruva_crit_exit(c);
+  let _ = ch_quiesce(HQ_CH);
+  let _ = hc_w(HQ_CH, 0x04, 0);
+  let i: i64 = 0;
+  while i < HQ_MAX_EP {
+    let _ = he_w(i, HE_USED, 0);
+    let _ = he_w(i, HE_ACTIVE, 0);
+    i = i + 1;
+  }
+  let _ = hg_w(HG_STATE, 0);
+  let _ = hg_w(HG_HEAD, 0);
+  let _ = hg_w(HG_TAIL, 0);
+  return 0;
+}
+
+// Register an interrupt-IN endpoint (kind 1 keyboard, 2 mouse). Returns
+// the slot or -1 when full. Inactive until usb_hq_activate_dev(dev).
+fn usb_hq_add(dev: u32, iface: u32, epaddr: u32, mps: u32, interval: u32, kind: u32) -> i64 {
+  let epn: i64 = (epaddr as i64) & 0xF;
+  let i: i64 = 0;
+  while i < HQ_MAX_EP {
+    if (he(i, HE_USED) == 1) && (he(i, HE_DEV) == (dev as i64)) && (he(i, HE_EP) == epn) {
+      return i;
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while i < HQ_MAX_EP {
+    if he(i, HE_USED) == 0 {
+      let iv: i64 = interval as i64;
+      // 250 Hz is plenty for HID; low-speed devices ask for >= 10 ms anyway
+      let ivc: i64 = if iv < 4 { 4 } else if iv > 32 { 32 } else { iv };
+      let a: i64 = HQ_EP + i * 128;
+      while a < HQ_EP + i * 128 + 128 {
+        let _ = w32(a, 0);
+        a = a + 4;
+      }
+      let _ = he_w(i, HE_DEV, dev as i64);
+      let _ = he_w(i, HE_EP, epn);
+      let _ = he_w(i, HE_MPS, if (mps as i64) > 64 { 64 } else { mps as i64 });
+      let _ = he_w(i, HE_KIND, kind as i64);
+      let _ = he_w(i, HE_IFACE, iface as i64);
+      let _ = he_w(i, HE_INTERVAL, ivc);
+      let _ = he_w(i, HE_PID, PID_DATA0);
+      let _ = he_w(i, HE_DUE, clo_now());
+      let _ = he_w(i, HE_USED, 1);
+      return i;
+    }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+fn usb_hq_activate_dev(dev: u32) -> i64 {
+  let i: i64 = 0;
+  while i < HQ_MAX_EP {
+    if (he(i, HE_USED) == 1) && (he(i, HE_DEV) == (dev as i64)) {
+      let _ = he_w(i, HE_DUE, clo_now());
+      let _ = he_w(i, HE_ACTIVE, 1);
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+fn usb_hq_remove_dev(dev: u32) -> i64 {
+  let c: u32 = dhruva_crit_enter();
+  let i: i64 = 0;
+  while i < HQ_MAX_EP {
+    if (he(i, HE_USED) == 1) && (he(i, HE_DEV) == (dev as i64)) {
+      if (hg(HG_STATE) != 0) && (hg(HG_CUR) == i) {
+        let _ = hc_w(HQ_CH, 0x00, hc(HQ_CH, 0x00) | 0x80000000 | 0x40000000);
+        let _ = hg_w(HG_STATE, 0);
+      }
+      let _ = he_w(i, HE_USED, 0);
+      let _ = he_w(i, HE_ACTIVE, 0);
+    }
+    i = i + 1;
+  }
+  let _ = dhruva_crit_exit(c);
+  return 0;
+}
+fn usb_hq_count() -> u32 {
+  let n: i64 = 0;
+  let i: i64 = 0;
+  while i < HQ_MAX_EP {
+    n = n + he(i, HE_USED);
+    i = i + 1;
+  }
+  return n as u32;
+}
+// field: 0 used 1 dev 2 ep 3 mps 4 kind 5 iface 6 interval 7 active
+// 8 polls 9 reports 10 naks 11 nyets 12 errs 13 stalls
+fn usb_hq_get(i: u32, field: u32) -> u32 {
+  if (i >= (4 as u32)) || (field > (13 as u32)) {
+    return 0 as u32;
+  }
+  let f: i64 = field as i64;
+  let off: i64 = if f == 0 { HE_USED } else if f == 1 { HE_DEV } else if f == 2 { HE_EP } else if f == 3 { HE_MPS } else if f == 4 { HE_KIND } else if f == 5 { HE_IFACE } else if f == 6 { HE_INTERVAL } else if f == 7 { HE_ACTIVE } else { HE_POLLS + (f - 8) * 4 };
+  return he(i as i64, off) as u32;
+}
+// 0 on 1 state 2 irqs 3 stuck 4 drops 5 queued
+fn usb_hq_stat_get(i: u32) -> u32 {
+  if i == (0 as u32) { return hg(HG_ON) as u32; }
+  if i == (1 as u32) { return hg(HG_STATE) as u32; }
+  if i == (2 as u32) { return hg(HG_IRQS) as u32; }
+  if i == (3 as u32) { return hg(HG_STUCK) as u32; }
+  if i == (4 as u32) { return hg(HG_DROPS) as u32; }
+  if i == (5 as u32) { return ((hg(HG_HEAD) - hg(HG_TAIL)) & 0xFFFFFFFF) as u32; }
+  return 0 as u32;
+}
+fn usb_hq_wake_task_set(id: u32) -> i64 {
+  return hg_w(HG_WAKE, id as i64);
+}
+
+fn hq_start(i: i64) -> i64 {
+  let dev: i64 = he(i, HE_DEV);
+  let split: i64 = sx_route(dev) & 1;
+  let mps: i64 = he(i, HE_MPS);
+  let _ = hg_w(HG_CUR, i);
+  let _ = he_inc(i, HE_POLLS);
+  let _ = he_w(i, HE_NYET, 0);
+  // re-assert channel 2's halt interrupt every poll: a DWC2 core reset
+  // (hotplug recovery) clears HCINTMSK / HAINTMSK
+  let _ = hc_w(HQ_CH, 0x0C, HI_CHHLTD);
+  let _ = dwc_w(0x418, dwc(0x418) | (1 << HQ_CH));
+  let _ = hc_w(HQ_CH, 0x08, 0xFFFFFFFF);
+  let _ = hc_w(HQ_CH, 0x04, if split == 1 { sx_hcsplt(dev, 0) } else { 0 });
+  let _ = hc_w(HQ_CH, 0x10, (he(i, HE_PID) << 29) | (1 << 19) | mps);
+  let _ = hc_w(HQ_CH, 0x14, bus_addr(HQ_DMA));
+  let _ = mem_barrier_dmb();
+  let _ = hg_w(HG_STATE, if split == 1 { 1 } else { 3 });
+  let _ = hg_w(HG_T_START, clo_now());
+  let _ = hg_w(HG_FRAME_START, dwc(0x408) & 0x3FFF);
+  let chr: i64 = if split == 1 { sx_hcchar(dev, he(i, HE_EP), 3, 1, mps) } else { (dev << 22) | (1 << 20) | (3 << 18) | (1 << 15) | (he(i, HE_EP) << 11) | mps };
+  return hc_w(HQ_CH, 0x00, 0x80000000 | next_oddfrm() | chr);
+}
+fn hq_csplit() -> i64 {
+  let i: i64 = hg(HG_CUR);
+  let dev: i64 = he(i, HE_DEV);
+  let mps: i64 = he(i, HE_MPS);
+  let _ = hc_w(HQ_CH, 0x08, 0xFFFFFFFF);
+  let _ = hc_w(HQ_CH, 0x04, sx_hcsplt(dev, 1));
+  let _ = hc_w(HQ_CH, 0x10, (he(i, HE_PID) << 29) | (1 << 19) | mps);
+  let _ = hc_w(HQ_CH, 0x14, bus_addr(HQ_DMA));
+  let _ = mem_barrier_dmb();
+  let _ = hg_w(HG_STATE, 2);
+  return hc_w(HQ_CH, 0x00, 0x80000000 | next_oddfrm() | sx_hcchar(dev, he(i, HE_EP), 3, 1, mps));
+}
+fn hq_finish(i: i64, next_us: i64) -> i64 {
+  let _ = he_w(i, HE_DUE, clo_now() + next_us);
+  return hg_w(HG_STATE, 0);
+}
+fn hq_retry_or_wait(i: i64, iv_us: i64) -> i64 {
+  let x: i64 = he(i, HE_XACT) + 1;
+  if x >= 3 {
+    let _ = he_w(i, HE_XACT, 0);
+    return hq_finish(i, iv_us);
+  }
+  let _ = he_w(i, HE_XACT, x);
+  return hq_finish(i, 1000);
+}
+fn hq_deliver(i: i64, got: i64) -> i64 {
+  if got <= 0 {
+    return 0;
+  }
+  let head: i64 = hg(HG_HEAD);
+  if ((head - hg(HG_TAIL)) & 0xFFFFFFFF) >= HQ_RING_SLOTS {
+    let _ = hg_w(HG_DROPS, hg(HG_DROPS) + 1);
+    return 0;
+  }
+  let n: i64 = if got > 16 { 16 } else { got };
+  let slot: i64 = HQ_RING + (head & (HQ_RING_SLOTS - 1)) * 32;
+  let _ = mem_barrier_dmb();
+  for k from 0 to 16 {
+    if k < n {
+      let _ = mmio_write_u8(slot + 4 + k, mmio_read_u8(HQ_DMA + k));
+    }
+  }
+  let _ = w32(slot, i);
+  let _ = w32(slot + 32 - 4, n);
+  let _ = mem_barrier_dmb();
+  let _ = hg_w(HG_HEAD, head + 1);
+  let _ = he_inc(i, HE_REPORTS);
+  let _ = dhruva_wake_task(hg(HG_WAKE) as u32);
+  return 1;
+}
+
+// Channel-2 halt (USB IRQ, IRQ mode with FIQ masked). Called from
+// usb_rxq_irq (boot/rpi1/runtime_stubs.c) when HAINT bit 2 is set.
+#[no_mangle]
+#[wcet(cycles=8000)]
+fn usb_hq_service() -> i64 {
+  let hi: i64 = hc(HQ_CH, 0x08);
+  if (hi & HI_CHHLTD) == 0 {
+    return 0;
+  }
+  let _ = hc_w(HQ_CH, 0x08, hi);
+  let _ = hg_w(HG_IRQS, hg(HG_IRQS) + 1);
+  let st: i64 = hg(HG_STATE);
+  let i: i64 = hg(HG_CUR);
+  if (st == 0) || (i >= HQ_MAX_EP) {
+    return 1;
+  }
+  let iv_us: i64 = he(i, HE_INTERVAL) * 1000;
+  if (hi & HI_STALL) != 0 {
+    let _ = he_inc(i, HE_STALLS);
+    let _ = he_w(i, HE_STALLED, 1);
+    let _ = he_w(i, HE_ACTIVE, 0);
+    return hq_finish(i, iv_us);
+  }
+  if st == 1 {
+    if (hi & HI_ACK) != 0 {
+      let _ = he_w(i, HE_XACT, 0);
+      return hq_csplit();
+    }
+    if (hi & (HI_NAK | HI_NYET)) != 0 {
+      let _ = he_inc(i, HE_NAKS);  // TT busy: try again next ms
+      return hq_finish(i, 1000);
+    }
+    let _ = he_inc(i, HE_ERRS);
+    return hq_retry_or_wait(i, iv_us);
+  }
+  if (hi & HI_XFERCOMPL) != 0 {
+    let tsz: i64 = hc(HQ_CH, 0x10);
+    let npid: i64 = (tsz >> 29) & 3;
+    // the core advances HCTSIZ.PID on success, splits included (Linux
+    // dwc2_hcd_save_data_toggle reads it back the same way)
+    let _ = he_w(i, HE_PID, if (npid == PID_DATA0) || (npid == PID_DATA1) { npid } else { pid_toggle(he(i, HE_PID)) });
+    let _ = he_w(i, HE_XACT, 0);
+    let _ = hq_deliver(i, he(i, HE_MPS) - (tsz & 0x7FFFF));
+    return hq_finish(i, iv_us);
+  }
+  if (st == 2) && ((hi & HI_NYET) != 0) {
+    let _ = he_inc(i, HE_NYETS);
+    // retry CSPLIT while still inside the SSPLIT's 1 ms frame window
+    // (Linux dwc2_hc_nyet_intr "past_end" rule)
+    let f: i64 = dwc(0x408) & 0x3FFF;
+    let tries: i64 = he(i, HE_NYET) + 1;
+    let _ = he_w(i, HE_NYET, tries);
+    if (((f - hg(HG_FRAME_START)) & 0x3FFF) < 8) && (tries < 8) {
+      return hq_csplit();
+    }
+    let _ = he_inc(i, HE_ERRS);
+    return hq_finish(i, 1000);
+  }
+  if (hi & HI_NAK) != 0 {
+    let _ = he_inc(i, HE_NAKS);    // no new report: device idle
+    return hq_finish(i, iv_us);
+  }
+  if (hi & HI_DATATGL) != 0 {
+    let _ = he_w(i, HE_PID, pid_toggle(he(i, HE_PID)));
+    let _ = he_inc(i, HE_ERRS);
+    return hq_finish(i, 1000);
+  }
+  let _ = he_inc(i, HE_ERRS);
+  return hq_retry_or_wait(i, iv_us);
+}
+
+// 1 kHz scheduler tick (FIQ mode). Starts the next due poll when idle.
+// WCET-gated as part of timer_tick_dispatch.
+#[wcet(cycles=7500)]
+fn usb_hq_tick() -> i64 {
+  if hg(HG_ON) == 0 {
+    return 0;
+  }
+  let now: i64 = clo_now();
+  if hg(HG_STATE) != 0 {
+    // a lost halt interrupt must never wedge the poller
+    if ((now - hg(HG_T_START)) & 0xFFFFFFFF) > 20000 {
+      let _ = hc_w(HQ_CH, 0x00, hc(HQ_CH, 0x00) | 0x80000000 | 0x40000000);
+      let _ = hc_w(HQ_CH, 0x08, 0xFFFFFFFF);
+      let _ = hg_w(HG_STUCK, hg(HG_STUCK) + 1);
+      let _ = hg_w(HG_STATE, 0);
+    }
+    return 0;
+  }
+  let rr: i64 = hg(HG_RR);
+  let started: i64 = 0;
+  for k from 0 to 4 {
+    let i: i64 = (rr + k) & 3;
+    if (started == 0) && (he(i, HE_USED) == 1) && (he(i, HE_ACTIVE) == 1) && (he(i, HE_STALLED) == 0) && (((now - he(i, HE_DUE)) & 0xFFFFFFFF) < 0x80000000) {
+      let _ = hg_w(HG_RR, i + 1);
+      let _ = hq_start(i);
+      started = 1;
+    }
+  }
+  return started;
+}
+
+fn usb_hq_enable(on: u32) -> i64 {
+  let c: u32 = dhruva_crit_enter();
+  if on != (0 as u32) {
+    let _ = hc_w(HQ_CH, 0x0C, HI_CHHLTD);            // HCINTMSK2: halt only
+    let _ = dwc_w(0x418, dwc(0x418) | (1 << HQ_CH));  // HAINTMSK
+    let _ = dwc_w(0x018, 1 << 25);                    // GINTMSK: HCINT only, as usb_rxq_start
+    let _ = dwc_w(0x008, dwc(0x008) | 1);             // GAHBCFG: GLBL_INTR_EN
+    let _ = w32(IRQ_ENABLE1, 1 << 9);                 // USB IRQ line
+    let _ = hg_w(HG_STATE, 0);
+    let _ = hg_w(HG_ON, 1);
+  } else {
+    let _ = hg_w(HG_ON, 0);
+    let _ = dwc_w(0x418, dwc(0x418) & (0xFFFFFFFF ^ (1 << HQ_CH)));
+    if (hc(HQ_CH, 0x00) & 0x80000000) != 0 {
+      let _ = hc_w(HQ_CH, 0x00, hc(HQ_CH, 0x00) | 0x80000000 | 0x40000000);
+    }
+    let _ = hc_w(HQ_CH, 0x08, 0xFFFFFFFF);
+    let _ = hg_w(HG_STATE, 0);
+  }
+  let _ = dhruva_crit_exit(c);
+  return 0;
+}
+
+// Consumer (UI task): next report copied to address dst (16 bytes).
+// Returns its length, 0 if none; usb_hq_last_slot() is its endpoint.
+fn usb_hq_pop_to(dst: i64) -> i64 {
+  let tail: i64 = hg(HG_TAIL);
+  if tail == hg(HG_HEAD) {
+    return 0;
+  }
+  let slot: i64 = HQ_RING + (tail % HQ_RING_SLOTS) * 32;
+  let n: i64 = m32(slot + 28);
+  let k: i64 = 0;
+  while k < 16 {
+    let _ = mmio_write_u8(dst + k, mmio_read_u8(slot + 4 + k));
+    k = k + 1;
+  }
+  let _ = hg_w(HG_POP_SLOT, m32(slot));
+  let _ = mem_barrier_dmb();
+  let _ = hg_w(HG_TAIL, tail + 1);
+  return n;
+}
+fn usb_hq_last_slot() -> i64 {
+  return hg(HG_POP_SLOT);
+}

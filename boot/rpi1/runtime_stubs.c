@@ -1438,18 +1438,22 @@ long long usb_rxq_start(long dev, long ep, long mps, long toggle)
      * line (GINTMSK = HCINT only, HAINTMSK = channel 1 only), so no other
      * DWC2 source can storm it; channel 0 stays polled via raw status. */
     RXQ_HC(0x0C) = 0x2u;                                   /* HCINTMSK1: CHHLTD */
-    RXQ_REG(0x418) = 1u << RXQ_CH;                         /* HAINTMSK */
+    RXQ_REG(0x418) |= 1u << RXQ_CH;                        /* HAINTMSK (OR: channel 2 = HID poller, kernel/usb_hidq.vani) */
     RXQ_REG(0x018) = 1u << 25;                             /* GINTMSK: HCINT */
     RXQ_REG(0x008) |= 1u;                                  /* GAHBCFG: GLBL_INTR_EN */
     *(volatile unsigned int *)0x2000B210u = 1u << 9;       /* IC_ENABLE1: USB (IRQ 9) */
     rxq_arm();
     return 0;
 }
-/* USB IRQ (irq_dispatch, IRQ mode): channel-1 completion -> ring, re-arm. */
+extern long long usb_hq_service(void);
+/* USB IRQ (irq_dispatch, IRQ mode): channel-1 completion -> ring, re-arm;
+ * channel 2 -> HID poller state machine. */
 long long usb_rxq_irq(void)
 {
     rxq_stat[4]++;
-    if (RXQ_REG(0x414) & (1u << RXQ_CH)) (void)usb_rxq_service();   /* HAINT */
+    unsigned int haint = RXQ_REG(0x414);
+    if (haint & (1u << RXQ_CH)) (void)usb_rxq_service();   /* HAINT */
+    if (haint & (1u << 2)) (void)usb_hq_service();         /* HID interrupt-IN poller (kernel/usb_hidq.vani) */
     if (!rxq_on) RXQ_HC(0x08) = 0xFFFFFFFFu;               /* never leave the line asserted */
     return 0;
 }

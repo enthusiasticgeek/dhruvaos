@@ -1,0 +1,1533 @@
+// kernel/ui/ui.vani -- HDMI console / desktop with keyboard and mouse
+// (2026-11-30). Pulled into kernel_main.vani with `use`.
+//
+// Switchable, so nothing runs or allocates when unused:
+//   display  off | console | desktop   (off = no framebuffer, GPU memory released)
+//   hid      off | on                  (off = USB poller idle, tick hook one branch)
+// With both off the UI task sleeps indefinitely and con_putc is one load
+// and a branch. Reports come from the USB poller (kernel/usb_hidq.vani);
+// a BLE HID transport can feed the same ui_handle_report later.
+//
+// Memory: UI state is a fixed 4 KB block at 0x006F0000; the terminal
+// scrollback and the console mirror ring live in the optional-subsystem
+// arena at 0x00700000, carved on first enable (docs/RAM_MAP.md). Nothing
+// is added to .bss, whose window is nearly full.
+//
+// Rendering: the data cache is off on this kernel, so every framebuffer
+// access is uncached. The compositor never reads the framebuffer except
+// the 12x19 cursor save-under, paints top-down with rectangle subtraction
+// (no overdraw; an explicit work stack, no recursion), redraws the
+// terminal per dirty row, and paces frames (<= 30/s) so an output flood
+// costs bounded CPU. The UI task runs in the best-effort band.
+
+const UI_G: i64 = 0x006F0000;
+const UI_ARENA: i64 = 0x00700000;
+const UI_ARENA_END: i64 = 0x009E0000;
+const SB_LINES: i64 = 800;
+const SB_COLS: i64 = 160;
+const CON_RING_SLOTS: i64 = 16384;
+const TITLE_H: i64 = 20;
+const BAR_H: i64 = 24;
+const MON_W_CHARS: i64 = 34;
+const NWIN: i64 = 2;
+
+// state offsets (bytes)
+const U_MODE: i64 = 0;
+const U_HID: i64 = 4;
+const U_REQ_W: i64 = 8;
+const U_REQ_H: i64 = 12;
+const U_TASK: i64 = 16;
+const U_PAUSE: i64 = 20;
+const U_IN_STEP: i64 = 24;
+const U_FULL: i64 = 28;
+const U_CON_ON: i64 = 32;
+const U_FB: i64 = 36;
+const U_FBW: i64 = 40;
+const U_FBH: i64 = 44;
+const U_PITCH: i64 = 48;
+const U_ARENA_USED: i64 = 52;
+const U_SB: i64 = 56;
+const U_RING: i64 = 60;
+const U_CON_HEAD: i64 = 64;
+const U_CON_TAIL: i64 = 68;
+const U_CON_DROPS: i64 = 72;
+const U_FB_ALLOC: i64 = 76;
+const U_T_COLS: i64 = 80;
+const U_T_ROWS: i64 = 84;
+const U_T_LINE: i64 = 88;
+const U_T_COL: i64 = 92;
+const U_T_BACK: i64 = 96;
+const U_T_ATTR: i64 = 100;
+const U_T_DIRTY_ALL: i64 = 104;
+const U_T_ESC: i64 = 108;
+const U_T_ESC_N: i64 = 112;
+const U_T_ESC_P: i64 = 116;   // 4 words
+const U_T_CARET_DRAWN: i64 = 132;
+const U_T_DIRTY: i64 = 136;   // 4 words, visible-row bitmask
+const U_CLIP: i64 = 160;      // x y w h
+const U_WIN: i64 = 176;       // 2 x (x y w h visible) = 40 bytes
+const U_Z0: i64 = 220;
+const U_Z1: i64 = 224;
+const U_FOCUS: i64 = 228;
+const U_MX: i64 = 232;
+const U_MY: i64 = 236;
+const U_MBTN: i64 = 240;
+const U_CUR_SHOWN: i64 = 244;
+const U_CUR_X: i64 = 248;
+const U_CUR_Y: i64 = 252;
+const U_KB_MOD: i64 = 256;
+const U_KB_PREV: i64 = 260;   // 6 words
+const U_REP_KEY: i64 = 288;
+const U_REP_DUE: i64 = 292;
+const U_CAPS: i64 = 296;
+const U_ST_CPU: i64 = 300;
+const U_ST_UP: i64 = 304;
+const U_ST_IP: i64 = 308;
+const U_ST_HEAP: i64 = 312;
+const U_ST_TPS: i64 = 316;
+const U_ST_KEYS: i64 = 320;
+const U_ST_MOVES: i64 = 324;
+const U_DRAG: i64 = 328;
+const U_DRAG_DX: i64 = 332;
+const U_DRAG_DY: i64 = 336;
+const U_DRAG_BOX: i64 = 340;  // x y w h
+const U_DRAG_DRAWN: i64 = 356;
+const U_LAST_FRAME: i64 = 360;
+const U_LAST_SEC: i64 = 364;
+const U_ISECT: i64 = 368;     // x y w h result of ui_isect
+const U_TASK_CODE: i64 = 400; // 16 words: name code + 1 (0 = none)
+const U_RUN_PREV: i64 = 464;  // 16 words
+const U_RUN_PCT: i64 = 528;   // 16 words
+const U_CUR_SAVE: i64 = 600;  // 19 x 12 halfwords
+const U_WORK: i64 = 1100;     // paint work stack: 64 x 5 words
+const U_WORK_SP: i64 = 2400;
+const U_REP: i64 = 2420;      // 16-byte report scratch (aligned)
+const U_END: i64 = 4096;
+
+// RGB565 palette
+fn rgb(r: i64, g: i64, b: i64) -> i64 {
+  return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+}
+fn pal16(i: i64) -> i64 {
+  let k: i64 = i & 15;
+  if k == 0 { return rgb(16, 18, 24); }
+  if k == 1 { return rgb(205, 49, 49); }
+  if k == 2 { return rgb(13, 188, 121); }
+  if k == 3 { return rgb(229, 229, 16); }
+  if k == 4 { return rgb(36, 114, 200); }
+  if k == 5 { return rgb(188, 63, 188); }
+  if k == 6 { return rgb(17, 168, 205); }
+  if k == 7 { return rgb(204, 208, 214); }
+  if k == 8 { return rgb(102, 102, 102); }
+  if k == 9 { return rgb(241, 76, 76); }
+  if k == 10 { return rgb(35, 209, 139); }
+  if k == 11 { return rgb(245, 245, 67); }
+  if k == 12 { return rgb(59, 142, 234); }
+  if k == 13 { return rgb(214, 112, 214); }
+  if k == 14 { return rgb(41, 184, 219); }
+  return rgb(255, 255, 255);
+}
+fn c_bar() -> i64 { return rgb(14, 18, 26); }
+fn c_bar_tx() -> i64 { return rgb(200, 210, 225); }
+fn c_accent() -> i64 { return rgb(255, 153, 51); }
+fn c_title_on() -> i64 { return rgb(48, 92, 160); }
+fn c_title_off() -> i64 { return rgb(52, 58, 70); }
+fn c_title_tx() -> i64 { return rgb(240, 244, 250); }
+fn c_border() -> i64 { return rgb(90, 100, 120); }
+fn c_mon_bg() -> i64 { return rgb(22, 26, 34); }
+fn c_mon_tx() -> i64 { return rgb(190, 200, 214); }
+
+// ---- state helpers ----
+fn ug(off: i64) -> i64 {
+  return mmio_read_u32(UI_G + off) as i64;
+}
+fn ug_w(off: i64, v: i64) -> i64 {
+  let _ = mmio_write_u32(UI_G + off, (v & 0xFFFFFFFF) as u32);
+  return 0;
+}
+// signed read (coordinates may be negative)
+fn ugs(off: i64) -> i64 {
+  let v: i64 = ug(off);
+  return if v >= 0x80000000 { v - 0x100000000 } else { v };
+}
+fn imin(a: i64, b: i64) -> i64 {
+  return if a < b { a } else { b };
+}
+fn imax(a: i64, b: i64) -> i64 {
+  return if a > b { a } else { b };
+}
+fn now_us() -> i64 {
+  return mmio_read_u32(SYS_CLO) as i64;
+}
+
+// Clear the state block. Boot, before anything can call con_putc.
+fn ui_init() -> i64 {
+  let a: i64 = 0;
+  while a < U_END {
+    let _ = ug_w(a, 0);
+    a = a + 4;
+  }
+  let _ = ug_w(U_TASK, 0xFF);
+  let _ = ug_w(U_T_COLS, 80);
+  let _ = ug_w(U_T_ROWS, 25);
+  let _ = ug_w(U_T_ATTR, 0x07);
+  let _ = ug_w(U_T_CARET_DRAWN, 0xFFFFFFFF);
+  let _ = ug_w(U_DRAG, 0xFF);
+  let _ = ug_w(U_Z0, 0);
+  let _ = ug_w(U_Z1, 1);
+  let _ = ug_w(U_ST_TPS, 1000);
+  return 0;
+}
+
+fn arena_get(bytes: i64) -> i64 {
+  let b: i64 = (bytes + 31) & (0xFFFFFFFF ^ 31);
+  let used: i64 = ug(U_ARENA_USED);
+  if UI_ARENA + used + b > UI_ARENA_END {
+    return 0;
+  }
+  let _ = ug_w(U_ARENA_USED, used + b);
+  return UI_ARENA + used;
+}
+
+// ==================================================================
+// Console mirror ring: lock-free multi-producer (any context, slot
+// reserved with LDREX/STREX in boot/ui_state.S), single consumer (UI
+// task). A slot holds c|0x100 once written, 0 when free.
+// ==================================================================
+// Kept deliberately tiny (WCET-gated: every print path in the kernel,
+// including the UART RX echo inside irq_dispatch, calls it per byte):
+// direct mmio, a mask instead of %, one wake on the first byte of a burst.
+#[wcet(cycles=200)]
+fn con_putc(c: u32) -> i64 {
+  if mmio_read_u32(UI_G + U_CON_ON) == (0 as u32) {
+    return 0;
+  }
+  let h: u32 = ui_atomic_reserve((UI_G + U_CON_HEAD) as u32, (UI_G + U_CON_TAIL) as u32, CON_RING_SLOTS as u32);
+  if h == (0xFFFFFFFF as u32) {
+    let _ = mmio_write_u32(UI_G + U_CON_DROPS, mmio_read_u32(UI_G + U_CON_DROPS) + (1 as u32));
+    return 0;
+  }
+  let slot: i64 = (mmio_read_u32(UI_G + U_RING) as i64) + (((h as i64) & (CON_RING_SLOTS - 1)) << 1);
+  let _ = mmio_write_u16(slot, ((c & (0xFF as u32)) | (0x100 as u32)) as u16);
+  if h == mmio_read_u32(UI_G + U_CON_TAIL) {
+    let _ = dhruva_wake_task(mmio_read_u32(UI_G + U_TASK));   // first byte of a burst
+  }
+  return 0;
+}
+
+// ==================================================================
+// Drawing primitives (RGB565, clipped to the clip rect)
+// ==================================================================
+fn ui_isect(ax: i64, ay: i64, aw: i64, ah: i64, bx: i64, by: i64, bw: i64, bh: i64) -> i64 {
+  let x0: i64 = imax(ax, bx);
+  let y0: i64 = imax(ay, by);
+  let x1: i64 = imin(ax + aw, bx + bw);
+  let y1: i64 = imin(ay + ah, by + bh);
+  if (x1 <= x0) || (y1 <= y0) {
+    return 0;
+  }
+  let _ = ug_w(U_ISECT, x0);
+  let _ = ug_w(U_ISECT + 4, y0);
+  let _ = ug_w(U_ISECT + 8, x1 - x0);
+  let _ = ug_w(U_ISECT + 12, y1 - y0);
+  return 1;
+}
+fn set_clip(x: i64, y: i64, w: i64, h: i64) -> i64 {
+  let _ = ug_w(U_CLIP, x);
+  let _ = ug_w(U_CLIP + 4, y);
+  let _ = ug_w(U_CLIP + 8, w);
+  return ug_w(U_CLIP + 12, h);
+}
+fn clip_to(x: i64, y: i64, w: i64, h: i64) -> i64 {
+  if ui_isect(x, y, w, h, ugs(U_CLIP), ugs(U_CLIP + 4), ugs(U_CLIP + 8), ugs(U_CLIP + 12)) == 0 {
+    return 0;
+  }
+  return 1;
+}
+fn pix_addr(x: i64, y: i64) -> i64 {
+  return ug(U_FB) + y * ug(U_PITCH) + x * 2;
+}
+
+fn ui_fill(x: i64, y: i64, w: i64, h: i64, c: i64) -> i64 {
+  if clip_to(x, y, w, h) == 0 {
+    return 0;
+  }
+  let ox: i64 = ugs(U_ISECT);
+  let oy: i64 = ugs(U_ISECT + 4);
+  let ow: i64 = ugs(U_ISECT + 8);
+  let oh: i64 = ugs(U_ISECT + 12);
+  let c2: u32 = ((c << 16) | c) as u32;
+  let c1: u16 = c as u16;
+  let pitch: i64 = ug(U_PITCH);
+  let row: i64 = pix_addr(ox, oy);
+  let yy: i64 = 0;
+  while yy < oh {
+    let p: i64 = row;
+    let n: i64 = ow;
+    if ((p & 2) != 0) && (n > 0) {
+      let _ = mmio_write_u16(p, c1);
+      p = p + 2;
+      n = n - 1;
+    }
+    while n >= 2 {
+      let _ = mmio_write_u32(p, c2);
+      p = p + 4;
+      n = n - 2;
+    }
+    if n == 1 {
+      let _ = mmio_write_u16(p, c1);
+    }
+    row = row + pitch;
+    yy = yy + 1;
+  }
+  return 0;
+}
+
+fn ui_glyph(x: i64, y: i64, ch: i64, fg: i64, bg: i64) -> i64 {
+  let c: i64 = if (ch < 32) || (ch > 126) { 32 } else { ch };
+  let g: i64 = (font8x16_base() as i64) + (c - 32) * 16;
+  if clip_to(x, y, 8, 16) == 0 {
+    return 0;
+  }
+  let ox: i64 = ugs(U_ISECT);
+  let oy: i64 = ugs(U_ISECT + 4);
+  let ow: i64 = ugs(U_ISECT + 8);
+  let oh: i64 = ugs(U_ISECT + 12);
+  let pitch: i64 = ug(U_PITCH);
+  if (ow == 8) && (oh == 16) && ((x & 1) == 0) {
+    // fast path: whole glyph, word aligned -- 4 word stores per row
+    let fgu: u32 = fg as u32;
+    let bgu: u32 = bg as u32;
+    let row: i64 = pix_addr(x, y);
+    let r: i64 = 0;
+    while r < 16 {
+      let bits: u32 = mmio_read_u8(g + r) as u32;
+      let k: i64 = 0;
+      while k < 4 {
+        let a: u32 = if (bits & (0x80 as u32)) != (0 as u32) { fgu } else { bgu };
+        let b: u32 = if (bits & (0x40 as u32)) != (0 as u32) { fgu } else { bgu };
+        let _ = mmio_write_u32(row + k * 4, (b << (16 as u32)) | a);
+        bits = (bits << (2 as u32)) & (0xFF as u32);
+        k = k + 1;
+      }
+      row = row + pitch;
+      r = r + 1;
+    }
+    return 0;
+  }
+  let yy: i64 = oy;
+  while yy < oy + oh {
+    let bits: i64 = mmio_read_u8(g + (yy - y)) as i64;
+    let xx: i64 = ox;
+    while xx < ox + ow {
+      let on: i64 = (bits >> (7 - (xx - x))) & 1;
+      let _ = mmio_write_u16(pix_addr(xx, yy), (if on == 1 { fg } else { bg }) as u16);
+      xx = xx + 1;
+    }
+    yy = yy + 1;
+  }
+  return 0;
+}
+fn ui_text(x: i64, y: i64, s: Str, fg: i64, bg: i64) -> i64 {
+  let n: i64 = str_len_bytes(s);
+  let i: i64 = 0;
+  while i < n {
+    let _ = ui_glyph(x + i * 8, y, str_byte_at(s, i), fg, bg);
+    i = i + 1;
+  }
+  return x + n * 8;
+}
+fn ui_dec(x: i64, y: i64, v: i64, fg: i64, bg: i64) -> i64 {
+  let d: i64 = 1;
+  while (d * 10) <= v {
+    d = d * 10;
+  }
+  let cx: i64 = x;
+  let r: i64 = v;
+  while d > 0 {
+    let _ = ui_glyph(cx, y, 48 + (r / d), fg, bg);
+    r = r % d;
+    d = d / 10;
+    cx = cx + 8;
+  }
+  return cx;
+}
+fn ui_dec2(x: i64, y: i64, v: i64, fg: i64, bg: i64) -> i64 {
+  let _ = ui_glyph(x, y, 48 + ((v / 10) % 10), fg, bg);
+  let _ = ui_glyph(x + 8, y, 48 + (v % 10), fg, bg);
+  return x + 16;
+}
+
+// ==================================================================
+// Terminal (scrollback ring of SB_LINES x SB_COLS cells: char | attr<<8)
+// ==================================================================
+fn sb_cell(abs_line: i64, col: i64) -> i64 {
+  return ug(U_SB) + ((abs_line % SB_LINES) * SB_COLS + col) * 2;
+}
+fn t_top() -> i64 {
+  let line: i64 = ug(U_T_LINE);
+  let rows: i64 = ug(U_T_ROWS);
+  let live: i64 = if line + 1 > rows { line + 1 - rows } else { 0 };
+  let oldest: i64 = if line + 1 > SB_LINES { line + 1 - SB_LINES } else { 0 };
+  let back: i64 = ug(U_T_BACK);
+  let top: i64 = if live > back { live - back } else { 0 };
+  return if top < oldest { oldest } else { top };
+}
+fn t_mark_row(r: i64) -> i64 {
+  if (r < 0) || (r >= 128) {
+    return 0;
+  }
+  let a: i64 = U_T_DIRTY + (r / 32) * 4;
+  return ug_w(a, ug(a) | (1 << (r % 32)));
+}
+fn t_mark_abs(abs_line: i64) -> i64 {
+  let top: i64 = t_top();
+  if (abs_line >= top) && (abs_line < top + ug(U_T_ROWS)) {
+    return t_mark_row(abs_line - top);
+  }
+  return 0;
+}
+fn t_clear_line(abs_line: i64) -> i64 {
+  let base: i64 = sb_cell(abs_line, 0);
+  let i: i64 = 0;
+  while i < SB_COLS {
+    let _ = mmio_write_u32(base + i * 2, (0x07200720 as u32));   // two ' ' cells, attr 7
+    i = i + 2;
+  }
+  return 0;
+}
+fn t_newline() -> i64 {
+  let line: i64 = ug(U_T_LINE) + 1;
+  let _ = ug_w(U_T_LINE, line);
+  let _ = t_clear_line(line);
+  let _ = ug_w(U_T_COL, 0);
+  if line >= ug(U_T_ROWS) {
+    return ug_w(U_T_DIRTY_ALL, 1);   // the visible window scrolled
+  }
+  return t_mark_abs(line);
+}
+fn t_sgr(p: i64) -> i64 {
+  let a: i64 = ug(U_T_ATTR);
+  if p == 0 { return ug_w(U_T_ATTR, 0x07); }
+  if p == 1 { return ug_w(U_T_ATTR, a | 0x08); }
+  if (p >= 30) && (p <= 37) { return ug_w(U_T_ATTR, (a & 0xF8) | (p - 30)); }
+  if (p >= 90) && (p <= 97) { return ug_w(U_T_ATTR, (a & 0xF0) | (p - 90 + 8)); }
+  if (p >= 40) && (p <= 47) { return ug_w(U_T_ATTR, (a & 0x0F) | ((p - 40) << 4)); }
+  return 0;
+}
+fn t_put(c: i64) -> i64 {
+  let esc: i64 = ug(U_T_ESC);
+  if esc == 1 {
+    let _ = ug_w(U_T_ESC_N, 0);
+    let _ = ug_w(U_T_ESC_P, 0);
+    return ug_w(U_T_ESC, if c == 91 { 2 } else { 0 });   // '['
+  }
+  if esc == 2 {
+    let n: i64 = ug(U_T_ESC_N);
+    if (c >= 48) && (c <= 57) {
+      let a: i64 = U_T_ESC_P + n * 4;
+      return ug_w(a, ug(a) * 10 + (c - 48));
+    }
+    if c == 59 {                                           // ';'
+      if n < 3 {
+        let _ = ug_w(U_T_ESC_N, n + 1);
+        let _ = ug_w(U_T_ESC_P + (n + 1) * 4, 0);
+      }
+      return 0;
+    }
+    if c == 109 {                                          // 'm': colours only
+      let i: i64 = 0;
+      while i <= n {
+        let _ = t_sgr(ug(U_T_ESC_P + i * 4));
+        i = i + 1;
+      }
+    }
+    return ug_w(U_T_ESC, 0);                               // other CSI: dropped
+  }
+  if c == 27 { return ug_w(U_T_ESC, 1); }
+  if c == 13 {
+    let _ = ug_w(U_T_COL, 0);
+    return t_mark_abs(ug(U_T_LINE));
+  }
+  if c == 10 { return t_newline(); }
+  if (c == 8) || (c == 127) {
+    let col: i64 = ug(U_T_COL);
+    if col > 0 {
+      let _ = ug_w(U_T_COL, col - 1);
+    }
+    return t_mark_abs(ug(U_T_LINE));
+  }
+  if c == 9 {
+    let _ = t_put(32);
+    while (ug(U_T_COL) & 7) != 0 {
+      let _ = t_put(32);
+    }
+    return 0;
+  }
+  if (c < 32) || (c > 126) {
+    return 0;
+  }
+  if ug(U_T_COL) >= ug(U_T_COLS) {
+    let _ = t_newline();
+  }
+  let col2: i64 = ug(U_T_COL);
+  let _ = mmio_write_u16(sb_cell(ug(U_T_LINE), col2), (c | (ug(U_T_ATTR) << 8)) as u16);
+  let _ = ug_w(U_T_COL, col2 + 1);
+  return t_mark_abs(ug(U_T_LINE));
+}
+fn t_reset() -> i64 {
+  let _ = ug_w(U_T_LINE, 0);
+  let _ = ug_w(U_T_COL, 0);
+  let _ = ug_w(U_T_BACK, 0);
+  let i: i64 = 0;
+  while i < SB_LINES {
+    let _ = t_clear_line(i);
+    i = i + 1;
+  }
+  return ug_w(U_T_DIRTY_ALL, 1);
+}
+
+// ==================================================================
+// Windows: 0 terminal, 1 system monitor
+// ==================================================================
+fn wx(w: i64) -> i64 { return ugs(U_WIN + w * 20); }
+fn wy(w: i64) -> i64 { return ugs(U_WIN + w * 20 + 4); }
+fn ww(w: i64) -> i64 { return ugs(U_WIN + w * 20 + 8); }
+fn wh(w: i64) -> i64 { return ugs(U_WIN + w * 20 + 12); }
+fn wvis(w: i64) -> i64 { return ug(U_WIN + w * 20 + 16); }
+fn win_set(w: i64, x: i64, y: i64, wd: i64, ht: i64, vis: i64) -> i64 {
+  let _ = ug_w(U_WIN + w * 20, x);
+  let _ = ug_w(U_WIN + w * 20 + 4, y);
+  let _ = ug_w(U_WIN + w * 20 + 8, wd);
+  let _ = ug_w(U_WIN + w * 20 + 12, ht);
+  return ug_w(U_WIN + w * 20 + 16, vis);
+}
+fn zorder(layer: i64) -> i64 {
+  return if layer == 0 { ug(U_Z0) } else { ug(U_Z1) };
+}
+fn desktop() -> i64 {
+  return if ug(U_MODE) == 2 { 1 } else { 0 };
+}
+// content box of window w (no chrome in console mode)
+fn cx0(w: i64) -> i64 { return if desktop() == 1 { wx(w) + 1 } else { wx(w) }; }
+fn cy0(w: i64) -> i64 { return if desktop() == 1 { wy(w) + TITLE_H } else { wy(w) }; }
+fn cw0(w: i64) -> i64 { return if desktop() == 1 { ww(w) - 2 } else { ww(w) }; }
+fn ch0(w: i64) -> i64 { return if desktop() == 1 { wh(w) - TITLE_H - 1 } else { wh(w) }; }
+
+fn task_label(code: i64) -> Str {
+  if code == 0 { return "high"; }
+  if code == 1 { return "medium"; }
+  if code == 2 { return "low"; }
+  if code == 3 { return "idle"; }
+  if code == 4 { return "gc/net"; }
+  if code == 5 { return "shell"; }
+  if code == 6 { return "custom"; }
+  if code == 7 { return "mutex-lo"; }
+  if code == 8 { return "mutex-hi"; }
+  if code == 9 { return "fsqueue"; }
+  if code == 10 { return "wifi-rx"; }
+  if code == 11 { return "ui"; }
+  return "?";
+}
+
+// ---- painting ----
+fn paint_bar() -> i64 {
+  let bg: i64 = c_bar();
+  let fbw: i64 = ug(U_FBW);
+  let _ = ui_fill(0, 0, fbw, BAR_H - 2, bg);
+  let _ = ui_fill(0, BAR_H - 2, fbw, 2, c_accent());
+  let x: i64 = ui_text(10, 4, "DhruvaOS", c_accent(), bg);
+  let tx: i64 = c_bar_tx();
+  let up: i64 = ug(U_ST_UP);
+  x = ui_text(x + 32, 4, "up ", tx, bg);
+  x = ui_dec(x, 4, up / 3600, tx, bg);
+  x = ui_text(x, 4, ":", tx, bg);
+  x = ui_dec2(x, 4, (up / 60) % 60, tx, bg);
+  x = ui_text(x, 4, ":", tx, bg);
+  x = ui_dec2(x, 4, up % 60, tx, bg);
+  x = ui_text(x, 4, "   cpu ", tx, bg);
+  x = ui_dec(x, 4, ug(U_ST_CPU), tx, bg);
+  x = ui_text(x, 4, "%", tx, bg);
+  let ip: i64 = ug(U_ST_IP);
+  if ip != 0 {
+    x = ui_text(x, 4, "   ", tx, bg);
+    x = ui_dec(x, 4, (ip >> 24) & 255, tx, bg);     // high byte first, as uart_put_ip
+    x = ui_text(x, 4, ".", tx, bg);
+    x = ui_dec(x, 4, (ip >> 16) & 255, tx, bg);
+    x = ui_text(x, 4, ".", tx, bg);
+    x = ui_dec(x, 4, (ip >> 8) & 255, tx, bg);
+    x = ui_text(x, 4, ".", tx, bg);
+    x = ui_dec(x, 4, ip & 255, tx, bg);
+  }
+  let kb: i64 = 0;
+  let ms: i64 = 0;
+  let i: u32 = 0 as u32;
+  while i < (4 as u32) {
+    if (usb_hq_get(i, 0 as u32) == (1 as u32)) && (usb_hq_get(i, 7 as u32) == (1 as u32)) {
+      if usb_hq_get(i, 4 as u32) == (1 as u32) { kb = 1; } else { ms = 1; }
+    }
+    i = i + (1 as u32);
+  }
+  if ug(U_HID) == 0 {
+    x = ui_text(x, 4, "   hid off", tx, bg);
+  } else {
+    x = ui_text(x, 4, if kb == 1 { "   kbd" } else { "   no kbd" }, tx, bg);
+    x = ui_text(x, 4, if ms == 1 { " mouse" } else { " no mouse" }, tx, bg);
+  }
+  return 0;
+}
+
+fn paint_bg(x: i64, y: i64, w: i64, h: i64) -> i64 {
+  let sx: i64 = ugs(U_CLIP);
+  let sy: i64 = ugs(U_CLIP + 4);
+  let sw: i64 = ugs(U_CLIP + 8);
+  let sh: i64 = ugs(U_CLIP + 12);
+  if ui_isect(x, y, w, h, sx, sy, sw, sh) == 0 {
+    return 0;
+  }
+  let ox: i64 = ugs(U_ISECT);
+  let oy: i64 = ugs(U_ISECT + 4);
+  let ow: i64 = ugs(U_ISECT + 8);
+  let oh: i64 = ugs(U_ISECT + 12);
+  let _ = set_clip(ox, oy, ow, oh);
+  if desktop() == 1 {
+    // vertical gradient in 8-pixel bands
+    let fbh: i64 = imax(ug(U_FBH), 1);
+    let top: i64 = rgb(24, 34, 52);
+    let bot: i64 = rgb(8, 12, 20);
+    let yb: i64 = oy - (oy % 8);
+    while yb < oy + oh {
+      let t: i64 = (yb * 32) / fbh;
+      let r5: i64 = ((top >> 11) * (32 - t) + (bot >> 11) * t) / 32;
+      let g6: i64 = (((top >> 5) & 63) * (32 - t) + ((bot >> 5) & 63) * t) / 32;
+      let b5: i64 = ((top & 31) * (32 - t) + (bot & 31) * t) / 32;
+      let _ = ui_fill(ox, yb, ow, 8, (r5 << 11) | (g6 << 5) | b5);
+      yb = yb + 8;
+    }
+    if oy < BAR_H {
+      let _ = paint_bar();
+    }
+  } else {
+    let _ = ui_fill(ox, oy, ow, oh, pal16(0));
+  }
+  return set_clip(sx, sy, sw, sh);
+}
+
+fn paint_term(ax: i64, ay: i64, aw: i64, ah: i64) -> i64 {
+  let cx: i64 = cx0(0);
+  let cy: i64 = cy0(0);
+  let cw: i64 = cw0(0);
+  let chh: i64 = ch0(0);
+  let rows: i64 = ug(U_T_ROWS);
+  let cols: i64 = ug(U_T_COLS);
+  let top: i64 = t_top();
+  let back: i64 = ug(U_T_BACK);
+  let caret_on: i64 = if (ug(U_FOCUS) == 0) && (back == 0) { 1 } else { 0 };
+  let r0: i64 = imax(0, (ay - cy) / 16);
+  let r1: i64 = imin(rows - 1, (ay + ah - 1 - cy) / 16);
+  let c0: i64 = imax(0, (ax - cx) / 8);
+  let c1: i64 = imin(cols - 1, (ax + aw - 1 - cx) / 8);
+  let row: i64 = r0;
+  while row <= r1 {
+    let abs_line: i64 = top + row;
+    let y: i64 = cy + row * 16;
+    let caret: i64 = if (caret_on == 1) && (abs_line == ug(U_T_LINE)) { ug(U_T_COL) } else { 0 - 1 };
+    let col: i64 = c0;
+    while col <= c1 {
+      let cell: i64 = mmio_read_u16(sb_cell(abs_line, col)) as i64;
+      let at: i64 = cell >> 8;
+      let fg: i64 = pal16(at & 15);
+      let bg: i64 = pal16((at >> 4) & 15);
+      if col == caret {
+        let _ = ui_glyph(cx + col * 8, y, cell & 0xFF, bg, fg);
+      } else {
+        let _ = ui_glyph(cx + col * 8, y, cell & 0xFF, fg, bg);
+      }
+      col = col + 1;
+    }
+    let xe: i64 = cx + cols * 8;
+    if xe < cx + cw {
+      let _ = ui_fill(xe, y, cx + cw - xe, 16, pal16(0));
+    }
+    row = row + 1;
+  }
+  let ye: i64 = cy + rows * 16;
+  if ye < cy + chh {
+    let _ = ui_fill(cx, ye, cw, cy + chh - ye, pal16(0));
+  }
+  if back > 0 {
+    // scrollback indicator, top right of the terminal
+    let ix: i64 = cx + cw - 22 * 8;
+    let x2: i64 = ui_text(ix, cy, " scrollback -", pal16(0), c_accent());
+    let x3: i64 = ui_dec(x2, cy, back, pal16(0), c_accent());
+    let _ = ui_text(x3, cy, " ", pal16(0), c_accent());
+  }
+  return 0;
+}
+
+fn paint_monitor() -> i64 {
+  let x: i64 = cx0(1);
+  let y: i64 = cy0(1);
+  let bg: i64 = c_mon_bg();
+  let tx: i64 = c_mon_tx();
+  let _ = ui_fill(x, y, cw0(1), ch0(1), bg);
+  let _ = ui_text(x + 8, y + 6, "TASK       ID   CPU%", c_accent(), bg);
+  let line: i64 = 1;
+  let t: i64 = 0;
+  while (t < 16) && (line < 14) {
+    let code: i64 = ug(U_TASK_CODE + t * 4);
+    if code != 0 {
+      let ly: i64 = y + 6 + line * 16;
+      let _ = ui_text(x + 8, ly, task_label(code - 1), tx, bg);
+      let _ = ui_dec(x + 8 + 11 * 8, ly, t, tx, bg);
+      let _ = ui_dec(x + 8 + 16 * 8, ly, ug(U_RUN_PCT + t * 4), tx, bg);
+      line = line + 1;
+    }
+    t = t + 1;
+  }
+  let ly2: i64 = y + 6 + (line + 1) * 16;
+  let x1: i64 = ui_text(x + 8, ly2, "display ", tx, bg);
+  let x2: i64 = ui_dec(x1, ly2, ug(U_FBW), tx, bg);
+  let x3: i64 = ui_text(x2, ly2, "x", tx, bg);
+  let x4: i64 = ui_dec(x3, ly2, ug(U_FBH), tx, bg);
+  let _ = ui_text(x4, ly2, " 16bpp", tx, bg);
+  let ly3: i64 = ly2 + 16;
+  let k1: i64 = ui_text(x + 8, ly3, "keys ", tx, bg);
+  let k2: i64 = ui_dec(k1, ly3, ug(U_ST_KEYS), tx, bg);
+  let k3: i64 = ui_text(k2, ly3, "  moves ", tx, bg);
+  let _ = ui_dec(k3, ly3, ug(U_ST_MOVES), tx, bg);
+  let ly4: i64 = ly3 + 16;
+  let h1: i64 = ui_text(x + 8, ly4, "heap ", tx, bg);
+  let h2: i64 = ui_dec(h1, ly4, ug(U_ST_HEAP) / 1024, tx, bg);
+  let _ = ui_text(h2, ly4, " KB", tx, bg);
+  return 0;
+}
+
+fn paint_window(w: i64, ax: i64, ay: i64, aw: i64, ah: i64) -> i64 {
+  let sx: i64 = ugs(U_CLIP);
+  let sy: i64 = ugs(U_CLIP + 4);
+  let sw: i64 = ugs(U_CLIP + 8);
+  let sh: i64 = ugs(U_CLIP + 12);
+  if ui_isect(ax, ay, aw, ah, sx, sy, sw, sh) == 0 {
+    return 0;
+  }
+  let ox: i64 = ugs(U_ISECT);
+  let oy: i64 = ugs(U_ISECT + 4);
+  let ow: i64 = ugs(U_ISECT + 8);
+  let oh: i64 = ugs(U_ISECT + 12);
+  let _ = set_clip(ox, oy, ow, oh);
+  if desktop() == 1 {
+    let tb: i64 = if ug(U_FOCUS) == w { c_title_on() } else { c_title_off() };
+    let _ = ui_fill(wx(w), wy(w), ww(w), TITLE_H, tb);
+    let _ = ui_text(wx(w) + 8, wy(w) + 2, if w == 0 { "Terminal - shell" } else { "System monitor" }, c_title_tx(), tb);
+    let _ = ui_fill(wx(w), wy(w) + TITLE_H, 1, wh(w) - TITLE_H, c_border());
+    let _ = ui_fill(wx(w) + ww(w) - 1, wy(w) + TITLE_H, 1, wh(w) - TITLE_H, c_border());
+    let _ = ui_fill(wx(w), wy(w) + wh(w) - 1, ww(w), 1, c_border());
+  }
+  if ui_isect(cx0(w), cy0(w), cw0(w), ch0(w), ox, oy, ow, oh) == 1 {
+    let qx: i64 = ugs(U_ISECT);
+    let qy: i64 = ugs(U_ISECT + 4);
+    let qw: i64 = ugs(U_ISECT + 8);
+    let qh: i64 = ugs(U_ISECT + 12);
+    let _ = set_clip(qx, qy, qw, qh);
+    if w == 0 {
+      let _ = paint_term(qx, qy, qw, qh);
+    } else {
+      let _ = paint_monitor();
+    }
+  }
+  return set_clip(sx, sy, sw, sh);
+}
+
+// Paint rect r for z-layer `layer` and below without overdraw: the part
+// a window covers is painted by that window, the up-to-four pieces it
+// leaves go one layer down. Explicit work stack instead of recursion.
+fn work_push(x: i64, y: i64, w: i64, h: i64, layer: i64) -> i64 {
+  let sp: i64 = ug(U_WORK_SP);
+  if (w <= 0) || (h <= 0) || (sp >= 64) {
+    return 0;
+  }
+  let a: i64 = U_WORK + sp * 20;
+  let _ = ug_w(a, x);
+  let _ = ug_w(a + 4, y);
+  let _ = ug_w(a + 8, w);
+  let _ = ug_w(a + 12, h);
+  let _ = ug_w(a + 16, layer);
+  return ug_w(U_WORK_SP, sp + 1);
+}
+fn paint_rect(x0: i64, y0: i64, w0: i64, h0: i64) -> i64 {
+  let _ = ug_w(U_WORK_SP, 0);
+  let _ = work_push(x0, y0, w0, h0, 0);
+  while ug(U_WORK_SP) > 0 {
+    let sp: i64 = ug(U_WORK_SP) - 1;
+    let _ = ug_w(U_WORK_SP, sp);
+    let a: i64 = U_WORK + sp * 20;
+    let x: i64 = ugs(a);
+    let y: i64 = ugs(a + 4);
+    let w: i64 = ugs(a + 8);
+    let h: i64 = ugs(a + 12);
+    let layer: i64 = ug(a + 16);
+    if layer >= NWIN {
+      let _ = paint_bg(x, y, w, h);
+    } else {
+      let wi: i64 = zorder(layer);
+      if (wvis(wi) == 0) || (ui_isect(x, y, w, h, wx(wi), wy(wi), ww(wi), wh(wi)) == 0) {
+        let _ = work_push(x, y, w, h, layer + 1);
+      } else {
+        let ix: i64 = ugs(U_ISECT);
+        let iy: i64 = ugs(U_ISECT + 4);
+        let iw: i64 = ugs(U_ISECT + 8);
+        let ih: i64 = ugs(U_ISECT + 12);
+        let _ = paint_window(wi, ix, iy, iw, ih);
+        let _ = work_push(x, y, w, iy - y, layer + 1);
+        let _ = work_push(x, iy + ih, w, y + h - (iy + ih), layer + 1);
+        let _ = work_push(x, iy, ix - x, ih, layer + 1);
+        let _ = work_push(ix + iw, iy, x + w - (ix + iw), ih, layer + 1);
+      }
+    }
+  }
+  return 0;
+}
+
+// ==================================================================
+// Mouse cursor (12x19 arrow, save-under)
+// ==================================================================
+// row r: bit (11-x) set = outline (black); fill rows below are white
+fn cursor_outline(r: i64) -> i64 {
+  if r == 0 { return 0x800; }
+  if r == 1 { return 0xC00; }
+  if r == 2 { return 0xA00; }
+  if r == 3 { return 0x900; }
+  if r == 4 { return 0x880; }
+  if r == 5 { return 0x840; }
+  if r == 6 { return 0x820; }
+  if r == 7 { return 0x810; }
+  if r == 8 { return 0x808; }
+  if r == 9 { return 0x804; }
+  if r == 10 { return 0x802; }
+  if r == 11 { return 0x81F; }
+  if r == 12 { return 0x890; }
+  if r == 13 { return 0x990; }
+  if r == 14 { return 0xA48; }
+  if r == 15 { return 0xC48; }
+  if r == 16 { return 0x824; }
+  if r == 17 { return 0x024; }
+  return 0x018;
+}
+fn cursor_fill(r: i64) -> i64 {
+  if r == 2 { return 0x400; }
+  if r == 3 { return 0x600; }
+  if r == 4 { return 0x700; }
+  if r == 5 { return 0x780; }
+  if r == 6 { return 0x7C0; }
+  if r == 7 { return 0x7E0; }
+  if r == 8 { return 0x7F0; }
+  if r == 9 { return 0x7F8; }
+  if r == 10 { return 0x7FC; }
+  if r == 11 { return 0x7E0; }
+  if r == 12 { return 0x760; }
+  if r == 13 { return 0x660; }
+  if r == 14 { return 0x430; }
+  if r == 15 { return 0x030; }
+  if r == 16 { return 0x018; }
+  if r == 17 { return 0x018; }
+  return 0;
+}
+fn cursor_hide() -> i64 {
+  if ug(U_CUR_SHOWN) == 0 {
+    return 0;
+  }
+  let cx: i64 = ugs(U_CUR_X);
+  let cy: i64 = ugs(U_CUR_Y);
+  let fbw: i64 = ug(U_FBW);
+  let fbh: i64 = ug(U_FBH);
+  let r: i64 = 0;
+  while r < 19 {
+    let m: i64 = cursor_outline(r) | cursor_fill(r);
+    let x: i64 = 0;
+    while x < 12 {
+      let px: i64 = cx + x;
+      let py: i64 = cy + r;
+      if (((m >> (11 - x)) & 1) == 1) && (px >= 0) && (px < fbw) && (py >= 0) && (py < fbh) {
+        let _ = mmio_write_u16(pix_addr(px, py), mmio_read_u16(UI_G + U_CUR_SAVE + (r * 12 + x) * 2));
+      }
+      x = x + 1;
+    }
+    r = r + 1;
+  }
+  return ug_w(U_CUR_SHOWN, 0);
+}
+fn cursor_show() -> i64 {
+  if (ug(U_CUR_SHOWN) == 1) || (desktop() == 0) || (ug(U_HID) == 0) {
+    return 0;
+  }
+  let cx: i64 = ugs(U_MX);
+  let cy: i64 = ugs(U_MY);
+  let _ = ug_w(U_CUR_X, cx);
+  let _ = ug_w(U_CUR_Y, cy);
+  let fbw: i64 = ug(U_FBW);
+  let fbh: i64 = ug(U_FBH);
+  let black: u16 = 0 as u16;
+  let white: u16 = 0xFFFF as u16;
+  let r: i64 = 0;
+  while r < 19 {
+    let o: i64 = cursor_outline(r);
+    let f: i64 = cursor_fill(r);
+    let x: i64 = 0;
+    while x < 12 {
+      let px: i64 = cx + x;
+      let py: i64 = cy + r;
+      let bit: i64 = 11 - x;
+      if ((((o | f) >> bit) & 1) == 1) && (px >= 0) && (px < fbw) && (py >= 0) && (py < fbh) {
+        let a: i64 = pix_addr(px, py);
+        let _ = mmio_write_u16(UI_G + U_CUR_SAVE + (r * 12 + x) * 2, mmio_read_u16(a));
+        let _ = mmio_write_u16(a, if ((o >> bit) & 1) == 1 { black } else { white });
+      }
+      x = x + 1;
+    }
+    r = r + 1;
+  }
+  return ug_w(U_CUR_SHOWN, 1);
+}
+
+// ==================================================================
+// Layout
+// ==================================================================
+fn layout() -> i64 {
+  let fbw: i64 = ug(U_FBW);
+  let fbh: i64 = ug(U_FBH);
+  if desktop() == 0 {
+    let _ = win_set(0, 0, 0, fbw, fbh, 1);
+    let _ = win_set(1, 0, 0, 0, 0, 0);
+  } else {
+    let mw: i64 = MON_W_CHARS * 8;
+    let mh: i64 = TITLE_H + 12 + 18 * 16;
+    let tw: i64 = fbw - mw - 3 * 16;
+    let th: i64 = fbh - BAR_H - 2 * 16;
+    if tw > 2 + SB_COLS * 8 {
+      tw = 2 + SB_COLS * 8;
+    }
+    if tw < 2 + 40 * 8 {
+      tw = fbw - 32;
+      mw = 0;
+    }
+    let _ = win_set(0, 16, BAR_H + 16, tw, th, 1);
+    let _ = win_set(1, fbw - mw - 16, BAR_H + 16, mw, mh, if mw > 0 { 1 } else { 0 });
+  }
+  let cols: i64 = imin(cw0(0) / 8, SB_COLS);
+  let rows: i64 = imin(ch0(0) / 16, 128);
+  let _ = ug_w(U_T_COLS, imax(cols, 1));
+  let _ = ug_w(U_T_ROWS, imax(rows, 1));
+  return ug_w(U_FULL, 1);
+}
+
+// ==================================================================
+// Input: HID boot reports -> keys / pointer
+// ==================================================================
+fn key_lo(u: i64) -> i64 {
+  if (u >= 0x04) && (u <= 0x1D) { return 97 + (u - 0x04); }        // a..z
+  if (u >= 0x1E) && (u <= 0x26) { return 49 + (u - 0x1E); }        // 1..9
+  if u == 0x27 { return 48; }
+  if u == 0x28 { return 13; }
+  if u == 0x2A { return 127; }
+  if u == 0x2B { return 9; }
+  if u == 0x2C { return 32; }
+  if u == 0x2D { return 45; }
+  if u == 0x2E { return 61; }
+  if u == 0x2F { return 91; }
+  if u == 0x30 { return 93; }
+  if u == 0x31 { return 92; }
+  if u == 0x33 { return 59; }
+  if u == 0x34 { return 39; }
+  if u == 0x35 { return 96; }
+  if u == 0x36 { return 44; }
+  if u == 0x37 { return 46; }
+  if u == 0x38 { return 47; }
+  return 0;
+}
+fn key_hi(u: i64) -> i64 {
+  if (u >= 0x04) && (u <= 0x1D) { return 65 + (u - 0x04); }        // A..Z
+  if u == 0x1E { return 33; }   // !
+  if u == 0x1F { return 64; }   // @
+  if u == 0x20 { return 35; }   // #
+  if u == 0x21 { return 36; }   // $
+  if u == 0x22 { return 37; }   // %
+  if u == 0x23 { return 94; }   // ^
+  if u == 0x24 { return 38; }   // &
+  if u == 0x25 { return 42; }   // *
+  if u == 0x26 { return 40; }   // (
+  if u == 0x27 { return 41; }   // )
+  if u == 0x2D { return 95; }   // _
+  if u == 0x2E { return 43; }   // +
+  if u == 0x2F { return 123; }  // {
+  if u == 0x30 { return 125; }  // }
+  if u == 0x31 { return 124; }  // |
+  if u == 0x33 { return 58; }   // :
+  if u == 0x34 { return 34; }   // "
+  if u == 0x35 { return 126; }  // ~
+  if u == 0x36 { return 60; }   // <
+  if u == 0x37 { return 62; }   // >
+  if u == 0x38 { return 63; }   // ?
+  return key_lo(u);
+}
+// character for usage u with the current modifiers, 0 if none
+fn key_char(u: i64) -> i64 {
+  let m: i64 = ug(U_KB_MOD);
+  let shift: i64 = if (m & 0x22) != 0 { 1 } else { 0 };
+  let ctrl: i64 = if (m & 0x11) != 0 { 1 } else { 0 };
+  if (u >= 0x59) && (u <= 0x61) { return 49 + (u - 0x59); }        // keypad 1..9
+  if u == 0x62 { return 48; }
+  if u == 0x54 { return 47; }
+  if u == 0x55 { return 42; }
+  if u == 0x56 { return 45; }
+  if u == 0x57 { return 43; }
+  if u == 0x58 { return 13; }
+  if u == 0x63 { return 46; }
+  let c: i64 = if shift == 1 { key_hi(u) } else { key_lo(u) };
+  if (u >= 0x04) && (u <= 0x1D) && (ug(U_CAPS) == 1) {
+    c = c ^ 0x20;
+  }
+  if (ctrl == 1) && (u >= 0x04) && (u <= 0x1D) {
+    c = (u - 0x04) + 1;                                            // ^A..^Z
+  }
+  return c;
+}
+fn term_scroll_view(delta: i64) -> i64 {
+  let line: i64 = ug(U_T_LINE);
+  let avail: i64 = if line + 1 > SB_LINES { SB_LINES } else { line + 1 };
+  let maxback: i64 = imax(avail - ug(U_T_ROWS), 0);
+  let v: i64 = imin(imax(ug(U_T_BACK) + delta, 0), maxback);
+  if v != ug(U_T_BACK) {
+    let _ = ug_w(U_T_BACK, v);
+    let _ = ug_w(U_T_DIRTY_ALL, 1);
+  }
+  return 0;
+}
+fn key_press(u: i64) -> i64 {
+  let _ = ug_w(U_ST_KEYS, ug(U_ST_KEYS) + 1);
+  if u == 0x39 {
+    return ug_w(U_CAPS, ug(U_CAPS) ^ 1);
+  }
+  let shift: i64 = if (ug(U_KB_MOD) & 0x22) != 0 { 1 } else { 0 };
+  if (shift == 1) && ((u == 0x4B) || (u == 0x4E)) {               // Shift+PgUp / PgDn
+    let half: i64 = ug(U_T_ROWS) / 2;
+    return term_scroll_view(if u == 0x4B { half } else { 0 - half });
+  }
+  let c: i64 = key_char(u);
+  if c == 0 {
+    return 0;
+  }
+  if ug(U_T_BACK) != 0 {
+    let _ = ug_w(U_T_BACK, 0);
+    let _ = ug_w(U_T_DIRTY_ALL, 1);
+  }
+  if (ug(U_FOCUS) == 0) || (desktop() == 0) {
+    let _ = ui_shell_inject(c as u32);
+  }
+  let _ = ug_w(U_REP_KEY, u);
+  return ug_w(U_REP_DUE, now_us() + 500000);
+}
+fn rep_byte(i: i64) -> i64 {
+  return mmio_read_u8(UI_G + U_REP + i) as i64;
+}
+fn kb_report(n: i64) -> i64 {
+  if (n < 3) || (rep_byte(2) == 1) {
+    return 0;                                                       // short / rollover
+  }
+  let _ = ug_w(U_KB_MOD, rep_byte(0));
+  let i: i64 = 2;
+  while (i < 8) && (i < n) {
+    let u: i64 = rep_byte(i);
+    if u >= 4 {
+      let seen: i64 = 0;
+      let j: i64 = 0;
+      while j < 6 {
+        if ug(U_KB_PREV + j * 4) == u {
+          seen = 1;
+        }
+        j = j + 1;
+      }
+      if seen == 0 {
+        let _ = key_press(u);
+      }
+    }
+    i = i + 1;
+  }
+  let still: i64 = 0;
+  let k: i64 = 2;
+  while (k < 8) && (k < n) {
+    if rep_byte(k) == ug(U_REP_KEY) {
+      still = 1;
+    }
+    k = k + 1;
+  }
+  if still == 0 {
+    let _ = ug_w(U_REP_KEY, 0);
+  }
+  let j2: i64 = 0;
+  while j2 < 6 {
+    let _ = ug_w(U_KB_PREV + j2 * 4, if j2 + 2 < n { rep_byte(j2 + 2) } else { 0 });
+    j2 = j2 + 1;
+  }
+  return 0;
+}
+
+fn xor_box(x: i64, y: i64, w: i64, h: i64) -> i64 {
+  // outline drawn as inverted pixels: drawing twice erases it
+  let fbw: i64 = ug(U_FBW);
+  let fbh: i64 = ug(U_FBH);
+  let i: i64 = x;
+  while i < x + w {
+    if (i >= 0) && (i < fbw) {
+      if (y >= 0) && (y < fbh) {
+        let a: i64 = pix_addr(i, y);
+        let _ = mmio_write_u16(a, ((mmio_read_u16(a) as i64) ^ 0xFFFF) as u16);
+      }
+      let yb: i64 = y + h - 1;
+      if (yb >= 0) && (yb < fbh) {
+        let b: i64 = pix_addr(i, yb);
+        let _ = mmio_write_u16(b, ((mmio_read_u16(b) as i64) ^ 0xFFFF) as u16);
+      }
+    }
+    i = i + 1;
+  }
+  let j: i64 = y + 1;
+  while j < y + h - 1 {
+    if (j >= 0) && (j < fbh) {
+      if (x >= 0) && (x < fbw) {
+        let c: i64 = pix_addr(x, j);
+        let _ = mmio_write_u16(c, ((mmio_read_u16(c) as i64) ^ 0xFFFF) as u16);
+      }
+      let xr: i64 = x + w - 1;
+      if (xr >= 0) && (xr < fbw) {
+        let d: i64 = pix_addr(xr, j);
+        let _ = mmio_write_u16(d, ((mmio_read_u16(d) as i64) ^ 0xFFFF) as u16);
+      }
+    }
+    j = j + 1;
+  }
+  return 0;
+}
+fn drag_box_xor() -> i64 {
+  return xor_box(ugs(U_DRAG_BOX), ugs(U_DRAG_BOX + 4), ugs(U_DRAG_BOX + 8), ugs(U_DRAG_BOX + 12));
+}
+fn hit(x: i64, y: i64) -> i64 {
+  let k: i64 = 0;
+  while k < NWIN {
+    let w: i64 = zorder(k);
+    if (wvis(w) == 1) && (x >= wx(w)) && (x < wx(w) + ww(w)) && (y >= wy(w)) && (y < wy(w) + wh(w)) {
+      return w;
+    }
+    k = k + 1;
+  }
+  return 0xFF;
+}
+fn raise_focus(w: i64) -> i64 {
+  if ug(U_Z0) != w {
+    let _ = ug_w(U_Z1, ug(U_Z0));
+    let _ = ug_w(U_Z0, w);
+  }
+  let _ = ug_w(U_FOCUS, w);
+  return ug_w(U_FULL, 1);
+}
+fn sbyte(v: i64) -> i64 {
+  return if v >= 128 { v - 256 } else { v };
+}
+fn mouse_report(n: i64) -> i64 {
+  if (n < 3) || (desktop() == 0) {
+    return 0;
+  }
+  let dx: i64 = sbyte(rep_byte(1));
+  let dy: i64 = sbyte(rep_byte(2));
+  let wheel: i64 = if n >= 4 { sbyte(rep_byte(3)) } else { 0 };
+  if (dx > 6) || (dx < 0 - 6) { dx = dx * 2; }                     // mild acceleration
+  if (dy > 6) || (dy < 0 - 6) { dy = dy * 2; }
+  let b: i64 = rep_byte(0) & 7;
+  let prev: i64 = ug(U_MBTN);
+  let pressed: i64 = b & (prev ^ 7);
+  let released: i64 = prev & (b ^ 7);
+  let _ = ug_w(U_MBTN, b);
+  if (dx != 0) || (dy != 0) {
+    let _ = ug_w(U_ST_MOVES, ug(U_ST_MOVES) + 1);
+    let _ = ug_w(U_MX, imin(imax(ugs(U_MX) + dx, 0), ug(U_FBW) - 1));
+    let _ = ug_w(U_MY, imin(imax(ugs(U_MY) + dy, 0), ug(U_FBH) - 1));
+  }
+  let mx: i64 = ugs(U_MX);
+  let my: i64 = ugs(U_MY);
+  if (pressed & 1) != 0 {
+    let w: i64 = hit(mx, my);
+    if w != 0xFF {
+      let _ = raise_focus(w);
+      if my < wy(w) + TITLE_H {
+        let _ = ug_w(U_DRAG, w);
+        let _ = ug_w(U_DRAG_DX, mx - wx(w));
+        let _ = ug_w(U_DRAG_DY, my - wy(w));
+        let _ = ug_w(U_DRAG_BOX, wx(w));
+        let _ = ug_w(U_DRAG_BOX + 4, wy(w));
+        let _ = ug_w(U_DRAG_BOX + 8, ww(w));
+        let _ = ug_w(U_DRAG_BOX + 12, wh(w));
+        let _ = ug_w(U_DRAG_DRAWN, 0);
+      }
+    }
+  }
+  let dw: i64 = ug(U_DRAG);
+  if dw != 0xFF {
+    let nx: i64 = mx - ugs(U_DRAG_DX);
+    let ny: i64 = imax(BAR_H, my - ugs(U_DRAG_DY));
+    if (nx != ugs(U_DRAG_BOX)) || (ny != ugs(U_DRAG_BOX + 4)) || (ug(U_DRAG_DRAWN) == 0) {
+      let _ = cursor_hide();
+      if ug(U_DRAG_DRAWN) == 1 {
+        let _ = drag_box_xor();
+      }
+      let _ = ug_w(U_DRAG_BOX, nx);
+      let _ = ug_w(U_DRAG_BOX + 4, ny);
+      let _ = drag_box_xor();
+      let _ = ug_w(U_DRAG_DRAWN, 1);
+    }
+    if (released & 1) != 0 {
+      let _ = cursor_hide();
+      let _ = drag_box_xor();
+      let _ = ug_w(U_WIN + dw * 20, ugs(U_DRAG_BOX));
+      let _ = ug_w(U_WIN + dw * 20 + 4, ugs(U_DRAG_BOX + 4));
+      let _ = ug_w(U_DRAG, 0xFF);
+      let _ = ug_w(U_FULL, 1);
+    }
+  }
+  if (wheel != 0) && (hit(mx, my) == 0) {
+    let _ = term_scroll_view(wheel * 3);
+  }
+  return 0;
+}
+
+// One HID report (any transport). kind 1 keyboard, 2 mouse.
+fn ui_handle_report(kind: i64, n: i64) -> i64 {
+  if kind == 1 {
+    return kb_report(n);
+  }
+  return mouse_report(n);
+}
+
+// ==================================================================
+// Platform: framebuffer through the VideoCore mailbox (BCM2835)
+// ==================================================================
+// Mode choice: what the attached display runs at (GET_PHYSICAL_WIDTH_
+// HEIGHT: EDID at boot, or hdmi_force_hotplug defaults), capped at
+// 1280x720 unless asked otherwise -- above that the GPU scales our buffer
+// up, keeping the uncached-write cost of a redraw bounded. 16 bpp halves
+// memory traffic. The buffer must sit inside the VideoCore window the MMU
+// maps (0x1C000000-0x1FFFFFFF, boot/mmu_init.S) or it is handed back.
+fn mb_w(i: i64, v: i64) -> i64 {
+  return buf_write_u32_le(fb_mbox_buf_ptr(), (i * 4) as i64, (v & 0xFFFFFFFF) as u32);
+}
+fn mb_r(i: i64) -> i64 {
+  return buf_read_u32_le(fb_mbox_buf_ptr(), (i * 4) as i64) as i64;
+}
+fn mbox_send(words: i64) -> i64 {
+  let _ = mb_w(0, words * 4);
+  let _ = mb_w(1, 0);
+  if mbox_property_call(fb_mbox_buf_ptr()) != 0 {
+    return 0 - 1;
+  }
+  return if mb_r(1) == 0x80000000 { 0 } else { 0 - 1 };
+}
+fn ui_fb_release() -> i64 {
+  if ug(U_FB_ALLOC) == 0 {
+    return 0;
+  }
+  let _ = mb_w(2, 0x00048001);   // RELEASE: GPU memory back
+  let _ = mb_w(3, 0);
+  let _ = mb_w(4, 0);
+  let _ = mb_w(5, 0);
+  let _ = ug_w(U_FB_ALLOC, 0);
+  return mbox_send(6);
+}
+fn ui_fb_open(req_w: i64, req_h: i64) -> i64 {
+  let w: i64 = req_w;
+  let h: i64 = req_h;
+  if (w == 0) || (h == 0) {
+    let _ = mb_w(2, 0x00040003);   // GET_PHYSICAL_WIDTH_HEIGHT
+    let _ = mb_w(3, 8);
+    let _ = mb_w(4, 0);
+    let _ = mb_w(5, 0);
+    let _ = mb_w(6, 0);
+    let _ = mb_w(7, 0);
+    w = 1280;
+    h = 720;
+    if mbox_send(8) == 0 {
+      if (mb_r(5) >= 320) && (mb_r(6) >= 200) {
+        w = mb_r(5);
+        h = mb_r(6);
+      }
+    }
+    if (w > 1280) || (h > 720) {
+      w = 1280;
+      h = 720;
+    }
+  }
+  w = imin(w, 1920) & (0xFFFFFFFF ^ 7);
+  h = imin(h, 1080);
+  let _ = mb_w(2, 0x00048003);     // physical
+  let _ = mb_w(3, 8);
+  let _ = mb_w(4, 0);
+  let _ = mb_w(5, w);
+  let _ = mb_w(6, h);
+  let _ = mb_w(7, 0x00048004);     // virtual
+  let _ = mb_w(8, 8);
+  let _ = mb_w(9, 0);
+  let _ = mb_w(10, w);
+  let _ = mb_w(11, h);
+  let _ = mb_w(12, 0x00048009);    // virtual offset
+  let _ = mb_w(13, 8);
+  let _ = mb_w(14, 0);
+  let _ = mb_w(15, 0);
+  let _ = mb_w(16, 0);
+  let _ = mb_w(17, 0x00048005);    // depth
+  let _ = mb_w(18, 4);
+  let _ = mb_w(19, 0);
+  let _ = mb_w(20, 16);
+  let _ = mb_w(21, 0x00040001);    // allocate
+  let _ = mb_w(22, 8);
+  let _ = mb_w(23, 0);
+  let _ = mb_w(24, 16);
+  let _ = mb_w(25, 0);
+  let _ = mb_w(26, 0x00040008);    // pitch
+  let _ = mb_w(27, 4);
+  let _ = mb_w(28, 0);
+  let _ = mb_w(29, 0);
+  let _ = mb_w(30, 0);             // end tag
+  if mbox_send(31) != 0 {
+    return 0 - 1;
+  }
+  let base: i64 = mb_r(24) & 0x3FFFFFFF;
+  let size: i64 = mb_r(25);
+  let pitch: i64 = mb_r(29);
+  let gw: i64 = mb_r(5);
+  let gh: i64 = mb_r(6);
+  if (base == 0) || (size == 0) || (gw == 0) || (gh == 0) || (pitch < gw * 2) {
+    return 0 - 1;
+  }
+  let _ = ug_w(U_FB_ALLOC, 1);
+  if (base < 0x1C000000) || (base + size > 0x20000000) {
+    let _ = ui_fb_release();       // outside the mapped VideoCore window
+    return 0 - 2;
+  }
+  let _ = ug_w(U_FB, base);
+  let _ = ug_w(U_FBW, gw);
+  let _ = ug_w(U_FBH, gh);
+  let _ = ug_w(U_PITCH, pitch);
+  return 0;
+}
+
+// ==================================================================
+// Public API (kernel_main.vani: task_ui, `ui` command, uart taps)
+// ==================================================================
+fn ui_task_label(id: u32, code: u32) -> i64 {
+  if (id < (16 as u32)) && (code < (12 as u32)) {
+    return ug_w(U_TASK_CODE + (id as i64) * 4, (code as i64) + 1);
+  }
+  return 0;
+}
+fn ui_task_id_set(id: u32) -> i64 {
+  let _ = ug_w(U_TASK, id as i64);
+  return usb_hq_wake_task_set(id);
+}
+fn ui_stat_set(which: u32, v: u32) -> i64 {
+  let off: i64 = if which == (0 as u32) { U_ST_CPU } else if which == (1 as u32) { U_ST_UP } else if which == (2 as u32) { U_ST_IP } else if which == (3 as u32) { U_ST_HEAP } else { U_ST_TPS };
+  return ug_w(off, v as i64);
+}
+fn ui_mode_get() -> u32 { return ug(U_MODE) as u32; }
+fn ui_hid_get() -> u32 { return ug(U_HID) as u32; }
+fn ui_fb_w_get() -> u32 { return ug(U_FBW) as u32; }
+fn ui_fb_h_get() -> u32 { return ug(U_FBH) as u32; }
+fn ui_req_w_get() -> u32 { return ug(U_REQ_W) as u32; }
+fn ui_req_h_get() -> u32 { return ug(U_REQ_H) as u32; }
+fn ui_arena_used_get() -> u32 { return ug(U_ARENA_USED) as u32; }
+fn ui_wanted() -> u32 {
+  return if (ug(U_MODE) != 0) || (ug(U_HID) != 0) { 1 as u32 } else { 0 as u32 };
+}
+// Pause / resume handshake for reconfiguration from another task (the
+// shell): ui_pause() returns 1 once the UI task is outside ui_step.
+fn ui_pause() -> u32 {
+  let _ = ug_w(U_PAUSE, 1);
+  let _ = mem_barrier_dmb();
+  return if ug(U_IN_STEP) == 0 { 1 as u32 } else { 0 as u32 };
+}
+fn ui_resume() -> i64 {
+  let _ = ug_w(U_PAUSE, 0);
+  return dhruva_wake_task(ug(U_TASK) as u32);
+}
+
+// Apply a configuration (UI task paused, or not yet running; caller
+// serializes mailbox use -- FS mutex, as clk_query). Returns 0 ok, -1 no
+// arena memory, -2 framebuffer refused / outside the mapped window.
+fn ui_apply(mode: u32, hid: u32, req_w: u32, req_h: u32) -> i64 {
+  let rc: i64 = 0;
+  let m: i64 = if mode > (2 as u32) { 0 } else { mode as i64 };
+  if (m != 0) && (ug(U_SB) == 0) {
+    let sb: i64 = arena_get(SB_LINES * SB_COLS * 2);
+    let ring: i64 = arena_get(CON_RING_SLOTS * 2);
+    if (sb == 0) || (ring == 0) {
+      m = 0;
+      rc = 0 - 1;
+    } else {
+      let _ = ug_w(U_SB, sb);
+      let _ = ug_w(U_RING, ring);
+      let a: i64 = ring;
+      while a < ring + CON_RING_SLOTS * 2 {
+        let _ = mmio_write_u32(a, 0 as u32);
+        a = a + 4;
+      }
+      let _ = t_reset();
+    }
+  }
+  let resize: i64 = if ((req_w as i64) != ug(U_REQ_W)) || ((req_h as i64) != ug(U_REQ_H)) { 1 } else { 0 };
+  let _ = ug_w(U_REQ_W, req_w as i64);
+  let _ = ug_w(U_REQ_H, req_h as i64);
+  if (m != 0) && ((ug(U_FB_ALLOC) == 0) || (resize == 1)) {
+    let _ = ui_fb_release();
+    let r: i64 = ui_fb_open(req_w as i64, req_h as i64);
+    if r != 0 {
+      m = 0;
+      rc = if r == (0 - 2) { 0 - 2 } else { 0 - 2 };
+    }
+  }
+  if (m == 0) && (ug(U_FB_ALLOC) == 1) {
+    let _ = ui_fb_release();
+  }
+  if m == 0 {
+    let _ = ug_w(U_FBW, 0);
+    let _ = ug_w(U_FBH, 0);
+  }
+  let _ = ug_w(U_MODE, m);
+  let _ = ug_w(U_CON_ON, if m != 0 { 1 } else { 0 });
+  if m != 0 {
+    let _ = set_clip(0, 0, ug(U_FBW), ug(U_FBH));
+    let _ = ug_w(U_CUR_SHOWN, 0);
+    let _ = ug_w(U_MX, ug(U_FBW) / 2);
+    let _ = ug_w(U_MY, ug(U_FBH) / 2);
+    let _ = layout();
+  }
+  let _ = ug_w(U_HID, if hid != (0 as u32) { 1 } else { 0 });
+  let _ = usb_hq_enable(hid);
+  return rc;
+}
+
+// One UI step (UI task). Returns the milliseconds the task may sleep.
+fn ui_step() -> u32 {
+  if ug(U_PAUSE) == 1 {
+    return 5 as u32;
+  }
+  let _ = ug_w(U_IN_STEP, 1);
+  let _ = mem_barrier_dmb();
+  if ug(U_PAUSE) == 1 {
+    let _ = ug_w(U_IN_STEP, 0);
+    return 5 as u32;
+  }
+  let now: i64 = now_us();
+  let sleep_ms: i64 = 1000;
+
+  // 1. input
+  let n: i64 = usb_hq_pop_to(UI_G + U_REP);
+  while n > 0 {
+    let _ = ui_handle_report(usb_hq_get(usb_hq_last_slot() as u32, 4 as u32) as i64, n);
+    n = usb_hq_pop_to(UI_G + U_REP);
+  }
+  let rk: i64 = ug(U_REP_KEY);
+  if (rk != 0) && (((now - ug(U_REP_DUE)) & 0xFFFFFFFF) < 0x80000000) {
+    let c: i64 = key_char(rk);
+    if (c != 0) && ((ug(U_FOCUS) == 0) || (desktop() == 0)) {
+      let _ = ui_shell_inject(c as u32);
+    }
+    let _ = ug_w(U_REP_DUE, now + 33000);
+  }
+  if rk != 0 {
+    sleep_ms = 20;
+  }
+
+  if (ug(U_MODE) != 0) && (ug(U_FB_ALLOC) == 1) {
+    // 2. console mirror -> terminal model
+    let budget: i64 = 4096;
+    let more: i64 = 1;
+    while (budget > 0) && (more == 1) && (ug(U_CON_TAIL) != ug(U_CON_HEAD)) {
+      let tail: i64 = ug(U_CON_TAIL);
+      let slot: i64 = ug(U_RING) + (tail % CON_RING_SLOTS) * 2;
+      let v: i64 = mmio_read_u16(slot) as i64;
+      if (v & 0x100) == 0 {
+        more = 0;                    // reserved, not written yet
+      } else {
+        let _ = mmio_write_u16(slot, 0 as u16);
+        let _ = ug_w(U_CON_TAIL, tail + 1);
+        let _ = t_put(v & 0xFF);
+      }
+      budget = budget - 1;
+    }
+    if ug(U_CON_TAIL) != ug(U_CON_HEAD) {
+      sleep_ms = 0;
+    }
+
+    // 3. once a second: top bar + monitor
+    if ((now - ug(U_LAST_SEC)) & 0xFFFFFFFF) >= 1000000 {
+      let _ = ug_w(U_LAST_SEC, now);
+      if desktop() == 1 {
+        let tps: i64 = imax(ug(U_ST_TPS), 1);
+        let t: i64 = 0;
+        while t < 16 {
+          let rt: i64 = task_run_ticks_get_at(t as u32) as i64;
+          let d: i64 = (rt - ug(U_RUN_PREV + t * 4)) & 0xFFFFFFFF;
+          let _ = ug_w(U_RUN_PREV + t * 4, rt);
+          let _ = ug_w(U_RUN_PCT + t * 4, imin((d * 100) / tps, 100));
+          t = t + 1;
+        }
+        let _ = cursor_hide();
+        let _ = paint_rect(0, 0, ug(U_FBW), BAR_H);
+        if wvis(1) == 1 {
+          let _ = paint_rect(wx(1), wy(1), ww(1), wh(1));
+        }
+      }
+    }
+
+    // 4. frame, paced to <= 30 fps
+    let caret_row: i64 = ug(U_T_LINE) - t_top();
+    let drawn: i64 = ug(U_T_CARET_DRAWN);
+    if (caret_row != drawn) && (drawn < ug(U_T_ROWS)) {
+      let _ = t_mark_row(drawn);
+    }
+    let dirty: i64 = ug(U_FULL) | ug(U_T_DIRTY_ALL) | ug(U_T_DIRTY) | ug(U_T_DIRTY + 4) | ug(U_T_DIRTY + 8) | ug(U_T_DIRTY + 12);
+    if (dirty != 0) && (ug(U_DRAG) == 0xFF) {
+      let since: i64 = (now - ug(U_LAST_FRAME)) & 0xFFFFFFFF;
+      if since < 33000 {
+        sleep_ms = imin(sleep_ms, (33000 - since) / 1000 + 1);
+      } else {
+        let _ = ug_w(U_LAST_FRAME, now);
+        let _ = cursor_hide();
+        if ug(U_FULL) == 1 {
+          let _ = paint_rect(0, 0, ug(U_FBW), ug(U_FBH));
+        } else if ug(U_T_DIRTY_ALL) == 1 {
+          let _ = paint_rect(cx0(0), cy0(0), cw0(0), ch0(0));
+        } else {
+          let r: i64 = 0;
+          while r < ug(U_T_ROWS) {
+            if ((ug(U_T_DIRTY + (r / 32) * 4) >> (r % 32)) & 1) == 1 {
+              let _ = paint_rect(cx0(0), cy0(0) + r * 16, cw0(0), 16);
+            }
+            r = r + 1;
+          }
+        }
+        let _ = ug_w(U_FULL, 0);
+        let _ = ug_w(U_T_DIRTY_ALL, 0);
+        let _ = ug_w(U_T_DIRTY, 0);
+        let _ = ug_w(U_T_DIRTY + 4, 0);
+        let _ = ug_w(U_T_DIRTY + 8, 0);
+        let _ = ug_w(U_T_DIRTY + 12, 0);
+        let _ = ug_w(U_T_CARET_DRAWN, ug(U_T_LINE) - t_top());
+      }
+    }
+    let _ = cursor_show();
+    if desktop() == 1 {
+      let until: i64 = (1000000 - ((now - ug(U_LAST_SEC)) & 0xFFFFFFFF)) / 1000 + 1;
+      sleep_ms = imin(sleep_ms, imax(until, 1));
+    }
+  }
+  let _ = ug_w(U_IN_STEP, 0);
+  return imax(sleep_ms, 0) as u32;
+}

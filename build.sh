@@ -346,48 +346,10 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm ${DMA_UART_STATE_CFLAGS:-} \
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm -nostdlib -ffreestanding \
   "${ROOT}/boot/rpi1/runtime_stubs.c" -o "${BUILD_DIR}/runtime_stubs.o"
-
-# kernel_main.ll was already produced by the merged `vanic emit
-# --stack-depth-max=...` call near the top of this script -- see that
-# call site's own comment for why the separate `stack-depth`
-# invocation that used to precede it (and the separate `emit` that
-# used to follow, right here) are both gone now.
-
-# ROUND 2026-09-18 (task #253 Phase 3): explicit -O1, not llc's own
-# default (-O2) -- found live, via direct disassembly, not guessed:
-# at the default optimization level, specific vani-generated IR
-# shapes in this single enormous kernel_main basic block (thousands
-# of live ranges, no internal branches) triggered a real register
-# mixup in llc's own register allocator -- a later call site loaded
-# an unrelated EARLIER local's value instead of its own real argument
-# (confirmed twice, on two different call sites, as more code was
-# added to this same function -- see RTOS_GAP_ANALYSIS.md's own task
-# #253 entry for the full investigation, including why this was
-# NOT root-caused to vani-compiler's own IR generation, confirmed
-# correct/deterministic, nor cleanly reproduced in earlier isolated
-# single-optimization-level re-testing). An isolated repro at -O0/-O1
-# on the exact same broken IR did NOT reproduce the mixup; applying
-# -O1 here (instead of chasing a full root cause in a third-party
-# backend under real time pressure) is a genuine, empirically-
-# verified mitigation, not a guess -- confirmed by re-running the full
-# QEMU regression suite clean after this change. Costs some amount of
-# codegen quality (not measured) for real, load-bearing correctness;
-# worth revisiting if this project's own build ever migrates off this
-# LLVM version or this function ever gets meaningfully smaller.
-# 2026-11-30: plus mem2reg -- promotes vani locals from stack slots to SSA
-# registers (no other optimization). Real HW, 4 MB WiFi kernel upload:
-# TLS decrypt 3.52 -> 2.28 s, SHA-256 2.65 -> 1.89 s, TCP 2.24 -> 1.76 s;
-# kernel text -284 KB. Verified with the full QEMU battery (phase4 18/18 +
-# 13 suites + heap_stress + shell_interactive_check) and on the board. If a
-# miscompile is ever suspected, drop `,mem2reg` first (one-word revert).
-# 2026-11-29: inline ONLY the functions vanic itself marks `alwaysinline`
-# (its runtime bounds-check/trap helpers) before codegen. llc never
-# inlines, so every array access cost a real call (68 in one ChaCha20
-# block, 32 in one SHA-256 compression) -- the bulk of the crypto/RX
-# cost on the Pi 1B. No other IR optimization runs: the -O1 rationale
-# above (llc -O2 register-allocation mixup) is untouched, and stack
-# depth can only shrink (the inlined helpers are leaf functions with no
-# locals).
+# 2026-11-30: display/input primitives (the logic itself is vani:
+# kernel/usb_hidq.vani, kernel/ui/ui.vani)
+arm-none-eabi-gcc -c -mcpu="${CPU}" -marm "${ROOT}/boot/ui_state.S" -o "${BUILD_DIR}/ui_state.o"
+arm-none-eabi-gcc -c -mcpu="${CPU}" -marm "${ROOT}/boot/font8x16.S" -o "${BUILD_DIR}/font8x16.o"
 opt -passes=always-inline,mem2reg "${BUILD_DIR}/kernel_main.ll" -S -o "${BUILD_DIR}/kernel_main.inl.ll"
 llc -mtriple="${TRIPLE}" -mcpu="${CPU}" -filetype=obj -O1 \
   -function-sections -data-sections \
@@ -458,6 +420,7 @@ arm-none-eabi-gcc -nostdlib -ffreestanding \
   "${BUILD_DIR}/uart_capture_state.o" \
   "${BUILD_DIR}/dma_uart_state.o" \
   "${BUILD_DIR}/kernel_main.o" "${BUILD_DIR}/runtime_stubs.o" \
+  "${BUILD_DIR}/ui_state.o" "${BUILD_DIR}/font8x16.o" \
   -lgcc \
   -o "${BUILD_DIR}/dhruva.elf"
 

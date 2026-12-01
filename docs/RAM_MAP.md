@@ -1,0 +1,19 @@
+# DhruvaOS RAM map (Pi 1B, ARM side), 2026-11-30
+
+| Range | Use | Mapping (boot/mmu_init.S) |
+|---|---|---|
+| 0x00000000-0x000FFFFF | vectors, stage0 at 0x8000 (boot only) | section 0, code |
+| 0x00100000-0x001FFFFF | boot page tables | section 1 |
+| 0x00200000-0x004FFFFF | kernel code + rodata (linker ASSERT: <= 0x500000) | sections 2-4, code, cached |
+| 0x00500000-0x005FFFFF | .data/.bss/heap/boot stacks (linker ASSERT: <= 0x600000), guard pages | section 5, coarse table |
+| 0x00600000-0x006CFFFF | DharaFS directory index (boot/dirindex_state.S) | sections 6-9, RW, non-cacheable |
+| 0x006D0000-0x006DFFFF | free | " |
+| 0x006E0000-0x006E13FF | USB split routes, split-control + HID poller state, DMA buffers, report ring (kernel/usb_hidq.vani; cleared by usb_hidq_init at boot) | " |
+| 0x006F0000-0x006F0FFF | display/input UI state (kernel/ui/ui.vani; cleared by ui_init at boot) | " |
+| 0x00700000-0x009DFFFF | **optional-subsystem arena** (kernel/ui/ui.vani): terminal scrollback 256 KB + console mirror ring 32 KB, carved only when the display is first enabled | " |
+| 0x009F0000-0x009FFFFF | BLACKBOX interrupt ring (survives watchdog reset) | " |
+| 0x00A00000-0x018FFFFF | per-task stack domains, 1 MB each | sections 10-24 |
+| 0x1C000000-0x1FFFFFFF | VideoCore RAM: framebuffer (allocated by the GPU, released by `ui display off`) | sections 448-511, RW, non-cacheable |
+| 0x20000000-0x20FFFFFF | peripherals | device |
+
+The data cache is off (SCTLR.C=0); only code sections are cacheable.

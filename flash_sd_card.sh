@@ -228,6 +228,8 @@ init_uart_clock=3000000
 enable_uart=1
 disable_splash=1
 uart_2ndstage=1
+max_usb_current=1
+hdmi_force_hotplug=1
 EOF
 
 echo "=== Mounting $BOOT_PART and copying files ==="

@@ -127,6 +127,11 @@ def main():
     lines = [l for l in open(cur, "rb").read().split(b"\n")
              if l.strip() and not (l.startswith(b"#") and set(l) <= set(PAD_TAG + b"#"))
              and not l.lower().startswith(b"kernel=")]
+    # 2026-11-30: HDMI on even if no monitor is detected at power-on (the
+    # firmware otherwise falls back to composite and the DhruvaOS desktop,
+    # `ui display desktop`, would have no HDMI signal)
+    if not any(l.strip().lower().startswith(b"hdmi_force_hotplug") for l in lines):
+        lines.append(b"hdmi_force_hotplug=1")
     body = b"kernel=STAGE0A.IMG\n" + b"\n".join(lines) + b"\n"
     if len(body) > 480:
         sys.exit(f"config.txt content is {len(body)} bytes; it must fit one 512-byte sector with padding")
