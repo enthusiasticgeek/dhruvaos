@@ -75,6 +75,18 @@ SECTIONS
     .text.boot : { *(.text.boot) }
     .text : { *(.text*) }
     .rodata : { *(.rodata*) }
+    /* 2026-11-30: exidx/extab moved here from after the boot stacks.
+     * Read-only, never read at run time (see the note at the end), and
+     * placed after .bss they made the flat kernel image carry the whole
+     * zero-filled gap + .bss: 4.1 MB on the wire for ~2 MB of content. */
+    .ARM.exidx : { __exidx_start = .; *(.ARM.exidx*) __exidx_end = .; }
+    .ARM.extab : { *(.ARM.extab*) }
+    . = ALIGN(4);
+    /* .data's initial image is stored right here (its load address) and
+     * copied to its run address (0x00500000) by boot.S boot_entry before
+     * anything touches .data, so the flat binary ends at
+     * __data_load + SIZEOF(.data) instead of spanning the 1 MB gap. */
+    __data_load = .;
 
     /* Round 38: push everything writable (.data/.bss -- including the
      * 256KB heap -- /stacks) to the next 1MB boundary, so the MMU's
@@ -88,7 +100,7 @@ SECTIONS
      * without a second-level (4KB page) table, out of this round's
      * scope. Costs unused ADDRESS SPACE only (~896KB here), not
      * physical RAM commitment -- a trivial trade on a 512MB board. */
-    __code_end = .;
+    __code_end = __data_load + SIZEOF(.data);
     /* 2026-11-26: fixed layout, matching boot/mmu_init.S's section map:
      * sections 2-4 (0x00200000-0x004FFFFF) are the only EXECUTABLE RAM;
      * section 5 (0x00500000-0x005FFFFF) is the guard-page-capable coarse
@@ -96,10 +108,10 @@ SECTIONS
      * be implicit (ALIGN to the next 1 MB) -- when .text crossed 2 MB the
      * kernel silently landed in an XN section and the data in a section
      * without guard-page support. Now the build fails instead. */
-    ASSERT(__code_end <= 0x00500000, "code+rodata exceed the 3 MB executable window (mmu_init sections 2-4)")
+    ASSERT(__code_end <= 0x00500000, "code+rodata+.data image exceed the 3 MB executable window (mmu_init sections 2-4)")
     . = 0x00500000;
 
-    .data : { *(.data*) }
+    .data : AT(__data_load) { __data_start = .; *(.data*) . = ALIGN(4); __data_end = .; }
 
     . = ALIGN(4);
     __bss_start = .;
@@ -172,6 +184,5 @@ SECTIONS
      * ever throws) reference matching extab entries by name, and a
      * dangling reference into a discarded section is a hard link
      * error, not just wasted space. */
-    .ARM.exidx : { __exidx_start = .; *(.ARM.exidx*) __exidx_end = .; }
-    .ARM.extab : { *(.ARM.extab*) }
+    /* (.ARM.exidx / .ARM.extab now sit right after .rodata, above.) */
 }

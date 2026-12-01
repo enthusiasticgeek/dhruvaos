@@ -117,6 +117,32 @@ diag_wait_\@:
 boot_entry:
     RAW_DIAG_PUTC 'A'   /* reached boot_entry's very first instruction */
 
+    /* 2026-11-30: copy .data's initial image from its load address in the
+     * flat kernel image (link.ld __data_load, right after .rodata) to its
+     * run address -- before ANY .data store below (the slot index, the
+     * SNAP_TIMER checkpoints). r0 (stage0's slot index) is preserved.
+     * Then check the image arrived intact: a wrong .data is unpredictable,
+     * so hang -- stage0's pre-jump watchdog resets into the other slot. */
+    ldr r1, =__data_load
+    ldr r2, =__data_start
+    ldr r3, =__data_end
+data_copy:
+    cmp r2, r3
+    bhs data_copy_done
+    ldr r12, [r1], #4
+    str r12, [r2], #4
+    b data_copy
+data_copy_done:
+    ldr r1, =boot_data_magic
+    ldr r1, [r1]
+    ldr r2, =0xD47A1D0C
+    cmp r1, r2
+    beq data_ok
+    RAW_DIAG_PUTC 'D'   /* .data image bad */
+data_bad:
+    b data_bad
+data_ok:
+
     /* Task #308 Phase 5 (A/B kernel slots): stage-0 jumps here with
      * r0 = the slot index it just booted (0=A, 1=B) -- see
      * boot/stage0/stage0_main.c's own final jump. Stash it into .data
@@ -431,6 +457,8 @@ boot_checkpoint_6: .word 0
  * chain-loaded -- kernel_slot_mark_boot_good() treats that as "slot A"
  * the same as a genuine stage-0 handoff would for an untouched card. */
 _boot_slot_index: .word 0
+.global boot_data_magic
+boot_data_magic: .word 0xD47A1D0C   /* checked by boot_entry after the .data copy */
 
 /* Getters for kernel_main.vani, matching usb_wifi_state.S's own
  * established extern-fn pattern exactly: return value in r0, r1=0 (no

@@ -1438,7 +1438,12 @@ long long usb_rxq_start(long dev, long ep, long mps, long toggle)
      * line (GINTMSK = HCINT only, HAINTMSK = channel 1 only), so no other
      * DWC2 source can storm it; channel 0 stays polled via raw status. */
     RXQ_HC(0x0C) = 0x2u;                                   /* HCINTMSK1: CHHLTD */
-    RXQ_REG(0x418) |= 1u << RXQ_CH;                        /* HAINTMSK (OR: channel 2 = HID poller, kernel/usb_hidq.vani) */
+    {   /* HAINTMSK read-modify-write with IRQ+FIQ masked: the FIQ tick sets
+         * the HID poller's bit 2 (kernel/usb_hidq.vani hq_start) */
+        unsigned long hm = dhruva_crit_enter();
+        RXQ_REG(0x418) |= 1u << RXQ_CH;
+        dhruva_crit_exit(hm);
+    }
     RXQ_REG(0x018) = 1u << 25;                             /* GINTMSK: HCINT */
     RXQ_REG(0x008) |= 1u;                                  /* GAHBCFG: GLBL_INTR_EN */
     *(volatile unsigned int *)0x2000B210u = 1u << 9;       /* IC_ENABLE1: USB (IRQ 9) */
