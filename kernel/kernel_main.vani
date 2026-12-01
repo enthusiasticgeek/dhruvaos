@@ -2541,6 +2541,7 @@ extern "C" fn prio_lock_count_get() -> i64;
 // detection itself (no task has a declared budget yet).
 #[stack_cost(bytes=1)]
 extern "C" fn task_run_ticks_get_at(index: u32) -> u32;
+extern "C" fn task_run_ticks_add_at(index: u32, delta: u32) -> i64;
 // ROUND 2026-09-18 (task #241): runtime deadline-miss detection --
 // see task_deadline_ticks_table's own header comment in
 // context_switch.S for the full design.
@@ -20091,6 +20092,77 @@ fn spn_shadow_compute_fingerprint() -> u32 {
   return fp;
 }
 
+// ---------------------------------------------------------------------
+// 2026-12-01: tickless idle (NO_HZ idle). When nothing but the idle task
+// will be ready at the next tick, timer_tick_dispatch programs the next
+// tick at the earliest sleeper's wake tick (capped at TICKLESS_MAX_TICKS)
+// instead of 1 ms ahead. The tick count stays a time base: the FIQ's
+// existing elapsed-time catch-up credits skipped ticks, and every exit
+// from idle is an interrupt -- tickless_irq_catch_up (first thing in
+// irq_dispatch) brings the tick count up to date and re-arms the 1 ms
+// tick, so a woken task never sees a stale count (sleeps are never early)
+// and time slicing resumes at once. Kept at 1 kHz whenever the HID poller
+// is on (it starts polls from the tick) or a kernel upload stream runs.
+// Microsecond wake-ups (kernel/hrtimer.vani) are independent of the tick.
+// `latency nohz on|off`; on by default.
+// ---------------------------------------------------------------------
+const TICKLESS_ON: i64 = 0x006E1F50;       // 1 = allowed
+const TICKLESS_ACTIVE: i64 = 0x006E1F54;   // 1 = a skip is programmed now
+const TICKLESS_SKIPPED: i64 = 0x006E1F58;  // ticks not taken (cumulative)
+const TICKLESS_SKIPS: i64 = 0x006E1F5C;    // skips programmed
+const TICKLESS_EARLY: i64 = 0x006E1F60;    // skips ended early by an IRQ
+const TICKLESS_MAX_TICKS: u32 = 10;
+
+// Ticks the next tick may be pushed out by (0/1 = keep 1 kHz). Called in
+// the FIQ tick before the tick count is incremented for this tick.
+fn tickless_idle_ticks() -> u32 {
+  if mmio_read_u32(TICKLESS_ON) == (0 as u32) {
+    return 0 as u32;
+  }
+  if (usb_hq_stat_get(0 as u32) == (1 as u32)) || (kernelupload_stream_active_get() == (1 as u32)) {
+    return 0 as u32;
+  }
+  let tick: u32 = scheduler_get_tick_count() + (1 as u32);   // value after this tick's increment
+  let best: u32 = TICKLESS_MAX_TICKS;
+  for i from 0 to 16 {
+    let p: u32 = eff_prio_table_get_at(i as u32);
+    if ((i as u32) != (3 as u32)) && (p < (255 as u32)) {
+      let su: u32 = sleep_until_table_get_at(i as u32);
+      if su != (0x7FFFFFFF as u32) {
+        if su <= tick {
+          return 0 as u32;                 // something besides idle will run
+        }
+        let d: u32 = su - tick;
+        if d < best {
+          best = d;
+        }
+      }
+    }
+  }
+  return best;
+}
+
+// First thing in irq_dispatch: an interrupt during a programmed skip
+// brings the tick count up to real time and restores the 1 ms tick.
+fn tickless_irq_catch_up() -> i64 {
+  if mmio_read_u32(TICKLESS_ACTIVE) == (0 as u32) {
+    return 0;
+  }
+  let _ = mmio_write_u32(TICKLESS_ACTIVE, 0 as u32);
+  let _ = mmio_write_u32(TICKLESS_EARLY, mmio_read_u32(TICKLESS_EARLY) + (1 as u32));
+  let interval: u32 = scheduler_tick_interval_us();
+  let now: u32 = mmio_read_u32(TIMER_CLO);
+  let last: u32 = sched_last_tick_clo_get();
+  let k: u32 = wrapping_sub(now, last) / interval;
+  if k >= (1 as u32) {
+    let _ = scheduler_set_tick_count_test_only(wrapping_add(scheduler_get_tick_count(), k));
+    let _ = sched_last_tick_clo_set(wrapping_add(last, k * interval));
+    let _ = task_run_ticks_add_at(3 as u32, k);   // skipped time was idle time
+  }
+  let _ = mmio_write_u32(TIMER_C1, wrapping_add(now, interval));
+  return 0;
+}
+
 const PRELUDE_COUNTER: i64 = 0x006E1F40;     // docs/RAM_MAP.md; cleared at boot
 const PRELUDE_LAST_TICK: i64 = 0x006E1F44;
 const TICK_COST_SUM: i64 = 0x006E1F48;       // us, timer_tick_dispatch (wraps; read as a rate)
@@ -20358,6 +20430,8 @@ fn timer_tick_dispatch() -> i64 {
   // the board was running.
   let next: u32 = wrapping_add(now, interval);
   let _ = mmio_write_u32(timer_c1, next);
+  let was_skip: u32 = mmio_read_u32(TICKLESS_ACTIVE);
+  let _ = mmio_write_u32(TICKLESS_ACTIVE, 0 as u32);   // 2026-12-01: a skip (if any) ended here
   // 2026-11-30: start the next due HID interrupt-IN poll on DWC2 channel 2
   // (kernel/usb_hidq.vani). Off = one load and a branch.
   let _ = usb_hq_tick();
@@ -20381,9 +20455,14 @@ fn timer_tick_dispatch() -> i64 {
   let last_tick_clo: u32 = sched_last_tick_clo_get();
   if last_tick_clo != (0 as u32) {
     let el: u32 = wrapping_sub(now, last_tick_clo);
-    let _ = rtprobe_tick_gap(el, interval);   // 2026-12-01: latency probe diagnostics
+    if was_skip == (0 as u32) {
+      let _ = rtprobe_tick_gap(el, interval);   // 2026-12-01: latency probe diagnostics (an intentional tickless skip is not a gap)
+    }
     if el >= (interval * (2 as u32)) {
       let _ = scheduler_set_tick_count_test_only(wrapping_add(scheduler_get_tick_count(), (el / interval) - (1 as u32)));
+      if was_skip == (1 as u32) {
+        let _ = task_run_ticks_add_at(3 as u32, (el / interval) - (1 as u32));   // tickless skip: that time was idle
+      }
     }
   }
   let _ = sched_last_tick_clo_set(now);
@@ -20610,6 +20689,14 @@ fn timer_tick_dispatch() -> i64 {
     let _ = uart_putc_nonblocking(10); // '\n'
   }
 
+  // 2026-12-01: tickless idle -- push the next tick out while only idle runs
+  let skip: u32 = tickless_idle_ticks();
+  if skip >= (2 as u32) {
+    let _ = mmio_write_u32(timer_c1, wrapping_add(now, skip * interval));
+    let _ = mmio_write_u32(TICKLESS_ACTIVE, 1 as u32);
+    let _ = mmio_write_u32(TICKLESS_SKIPS, mmio_read_u32(TICKLESS_SKIPS) + (1 as u32));
+    let _ = mmio_write_u32(TICKLESS_SKIPPED, mmio_read_u32(TICKLESS_SKIPPED) + (skip - (1 as u32)));
+  }
   let irq_t1: u32 = mmio_read_u32(TIMER_CLO);
   // BUG FIX (2026-11-01): same sibling bug class as kernelupload_
   // accumulate_bytes's own matching fix -- plain `-` on two TIMER_CLO
@@ -20648,6 +20735,7 @@ fn timer_tick_dispatch() -> i64 {
 #[bounded_stack(bytes=1024)]
 #[wcet(cycles=130000)]
 fn irq_dispatch() -> i64 {
+  let _ = tickless_irq_catch_up();   // 2026-12-01: leave a tickless-idle skip first
   let _ = scheduling_decision_prelude();
   let was_timer_tick: i64 = 0;
 
@@ -51382,6 +51470,15 @@ fn shell_dispatch() -> i64 {
     let _ = uart_puts(" us over ");
     let _ = uart_put_i64(tc_n as i64);
     let _ = uart_puts(" ticks (worst below)\n");
+    let _ = uart_puts("  tickless idle: ");
+    let _ = uart_puts(if mmio_read_u32(TICKLESS_ON) == (1 as u32) { "on" } else { "off" });
+    let _ = uart_puts(", ticks skipped ");
+    let _ = uart_put_i64(mmio_read_u32(TICKLESS_SKIPPED) as i64);
+    let _ = uart_puts(" in ");
+    let _ = uart_put_i64(mmio_read_u32(TICKLESS_SKIPS) as i64);
+    let _ = uart_puts(" skips (");
+    let _ = uart_put_i64(mmio_read_u32(TICKLESS_EARLY) as i64);
+    let _ = uart_puts(" ended early by an interrupt)\n");
     let _ = uart_puts("  uart tx queue: queued=");
     let _ = uart_put_i64(uart_txq_stat(0 as u32) as i64);
     let _ = uart_puts(" high-water=");
@@ -68291,6 +68388,11 @@ fn kernel_main() -> i64 {
   let _ = mmio_write_u32(PRELUDE_LAST_TICK, 0xFFFFFFFF as u32);
   let _ = mmio_write_u32(TICK_COST_SUM, 0 as u32);
   let _ = mmio_write_u32(TICK_COST_COUNT, 0 as u32);
+  let _ = mmio_write_u32(TICKLESS_ON, 1 as u32);
+  let _ = mmio_write_u32(TICKLESS_ACTIVE, 0 as u32);
+  let _ = mmio_write_u32(TICKLESS_SKIPPED, 0 as u32);
+  let _ = mmio_write_u32(TICKLESS_SKIPS, 0 as u32);
+  let _ = mmio_write_u32(TICKLESS_EARLY, 0 as u32);
   let _ = uart_init();
   // TASK #357 follow-up (2026-10-18): as early as possible -- see
   // boot_quiesce_interrupt_controller's own header comment for the

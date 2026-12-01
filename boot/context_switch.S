@@ -899,6 +899,20 @@ task_run_ticks_get_at:
     mov r1, #0
     bx lr
 
+/* 2026-12-01: task_run_ticks_table[r0] += r1 -- tickless idle credits the
+ * ticks it skipped to the idle task (kernel_main.vani), so CPU-load and
+ * per-task run accounting stay right. Caller has interrupts masked
+ * (FIQ / IRQ context). */
+.global task_run_ticks_add_at
+task_run_ticks_add_at:
+    ldr r2, =task_run_ticks_table
+    ldr r3, [r2, r0, lsl #2]
+    add r3, r3, r1
+    str r3, [r2, r0, lsl #2]
+    mov r0, #0
+    mov r1, #0
+    bx lr
+
 .global task_deadline_ticks_table_get_at
 task_deadline_ticks_table_get_at:
     ldr r1, =task_deadline_ticks_table

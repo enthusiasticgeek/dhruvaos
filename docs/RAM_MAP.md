@@ -12,6 +12,7 @@
 | 0x006E1B00-0x006E1B7F | hrtimer deadlines / valid mask / stats (kernel/hrtimer.vani) | " |
 | 0x006E1F00-0x006E1F17 | UART TX queue head/tail/ready/drops/high-water/re-kicks (boot/uart_txq.S) | " |
 | 0x006E1F40-0x006E1F4F | scheduler prelude sample counter / last tick, tick-cost sum / count (kernel_main.vani) | " |
+| 0x006E1F50-0x006E1F63 | tickless idle: on / active / skipped / skips / ended-early (kernel_main.vani) | " |
 | 0x006E2000-0x006E5FFF | UART TX queue ring, 16 KB (boot/uart_txq.S) | " |
 | 0x006E1A00-0x006E1AFF | wake-up latency probe state (kernel/rtprobe.vani) | " |
 | 0x006F0000-0x006F0FFF | display/input UI state (kernel/ui/ui.vani; cleared by ui_init at boot) | " |
