@@ -387,7 +387,7 @@ swi_fatal_halt_spin:
  * through this trap when called from genuine USR mode, calling
  * uart_tx_ring_push_and_drain_impl directly otherwise. */
 swi_do_uart_tx_ring:
-    bl uart_txq_push_impl          /* 2026-12-01: interrupt-driven TX queue (uart_txq.S) */
+    bl uart_txq_push_impl          /* 2026-12-01: interrupt-driven TX queue (kernel/state/uart_txq.vani) */
     b swi_return_to_usr
 
 swi_do_uart_txq_puts:
@@ -874,6 +874,31 @@ dhruva_swi_crit_enter:
     push {r4, r7}
     mov r4, lr
     mov r7, #9
+    swi #0
+    mov lr, r4
+    pop {r4, r7}
+    bx lr
+
+/* u32 uart_txq_swi_push(u32 c) / u32 uart_txq_swi_puts(str s, u32 off):
+ * USR-mode entry to the UART TX queue (kernel/state/uart_txq.vani decides
+ * the mode and calls these only from USR; swi_do_uart_tx_ring /
+ * swi_do_uart_txq_puts call the vani *_impl functions). 2026-12-01: were
+ * part of boot/uart_txq.S. Logic-free: r0/r1 pass through, result in r0. */
+.global uart_txq_swi_push
+uart_txq_swi_push:
+    push {r4, r7}
+    mov r4, lr
+    mov r7, #7
+    swi #0
+    mov lr, r4
+    pop {r4, r7}
+    bx lr
+
+.global uart_txq_swi_puts
+uart_txq_swi_puts:
+    push {r4, r7}
+    mov r4, lr
+    mov r7, #12
     swi #0
     mov lr, r4
     pop {r4, r7}

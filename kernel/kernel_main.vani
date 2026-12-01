@@ -1099,6 +1099,7 @@ use "rtprobe.vani";
 // 2026-12-01: microsecond task wake-ups on system-timer compare C3
 use "hrtimer.vani";
 use "rt/runtime.vani";   // 2026-12-01: the kernel runtime (was boot/rpi1/runtime_stubs.c)
+use "state/uart_txq.vani";
 use "state/dhdl_state.vani";
 use "state/ble_radio_state.vani";
 use "state/wifi_radio_state.vani";
@@ -1193,24 +1194,6 @@ extern "C" fn sched_svc_preempt_deferred_count_get() -> u32;
 // tx_ring_push_and_drain_impl's own "already privileged" path.
 #[stack_cost(bytes=20)]
 // 2026-12-01: interrupt-driven UART TX queue (boot/uart_txq.S)
-#[stack_cost(bytes=16)]
-extern "C" fn uart_txq_push(c: u32) -> u32;
-#[stack_cost(bytes=40)]
-extern "C" fn uart_txq_puts_from(s: Str, off: u32) -> u32;
-#[stack_cost(bytes=16)]
-extern "C" fn uart_txq_isr() -> i64;
-#[stack_cost(bytes=16)]
-extern "C" fn uart_txq_tick() -> i64;
-#[stack_cost(bytes=24)]
-extern "C" fn uart_txq_flush_sync() -> i64;
-extern "C" fn uart_txq_init() -> i64;
-#[stack_cost(bytes=16)]
-extern "C" fn uart_txq_set_ready(v: u32) -> i64;
-extern "C" fn uart_txq_drop_count_bump() -> i64;
-#[stack_cost(bytes=16)]
-extern "C" fn uart_txq_push_nb(c: u32) -> i64;
-extern "C" fn uart_txq_stat(i: u32) -> u32;
-extern "C" fn uart_cpu_is_usr() -> u32;
 
 // Task #317 follow-up ("implement it. fix limitation", 2026-10-02):
 // generic UART-output capture, fixing the DHDL roadmap's own long-
@@ -2745,6 +2728,7 @@ fn uart_put_hex32_irq(v: u32) -> i64 {
       let _ = uart_putc_nonblocking(55 + n);
     }
   }
+  let _ = uart_txq_kick_nb();   // send the batch (see uart_txq_push_nb)
   return 0;
 }
 
@@ -3007,7 +2991,8 @@ fn uart_puts(s: Str) -> i64 {
 // it reintroduces either of those two already-fixed real bugs.
 const UART_PUTS_BOUNDED_MAX_LEN: i64 = 96;
 
-#[wcet(cycles=15000)]
+// 2026-12-01: the UART TX queue is vani now (was an asm extern at a flat 10 cycles): every queued byte is counted (~500 model cycles: IRQ mask, ring checks, CR/LF), plus one FIFO top-up per call
+#[wcet(cycles=54000)]
 fn uart_puts_bounded(s: Str) -> i64 {
   let saved_prio: u32 = current_eff_prio();
   let _ = dhruva_prio_lock(0);
@@ -3023,6 +3008,7 @@ fn uart_puts_bounded(s: Str) -> i64 {
     }
   }
   let _ = dhruva_prio_unlock(saved_prio as i64);
+  let _ = uart_txq_kick_nb();   // send the batch (see uart_txq_push_nb)
   return 0;
 }
 
@@ -3687,7 +3673,8 @@ const UART_PUT_I64_BOUNDED_MAX_DIGITS: i64 = 20;
 // uart_putc_nonblocking. i64's max magnitude is 19 digits
 // (9223372036854775807), so 20 safely covers every value.
 #[no_heap]
-#[wcet(cycles=6000)]
+// 2026-12-01: the UART TX queue is vani now (was an asm extern at a flat 10 cycles): every queued byte is counted (~500 model cycles: IRQ mask, ring checks, CR/LF), plus one FIFO top-up per call
+#[wcet(cycles=18000)]
 fn uart_put_i64_bounded(v: i64) -> i64 {
   let is_neg: i64 = 0;
   if v < 0 {
@@ -3722,6 +3709,7 @@ fn uart_put_i64_bounded(v: i64) -> i64 {
       let _ = uart_putc_nonblocking(c as i64);
     }
   }
+  let _ = uart_txq_kick_nb();   // send the batch (see uart_txq_push_nb)
   return 0;
 }
 
@@ -17827,7 +17815,8 @@ fn timer_tick_dispatch() -> i64 {
 // for real as well.
 // 2026-12-01: vani-compiler now costs calls inside if/match/block
 // expressions (they used to count a flat 5 cycles); this is the honest estimate.
-#[wcet(cycles=192000)]
+// 2026-12-01: 610000 (estimate 604857). Not new work: the RX echo loop (128 bytes, up to 3 echoed characters each) pushes into the UART TX queue, which was asm (a flat 10 cycles per push) and is vani now, so each push is counted for real; one FIFO kick at the end instead of one per byte
+#[wcet(cycles=610000)]
 fn irq_dispatch() -> i64 {
   let _ = tickless_irq_catch_up();   // 2026-12-01: leave a tickless-idle skip first
   let _ = scheduling_decision_prelude();
@@ -18112,6 +18101,7 @@ fn irq_dispatch() -> i64 {
   // function is UART-RX-only now -- was_timer_tick is always 0 here,
   // by construction, so that gated block would never have executed
   // again anyway.
+  let _ = uart_txq_kick_nb();   // 2026-12-01: send what this interrupt queued (one kick, not one per byte)
   return was_timer_tick;
 }
 
@@ -39227,7 +39217,8 @@ fn dwc2_hub_fetch_port_count(hub_addr: u32, hub_mps: u32) -> i64 {
 // handling (task #185) that a plain uart_puts call would have lost
 // stays intact, since uart_puts_bounded is still what's called here.
 #[no_heap]
-#[wcet(cycles=50000)]
+// 2026-12-01: 50000 -> 162062: the UART TX queue is vani now (was an asm extern at a flat 10 cycles), so these prints are counted for real
+#[wcet(cycles=162062)]
 fn task_a_wake_body() -> i64 {
   if (log_state_get_mask() & (4 as u32)) != (0 as u32) { // LOG_CAT_DEMO
     let _ = uart_puts_bounded("HIGH: waking, requesting resource\n");
@@ -39265,7 +39256,8 @@ fn task_a() -> i64 {
 // unbounded, which is fine -- nothing requires the OUTER driver loop
 // itself to carry a cycle bound, only the real work done per wake.
 #[no_heap]
-#[wcet(cycles=20000)]
+// 2026-12-01: 20000 -> 54046: the UART TX queue is vani now (was an asm extern at a flat 10 cycles), so these prints are counted for real
+#[wcet(cycles=54046)]
 fn task_b_wake_body() -> i64 {
   if (log_state_get_mask() & (4 as u32)) != (0 as u32) { // LOG_CAT_DEMO
     let _ = uart_puts_bounded("MEDIUM: running (never touches the resource)\n");
@@ -50305,7 +50297,8 @@ fn task_f() -> i64 {
 // inside irq_dispatch's own #[wcet(cycles=130000)] body, well within
 // this function's smaller 20000-cycle budget.
 #[no_heap]
-#[wcet(cycles=20000)]
+// 2026-12-01: 20000 -> 54071: the UART TX queue is vani now (was an asm extern at a flat 10 cycles), so these prints are counted for real
+#[wcet(cycles=54071)]
 fn task_custom_demo_wake_body() -> i64 {
   if boot_debug_enabled() == 1 {
     let _ = uart_puts_bounded("CUSTOM: dynamically-created task running\n");
@@ -50396,7 +50389,8 @@ fn task_custom_demo() -> i64 {
 // exists to prove) doesn't poison this bound the way a real vani
 // `while`/`for` loop would.
 #[no_heap]
-#[wcet(cycles=100000)]
+// 2026-12-01: 100000 -> 288318: the UART TX queue is vani now (was an asm extern at a flat 10 cycles), so these prints are counted for real
+#[wcet(cycles=288318)]
 fn task_mutex_demo_low_wake_body() -> i64 {
   // BUG FIX (2026-11-07, real-HW kernelupload throughput investigation):
   // the 2026-10-23 round below only ever gated this demo's PRINTS behind
@@ -50483,7 +50477,10 @@ fn task_mutex_demo_low_stuck_body(stuck_ticks: u32) -> i64 {
 }
 
 #[no_mangle]
-#[bounded_stack(bytes=512)]
+// 2026-12-01: 512 -> 576 (estimate 541; the real stack is 4096 bytes). The
+// UART TX queue is vani now, so the blocking print path's flush frame is
+// counted for real (the asm extern declared 24 bytes).
+#[bounded_stack(bytes=576)]
 fn task_mutex_demo_low() -> i64 {
   while true {
     let _ = task_sleep_ms(1000);
@@ -50505,7 +50502,8 @@ fn task_mutex_demo_low() -> i64 {
 // itself. Rounded up for a little headroom rather than matching the
 // reported figure exactly.
 #[no_heap]
-#[wcet(cycles=102300)]
+// 2026-12-01: 102300 -> 360268: the UART TX queue is vani now (was an asm extern at a flat 10 cycles), so these prints are counted for real
+#[wcet(cycles=360268)]
 fn task_mutex_demo_high_wake_body() -> i64 {
   // 2026-10-23 (real-HW kernelupload-stream stall investigation, user
   // request): a `kernelupload stream` in progress claims the UART line
