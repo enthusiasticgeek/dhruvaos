@@ -16,7 +16,7 @@
  * footprint is ~2.85MiB, so shifted by this same base this image now
  * spans roughly 0x200000-0x4D0000 (~2-5MiB) -- comfortably clear of
  * the fixed 0x00A00000 (10MiB) base where per-task MMU-domain stacks
- * already live (boot/rpi1/runtime_stubs.c's dhruva_alloc_stack_domain),
+ * already live (kernel/rt/runtime.vani's dhruva_alloc_stack_domain),
  * over 5MiB of untouched margin. No gpu_mem= override exists in
  * build/config.txt, so the GPU's reserved region is carved from the
  * TOP of RAM, never the bottom -- 0x200000 is safe on this board's

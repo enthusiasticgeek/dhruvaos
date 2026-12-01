@@ -11,7 +11,9 @@
 | 0x006D0814-0x006D0FFF | free | " |
 | 0x006D1000-0x006D10FF | `ble scan` distinct-address table (kernel_main.vani BLE_SCAN_SEEN) | " |
 | 0x006D1100-0x006D110F | BLE event-endpoint halt clears; hotplug re-attach attempts per hub port 1..3 (kernel_main.vani) | " |
-| 0x006D1110-0x006DFFFF | free | " |
+| 0x006D1110-0x006D1FFF | free | " |
+| 0x006D2000-0x006D8DFF | kernel runtime state + buffers: allocator counters, ~120 runtime variables, device keys, mailbox buffers, SD batch buffers, WiFi RX-queue DMA, TLS reorder buffers (kernel/rt/runtime.vani; zeroed by rt_init) | " |
+| 0x006D8E00-0x006DFFFF | free | " |
 | 0x006E0000-0x006E13FF | USB split routes, split-control + HID poller state, DMA buffers, report ring (kernel/usb_hidq.vani; cleared by usb_hidq_init at boot) | " |
 | 0x006E1B00-0x006E1B7F | hrtimer deadlines / valid mask / stats (kernel/hrtimer.vani) | " |
 | 0x006E1F00-0x006E1F17 | UART TX queue head/tail/ready/drops/high-water/re-kicks (boot/uart_txq.S) | " |

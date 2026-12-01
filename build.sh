@@ -19,11 +19,10 @@
 #      also discards .ARM.exidx/.ARM.extab (C++ exception-unwind tables
 #      neither boot.S nor kernel_main.vani need, but that pull in an
 #      unresolvable personality-routine symbol if left in).
-#   5. runtime_stubs.o supplies strlen/dprintf/exit -- vani's own
-#      generated runtime support code assumes a hosted libc provides
-#      these (str_len_bytes() calls strlen(); the compiler-inserted
-#      bounds-check panic path calls dprintf()+exit()), so any bare-metal
-#      vani program needs them from somewhere.
+#   5. The runtime the generated code expects (strlen/memcpy/dprintf, the
+#      panic handler behind exit) is vani too: kernel/rt/runtime.vani
+#      (2026-12-01; was boot/rpi1/runtime_stubs.c). boot/rt_prim.S holds
+#      only its logic-free machine primitives.
 #   6. -lgcc at link time -- ARMv6 (arm1176jzf-s) has no hardware
 #      integer-divide instruction, so any `/` on an i64 (first needed by
 #      Phase 4 task #10's expression evaluator; nothing before it ever
@@ -57,7 +56,7 @@ mkdir -p "${BUILD_DIR}"
 # round 166 hit. Pi 1's dynamically-created tasks (task_create, each
 # with its own real, MMU-guard-page-protected 4096-byte stack via
 # dhruva_alloc_stack_guarded -- see that function's own comment in
-# boot/rpi1/runtime_stubs.c) each deserve their own gate too, but
+# kernel/rt/runtime.vani) each deserve their own gate too, but
 # gating all 4 dynamic tasks (task_custom_demo/task_mutex_demo_low/
 # task_mutex_demo_high/task_fsq) plus the 6 fixed built-in ones
 # (task_a..task_f) would add real cost to every single build.
@@ -344,8 +343,10 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm ${DMA_UART_STATE_CFLAGS:-} \
   "${ROOT}/boot/dma_uart_state.S" -o "${BUILD_DIR}/dma_uart_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm -nostdlib -ffreestanding \
-  "${ROOT}/boot/rpi1/runtime_stubs.c" -o "${BUILD_DIR}/runtime_stubs.o"
+# 2026-12-01: the kernel runtime is vani (kernel/rt/runtime.vani); this
+# is only its logic-free machine primitives + the heap arena
+arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
+  "${ROOT}/boot/rt_prim.S" -o "${BUILD_DIR}/rt_prim.o"
 # 2026-11-30: display/input primitives (the logic itself is vani:
 # kernel/usb_hidq.vani, kernel/ui/ui.vani)
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm "${ROOT}/boot/ui_state.S" -o "${BUILD_DIR}/ui_state.o"
@@ -419,7 +420,7 @@ arm-none-eabi-gcc -nostdlib -ffreestanding \
   "${BUILD_DIR}/uart_txq.o" \
   "${BUILD_DIR}/uart_capture_state.o" \
   "${BUILD_DIR}/dma_uart_state.o" \
-  "${BUILD_DIR}/kernel_main.o" "${BUILD_DIR}/runtime_stubs.o" \
+  "${BUILD_DIR}/kernel_main.o" "${BUILD_DIR}/rt_prim.o" \
   "${BUILD_DIR}/ui_state.o" "${BUILD_DIR}/font8x16.o" \
   -lgcc \
   -o "${BUILD_DIR}/dhruva.elf"
