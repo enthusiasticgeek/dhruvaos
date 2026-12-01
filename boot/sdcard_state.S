@@ -293,10 +293,11 @@ sdhost_drain_fifo_to_buffer_impl:
     mov r5, r1                /* r5 = cmd_and_flags */
     mov r6, r2                /* r6 = arg (CMD17's own argument, the
                                * already-computed card address) */
-    /* 2026-11-29 multi-block (CMD18) support, as the write side:
-     *   cmd_and_flags bit 31     = DATA-ONLY: command already issued,
-     *                              just drain the next 128 words;
-     *   cmd_and_flags bits 16-30 = block count for SDHBLC (0 means 1). */
+    /* cmd_and_flags bit 31     = DATA-ONLY: copy one burst (see
+     *                              sdhost_drain_data_only below);
+     * cmd_and_flags bits 16-30 = block count for SDHBLC (0 means 1).
+     * 2026-12-01: a command call only issues the command; the caller
+     * drains the block from task mode (kernel_main.vani). */
     tst r5, #0x80000000
     bne sdhost_drain_data_only
 
@@ -405,191 +406,64 @@ sdhost_drain_cmd_poll_done:
     movne r0, #4                /* pre-PIO SDHSTS already shows an error */
     bne sdhost_drain_cmd_exit
 
-    /* SUCCESS: command issued cleanly. 42nd SD round, 6th follow-up
-     * (2026-09-27): restructured per direct real-HW confirmation -- the
-     * forced-fallback counter (r8 below) fired on the MAJORITY of
-     * bursts (up to 9 of 16 per block) even after bumping the masked
-     * wait cap 400->700, immediately preceding every single observed
-     * FIFO_ERROR with zero exceptions across a full log. Bumping the
-     * cap further only trades more masked (interrupt-disabled) time for
-     * the same fundamental problem: real SD card read latency on this
-     * hardware is genuinely more variable than any BOUNDED masked wait
-     * can safely accommodate, and the old "give up and force a read
-     * anyway" fallback was fabricating data from a FIFO that genuinely
-     * wasn't ready -- the direct, confirmed cause of every FIFO_ERROR.
-     *
-     * Fix: only mask what round 30's own original masking was actually
-     * for -- "genuinely uninterrupted back-to-back SDDATA reads within
-     * a burst" (that round's own words). The WAIT for the FIFO to fill
-     * never needed protection; reads already in the FIFO can only sit
-     * there or grow, never shrink, while unmasked and unread, so a
-     * delay before draining them can't corrupt anything. Restructured
-     * so the wait now runs fully UNMASKED with a generous cap (matching
-     * sdhost_cmd's own established 1,000,000-iteration "a wedged card
-     * can never hang the caller forever" convention, not the old
-     * masked-loop-specific reduced cap), and `cpsid`/`cpsie` now wrap
-     * ONLY the actual 8-word burst copy, individually, 16 times per
-     * block instead of once for the whole transfer. This removes the
-     * forced-stale-read fallback entirely -- a burst either genuinely
-     * becomes ready (patiently, unmasked) or a genuine FSM/SDHSTS error
-     * is caught and reported, never a fabricated result -- and each
-     * individual masked window shrinks to just the copy itself (8
-     * loads + 8 DMBs + 8 stores), a large WCET improvement over the
-     * old single-mask-for-the-whole-loop design on top of the
-     * correctness fix. Every exit point below is now reached with
-     * interrupts already unmasked (either before that iteration's own
-     * mask ever begins, or after its own unmask already ran) -- no
-     * exit path needs to restore a saved CPSR anymore. */
+    /* 2026-12-01: the command phase ends here. Nothing below waits on the
+     * card any more. This function is reached through a SWI, and a SWI
+     * runs with IRQ and FIQ masked for its whole duration -- so the old
+     * "unmasked" wait for each burst (the card's read access latency,
+     * 2.6-3.1 ms per block on real HW) was in fact fully masked: the
+     * latency probe saw FIQ tick gaps of that size, ending in this loop.
+     * The wait now runs in task mode (kernel_main.vani sdhost_drain_
+     * block: polls SDEDM, preemptible, interrupts live). This SWI only
+     * copies a burst whose words the caller has already seen in the FIFO
+     * (fill count), so it never waits. Safe because the controller holds
+     * a read (FSM READWAIT, clock stopped) while the FIFO is full -- the
+     * same property the CMD18 path has relied on between blocks since
+     * 2026-11-29. */
+    mov r0, #0
+    b sdhost_drain_cmd_exit
+
+    /* Data-only call: copy one burst, masked, no waiting.
+     *   r4 = buf (block base), r6 = arg = word offset (bits 0-15) |
+     *   word count (bits 16-31). count 1..16, offset+count <= 128.
+     * Returns 0, or 7 for an out-of-range request (nothing copied). */
 sdhost_drain_data_only:
-    mov r0, r4                 /* r0 = buf, restored for the drain loop */
-    mov r4, #128               /* r4 = word_count remaining (always one
-                               * 512-byte block at every real call site) */
-    mov r8, #0                 /* count of bursts where even the
-                               * generous unmasked wait below was
-                               * exhausted -- now a genuinely pathological
-                               * signal (card truly stuck), not "gave up
-                               * early," since nothing is fabricated
-                               * anymore on this path either (falls
-                               * through to the same genuine-error exit
-                               * as the FSM/SDHSTS check). */
-    ldr r6, =0x20202034        /* SDEDM */
-sdhost_drain_loop:
-    cmp r4, #0
-    beq sdhost_drain_done
-    ldr r5, =1000000           /* UNMASKED wait cap -- matches sdhost_
-                               * cmd's own established bound exactly.
-                               * Safe to be this generous specifically
-                               * BECAUSE nothing is masked during this
-                               * wait anymore -- see this function's own
-                               * header comment above for the full "why". */
-sdhost_drain_poll:
-    ldr r2, [r6]
-    mcr p15, 0, r1, c7, c10, 5 /* 32nd SD round: DMB after the SDEDM
-                               * read, matching U-Boot's own readl()
-                               * (arch/arm/include/asm/io.h: `__v =
-                               * __arch_getl(c); __iormb(); return
-                               * __v;`) -- confirmed via disassembly
-                               * that U-Boot's own bcm2835_transfer_
-                               * block_pio carries this on every single
-                               * EDM/SDDATA access, this loop had none.
-                               * r1 is free here (not live until the
-                               * burst section below). See boot/
-                               * context_switch.S's mem_barrier() for
-                               * the same instruction used elsewhere in
-                               * this project. */
-    mov r1, r2                /* 41st SD round (2026-09-27): save the
-                               * RAW edm value (before it's shifted into
-                               * a fill count below) so the new FSM
-                               * check just below can still read it. r1
-                               * stays free for this until it's
-                               * overwritten by an actual SDDATA word in
-                               * sdhost_drain_burst -- safe, since the
-                               * FSM check below always resolves one way
-                               * or another before this loop ever
-                               * reaches that point. */
-    mov r2, r2, lsr #4
-    and r2, r2, #0x1F        /* r2 = current FIFO word count (fill) */
-    mov r7, #8               /* SDDATA_FIFO_PIO_BURST, matching
-                               * U-Boot's own real constant exactly */
-    cmp r7, r4
-    movgt r7, r4              /* r7 = burst_words = min(8, remaining) */
-    cmp r2, r7
-    bge sdhost_drain_have_enough
-    /* 41st SD round (2026-09-27): real U-Boot's own bcm2835_transfer_
-     * block_pio has an FSM-state sanity check INSIDE this exact poll --
-     * the instant the FSM leaves a valid read state (READDATA/READWAIT/
-     * READCRC) while still waiting for fill, it reads SDHSTS right then
-     * and bails immediately on a genuine error, rather than blindly
-     * retrying. */
-    and r2, r1, #0xF          /* r2 = fsm state from the saved raw edm */
-    cmp r2, #2                 /* SDEDM_FSM_READDATA */
-    cmpne r2, #4                /* SDEDM_FSM_READWAIT */
-    cmpne r2, #5                 /* SDEDM_FSM_READCRC */
-    beq sdhost_drain_fsm_retry     /* still a valid read state -- keep
-                               * polling via the existing retry-cap logic
-                               * below, exactly as before */
-    ldr r2, =0x20202020        /* SDHSTS */
-    ldr r2, [r2]
-    tst r2, #0xF8               /* SDHSTS_ERROR_MASK, matches real
-                               * U-Boot's own check exactly */
-    beq sdhost_drain_fsm_retry    /* FSM transient but no error latched
-                               * yet -- matches U-Boot's own bare
-                               * `continue` for this case */
-    b sdhost_drain_fifo_error       /* genuine error -- unmasked here
-                               * (this whole wait phase always is now),
-                               * no CPSR to restore */
-sdhost_drain_fsm_retry:
-    subs r5, r5, #1
-    bne sdhost_drain_poll
-    add r8, r8, #1             /* even the generous unmasked cap
-                               * exhausted -- genuinely pathological,
-                               * not "gave up early"; treat exactly like
-                               * the FSM/SDHSTS error case below rather
-                               * than fabricating a read */
-    b sdhost_drain_fifo_error
-sdhost_drain_have_enough:
-    cmp r2, r4
-    movgt r2, r4               /* actual burst size = min(fill, remaining)
-                               * -- NOT clamped to burst_words, matching
-                               * U-Boot's own real semantics: the gate
-                               * only decides READINESS, the burst
-                               * itself drains everything available */
-    sub r4, r4, r2
-    ldr r3, =0x20202040      /* SDDATA */
-    mrs r12, cpsr              /* mask ONLY for the actual burst copy --
-                               * see this function's own header comment
-                               * above for the full "why" */
-    cpsid if
+    mov r1, r6, lsl #16
+    mov r1, r1, lsr #16        /* r1 = word offset */
+    mov r2, r6, lsr #16        /* r2 = word count */
+    cmp r2, #0
+    beq sdhost_drain_burst_bad
+    cmp r2, #16
+    bhi sdhost_drain_burst_bad
+    add r3, r1, r2
+    cmp r3, #128
+    bhi sdhost_drain_burst_bad
+    add r0, r4, r1, lsl #2     /* r0 = destination */
+    ldr r3, =0x20202040        /* SDDATA */
+    mrs r12, cpsr
+    cpsid if                   /* already masked via the SWI; kept so a
+                               * direct privileged call is masked too */
 sdhost_drain_burst:
     ldr r1, [r3]
-    mcr p15, 0, r7, c7, c10, 5 /* 32nd SD round: DMB after the SDDATA
-                               * read, matching U-Boot's readl() again
-                               * -- r7's burst_words role is already
-                               * done by this point (same "safe to
-                               * reuse" reasoning as this file's own
-                               * write-side burst loop), free to use as
-                               * the DMB's SBZ operand. The following
-                               * str is a normal-memory buffer write,
-                               * not a peripheral access, so it needs
-                               * no barrier of its own. */
+    mcr p15, 0, r7, c7, c10, 5 /* DMB after the SDDATA read (U-Boot readl) */
     str r1, [r0], #4
     subs r2, r2, #1
     bne sdhost_drain_burst
-    msr cpsr_c, r12            /* unmask again immediately -- the wait
-                               * for the NEXT burst (if any) runs
-                               * unmasked too, back at the loop top */
-    b sdhost_drain_loop
-sdhost_drain_done:
-    ldr r1, =sd_drain_forced_fallback_count
-    str r8, [r1]
-    pop {r4, r5, r6, r7, r8}
+    msr cpsr_c, r12
     mov r0, #0
-    mov r1, #0
-    bx lr
-sdhost_drain_fifo_error:
-    /* 41st SD round (2026-09-27): distinguishable non-zero return so
-     * the caller (sdhost_read_block_once) can tell "genuine FSM/SDHSTS
-     * error or a truly pathological wait, bailed out early" apart from
-     * normal completion. The buffer beyond whatever was already
-     * drained is left unfilled/stale; the caller already treats any
-     * non-zero SDHSTS error as a failed read regardless. Reached only
-     * from the unmasked wait phase -- no CPSR to restore. */
-    ldr r1, =sd_drain_forced_fallback_count
-    str r8, [r1]
     pop {r4, r5, r6, r7, r8}
-    mov r0, #1
     mov r1, #0
     bx lr
+sdhost_drain_burst_bad:
+    mov r0, #7
+    pop {r4, r5, r6, r7, r8}
+    mov r1, #0
+    bx lr
+
 sdhost_drain_cmd_exit:
-    /* 42nd SD round: command phase (timeout, r0=2, or FAIL_FLAG, r0=3)
-     * never reached the mask -- cpsr_c was never saved into r12 on this
-     * path, so it must NOT be restored here (would corrupt the caller's
-     * own CPSR with whatever garbage happened to be in r12 at entry).
-     * r8 was never initialized on this path (it's set up only after the
-     * mask below succeeds) -- explicitly zeroing the diagnostic word
-     * instead of storing r8's own garbage value, so a stale nonzero
-     * count from a PRIOR successful call can never be misread as
-     * belonging to this one. */
+    /* Command phase result (0 = issued, data pending; 2..6 = error). The
+     * forced-fallback diagnostic no longer has a source (nothing waits
+     * here); it is kept at 0 so sd_state_get_drain_forced_fallback_count
+     * stays meaningful. */
     mov r2, #0
     ldr r1, =sd_drain_forced_fallback_count
     str r2, [r1]

@@ -59,7 +59,19 @@ trustworthy. The worthwhile "smart" features are non-ML and measurable:
    clamped, best-effort band only, behind a switch -- with a new
    "interactive response under load" probe to prove it helps.
 
-Remaining deterministic latency source to fix before any of this: SD
-reads drain the controller FIFO inside an IRQ+FIQ-masked SWI, observed as
-2.6-3.1 ms FIQ gaps (sdhost_drain_fifo_to_buffer). Not touched yet: it is
-DharaFS's I/O path, it needs a long real-hardware stress run.
+SD read masking, FIXED 2026-12-01: the read path's wait for card data
+ran inside SWI #6, i.e. with IRQ+FIQ masked for the card's whole access
+latency (~400 us per block, up to ~3 ms seen). The wait now runs in task
+mode (kernel_main.vani sdhost_drain_block); the SWI only copies a burst
+already counted in the FIFO (<= 16 words). Real Pi 1B, latency probe at
+10 ms:
+
+| Load | before max | after max |
+|---|---|---|
+| `sdmb test` 16/1/16/1 (1024 blocks written + read back, all PASS) | 404 us | 93 us |
+| full WiFi/TLS/SD kernel upload + verify | 520 us | 275 us |
+
+The write path still holds IRQ/FIQ masked per block (as Linux does, to
+avoid FIFO underrun), with a theoretical between-block wait of up to
+30 ms on a busy card in CMD25; not observed under these loads (writes
+stayed inside the 93 us max above).

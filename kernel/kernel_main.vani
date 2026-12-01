@@ -7378,6 +7378,58 @@ fn sd_mmio_write_u32(addr: i64, val: u32) -> i64 {
   return mmio_write_u32(addr, val);
 }
 
+// 2026-12-01: drain one 512-byte block from the SDDATA FIFO, waiting in
+// TASK mode. The wait for each burst (the card's read access latency,
+// 2.6-3.1 ms per block on real HW) used to run inside SWI #6, where IRQ
+// and FIQ are masked for the whole call -- every SD read stalled the
+// 1 kHz tick and all interrupts for that long. Here the poll is plain
+// preemptible task code; SWI #6 only copies a burst whose words are
+// already counted in the FIFO (masked, at most 16 words, no waiting).
+// Safe to be interrupted between bursts: the controller holds a read
+// (FSM READWAIT, SD clock stopped) while the FIFO is full -- the CMD18
+// path has relied on that between blocks since 2026-11-29. Gate and
+// error checks as U-Boot's bcm2835_transfer_block_pio: wait for
+// min(8, remaining) words, bail on an SDHSTS error once the FSM leaves
+// READDATA/READWAIT/READCRC, 500 ms without progress = stuck card.
+// Returns 0, or 1 (error / timeout / bad burst; block left partial).
+fn sdhost_drain_block(buf: mut ref i64) -> i64 {
+  let done: u32 = 0 as u32;
+  let t0: u32 = mmio_read_u32(TIMER_CLO);
+  while done < (128 as u32) {
+    let edm: u32 = sd_mmio_read_u32(SDEDM);
+    let fill: u32 = (edm >> (4 as u32)) & (0x1F as u32);
+    let remaining: u32 = (128 as u32) - done;
+    let gate: u32 = if remaining < (8 as u32) { remaining } else { 8 as u32 };
+    if fill >= gate {
+      let n0: u32 = if fill < remaining { fill } else { remaining };
+      let n: u32 = if n0 > (16 as u32) { 16 as u32 } else { n0 };
+      let r: i64 = sdhost_drain_fifo_to_buffer(buf, 0x80000000 as u32, done | (n << (16 as u32)));
+      if r != 0 { return 1; }
+      done = done + n;
+      t0 = mmio_read_u32(TIMER_CLO);
+    } else {
+      let fsm: u32 = edm & (0xF as u32);
+      if (fsm != (2 as u32)) && (fsm != (4 as u32)) && (fsm != (5 as u32)) {
+        if (sd_mmio_read_u32(SDHSTS) & (0xF8 as u32)) != (0 as u32) { return 1; }
+      }
+      if wrapping_sub(mmio_read_u32(TIMER_CLO), t0) > (500000 as u32) { return 1; }
+    }
+  }
+  return 0;
+}
+
+// Read-side PIO transfer of one block: issue the command (SWI #6,
+// cmd_and_flags bit 31 clear; returns 2..6 on a command-phase error),
+// then drain from task mode. With bit 31 set (CMD18 continuation) only
+// the drain runs. Same return codes as the old all-in-SWI version.
+fn sdhost_read_pio(buf: mut ref i64, cmd_and_flags: u32, arg: u32) -> i64 {
+  if (cmd_and_flags & (0x80000000 as u32)) == (0 as u32) {
+    let c: i64 = sdhost_drain_fifo_to_buffer(buf, cmd_and_flags, arg);
+    if c != 0 { return c; }
+  }
+  return sdhost_drain_block(buf);
+}
+
 fn sdhost_cmd(cmd_and_flags: u32, arg: u32) -> u32 {
   let sdarg: i64 = SDARG;
   let sdcmd: i64 = SDCMD;
@@ -9268,7 +9320,7 @@ fn sdhost_read_block_once(block_num: i64, buf: mut ref i64) -> i64 {
   // between them to have a bug in. The old FAIL_FLAG check and the
   // round-41 pre-PIO SDHSTS check ("check 7") both moved into the asm
   // too, immediately after the command completes, before the mask.
-  let drain_status: i64 = sdhost_drain_fifo_to_buffer(buf, sdcmd_read | (17 as u32), addr);
+  let drain_status: i64 = sdhost_read_pio(buf, sdcmd_read | (17 as u32), addr);
   // 42nd SD round, 4th follow-up (2026-09-27): direct confirm/refute test
   // for the "retry cap (400, ~222us) exhausts before the FIFO genuinely
   // has a word ready in 4-bit mode, forcing a read of an empty/not-yet-
@@ -10071,18 +10123,19 @@ fn sdhost_write_batch(block_num: i64, nblocks: i64) -> i64 {
 // 2026-11-29: multi-block read (CMD18 ... CMD12) into sd_mb_block(0..n-1),
 // the read-side counterpart of sdhost_write_multi_once. Reads need no
 // between-block busy wait: the controller stops the clock (READWAIT) while
-// the FIFO is full, and the drain polls unmasked, masking only each burst.
+// the FIFO is full, and the drain polls from task mode, masking only each
+// burst copy (sdhost_drain_block).
 fn sdhost_read_multi_once(block_num: i64, nblocks: i64) -> i64 {
   let addr: u32 = sdhost_card_addr(block_num);
   let _ = sdhost_fifo_check_before("CMD18", block_num);
   let _ = sdhost_cmd(16 as u32, 512 as u32);
   let read_sdhcfg: u32 = if sd_state_get_is_4bit() == 1 { 0x40E as u32 } else { 0x40A as u32 };
   let _ = sd_mmio_write_u32(SDHCFG, read_sdhcfg);
-  let first: i64 = sdhost_drain_fifo_to_buffer(sd_mb_block(0 as u32), (0x40 as u32) | (18 as u32) | ((nblocks as u32) << (16 as u32)), addr);
+  let first: i64 = sdhost_read_pio(sd_mb_block(0 as u32), (0x40 as u32) | (18 as u32) | ((nblocks as u32) << (16 as u32)), addr);
   let code: i64 = if first == 0 { 0 } else { 20 + first };
   let k: i64 = 1;
   while (code == 0) && (k < nblocks) {
-    let d: i64 = sdhost_drain_fifo_to_buffer(sd_mb_block(k as u32), 0x80000000 as u32, 0 as u32);
+    let d: i64 = sdhost_read_pio(sd_mb_block(k as u32), 0x80000000 as u32, 0 as u32);
     if d != 0 { code = (60 + d) + (k * 1000); }
     k = k + 1;
   }
