@@ -410,6 +410,65 @@ fn usb_sx_control(dev: u32, mps: u32, setup: mut ref i64, dir_in: u32, data: mut
   let _ = sx_stat_inc(2);
   return 0 - 1;
 }
+// 2026-12-01: bulk or interrupt transfer to a split-routed device on
+// channel 0 (first real user: a full-speed Bluetooth dongle behind the
+// Pi 1B's LAN9512 high-speed hub -- its HCI events, ACL in and ACL out
+// were sent as plain high-speed transactions, which no device behind the
+// hub answers; the failed transfer also left channel 0 unusable for the
+// split control transfers after it). Interrupt endpoints are polled
+// through the TT's non-periodic path (the full-speed IN token on the wire
+// is identical), so one engine (sx_packet) serves all three.
+// toggle: 0 = DATA0, 1 = DATA1; the next toggle is usb_sx_xfer_toggle().
+// IN stops at a short packet or len bytes. Returns bytes moved, -1 on
+// error / timeout (an IN endpoint with nothing to send NAKs until
+// budget_us runs out), -2 on STALL. Packets <= 64 bytes (SX_DATA_DMA).
+fn usb_sx_xfer(dev: u32, ep: u32, dir_in: u32, mps: u32, buf: mut ref i64, xfer_len: i64, toggle: u32, budget_us: i64) -> i64 {
+  let d: i64 = dev as i64;
+  let m: i64 = mps as i64;
+  let din: i64 = if dir_in != (0 as u32) { 1 } else { 0 };
+  if (usb_sx_route_get(dev) == (0 as u32)) || (m == 0) || (m > 64) || (xfer_len < 0) || (xfer_len > 512) {
+    return 0 - 1;
+  }
+  let _ = w32(SX_STAT + 44, if toggle == (0 as u32) { PID_DATA0 } else { PID_DATA1 });
+  let t0: i64 = clo_now();
+  let done: i64 = 0;
+  let more: i64 = 1;
+  while more == 1 {
+    let chunk: i64 = if (xfer_len - done) > m { m } else { xfer_len - done };
+    if din == 0 {
+      let k: i64 = 0;
+      while k < chunk {
+        let _ = mmio_write_u8(SX_DATA_DMA + k, buf_read_byte(buf, (done + k) as u32) as u8);
+        k = k + 1;
+      }
+    }
+    let left: i64 = budget_us - us_since(t0);
+    let r: i64 = sx_packet(0, d, (ep & (0xF as u32)) as i64, 2, din, m, SX_DATA_DMA, chunk, if left > 1000 { left } else { 1000 });
+    if r < 0 {
+      let _ = hc_w(0, 0x04, 0);
+      return if done > 0 { done } else { r };
+    }
+    if din == 1 {
+      let got: i64 = if r > (xfer_len - done) { xfer_len - done } else { r };
+      let _ = mem_barrier_dmb();
+      let k2: i64 = 0;
+      while k2 < got {
+        let _ = buf_write_byte(buf, (done + k2) as u32, mmio_read_u8(SX_DATA_DMA + k2) as u32);
+        k2 = k2 + 1;
+      }
+      done = done + got;
+      if (r < m) || (done >= xfer_len) { more = 0; }
+    } else {
+      done = done + chunk;
+      if done >= xfer_len { more = 0; }
+    }
+  }
+  let _ = hc_w(0, 0x04, 0);
+  return done;
+}
+fn usb_sx_xfer_toggle() -> u32 {
+  return if m32(SX_STAT + 44) == PID_DATA1 { 1 as u32 } else { 0 as u32 };
+}
 // 0 xfers 1 ok 2 fail 3 stall 4 nyet 5 nak-retry 6 xacterr 7 timeouts
 // 8 last failing HCINT 9 last failing stage
 fn usb_sx_stat_get(i: u32) -> u32 {

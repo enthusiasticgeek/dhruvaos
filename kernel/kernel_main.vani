@@ -33621,6 +33621,7 @@ fn dwc2_fetch_and_set_configuration(devaddr: u32, mps: u32, config_index: u32, i
   // own comment for exactly what this does and does not do, and why
   // it can't be live-verified under QEMU either.
   if usb_bt_get_kind() == (1 as u32) {
+    let _ = ble_radio_set_mps_ctrl(mps);   // 2026-12-01: the dongle's real ep0 size (see ble_radio_init_generic_hci)
     let _ = hci_reset_and_scan(devaddr, mps);
   }
   // Round 71: USB HID follow-up -- force Boot Protocol explicitly
@@ -37778,6 +37779,13 @@ fn dwc2_bt_bulk_out(devaddr: u32, mps: u32, buf: mut ref i64, out_len: i64) -> i
   }
   let epaddr: u32 = usb_bt_get_bulk_out_epaddr();
   let epnum: u32 = epaddr & (0x0F as u32);
+  // 2026-12-01: a full-speed dongle behind the hub needs split
+  // transactions (kernel/usb_hidq.vani usb_sx_xfer)
+  if usb_sx_route_get(devaddr) != (0 as u32) {
+    let sr: i64 = usb_sx_xfer(devaddr, epnum, 0 as u32, mps, buf, out_len, usb_bt_get_bulk_out_toggle(), 500000);
+    let _ = usb_bt_set_bulk_out_toggle(usb_sx_xfer_toggle());
+    return if sr == out_len { 0 } else { 0 - 1 };
+  }
   let dma: mut ref i64 = usb_bulk_data_scratch_get();
   let hcchar0: i64 = dwc2_hcchar0_addr();
   let hctsiz0: i64 = dwc2_hctsiz0_addr();
@@ -37821,6 +37829,11 @@ fn dwc2_bt_bulk_in(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len: i64) 
   }
   let epaddr: u32 = usb_bt_get_bulk_in_epaddr();
   let epnum: u32 = epaddr & (0x0F as u32);
+  if usb_sx_route_get(devaddr) != (0 as u32) {
+    let sr: i64 = usb_sx_xfer(devaddr, epnum, 1 as u32, mps, out_buf, want_len, usb_bt_get_bulk_in_toggle(), 50000);
+    let _ = usb_bt_set_bulk_in_toggle(usb_sx_xfer_toggle());
+    return sr;
+  }
   let dma: mut ref i64 = usb_bulk_data_scratch_get();
   let hcchar0: i64 = dwc2_hcchar0_addr();
   let hctsiz0: i64 = dwc2_hctsiz0_addr();
@@ -39551,6 +39564,13 @@ fn dwc2_hci_interrupt_in(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len:
   }
   let epaddr: u32 = usb_bt_get_intr_in_epaddr();
   let epnum: u32 = epaddr & (0x0F as u32);
+  // 2026-12-01: split route (full-speed dongle behind the hub). Nothing
+  // pending = NAK until the 50 ms budget ends -> -1, as the plain path.
+  if usb_sx_route_get(devaddr) != (0 as u32) {
+    let sr: i64 = usb_sx_xfer(devaddr, epnum, 1 as u32, mps, out_buf, want_len, usb_bt_get_intr_in_toggle(), 50000);
+    let _ = usb_bt_set_intr_in_toggle(usb_sx_xfer_toggle());
+    return sr;
+  }
   let dma: mut ref i64 = usb_bulk_data_scratch_get();
   let hcchar0: i64 = dwc2_hcchar0_addr();
   let hctsiz0: i64 = dwc2_hctsiz0_addr();
@@ -39609,6 +39629,13 @@ fn dwc2_hid_interrupt_in(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len:
   }
   let epaddr: u32 = usb_hid_get_intr_in_epaddr();
   let epnum: u32 = epaddr & (0x0F as u32);
+  // 2026-12-01: low/full-speed keyboards and mice sit behind the hub --
+  // split transactions, as dwc2_hci_interrupt_in
+  if usb_sx_route_get(devaddr) != (0 as u32) {
+    let sr: i64 = usb_sx_xfer(devaddr, epnum, 1 as u32, mps, out_buf, want_len, usb_hid_get_intr_in_toggle(), 50000);
+    let _ = usb_hid_set_intr_in_toggle(usb_sx_xfer_toggle());
+    return sr;
+  }
   let dma: mut ref i64 = usb_bulk_data_scratch_get();
   let hcchar0: i64 = dwc2_hcchar0_addr();
   let hctsiz0: i64 = dwc2_hctsiz0_addr();
@@ -60173,7 +60200,13 @@ fn ble_radio_init_generic_hci() -> i64 {
     return 0;
   }
   let _ = ble_radio_set_devaddr(usb_bt_get_devaddr());
-  let _ = ble_radio_set_mps_ctrl(8 as u32);
+  // 2026-12-01: keep the ep0 packet size recorded at enumeration (64 on a
+  // BCM20702); 8 only as a fallback. With 8, any HCI command over 8 bytes
+  // ended its data stage early (an 8-byte packet is "short" to a 64-byte
+  // endpoint).
+  if ble_radio_get_mps_ctrl() == (0 as u32) {
+    let _ = ble_radio_set_mps_ctrl(8 as u32);
+  }
   let _ = ble_radio_set_mps_intr_in(usb_bt_get_intr_in_mps());
   let _ = ble_radio_set_send_cmd_fn(dwc2_hci_send_command);
   let _ = ble_radio_set_poll_event_fn(dwc2_hci_interrupt_in);
