@@ -8,7 +8,10 @@
 | 0x00500000-0x005FFFFF | .data/.bss/heap/boot stacks (linker ASSERT: <= 0x600000), guard pages | section 5, coarse table |
 | 0x00600000-0x006CFFFF | DharaFS directory index (boot/dirindex_state.S) | sections 6-9, RW, non-cacheable |
 | 0x006D0000-0x006D0813 | SD write diagnostics: `sdmb trace` SDEDM transition capture, per-fill-SWI masked-time stats (kernel_main.vani SDTR) | " |
-| 0x006D0814-0x006DFFFF | free | " |
+| 0x006D0814-0x006D0FFF | free | " |
+| 0x006D1000-0x006D10FF | `ble scan` distinct-address table (kernel_main.vani BLE_SCAN_SEEN) | " |
+| 0x006D1100-0x006D110F | BLE event-endpoint halt clears; hotplug re-attach attempts per hub port 1..3 (kernel_main.vani) | " |
+| 0x006D1110-0x006DFFFF | free | " |
 | 0x006E0000-0x006E13FF | USB split routes, split-control + HID poller state, DMA buffers, report ring (kernel/usb_hidq.vani; cleared by usb_hidq_init at boot) | " |
 | 0x006E1B00-0x006E1B7F | hrtimer deadlines / valid mask / stats (kernel/hrtimer.vani) | " |
 | 0x006E1F00-0x006E1F17 | UART TX queue head/tail/ready/drops/high-water/re-kicks (boot/uart_txq.S) | " |
