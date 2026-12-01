@@ -34,7 +34,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BUILD_DIR="${ROOT}/build"
+BUILD_DIR="${BUILD_DIR:-${ROOT}/build}"   # override to build elsewhere (e.g. while a test suite uses build/)
 VANIC="${VANIC:-/home/virgo/source/vani-compiler/target/release/vanic}"
 CPU="arm1176jzf-s"
 TRIPLE="armv6-none-eabi"
@@ -136,38 +136,22 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/dharafs_buf.S" -o "${BUILD_DIR}/dharafs_buf.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/dharafs_state.S" -o "${BUILD_DIR}/dharafs_state.o"
-
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/dharafs_ecc_state.S" -o "${BUILD_DIR}/dharafs_ecc_state.o"
 
 
 
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/hwdetect_state.S" -o "${BUILD_DIR}/hwdetect_state.o"
+
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/shell_state.S" -o "${BUILD_DIR}/shell_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/governor_state.S" -o "${BUILD_DIR}/governor_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/usb_power_state.S" -o "${BUILD_DIR}/usb_power_state.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/pmccntr_state.S" -o "${BUILD_DIR}/pmccntr_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/uart_clock_state.S" -o "${BUILD_DIR}/uart_clock_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/throttled_state.S" -o "${BUILD_DIR}/throttled_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/log_state.S" -o "${BUILD_DIR}/log_state.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/dhdl_state.S" -o "${BUILD_DIR}/dhdl_state.o"
@@ -180,43 +164,25 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/ble_radio_state.S" -o "${BUILD_DIR}/ble_radio_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/netif_state.S" -o "${BUILD_DIR}/netif_state.o"
-
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/arp_state.S" -o "${BUILD_DIR}/arp_state.o"
-
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/scratch_state.S" -o "${BUILD_DIR}/scratch_state.o"
-
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/tcp_state.S" -o "${BUILD_DIR}/tcp_state.o"
-
-
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/dhcp_server_state.S" -o "${BUILD_DIR}/dhcp_server_state.o"
-
-
-
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/mailbox_state.S" -o "${BUILD_DIR}/mailbox_state.o"
 
 
 
 
 
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/wifi_txtrace_state.S" -o "${BUILD_DIR}/wifi_txtrace_state.o"
-
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/kernelupload_state.S" -o "${BUILD_DIR}/kernelupload_state.o"
 
 
 
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/fw_state.S" -o "${BUILD_DIR}/fw_state.o"
+
+
+
+
+
+
+
+
+
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/auth_state.S" -o "${BUILD_DIR}/auth_state.o"
@@ -229,20 +195,12 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/diag_ring_state.S" -o "${BUILD_DIR}/diag_ring_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/gatt_state.S" -o "${BUILD_DIR}/gatt_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/gatt_server_state.S" -o "${BUILD_DIR}/gatt_server_state.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/dirindex_state.S" -o "${BUILD_DIR}/dirindex_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/fsqueue_state.S" -o "${BUILD_DIR}/fsqueue_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/snapshot_state.S" -o "${BUILD_DIR}/snapshot_state.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/x25519_scratch.S" -o "${BUILD_DIR}/x25519_scratch.o"
@@ -275,8 +233,6 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/stack_canary.S" -o "${BUILD_DIR}/stack_canary.o"
 
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/fb_state.S" -o "${BUILD_DIR}/fb_state.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/crashlog_scratch.S" -o "${BUILD_DIR}/crashlog_scratch.o"
@@ -309,30 +265,15 @@ arm-none-eabi-gcc -nostdlib -ffreestanding \
   "${BUILD_DIR}/boot.o" "${BUILD_DIR}/mmu_init.o" "${BUILD_DIR}/context_switch.o" \
   "${BUILD_DIR}/irq_entry.o" "${BUILD_DIR}/fiq_entry.o" "${BUILD_DIR}/swi_entry.o" "${BUILD_DIR}/vectors.o" \
   "${BUILD_DIR}/sdcard_state.o" "${BUILD_DIR}/dharafs_buf.o" \
-  "${BUILD_DIR}/dharafs_state.o" "${BUILD_DIR}/dharafs_ecc_state.o" \
-  "${BUILD_DIR}/hwdetect_state.o" "${BUILD_DIR}/shell_state.o" \
-  "${BUILD_DIR}/governor_state.o" "${BUILD_DIR}/usb_power_state.o" "${BUILD_DIR}/pmccntr_state.o" \
-  "${BUILD_DIR}/uart_clock_state.o" "${BUILD_DIR}/throttled_state.o" \
-  "${BUILD_DIR}/log_state.o" \
+  "${BUILD_DIR}/shell_state.o" \
+  "${BUILD_DIR}/pmccntr_state.o" \
   "${BUILD_DIR}/dhdl_state.o" \
   "${BUILD_DIR}/wifi_radio_state.o" \
   "${BUILD_DIR}/ble_radio_state.o" \
-  "${BUILD_DIR}/netif_state.o" \
-  "${BUILD_DIR}/arp_state.o" "${BUILD_DIR}/scratch_state.o" \
-  "${BUILD_DIR}/tcp_state.o" \
-  "${BUILD_DIR}/dhcp_server_state.o" \
-  "${BUILD_DIR}/mailbox_state.o" \
-  "${BUILD_DIR}/wifi_txtrace_state.o" \
-  "${BUILD_DIR}/kernelupload_state.o" \
-  "${BUILD_DIR}/fw_state.o" \
   "${BUILD_DIR}/auth_state.o" \
   "${BUILD_DIR}/ssh_auth_state.o" \
   "${BUILD_DIR}/diag_ring_state.o" \
-  "${BUILD_DIR}/gatt_state.o" \
-  "${BUILD_DIR}/gatt_server_state.o" \
   "${BUILD_DIR}/dirindex_state.o" \
-  "${BUILD_DIR}/fsqueue_state.o" \
-  "${BUILD_DIR}/snapshot_state.o" \
   "${BUILD_DIR}/x25519_scratch.o" \
   "${BUILD_DIR}/ed25519_scratch.o" \
   "${BUILD_DIR}/aead_hkdf_scratch.o" \
@@ -341,7 +282,6 @@ arm-none-eabi-gcc -nostdlib -ffreestanding \
   "${BUILD_DIR}/tls13_scratch.o" \
   "${BUILD_DIR}/ssh_scratch.o" \
   "${BUILD_DIR}/stack_canary.o" \
-  "${BUILD_DIR}/fb_state.o" \
   "${BUILD_DIR}/crashlog_scratch.o" \
   "${BUILD_DIR}/uart_txq.o" \
   "${BUILD_DIR}/uart_capture_state.o" \

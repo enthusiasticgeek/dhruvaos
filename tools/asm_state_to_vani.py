@@ -39,10 +39,51 @@ def strip(line):
     return line.strip()
 
 
+def expand_macros(text):
+    """Expand simple gas `.macro NAME p1, p2 ... .endm` text macros
+    (\\p substitution, \\() separators) -- enough for the *_SCRATCH_PAIR
+    style accessor generators."""
+    macros = {}
+    out = []
+    lines = text.split("\n")
+    i = 0
+    while i < len(lines):
+        m = re.match(r"^\s*\.macro\s+(\w+)\s*(.*)$", lines[i])
+        if m:
+            name = m.group(1)
+            params = [x.strip().split("=")[0] for x in re.split(r"[,\s]+", m.group(2).strip()) if x.strip()]
+            body = []
+            i += 1
+            while i < len(lines) and not re.match(r"^\s*\.endm\b", lines[i]):
+                body.append(lines[i])
+                i += 1
+            macros[name] = (params, body)
+            i += 1
+            continue
+        out.append(lines[i])
+        i += 1
+    if not macros:
+        return text
+    res = []
+    for line in out:
+        m = re.match(r"^\s*(\w+)\s*(.*)$", re.sub(r"(//|@).*", "", line))
+        if m and m.group(1) in macros:
+            params, body = macros[m.group(1)]
+            args = [a.strip() for a in m.group(2).split(",")] if m.group(2).strip() else []
+            for b in body:
+                for pn, av in zip(params, args):
+                    b = b.replace("\\" + pn, av)
+                res.append(b.replace("\\()", ""))
+        else:
+            res.append(line)
+    return "\n".join(res)
+
+
 def parse(path):
     text = open(path).read()
     # remove block comments
     text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = expand_macros(text)
     section = None
     off = 0
     labels = {}          # storage label -> byte offset
@@ -69,7 +110,7 @@ def parse(path):
             except Exception:
                 errors.append(f"unparsed constant {t}")
             continue
-        if t.startswith(".macro") or t.startswith(".endm") or t.startswith(".rept") or t.startswith(".irp"):
+        if t.startswith(".rept") or t.startswith(".irp"):
             errors.append(f"macro use {t}")
             continue
         if t.startswith(".global") or t.startswith(".globl"):
@@ -224,15 +265,31 @@ def classify(instrs, labels):
 DECL_RE = r'((?:[ \t]*#\[[^\]]*\][ \t]*\n)*)[ \t]*extern "C" fn {name}\s*\(([^)]*)\)\s*(?:->\s*([^;{{]+?))?\s*;[ \t]*\n'
 
 
+_DECL_INDEX = None
+
+
 def find_decls(name):
-    hits = []
-    for f in glob.glob(os.path.join(ROOT, "kernel", "**", "*.vani"), recursive=True):
-        if "rpi4" in os.path.basename(f):   # the Pi 4 build has its own asm
-            continue
-        src = open(f).read()
-        for m in re.finditer(DECL_RE.format(name=re.escape(name)), src):
-            hits.append((f, m))
-    return hits
+    """All `extern "C" fn name(...)` declarations (with attribute lines),
+    from an index built once per run."""
+    global _DECL_INDEX
+    if _DECL_INDEX is None:
+        _DECL_INDEX = {}
+        rx = re.compile(DECL_RE.replace("{name}", r"(\w+)").replace("{{", "{").replace("}}", "}"))
+        for f in glob.glob(os.path.join(ROOT, "kernel", "**", "*.vani"), recursive=True):
+            if "rpi4" in os.path.basename(f):   # the Pi 4 build has its own asm
+                continue
+            for m in rx.finditer(open(f).read()):
+                _DECL_INDEX.setdefault(m.group(2), []).append((f, m))
+    return [(f, _Shift(m)) for f, m in _DECL_INDEX.get(name, [])]
+
+
+class _Shift:
+    """Present an index match with the per-name regex's group numbering
+    (1 = attributes, 2 = params, 3 = return type)."""
+    def __init__(self, m):
+        self.m = m
+    def group(self, i):
+        return self.m.group(0) if i == 0 else self.m.group({1: 1, 2: 3, 3: 4}[i])
 
 
 def body_for(kind, addr, params, ret, count=0):
