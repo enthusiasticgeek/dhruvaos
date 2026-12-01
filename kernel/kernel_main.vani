@@ -19641,7 +19641,13 @@ fn spn_shadow_aged_prio(idx: u32) -> u32 {
   let raw_prio: u32 = eff_prio_table_get_at(idx);
   let raw_wait: u32 = ready_wait_ticks_table_get_at(idx);
   let bonus: u32 = raw_wait >> SPN_SHADOW_AGING_SHIFT;
-  let clamped: u32 = if bonus > raw_prio { raw_prio } else { bonus };
+  // 2026-12-01: same band rule as context_switch.S -- priorities 0-2 never
+  // age, best-effort tasks age at most up to priority 3
+  if raw_prio < (3 as u32) {
+    return raw_prio;
+  }
+  let headroom: u32 = raw_prio - (3 as u32);
+  let clamped: u32 = if bonus > headroom { headroom } else { bonus };
   return raw_prio - clamped;
 }
 
@@ -20083,6 +20089,10 @@ fn spn_shadow_compute_fingerprint() -> u32 {
   return fp;
 }
 
+const PRELUDE_COUNTER: i64 = 0x006E1F40;     // docs/RAM_MAP.md; cleared at boot
+const PRELUDE_LAST_TICK: i64 = 0x006E1F44;
+const TICK_COST_SUM: i64 = 0x006E1F48;       // us, timer_tick_dispatch (wraps; read as a rate)
+const TICK_COST_COUNT: i64 = 0x006E1F4C;
 fn scheduling_decision_prelude() -> i64 {
   let _ = irq_count_increment();
 
@@ -20168,6 +20178,17 @@ fn scheduling_decision_prelude() -> i64 {
     // fingerprint cases, provably stale/unmodeled) to compare against,
     // skip honestly rather than risk a false report.
   }
+  let _ = spn_shadow_prediction_valid_set(0 as u32);   // 2026-12-01: consumed (checked above, or stale)
+  // 2026-12-01 (tick/IRQ path diet): this prelude runs on EVERY tick and
+  // EVERY IRQ (USB, UART RX/TX ...). The shadow scheduler model -- a full
+  // second implementation of scheduler_pick_next plus two state
+  // fingerprints, kept to cross-check the assembly scheduler -- now runs
+  // on one prelude in 64 (still thousands of checks per minute), and the
+  // deadline / heartbeat bookkeeping, whose inputs only change per tick,
+  // once per tick instead of once per interrupt.
+  let pre_n: u32 = mmio_read_u32(PRELUDE_COUNTER) + (1 as u32);
+  let _ = mmio_write_u32(PRELUDE_COUNTER, pre_n);
+  if (pre_n & (63 as u32)) == (0 as u32) {
   let spn_predicted: u32 = scheduler_pick_next_shadow_predict();
   let spn_ctxsw_baseline_now: u32 = context_switch_count_get() as u32;
   let _ = spn_shadow_predicted_task_set(spn_predicted);
@@ -20176,7 +20197,12 @@ fn scheduling_decision_prelude() -> i64 {
   let _ = spn_shadow_syscall_baseline_set(syscall_reschedule_count_get() as u32);
   let _ = spn_shadow_fingerprint_baseline_set(spn_shadow_compute_fingerprint());
   let _ = spn_shadow_prediction_valid_set(1 as u32);
-
+  }
+  let pre_tick: u32 = scheduler_get_tick_count();
+  if pre_tick == mmio_read_u32(PRELUDE_LAST_TICK) {
+    return 0;
+  }
+  let _ = mmio_write_u32(PRELUDE_LAST_TICK, pre_tick);
   for dl_i from 0 to 6 {
     let dl_deadline: u32 = task_deadline_ticks_table_get_at(dl_i as u32);
     if dl_deadline != (0 as u32) {
@@ -20353,6 +20379,7 @@ fn timer_tick_dispatch() -> i64 {
   let last_tick_clo: u32 = sched_last_tick_clo_get();
   if last_tick_clo != (0 as u32) {
     let el: u32 = wrapping_sub(now, last_tick_clo);
+    let _ = rtprobe_tick_gap(el, interval);   // 2026-12-01: latency probe diagnostics
     if el >= (interval * (2 as u32)) {
       let _ = scheduler_set_tick_count_test_only(wrapping_add(scheduler_get_tick_count(), (el / interval) - (1 as u32)));
     }
@@ -20592,6 +20619,8 @@ fn timer_tick_dispatch() -> i64 {
   // it and panic, completely unrelated to whatever that interrupt
   // actually was.
   let irq_elapsed: u32 = wrapping_sub(irq_t1, irq_t0);
+  let _ = mmio_write_u32(TICK_COST_SUM, wrapping_add(mmio_read_u32(TICK_COST_SUM), irq_elapsed));
+  let _ = mmio_write_u32(TICK_COST_COUNT, wrapping_add(mmio_read_u32(TICK_COST_COUNT), 1 as u32));
   let irq_worst: u32 = irq_tick_worst_us_get();
   if irq_elapsed > irq_worst {
     let _ = irq_tick_worst_us_set(irq_elapsed);
@@ -42066,7 +42095,12 @@ fn task_c() -> i64 {
       // this closes (board running the governor's 250MHz step made
       // this take close to a full second, not ~50ms, stalling
       // kernelupload and making MEDIUM miss its own deadline).
-      let _ = delay_us_wallclock(49920 as u32);
+      // 2026-12-01: 49920 -> 500 us. The demo still shows the ceiling
+      // protocol (nothing preempts this section), but a 50 ms busy-wait at
+      // ceiling 0 every second was the single largest latency source in
+      // the system: every task, priority 0 included, saw a 50 ms worst case
+      // once a second (found with kernel/rtprobe.vani, `latency show`).
+      let _ = delay_us_wallclock(500 as u32);
     }
     if log_demo == 1 {
       let _ = uart_puts("LOW: leaving critical section, unlocking\n");
@@ -51336,6 +51370,12 @@ fn shell_dispatch() -> i64 {
     // and printing raw indices without names would be less useful than
     // this, not more -- a future round can extend this if a dynamic
     // task's own accounting is ever actually needed.
+    let tc_n: u32 = mmio_read_u32(TICK_COST_COUNT);
+    let _ = uart_puts("  timer tick cost: avg ");
+    let _ = uart_put_i64(if tc_n == (0 as u32) { 0 } else { (mmio_read_u32(TICK_COST_SUM) / tc_n) as i64 });
+    let _ = uart_puts(" us over ");
+    let _ = uart_put_i64(tc_n as i64);
+    let _ = uart_puts(" ticks (worst below)\n");
     let _ = uart_puts("  uart tx queue: queued=");
     let _ = uart_put_i64(uart_txq_stat(0 as u32) as i64);
     let _ = uart_puts(" high-water=");
@@ -68240,6 +68280,10 @@ fn kernel_main() -> i64 {
   let _ = usb_hidq_init();   // 2026-11-30: HID poller / split state (before the first tick)
   let _ = ui_init();         // 2026-11-30: UI state (before anything can call con_putc)
   let _ = rtprobe_init();    // 2026-12-01: latency probe state (off)
+  let _ = mmio_write_u32(PRELUDE_COUNTER, 0 as u32);
+  let _ = mmio_write_u32(PRELUDE_LAST_TICK, 0xFFFFFFFF as u32);
+  let _ = mmio_write_u32(TICK_COST_SUM, 0 as u32);
+  let _ = mmio_write_u32(TICK_COST_COUNT, 0 as u32);
   let _ = uart_init();
   // TASK #357 follow-up (2026-10-18): as early as possible -- see
   // boot_quiesce_interrupt_controller's own header comment for the

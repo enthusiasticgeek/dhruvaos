@@ -10,8 +10,9 @@
 | 0x006D0000-0x006DFFFF | free | " |
 | 0x006E0000-0x006E13FF | USB split routes, split-control + HID poller state, DMA buffers, report ring (kernel/usb_hidq.vani; cleared by usb_hidq_init at boot) | " |
 | 0x006E1F00-0x006E1F17 | UART TX queue head/tail/ready/drops/high-water/re-kicks (boot/uart_txq.S) | " |
+| 0x006E1F40-0x006E1F4F | scheduler prelude sample counter / last tick, tick-cost sum / count (kernel_main.vani) | " |
 | 0x006E2000-0x006E5FFF | UART TX queue ring, 16 KB (boot/uart_txq.S) | " |
-| 0x006E1A00-0x006E1A3F | wake-up latency probe state (kernel/rtprobe.vani) | " |
+| 0x006E1A00-0x006E1AFF | wake-up latency probe state (kernel/rtprobe.vani) | " |
 | 0x006F0000-0x006F0FFF | display/input UI state (kernel/ui/ui.vani; cleared by ui_init at boot) | " |
 | 0x00700000-0x009DFFFF | **optional-subsystem arena** (kernel/ui/ui.vani): terminal scrollback 256 KB + console mirror ring 32 KB, carved only when the display is first enabled | " |
 | 0x009F0000-0x009FFFFF | BLACKBOX interrupt ring (survives watchdog reset) | " |

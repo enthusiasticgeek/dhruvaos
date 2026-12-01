@@ -354,7 +354,7 @@ def dhruvaos_demo_task_set_analysis() -> int:
     MS = 1.0  # working in milliseconds throughout
     TICK_MS = 500.0  # scheduler_tick_interval_us() = 500000us = 500ms
 
-    measured_low_critical_section_ms = 49.906  # delay(161000), TIMER_CLO-measured -- see this function's own 2026-09-20 correctness note above
+    measured_low_critical_section_ms = 0.5  # 2026-12-01: task_c delay_us_wallclock(500) (was 49.906 ms, the dominant latency source -- see kernel_main.vani task_c)
     other_body_estimate_ms = 5.0  # conservative, NOT independently measured
     # ROUND 2026-09-18 (RTOS true-compliance pass, task #240): real
     # measured context-switch/mutex-handoff overhead -- see kernel_

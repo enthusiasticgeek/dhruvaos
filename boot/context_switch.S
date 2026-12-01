@@ -1520,10 +1520,18 @@ spn_p1_loop:
     ldr r6, [r4, r9, lsl #2]       /* eff_prio[i] */
     ldr r0, [r12, r9, lsl #2]      /* ready_wait_ticks[i] */
     mov r0, r0, lsr #AGING_SHIFT   /* r0 = aging bonus */
+    /* 2026-12-01: aging only inside the best-effort band. Priorities 0-2
+     * (hard-RT) never age; a best-effort task ages at most up to 3 --
+     * before this a CPU-bound priority-2 task aged to 0 and took round-
+     * robin turns ahead of a woken priority-0 task (measured: 46 ms). */
+    cmp r6, #3
+    movlt r0, #0
+    blt 71f
+    sub r6, r6, #3
     cmp r0, r6
-    movgt r0, r6                    /* clamp: bonus can't exceed eff_prio
-                                    * itself, so aged prio can't go
-                                    * below 0 */
+    movgt r0, r6
+    add r6, r6, #3
+71:
     sub r6, r6, r0                  /* r6 = aged_prio[i] */
     cmp r6, r7
     movlt r7, r6
@@ -1544,8 +1552,14 @@ spn_p1_done:
     ldr r0, [r4, r3, lsl #2]       /* eff_prio[current] */
     ldr r8, [r12, r3, lsl #2]
     mov r8, r8, lsr #AGING_SHIFT
+    cmp r0, #3                     /* same band rule as pass 1 */
+    movlt r8, #0
+    blt 72f
+    sub r0, r0, #3
     cmp r8, r0
     movgt r8, r0
+    add r0, r0, #3
+72:
     sub r0, r0, r8                 /* aged_prio[current] */
     cmp r0, r7
     bne spn_rrq_rotate             /* not tied for best */
@@ -1581,8 +1595,14 @@ spn_p2_loop:
     ldr r0, [r4, r6, lsl #2]       /* eff_prio[candidate] */
     ldr r8, [r12, r6, lsl #2]      /* ready_wait_ticks[candidate] */
     mov r8, r8, lsr #AGING_SHIFT
+    cmp r0, #3                      /* same band rule as pass 1 */
+    movlt r8, #0
+    blt 73f
+    sub r0, r0, #3
     cmp r8, r0
-    movgt r8, r0                    /* clamp, same as pass 1 */
+    movgt r8, r0
+    add r0, r0, #3
+73:
     sub r0, r0, r8                  /* r0 = aged_prio[candidate] */
     cmp r0, r7
     bne spn_p2_next                 /* not at the min aged priority -> skip */
