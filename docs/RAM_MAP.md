@@ -9,6 +9,7 @@
 | 0x00600000-0x006CFFFF | DharaFS directory index (boot/dirindex_state.S) | sections 6-9, RW, non-cacheable |
 | 0x006D0000-0x006DFFFF | free | " |
 | 0x006E0000-0x006E13FF | USB split routes, split-control + HID poller state, DMA buffers, report ring (kernel/usb_hidq.vani; cleared by usb_hidq_init at boot) | " |
+| 0x006E1B00-0x006E1B7F | hrtimer deadlines / valid mask / stats (kernel/hrtimer.vani) | " |
 | 0x006E1F00-0x006E1F17 | UART TX queue head/tail/ready/drops/high-water/re-kicks (boot/uart_txq.S) | " |
 | 0x006E1F40-0x006E1F4F | scheduler prelude sample counter / last tick, tick-cost sum / count (kernel_main.vani) | " |
 | 0x006E2000-0x006E5FFF | UART TX queue ring, 16 KB (boot/uart_txq.S) | " |
