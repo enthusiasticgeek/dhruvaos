@@ -44859,6 +44859,285 @@ fn kernelslot_write_record(rec: ref KernelSlotRecord, block_num: i64) -> i64 {
   return sdhost_write_block(block_num, buf);
 }
 
+// ======================================================================
+// 2026-11-30 STAGE0 OVER WIFI (`stage0 status`, `stage0 net`).
+// One-time card prep (test/stage0_ota_prep.py) creates two fixed-size,
+// contiguous files on the FAT32 boot partition, STAGE0A.IMG/STAGE0B.IMG,
+// pads config.txt to one sector with `kernel=STAGE0A.IMG`, and writes this
+// geometry table to raw block 9840. An update writes the INACTIVE file's
+// data sectors (the FAT never changes), reads them back, then flips the one
+// A/B letter in the config.txt sector -- a single-sector write. The active
+// file is always taken from config.txt itself, never from the table, so an
+// interrupted update can't leave the two disagreeing. The Pi 1 firmware has
+// no boot fallback: a stage0 that verifies but can't boot needs the card
+// (edit config.txt back to the other file, or to kernel.img).
+// Signed with the kernel-signing key under its own tag, DHRUVA-S0SIG-v1, so
+// a kernel image can never be installed as stage0 (or the reverse); its own
+// header magic DS01 and its own command keep kernel uploads from touching it.
+// ======================================================================
+fn stage0ota_table_block() -> i64 { return 9840; }
+const STAGE0OTA_MAGIC: u32 = 0x54305344;   // "DS0T"
+
+fn stage0ota_table_load(t: mut ref i64) -> i64 {
+  if sdhost_read_block(stage0ota_table_block(), t) != 0 { return 0 - 1; }
+  if buf_read_u32_le(t, 0) != STAGE0OTA_MAGIC { return 0 - 2; }
+  if buf_read_u32_le(t, 4) != (1 as u32) { return 0 - 3; }
+  if kernelslot_crc32(t, 72) != buf_read_u32_le(t, 72) { return 0 - 4; }
+  let cap: u32 = buf_read_u32_le(t, 12);
+  if (cap < (4096 as u32)) || (cap > (65536 as u32)) || ((cap % (512 as u32)) != (0 as u32)) { return 0 - 5; }
+  if buf_read_u32_le(t, 28) >= (512 as u32) { return 0 - 6; }
+  return 0;
+}
+
+// 0 = A, 1 = B, negative = config sector doesn't look like the prepared one
+fn stage0ota_active_from_config(t: mut ref i64, cfg: mut ref i64) -> i64 {
+  if sdhost_read_block(buf_read_u32_le(t, 24) as i64, cfg) != 0 { return 0 - 1; }
+  let off: i64 = buf_read_u32_le(t, 28) as i64;
+  if off < 13 { return 0 - 2; }
+  let want: Str = "kernel=STAGE0";
+  let i: i64 = 0;
+  while i < 13 {
+    if buf_read_byte(cfg, (off - 13 + i) as u32) != (str_byte_at(want, i) as u32) { return 0 - 3; }
+    i = i + 1;
+  }
+  let c: u32 = buf_read_byte(cfg, off as u32);
+  if c == (0x41 as u32) { return 0; }
+  if c == (0x42 as u32) { return 1; }
+  return 0 - 4;
+}
+
+fn stage0ota_status() -> i64 {
+  let t: mut ref i64 = dhruva_scratch_slot(71, 512);
+  let r: i64 = stage0ota_table_load(t);
+  if r != 0 {
+    let _ = uart_puts("stage0: card not prepared for over-the-air updates (table at block 9840 missing/invalid, code ");
+    let _ = uart_put_i64(r);
+    let _ = uart_puts(") -- run test/stage0_ota_prep.py on the card once\n");
+    return 0;
+  }
+  let cfg: mut ref i64 = dhruva_scratch_slot(72, 512);
+  let a: i64 = stage0ota_active_from_config(t, cfg);
+  let _ = uart_puts("stage0: config.txt boots ");
+  let _ = uart_puts(if a == 0 { "STAGE0A.IMG" } else { if a == 1 { "STAGE0B.IMG" } else { "?? (config.txt sector not as prepared)" } });
+  let _ = uart_puts(", capacity ");
+  let _ = uart_put_i64(buf_read_u32_le(t, 12) as i64);
+  let _ = uart_puts(" bytes per file, updates so far ");
+  let _ = uart_put_i64(buf_read_u32_le(t, 32) as i64);
+  let _ = uart_puts("\n");
+  return 0;
+}
+
+fn stage0ota_contains(buf: mut ref i64, n: i64, needle: Str) -> i64 {
+  let m: i64 = str_len_bytes(needle);
+  let i: i64 = 0;
+  while i + m <= n {
+    let j: i64 = 0;
+    while (j < m) && (buf_read_byte(buf, (i + j) as u32) == (str_byte_at(needle, j) as u32)) { j = j + 1; }
+    if j == m { return 1; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn stage0ota_net_cmd(line_buf: mut ref i64, port: u32) -> i64 {
+  let _ = netif_fg_session_set(1 as u32);
+  let r: i64 = stage0ota_net_inner(line_buf, port);
+  let _ = netif_fg_session_set(0 as u32);
+  return r;
+}
+
+fn stage0ota_net_inner(line_buf: mut ref i64, port: u32) -> i64 {
+  let my_mac: mut ref i64 = shell_my_mac_scratch_get();
+  let _ = netif_get_mac(my_mac);
+  if tlsd_load_identity() != 0 { return 0 - 1; }
+  if kernelsig_load_pub() != 32 {
+    let _ = uart_puts("stage0 net: no trusted signing key provisioned -- refusing\n");
+    return 0 - 1;
+  }
+  let t: mut ref i64 = dhruva_scratch_slot(71, 512);
+  if stage0ota_table_load(t) != 0 {
+    let _ = stage0ota_status();
+    return 0 - 1;
+  }
+  let cfg: mut ref i64 = dhruva_scratch_slot(72, 512);
+  let active: i64 = stage0ota_active_from_config(t, cfg);
+  if active < 0 {
+    let _ = uart_puts("stage0 net: config.txt sector is not as prepared -- refusing\n");
+    return 0 - 1;
+  }
+  let target: i64 = 1 - active;
+  let cap: i64 = buf_read_u32_le(t, 12) as i64;
+  let _ = uart_puts("stage0 net: waiting for the uploader on ");
+  let _ = uart_put_ip(dhcp_state_get_leased_ip());
+  let _ = uart_puts(":");
+  let _ = uart_put_i64(port as i64);
+  let _ = uart_puts(" (target STAGE0");
+  let _ = uart_puts(if target == 0 { "A" } else { "B" });
+  let _ = uart_puts(".IMG)\n");
+  if tlsd_accept(my_mac, port, 300000000 as u32) != 0 { return 0 - 1; }
+  let rec: mut ref i64 = tlsd_p(TLSD_REC_OFF);
+  let img: mut ref i64 = dhruva_scratch_slot(70, 65536);
+  let have: i64 = 0;
+  let n: i64 = 0;
+  let pos: i64 = 0;
+  while have < 108 {
+    n = tlsd_app_read(my_mac, 30000000 as u32);
+    if n <= 0 {
+      let _ = uart_puts("stage0 net: connection ended inside the header\n");
+      let _ = tlsd_close(my_mac);
+      return 0 - 1;
+    }
+    pos = 0;
+    while (pos < n) && (have < 108) {
+      let _ = buf_write_byte(line_buf, have as u32, buf_read_byte(rec, pos as u32));
+      have = have + 1;
+      pos = pos + 1;
+    }
+  }
+  if (buf_read_byte(line_buf, 0 as u32) != (0x44 as u32)) || (buf_read_byte(line_buf, 1 as u32) != (0x53 as u32)) || (buf_read_byte(line_buf, 2 as u32) != (0x30 as u32)) || (buf_read_byte(line_buf, 3 as u32) != (0x31 as u32)) {
+    let _ = kunet_reply(my_mac, "FAIL bad header magic (expected DS01)\n");
+    let _ = tlsd_close(my_mac);
+    return 0 - 1;
+  }
+  let total: i64 = buf_read_u32_le(line_buf, 4 as u32) as i64;
+  if (total < 1024) || (total > cap) {
+    let _ = kunet_reply(my_mac, "FAIL stage0 length out of range\n");
+    let _ = tlsd_close(my_mac);
+    return 0 - 1;
+  }
+  let received: i64 = 0;
+  while pos < n {
+    if received >= total {
+      let _ = kunet_reply(my_mac, "FAIL more data than the header length\n");
+      let _ = tlsd_close(my_mac);
+      return 0 - 1;
+    }
+    let _ = buf_write_byte(img, received as u32, buf_read_byte(rec, pos as u32));
+    received = received + 1;
+    pos = pos + 1;
+  }
+  while received < total {
+    n = tlsd_app_read(my_mac, 30000000 as u32);
+    if n <= 0 {
+      let _ = uart_puts("stage0 net: connection ended after ");
+      let _ = uart_put_i64(received);
+      let _ = uart_puts(" bytes -- nothing written\n");
+      let _ = tlsd_close(my_mac);
+      return 0 - 1;
+    }
+    if (received + n) > total {
+      let _ = kunet_reply(my_mac, "FAIL more data than the header length\n");
+      let _ = tlsd_close(my_mac);
+      return 0 - 1;
+    }
+    let _ = tlsd_copy(img, received, rec, 0, n);
+    received = received + n;
+  }
+  // digest + signature (own tag) + content checks, before touching the card
+  let dg: mut ref i64 = dhruva_scratch_slot(73, 256);
+  let _ = sha256_hash(img, total, dg);
+  let k: i64 = 0;
+  let dmatch: i64 = 1;
+  while k < 32 {
+    if buf_read_byte(dg, k as u32) != buf_read_byte(line_buf, (12 + k) as u32) { dmatch = 0; }
+    k = k + 1;
+  }
+  if dmatch == 0 {
+    let _ = kunet_reply(my_mac, "FAIL SHA-256 mismatch -- nothing written\n");
+    let _ = tlsd_close(my_mac);
+    return 0 - 1;
+  }
+  let msg: mut ref i64 = kernelsig_msg_scratch_get();
+  let tag: Str = "DHRUVA-S0SIG-v1";
+  k = 0;
+  while k < 16 {
+    let b: u32 = if k < 15 { str_byte_at(tag, k) as u32 } else { 0 as u32 };
+    let _ = buf_write_byte(msg, k as u32, b);
+    k = k + 1;
+  }
+  let _ = buf_write_u32_le(msg, 16, total as u32);
+  k = 0;
+  while k < 32 { let _ = buf_write_byte(msg, (20 + k) as u32, buf_read_byte(dg, k as u32)); k = k + 1; }
+  let sigb: mut ref i64 = dhruva_scratch_slot(74, 64);
+  k = 0;
+  while k < 64 { let _ = buf_write_byte(sigb, k as u32, buf_read_byte(line_buf, (44 + k) as u32)); k = k + 1; }
+  let pk: mut ref i64 = kernelsig_pub_scratch_get();
+  if ed25519_verify_heap(pk, msg, 52, sigb) != 1 {
+    let _ = kunet_reply(my_mac, "FAIL signature not valid for the trusted key (stage0 tag) -- nothing written\n");
+    let _ = tlsd_close(my_mac);
+    return 0 - 1;
+  }
+  if stage0ota_contains(img, total, "A/B kernel-slot loader") == 0 {
+    let _ = kunet_reply(my_mac, "FAIL not a stage0 image (marker missing) -- nothing written\n");
+    let _ = tlsd_close(my_mac);
+    return 0 - 1;
+  }
+  // 1. write the inactive file (zero-padded to capacity), 2. read back
+  let lba: i64 = buf_read_u32_le(t, if target == 0 { 16 } else { 20 }) as i64;
+  let blk: mut ref i64 = dhruva_scratch_slot(75, 512);
+  let nb: i64 = cap / 512;
+  let bi: i64 = 0;
+  let wfail: i64 = 0;
+  while (bi < nb) && (wfail == 0) {
+    k = 0;
+    while k < 512 {
+      let o: i64 = bi * 512 + k;
+      let _ = buf_write_byte(blk, k as u32, if o < total { buf_read_byte(img, o as u32) } else { 0 as u32 });
+      k = k + 1;
+    }
+    if sdhost_write_block(lba + bi, blk) != 0 { wfail = 1; }
+    bi = bi + 1;
+  }
+  bi = 0;
+  while (bi < nb) && (wfail == 0) {
+    if sdhost_read_block(lba + bi, blk) != 0 { wfail = 2; }
+    k = 0;
+    while (k < 512) && (wfail == 0) {
+      let o: i64 = bi * 512 + k;
+      let want: u32 = if o < total { buf_read_byte(img, o as u32) } else { 0 as u32 };
+      if buf_read_byte(blk, k as u32) != want { wfail = 3; }
+      k = k + 1;
+    }
+    bi = bi + 1;
+  }
+  if wfail != 0 {
+    let _ = kunet_reply(my_mac, "FAIL writing/verifying the inactive stage0 file -- config.txt unchanged, old stage0 still boots\n");
+    let _ = tlsd_close(my_mac);
+    return 0 - 1;
+  }
+  // 3. flip the one letter in the config.txt sector, 4. verify
+  let off: i64 = buf_read_u32_le(t, 28) as i64;
+  let _ = buf_write_byte(cfg, off as u32, if target == 0 { 0x41 as u32 } else { 0x42 as u32 });
+  let cfg_lba: i64 = buf_read_u32_le(t, 24) as i64;
+  if sdhost_write_block(cfg_lba, cfg) != 0 {
+    let _ = kunet_reply(my_mac, "FAIL config.txt write -- check with 'stage0 status' before rebooting\n");
+    let _ = tlsd_close(my_mac);
+    return 0 - 1;
+  }
+  if stage0ota_active_from_config(t, cfg) != target {
+    let _ = kunet_reply(my_mac, "FAIL config.txt readback -- check with 'stage0 status' before rebooting\n");
+    let _ = tlsd_close(my_mac);
+    return 0 - 1;
+  }
+  // bookkeeping only (geometry unchanged): update count, last length/digest
+  let _ = buf_write_u32_le(t, 8, target as u32);
+  let _ = buf_write_u32_le(t, 32, buf_read_u32_le(t, 32) + (1 as u32));
+  let _ = buf_write_u32_le(t, 36, total as u32);
+  k = 0;
+  while k < 32 { let _ = buf_write_byte(t, (40 + k) as u32, buf_read_byte(dg, k as u32)); k = k + 1; }
+  let _ = buf_write_u32_le(t, 72, kernelslot_crc32(t, 72));
+  let _ = sdhost_write_block(stage0ota_table_block(), t);
+  let _ = uart_puts("stage0 net: installed ");
+  let _ = uart_put_i64(total);
+  let _ = uart_puts(" bytes as STAGE0");
+  let _ = uart_puts(if target == 0 { "A" } else { "B" });
+  let _ = uart_puts(".IMG; config.txt now boots it (takes effect on the next reboot)\n");
+  let _ = kunet_reply(my_mac, if target == 0 { "OK stage0 installed as STAGE0A.IMG\n" } else { "OK stage0 installed as STAGE0B.IMG\n" });
+  let _ = tlsd_close(my_mac);
+  return 0;
+}
+
+
 // Task #308 Phase 5: called once, immediately after the existing,
 // unconditional "PASS\n" banner further below -- a kernel that reached
 // PASS is, by definition, healthy enough to run the shell, so this
@@ -49833,6 +50112,15 @@ fn shell_dispatch() -> i64 {
   }
   if shell_word_matches(line_buf, 0, cmd_end, "kernelslot") == 1 {
     return shell_dispatch_kernelslot(line_buf, cmd_end, line_len);
+  }
+  if shell_word_matches(line_buf, 0, cmd_end, "stage0") == 1 {
+    // `stage0 status` | `stage0 net` (signed stage0 over TLS, port 4434)
+    if (line_len >= cmd_end + 4) && (buf_read_byte(line_buf, (cmd_end + 1) as u32) == (0x6E as u32)) && (buf_read_byte(line_buf, (cmd_end + 2) as u32) == (0x65 as u32)) && (buf_read_byte(line_buf, (cmd_end + 3) as u32) == (0x74 as u32)) {
+      let hdr: mut ref i64 = dhruva_scratch_slot(76, 128);
+      let _ = stage0ota_net_cmd(hdr, 4434 as u32);
+      return 0;
+    }
+    return stage0ota_status();
   }
   if shell_word_matches(line_buf, 0, cmd_end, "blackbox") == 1 {
     // `blackbox` = previous boot's ring, `blackbox live` = this boot's

@@ -26,6 +26,7 @@ BLOCK_SIZE = 512
 #   blocks 1-2047      DharaFS log
 #   blocks 4000-4127   crypto metadata
 #   blocks 8192-8223   RTL8188CU WiFi firmware raw fallback
+#   block 9840         stage0-over-WiFi geometry table (test/stage0_ota_prep.py)
 SLOT_STATE_BLOCK_A = 9216
 SLOT_STATE_BLOCK_B = 9217
 SLOT_SIZE_BLOCKS = 12288  # 6 MiB

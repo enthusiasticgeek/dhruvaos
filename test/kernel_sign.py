@@ -40,6 +40,16 @@ def signed_message(image: bytes) -> bytes:
     return TAG + struct.pack("<I", len(image)) + hashlib.sha256(image).digest()
 
 
+# 2026-11-30: stage0 images are signed under their own tag, so a kernel
+# image can never be accepted as stage0 (or the reverse). See `stage0 net`.
+STAGE0_TAG = b"DHRUVA-S0SIG-v1\x00"
+assert len(STAGE0_TAG) == 16
+
+
+def signed_message_stage0(image: bytes) -> bytes:
+    return STAGE0_TAG + struct.pack("<I", len(image)) + hashlib.sha256(image).digest()
+
+
 def load_key(path: str) -> Ed25519PrivateKey:
     st = os.stat(path)
     if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
