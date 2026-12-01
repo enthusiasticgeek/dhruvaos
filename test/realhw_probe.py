@@ -79,6 +79,11 @@ if __name__ == "__main__":
     wait_s = float(sys.argv[2]) if len(sys.argv) > 2 else 3.0
     fd = open_serial(DEV, termios.B115200)
     send_verified(fd, (cmd + "\r").encode())
-    out = drain_quiet(fd, wait_s, wait_s + 5)
+    # wait 0 = send only: do NOT read at all. (Until 2026-11-30 this still
+    # ran one os.read with VTIME=1, i.e. up to 100 ms, stealing the first
+    # ~12-16 bytes of the reply from the always-on logger -- seen as
+    # bytes missing mid-line in ~/dhruva_uart.log and misread once as a
+    # board-side UART stall.)
+    out = drain_quiet(fd, wait_s, wait_s + 5) if wait_s > 0 else b""
     os.close(fd)
     sys.stdout.write(out.decode("utf-8", "replace"))
