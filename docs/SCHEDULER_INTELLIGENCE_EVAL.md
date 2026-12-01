@@ -71,7 +71,16 @@ already counted in the FIFO (<= 16 words). Real Pi 1B, latency probe at
 | `sdmb test` 16/1/16/1 (1024 blocks written + read back, all PASS) | 404 us | 93 us |
 | full WiFi/TLS/SD kernel upload + verify | 520 us | 275 us |
 
-The write path still holds IRQ/FIQ masked per block (as Linux does, to
-avoid FIFO underrun), with a theoretical between-block wait of up to
-30 ms on a busy card in CMD25; not observed under these loads (writes
-stayed inside the 93 us max above).
+Write path, FIXED the same day: the CMD25 between-block ready gate also
+accepted WRITEDATA with an empty FIFO -- a state seen for a moment at the
+END of the previous block (real-HW `sdmb trace`: WRITEDATA -> WRITECRC ->
+WRITEWAIT1 card busy ~1.3 ms -> WRITESTART1). The next fill SWI then sat
+out the card's busy time masked: 1.4 ms typical, a 17.6 ms tick gap
+observed. The gate now waits (in task mode) for WRITESTART1/2. Worst
+masked fill SWI after the fix: 147 us; tick gaps 0; probe max 89 us under
+SD stress, 306 us under the upload, 0 deadline misses.
+
+Tickless gap detector: an IRQ ending a skip re-phases the next tick to
+catch-up time + 1 ms, so the first tick after a catch-up read as a ~2 ms
+"gap" against the old grid. Measurement artifact only (tick count stays
+exact); the detector now measures from the catch-up point.
