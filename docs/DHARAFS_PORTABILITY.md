@@ -148,7 +148,7 @@ own integration, not to anything in DharaFS itself.
   Still zero scheduler dependency.
 - **Tier 3 — DONE, `~/source/dharafs`:** the priority-aware FS request
   queue (8 `dharafs_queue_*` functions, `src/fsqueue.vani`, ported from
-  this project's own `kernel_main.vani`/`boot/fsqueue_state.S`). Of
+  this project's own `kernel_main.vani`/`kernel/state/fsqueue_state.vani`). Of
   those 8, only `dharafs_queue_submit` (the `Str` convenience wrapper)
   has an actual scheduler dependency — `current_eff_prio`/
   `current_task_get`, tagging each request with the calling task's

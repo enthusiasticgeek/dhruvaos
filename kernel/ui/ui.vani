@@ -190,15 +190,34 @@ fn arena_get(bytes: i64) -> i64 {
 }
 
 // ==================================================================
-// Console mirror ring: lock-free multi-producer (any context, slot
-// reserved with LDREX/STREX in boot/ui_state.S), single consumer (UI
-// task). A slot holds c|0x100 once written, 0 when free.
+// Console mirror ring: multi-producer (any context; slot reserved by
+// ui_atomic_reserve below), single consumer (UI task). A slot holds
+// c|0x100 once written, 0 when free.
 // ==================================================================
+// Slot reservation (was the LDREX/STREX loop in boot/ui_state.S; vani
+// since 2026-12-01). If (*head - *tail) < cap, bumps *head and returns the
+// old value (the reserved index); else 0xFFFFFFFF. con_putc runs in task,
+// IRQ and FIQ context on one core, so masking IRQ+FIQ for these few
+// instructions makes the read-check-bump atomic at a fixed cost: no retry
+// loop, nothing dropped.
+fn ui_atomic_reserve(head_addr: u32, tail_addr: u32, cap: u32) -> u32 {
+  let t: u32 = cpu_mask_if();
+  let h: u32 = mmio_read_u32(head_addr as i64);
+  let room: bool = wrapping_sub(h, mmio_read_u32(tail_addr as i64)) < cap;
+  if room {
+    let _ = mmio_write_u32(head_addr as i64, wrapping_add(h, 1 as u32));
+  }
+  let _ = cpu_restore_if(t);
+  return if room { h } else { 0xFFFFFFFF as u32 };
+}
+
 // Kept deliberately tiny (WCET-gated: every print path in the kernel,
 // including the UART RX echo inside irq_dispatch, calls it per byte):
 // direct mmio, a mask instead of %, one wake on the first byte of a burst.
 // 2026-12-01: 300 -- dhruva_wake_task is vani now (was charged 10 as a C extern)
-#[wcet(cycles=300)]
+// 2026-12-01 (later): 380 (estimate 368) -- ui_atomic_reserve is vani now (was an asm
+// extern charged 10); the gate counts its real masked read-check-bump.
+#[wcet(cycles=380)]
 fn con_putc(c: u32) -> i64 {
   if mmio_read_u32(UI_G + U_CON_ON) == (0 as u32) {
     return 0;

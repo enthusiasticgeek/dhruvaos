@@ -67,7 +67,7 @@ choice, it says so explicitly, with a pointer to `TODO.md`.
 - **Packet filtering (round 60)**: a single hook in `netif_recv_frame`
   (all three backends) checks an 8-rule fixed table
   (`proto`/`src_ip`/`dst_port`/`action`, first-match-wins, a
-  `default_policy` fallback — `boot/fw_state.S`) before a frame is ever
+  `default_policy` fallback — `kernel/state/fw_state.vani`) before a frame is ever
   handed to a caller. `fw add/list/flush/default` manage it from the
   shell. Live-verified over the real CDC-ECM link: a real `ping
   10.0.2.2` genuinely stops getting replies once `fw add deny icmp
@@ -89,7 +89,7 @@ choice, it says so explicitly, with a pointer to `TODO.md`.
   the full investigation writeup.
 - **Real authentication (round 61)**: `su <uid> <gid> [password]` and
   a new `passwd <uid> <new_password>` command, backed by new
-  `hmac_sha256`/`pbkdf2_hmac_sha256` primitives (`boot/auth_state.S`
+  `hmac_sha256`/`pbkdf2_hmac_sha256` primitives (`kernel/state/auth_state.vani`
   holds the salt+hash user table). A uid with no password ever set
   keeps the original unconditional `su` behavior; once a password is
   set, it's genuinely required and checked, with 3-strike lockout.
@@ -155,7 +155,7 @@ choice, it says so explicitly, with a pointer to `TODO.md`.
   SERVER role with its own attribute database, 128-bit custom UUID
   decoding, notifications/indications, and L2CAP Connection Parameter
   Update signaling. No shell commands expose this yet — it's an
-  internal API surface (`boot/gatt_state.S`/`boot/gatt_server_state.S`)
+  internal API surface (`kernel/state/gatt_state.vani`/`kernel/state/gatt_server_state.vani`)
   a future round would need to wire into the shell to actually drive
   interactively.
 - **FIXED (round 65, 2026-09-01) — a long-running synchronous
@@ -192,7 +192,7 @@ choice, it says so explicitly, with a pointer to `TODO.md`.
   Prefetch Abort at a wild PC). IRQ timing is confirmed NOT the root
   mechanism, but does amplify whatever the true cause is by roughly
   10x under live multitasking (~20-30% vs ~1/30). Round 63 then audited
-  every function in the `sha256`/`hmac`/`pbkdf2`/`dharafs_buf.S`/
+  every function in the `sha256`/`hmac`/`pbkdf2`/`dharafs_buf.vani`/
   `sdcard_state.S` call chain for a buffer-bounds violation or an AAPCS
   callee-saved-register violation and found neither. Round 64 caught a
   live crash under a GDB hardware watchpoint on `sha256_compress`'s
@@ -272,7 +272,7 @@ choice, it says so explicitly, with a pointer to `TODO.md`.
   20,000 (~13s interactively on this hardware — a measured, deliberate
   tradeoff, not the old bug's own ceiling; see `TODO.md` for the full
   timing data and reasoning). Also added a permanent per-task
-  stack-overflow canary (`boot/stack_canary.S`) as independent
+  stack-overflow canary (`kernel/state/stack_canary.vani`) as independent
   hardening alongside the actual fix, not a replacement for it. See
   `TODO.md` round 68 for the complete mechanism writeup.
 

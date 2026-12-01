@@ -8,7 +8,7 @@
  *
  *   CPSR access      read, mask I+F, restore I+F
  *   exit entry       hands the trapping call site (lr) to the vani panic handler
- *   cycle counter    ARM1176 PMU (cp15 c15), clock self-check
+ *   cycle counter    ARM1176 PMU control write + CCNT read (cp15 c15)
  *   heap storage     the 768 KB bump-allocator arena (.bss, zeroed at boot)
  *
  * AAPCS: r0-r3 arguments/results, nothing callee-saved is touched. */
@@ -49,10 +49,10 @@ cpu_restore_if:
     mov r1, #0
     bx lr
 
-/* i64 pmu_ccnt_start(void): enable the PMU, reset CCNT, no /64 divider */
-.global pmu_ccnt_start
-pmu_ccnt_start:
-    mov r0, #5
+/* i64 pmu_ctrl_write(u32 value): ARM1176 PMU control register (cp15 c15,
+ * c12, 0). The values (enable, resets, divider) are chosen in vani. */
+.global pmu_ctrl_write
+pmu_ctrl_write:
     mcr p15, 0, r0, c15, c12, 0
     mov r0, #0
     mov r1, #0

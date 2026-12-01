@@ -427,10 +427,12 @@ def port(path, dry, hand=()):
     if errors:
         return f"SKIP {mod}: " + "; ".join(errors[:3])
     refs = other_asm_refs(path, list(labels) + list(funcs))
-    data_refs = sorted((n, f) for n, f in refs if n in labels)
-    if data_refs:
-        return f"SKIP {mod}: storage referenced from other asm: " + ", ".join(f"{n}@{f}" for n, f in data_refs[:4])
-    asm_called = {n for n, _ in refs}          # accessors other asm still calls
+    # storage other asm addresses directly becomes its own `#[no_mangle]
+    # static` with the label's name, so that asm keeps working unchanged
+    exported = sorted({n for n, f in refs if n in labels})
+    if len(exported) > 4:
+        return f"SKIP {mod}: {len(exported)} storage labels referenced from other asm: {exported[:4]}"
+    asm_called = {n for n, _ in refs if n not in labels}   # accessors other asm still calls
     static = "S_" + mod.upper()
     out_fns, removals, notes, todo = [], [], [], []
     for name, instrs in funcs.items():
@@ -464,7 +466,10 @@ def port(path, dry, hand=()):
             o, count = labels[lab], k
         else:
             o, count = labels[lab] + k, 0
-        addr = f"{static}" + (f" + {o}" if o else "")
+        if lab in exported:
+            addr = lab + (f" + {o - labels[lab]}" if o != labels[lab] else "")
+        else:
+            addr = f"{static}" + (f" + {o}" if o else "")
         try:
             body = body_for(kind, addr, params, ret, count)
         except ValueError as e:
@@ -479,7 +484,13 @@ def port(path, dry, hand=()):
            f"// for that file's design notes). Zeroed at boot with the rest of .bss.\n"
            f"// Each accessor is one volatile 32-bit load/store, as the asm was.\n\n")
     layout = "\n".join(f"//   +{o:<5d} {n}" for n, o in sorted(labels.items(), key=lambda x: x[1]))
-    text = hdr + f"// storage layout ({size} bytes):\n{layout}\nstatic {static}: [u8; {size}];\n\n" + "\n".join(out_fns) + "\n"
+    ex_text = ""
+    for lab in exported:
+        o = labels[lab]
+        later = sorted(v for v in labels.values() if v > o) + [size]
+        n = max(16, (later[0] - o + 15) // 16 * 16)
+        ex_text += f"#[no_mangle]  // addressed directly by other asm\nstatic {lab}: [u8; {n}];\n"
+    text = hdr + f"// storage layout ({size} bytes):\n{layout}\nstatic {static}: [u8; {size}];\n" + ex_text + "\n" + "\n".join(out_fns) + "\n"
     for name, params, ret, called in todo:
         text += (f"\n// HAND-PORT: {'#[no_mangle] ' if called else ''}fn {name}({params})"
                  + (f" -> {ret}" if ret else "") + "\n")

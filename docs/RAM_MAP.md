@@ -6,7 +6,7 @@
 | 0x00100000-0x001FFFFF | boot page tables | section 1 |
 | 0x00200000-0x004FFFFF | kernel code + rodata (linker ASSERT: <= 0x500000) | sections 2-4, code, cached |
 | 0x00500000-0x005FFFFF | .data/.bss/heap/boot stacks (linker ASSERT: <= 0x600000), guard pages | section 5, coarse table |
-| 0x00600000-0x006CFFFF | DharaFS directory index (boot/dirindex_state.S) | sections 6-9, RW, non-cacheable |
+| 0x00600000-0x006CFFFF | DharaFS directory index (kernel/state/dirindex_state.vani) | sections 6-9, RW, non-cacheable |
 | 0x006D0000-0x006D0813 | SD write diagnostics: `sdmb trace` SDEDM transition capture, per-fill-SWI masked-time stats (kernel_main.vani SDTR) | " |
 | 0x006D0814-0x006D0FFF | free | " |
 | 0x006D1000-0x006D10FF | `ble scan` distinct-address table (kernel_main.vani BLE_SCAN_SEEN) | " |
@@ -29,3 +29,11 @@
 | 0x20000000-0x20FFFFFF | peripherals | device |
 
 The data cache is off (SCTLR.C=0); only code sections are cacheable.
+
+Kernel state that is not at a fixed address (driver/subsystem state, scratch
+pointers, small tables) lives in `.bss`/`.data` as vani `static` storage, one
+module per subsystem under `kernel/state/` (2026-12-01; formerly
+`boot/*_state.S`). The linker places it; `arm-none-eabi-nm build/dhruva.elf |
+grep __vani_static_` lists each block and its address. Storage that asm must
+address directly is a `#[no_mangle] static` with the asm's original name
+(e.g. `uart_capture_active`).

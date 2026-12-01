@@ -250,7 +250,7 @@ documented:
   for it, so pre-existing plaintext (from before encryption was turned
   on, or written while it was off) is never misread as ciphertext.
 - Uses **dedicated** scratch buffers
-  (`boot/dharafs_crypto2_state.S`), separate from TLS 1.3's own AEAD
+  (`kernel/state/dharafs_crypto2_state.vani`), separate from TLS 1.3's own AEAD
   scratch, even though both call the same `chacha20_poly1305_encrypt`/
   `decrypt` primitive — this project's single-core, preemptible
   scheduler means a DharaFS block read/write (reachable from any task,
@@ -280,7 +280,7 @@ on boot.
 
 ## 10. Hashed directory index (round 67)
 
-`boot/dirindex_state.S`: a 256-slot open-addressed (linear probing, no
+`kernel/state/dirindex_state.vani`: a 256-slot open-addressed (linear probing, no
 deletion) RAM-only hash table mapping path → latest block number,
 FNV-1a hash. Built once by `dharafs_init`'s own boot-time scan and
 kept in sync afterward by `dharafs_append_raw`/`dharafs_delete_raw` on
@@ -311,7 +311,7 @@ query against later.
 
 - `dharafs_snapshot_create(name)` — pins `next_seq - 1` (the highest
   sequence number that genuinely existed at that moment) under `name`
-  (`boot/snapshot_state.S`, 8 named slots).
+  (`kernel/state/snapshot_state.vani`, 8 named slots).
 - `dharafs_snapshot_read(path, name, buf)` — finds the highest-
   sequence record for `path` with `seq <= ` the pinned sequence,
   scanning from block 1 (**not** `log_start`) — the one deliberate
@@ -336,7 +336,7 @@ is completely unchanged; this is purely additive.
 
 - `dharafs_queue_submit_write_raw`/`_submit_delete_raw`/`_submit` (a
   `Str` convenience wrapper) enqueue a request into 8 fixed slots
-  (`boot/fsqueue_state.S`), auto-tagging the calling task's own
+  (`kernel/state/fsqueue_state.vani`), auto-tagging the calling task's own
   `current_eff_prio()`/`current_task_get()`.
 - `dharafs_queue_dispatch_one` always picks the numerically LOWEST
   priority value present (this project's own "0 is highest"

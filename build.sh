@@ -133,8 +133,6 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/sdcard_state.S" -o "${BUILD_DIR}/sdcard_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/dharafs_buf.S" -o "${BUILD_DIR}/dharafs_buf.o"
 
 
 
@@ -142,27 +140,17 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
 
 
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/shell_state.S" -o "${BUILD_DIR}/shell_state.o"
 
 
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/pmccntr_state.S" -o "${BUILD_DIR}/pmccntr_state.o"
 
 
 
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/dhdl_state.S" -o "${BUILD_DIR}/dhdl_state.o"
 
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/wifi_radio_state.S" -o "${BUILD_DIR}/wifi_radio_state.o"
 
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/ble_radio_state.S" -o "${BUILD_DIR}/ble_radio_state.o"
 
 
 
@@ -184,65 +172,38 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
 
 
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/auth_state.S" -o "${BUILD_DIR}/auth_state.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/ssh_auth_state.S" -o "${BUILD_DIR}/ssh_auth_state.o"
 
 
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/diag_ring_state.S" -o "${BUILD_DIR}/diag_ring_state.o"
 
 
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/dirindex_state.S" -o "${BUILD_DIR}/dirindex_state.o"
 
 
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/x25519_scratch.S" -o "${BUILD_DIR}/x25519_scratch.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/ed25519_scratch.S" -o "${BUILD_DIR}/ed25519_scratch.o"
 
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/aead_hkdf_scratch.S" -o "${BUILD_DIR}/aead_hkdf_scratch.o"
 
 
 
 
 
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/keccak_scratch.S" -o "${BUILD_DIR}/keccak_scratch.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/mlkem_scratch.S" -o "${BUILD_DIR}/mlkem_scratch.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/tls13_scratch.S" -o "${BUILD_DIR}/tls13_scratch.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/ssh_scratch.S" -o "${BUILD_DIR}/ssh_scratch.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/stack_canary.S" -o "${BUILD_DIR}/stack_canary.o"
 
 
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/crashlog_scratch.S" -o "${BUILD_DIR}/crashlog_scratch.o"
+
+
 
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/uart_txq.S" -o "${BUILD_DIR}/uart_txq.o"
-
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/uart_capture_state.S" -o "${BUILD_DIR}/uart_capture_state.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm ${DMA_UART_STATE_CFLAGS:-} \
   "${ROOT}/boot/dma_uart_state.S" -o "${BUILD_DIR}/dma_uart_state.o"
@@ -253,8 +214,6 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/boot/rt_prim.S" -o "${BUILD_DIR}/rt_prim.o"
 # 2026-11-30: display/input primitives (the logic itself is vani:
 # kernel/usb_hidq.vani, kernel/ui/ui.vani)
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm "${ROOT}/boot/ui_state.S" -o "${BUILD_DIR}/ui_state.o"
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm "${ROOT}/boot/font8x16.S" -o "${BUILD_DIR}/font8x16.o"
 opt -passes=always-inline,mem2reg "${BUILD_DIR}/kernel_main.ll" -S -o "${BUILD_DIR}/kernel_main.inl.ll"
 llc -mtriple="${TRIPLE}" -mcpu="${CPU}" -filetype=obj -O1 \
   -function-sections -data-sections \
@@ -264,30 +223,10 @@ arm-none-eabi-gcc -nostdlib -ffreestanding \
   -Wl,--gc-sections -Wl,-T,"${ROOT}/boot/rpi1/link.ld" \
   "${BUILD_DIR}/boot.o" "${BUILD_DIR}/mmu_init.o" "${BUILD_DIR}/context_switch.o" \
   "${BUILD_DIR}/irq_entry.o" "${BUILD_DIR}/fiq_entry.o" "${BUILD_DIR}/swi_entry.o" "${BUILD_DIR}/vectors.o" \
-  "${BUILD_DIR}/sdcard_state.o" "${BUILD_DIR}/dharafs_buf.o" \
-  "${BUILD_DIR}/shell_state.o" \
-  "${BUILD_DIR}/pmccntr_state.o" \
-  "${BUILD_DIR}/dhdl_state.o" \
-  "${BUILD_DIR}/wifi_radio_state.o" \
-  "${BUILD_DIR}/ble_radio_state.o" \
-  "${BUILD_DIR}/auth_state.o" \
-  "${BUILD_DIR}/ssh_auth_state.o" \
-  "${BUILD_DIR}/diag_ring_state.o" \
-  "${BUILD_DIR}/dirindex_state.o" \
-  "${BUILD_DIR}/x25519_scratch.o" \
-  "${BUILD_DIR}/ed25519_scratch.o" \
-  "${BUILD_DIR}/aead_hkdf_scratch.o" \
-  "${BUILD_DIR}/keccak_scratch.o" \
-  "${BUILD_DIR}/mlkem_scratch.o" \
-  "${BUILD_DIR}/tls13_scratch.o" \
-  "${BUILD_DIR}/ssh_scratch.o" \
-  "${BUILD_DIR}/stack_canary.o" \
-  "${BUILD_DIR}/crashlog_scratch.o" \
+  "${BUILD_DIR}/sdcard_state.o" \
   "${BUILD_DIR}/uart_txq.o" \
-  "${BUILD_DIR}/uart_capture_state.o" \
   "${BUILD_DIR}/dma_uart_state.o" \
   "${BUILD_DIR}/kernel_main.o" "${BUILD_DIR}/rt_prim.o" \
-  "${BUILD_DIR}/ui_state.o" "${BUILD_DIR}/font8x16.o" \
   -lgcc \
   -o "${BUILD_DIR}/dhruva.elf"
 
