@@ -157,7 +157,7 @@ fn imax(a: i64, b: i64) -> i64 {
   return if a > b { a } else { b };
 }
 fn now_us() -> i64 {
-  return mmio_read_u32(SYS_CLO) as i64;
+  return timer_now_us() as i64;
 }
 
 // Clear the state block. Boot, before anything can call con_putc.
@@ -1235,113 +1235,27 @@ fn ui_handle_report(kind: i64, n: i64) -> i64 {
 }
 
 // ==================================================================
-// Platform: framebuffer through the VideoCore mailbox (BCM2835)
+// Display: the framebuffer comes from the board's display driver
+// (hal/display contract, drivers/fb). The UI only tracks whether it holds
+// a buffer.
 // ==================================================================
-// Mode choice: what the attached display runs at (GET_PHYSICAL_WIDTH_
-// HEIGHT: EDID at boot, or hdmi_force_hotplug defaults), capped at
-// 1280x720 unless asked otherwise -- above that the GPU scales our buffer
-// up, keeping the uncached-write cost of a redraw bounded. 16 bpp halves
-// memory traffic. The buffer must sit inside the VideoCore window the MMU
-// maps (0x1C000000-0x1FFFFFFF, kernel/arch/armv6/mmu_init.S) or it is handed back.
-fn mb_w(i: i64, v: i64) -> i64 {
-  return buf_write_u32_le(fb_mbox_buf_ptr(), (i * 4) as i64, (v & 0xFFFFFFFF) as u32);
-}
-fn mb_r(i: i64) -> i64 {
-  return buf_read_u32_le(fb_mbox_buf_ptr(), (i * 4) as i64) as i64;
-}
-fn mbox_send(words: i64) -> i64 {
-  let _ = mb_w(0, words * 4);
-  let _ = mb_w(1, 0);
-  if mbox_property_call(fb_mbox_buf_ptr()) != 0 {
-    return 0 - 1;
-  }
-  return if mb_r(1) == 0x80000000 { 0 } else { 0 - 1 };
-}
 fn ui_fb_release() -> i64 {
   if ug(U_FB_ALLOC) == 0 {
     return 0;
   }
-  let _ = mb_w(2, 0x00048001);   // RELEASE: GPU memory back
-  let _ = mb_w(3, 0);
-  let _ = mb_w(4, 0);
-  let _ = mb_w(5, 0);
   let _ = ug_w(U_FB_ALLOC, 0);
-  return mbox_send(6);
+  return display_mode_release();
 }
 fn ui_fb_open(req_w: i64, req_h: i64) -> i64 {
-  let w: i64 = req_w;
-  let h: i64 = req_h;
-  if (w == 0) || (h == 0) {
-    let _ = mb_w(2, 0x00040003);   // GET_PHYSICAL_WIDTH_HEIGHT
-    let _ = mb_w(3, 8);
-    let _ = mb_w(4, 0);
-    let _ = mb_w(5, 0);
-    let _ = mb_w(6, 0);
-    let _ = mb_w(7, 0);
-    w = 1280;
-    h = 720;
-    if mbox_send(8) == 0 {
-      if (mb_r(5) >= 320) && (mb_r(6) >= 200) {
-        w = mb_r(5);
-        h = mb_r(6);
-      }
-    }
-    if (w > 1280) || (h > 720) {
-      w = 1280;
-      h = 720;
-    }
-  }
-  w = imin(w, 1920) & (0xFFFFFFFF ^ 7);
-  h = imin(h, 1080);
-  let _ = mb_w(2, 0x00048003);     // physical
-  let _ = mb_w(3, 8);
-  let _ = mb_w(4, 0);
-  let _ = mb_w(5, w);
-  let _ = mb_w(6, h);
-  let _ = mb_w(7, 0x00048004);     // virtual
-  let _ = mb_w(8, 8);
-  let _ = mb_w(9, 0);
-  let _ = mb_w(10, w);
-  let _ = mb_w(11, h);
-  let _ = mb_w(12, 0x00048009);    // virtual offset
-  let _ = mb_w(13, 8);
-  let _ = mb_w(14, 0);
-  let _ = mb_w(15, 0);
-  let _ = mb_w(16, 0);
-  let _ = mb_w(17, 0x00048005);    // depth
-  let _ = mb_w(18, 4);
-  let _ = mb_w(19, 0);
-  let _ = mb_w(20, 16);
-  let _ = mb_w(21, 0x00040001);    // allocate
-  let _ = mb_w(22, 8);
-  let _ = mb_w(23, 0);
-  let _ = mb_w(24, 16);
-  let _ = mb_w(25, 0);
-  let _ = mb_w(26, 0x00040008);    // pitch
-  let _ = mb_w(27, 4);
-  let _ = mb_w(28, 0);
-  let _ = mb_w(29, 0);
-  let _ = mb_w(30, 0);             // end tag
-  if mbox_send(31) != 0 {
-    return 0 - 1;
-  }
-  let base: i64 = mb_r(24) & 0x3FFFFFFF;
-  let size: i64 = mb_r(25);
-  let pitch: i64 = mb_r(29);
-  let gw: i64 = mb_r(5);
-  let gh: i64 = mb_r(6);
-  if (base == 0) || (size == 0) || (gw == 0) || (gh == 0) || (pitch < gw * 2) {
-    return 0 - 1;
+  let r: i64 = display_mode_open(req_w, req_h);
+  if r != 0 {
+    return r;                      // -1 failed, -2 unusable buffer (already released)
   }
   let _ = ug_w(U_FB_ALLOC, 1);
-  if (base < 0x1C000000) || (base + size > 0x20000000) {
-    let _ = ui_fb_release();       // outside the mapped VideoCore window
-    return 0 - 2;
-  }
-  let _ = ug_w(U_FB, base);
-  let _ = ug_w(U_FBW, gw);
-  let _ = ug_w(U_FBH, gh);
-  let _ = ug_w(U_PITCH, pitch);
+  let _ = ug_w(U_FB, display_mode_get(0));
+  let _ = ug_w(U_FBW, display_mode_get(1));
+  let _ = ug_w(U_FBH, display_mode_get(2));
+  let _ = ug_w(U_PITCH, display_mode_get(3));
   return 0;
 }
 

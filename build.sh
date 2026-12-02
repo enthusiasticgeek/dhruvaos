@@ -100,6 +100,13 @@ mkdir -p "${BUILD_DIR}"
 python3 "${ROOT}/test/asm_safety_audit.py" \
   --boot-dir "${ROOT}/boot" --boot-dir "${ROOT}/kernel" --vani "${ROOT}/kernel"
 
+# Layering gate (docs/ARCHITECTURE.md, 2026-12-02): portable layers (net,
+# wifi, bt, fs, core, services, app, crypto) may reach hardware only
+# through the HAL contract names in kernel/hal/*.vani, every contract
+# name must have a drivers/board/arch implementation, and a contract's
+# written signature must match it. Fails the build otherwise.
+python3 "${ROOT}/tools/layer_deps.py" --check
+
 # Per-task stack-depth gate (user request, 2026-10-18): the kernel_main
 # gate above only ever covered kernel_main's own boot-time call chain --
 # every real task entry point (task_a..f, the 4 dynamically-created

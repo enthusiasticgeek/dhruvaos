@@ -27,10 +27,6 @@ const HRT_WAKES: i64 = 72;
 const HRT_IMMEDIATE: i64 = 76;   // deadlines found already past when arming
 const HRT_END: i64 = 128;
 
-const SYS_TIMER_CS: i64 = 0x20003000;
-const SYS_TIMER_C3: i64 = 0x20003018;
-const IRQ_ENABLE_1: i64 = 0x2000B210;
-const IRQ_PENDING_1: i64 = 0x2000B204;
 const HRT_GUARD_US: u32 = 20;    // treat deadlines this close as due now
 
 fn hrt_rd(off: i64) -> u32 {
@@ -47,8 +43,7 @@ fn hrtimer_init() -> i64 {
     let _ = hrt_wr(a, 0 as u32);
     a = a + 4;
   }
-  let _ = mmio_write_u32(SYS_TIMER_CS, 8 as u32);       // clear any stale C3 match
-  let _ = mmio_write_u32(IRQ_ENABLE_1, 8 as u32);       // system timer 3 -> IRQ
+  let _ = timer_oneshot_init();        // clear any stale match, route it to IRQ
   return 0;
 }
 
@@ -60,7 +55,7 @@ fn hrtimer_init() -> i64 {
 // armed; anything still missed is caught by the tick-based fallback sleep.
 fn hrt_service_masked() -> i64 {
   for pass from 0 to 2 {
-    let now: u32 = mmio_read_u32(TIMER_CLO);
+    let now: u32 = timer_now_us();
     let valid: u32 = mmio_read_u32(HRT_G + HRT_VALID);
     let remaining: u32 = valid;
     let next: u32 = 0 as u32;
@@ -82,10 +77,8 @@ fn hrt_service_masked() -> i64 {
     if have_next == (0 as u32) {
       return 0;
     }
-    let _ = mmio_write_u32(IRQ_ENABLE_1, 8 as u32);    // (re)enable: boot_quiesce_interrupt_controller disables all IRQs after init
-    let _ = mmio_write_u32(SYS_TIMER_CS, 8 as u32);
-    let _ = mmio_write_u32(SYS_TIMER_C3, next);
-    let lead: u32 = wrapping_sub(next, mmio_read_u32(TIMER_CLO));
+    let _ = timer_oneshot_arm(next);
+    let lead: u32 = wrapping_sub(next, timer_now_us());
     if (lead < (0x80000000 as u32)) && (lead > (2 as u32)) {
       return 0;                    // armed in the future: the match IRQ takes over
     }
@@ -98,10 +91,9 @@ fn hrt_service_masked() -> i64 {
 // 2026-12-01: 6600 -- dhruva_wake_task is vani now (was charged 10 as a C extern)
 #[wcet(cycles=6600)]
 fn hrtimer_irq() -> i64 {
-  if (mmio_read_u32(SYS_TIMER_CS) & (8 as u32)) == (0 as u32) {
+  if timer_oneshot_ack() == (0 as u32) {
     return 0;
   }
-  let _ = mmio_write_u32(SYS_TIMER_CS, 8 as u32);
   let _ = mmio_write_u32(HRT_G + HRT_IRQS, mmio_read_u32(HRT_G + HRT_IRQS) + (1 as u32));
   return hrt_service_masked();
 }
@@ -112,7 +104,7 @@ fn task_sleep_until_us(target: u32) -> i64 {
   // a few rounds at most: another wake source (an IRQ event aimed at this
   // task) may cut a sleep short, and we never return before `target`
   for round from 0 to 4 {
-    let now: u32 = mmio_read_u32(TIMER_CLO);
+    let now: u32 = timer_now_us();
     let rem: u32 = wrapping_sub(target, now);
     if (rem >= (0x80000000 as u32)) || (rem <= HRT_GUARD_US) {
       return 0;                                 // due (or past)

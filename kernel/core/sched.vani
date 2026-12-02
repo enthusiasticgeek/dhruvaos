@@ -459,7 +459,7 @@ fn scheduler_tick_interval_us() -> u32 {
 // with it on 2026-11-30 (mid-upload, no FATAL text) is root-caused. Must stay
 // consistent with AGING_SHIFT (context_switch.S) / SPN_SHADOW_AGING_SHIFT:
 // 4 at 500 ms, 13 at 1 ms.
-const SCHED_TICK_US: u32 = 1000;
+const SCHED_TICK_US: u32 = (1000000 / CONFIG_TICK_HZ) as u32;   // config/<board>.conf
 
 const SCHED_SLOW_US: u32 = 500000;
 
@@ -509,19 +509,22 @@ fn task_holds_any_mutex_self_test() -> i64 {
 
 // Drain the WiFi RX queue through the normal idle path (DHCP, ARP answers,
 // EAPOL group rekey inside the WiFi layer). Caller context: task_wrx or
-// task_e; takes DWC2_MUTEX_ID itself.
+// task_e; takes USB_HC_MUTEX_ID itself.
 fn task_wrx_drain(my_mac: mut ref i64) -> i64 {
-  let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+  let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
   let _ = netif_get_mac(my_mac);
   let _ = wifi_bulkin_cap_set(1500 as u32);
   let _ = dhcp_client_pump(my_mac, 20000 as u32);
   let _ = wifi_bulkin_cap_set(0 as u32);
-  let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+  let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
   return 0;
 }
 
 fn task_ui() -> i64 {
   let _ = ui_task_id_set(current_task_get());
+  if CONFIG_UI == 0 {
+    while true { let _ = task_sleep_ms(3600000); }   // UI not in this build
+  }
   let cfg: mut ref i64 = dhruva_alloc_bytes(256);
   let _ = task_sleep_ms(1500);
   let _ = fs_lock();
@@ -544,6 +547,9 @@ fn task_ui() -> i64 {
 }
 
 fn task_wrx() -> i64 {
+  if CONFIG_WIFI == 0 {
+    while true { let _ = task_sleep_ms(3600000); }   // WiFi not in this build
+  }
   let _ = usb_rxq_wake_task_set(current_task_get());
   let my_mac: mut ref i64 = dhruva_scratch_slot(66, 8);
   let running: i64 = 1;
@@ -1213,7 +1219,7 @@ fn tickless_irq_catch_up() -> i64 {
   let _ = mmio_write_u32(TICKLESS_ACTIVE, 0 as u32);
   let _ = mmio_write_u32(TICKLESS_EARLY, mmio_read_u32(TICKLESS_EARLY) + (1 as u32));
   let interval: u32 = scheduler_tick_interval_us();
-  let now: u32 = mmio_read_u32(TIMER_CLO);
+  let now: u32 = timer_now_us();
   let last: u32 = sched_last_tick_clo_get();
   let k: u32 = wrapping_sub(now, last) / interval;
   let _ = mmio_write_u32(TL_CU, k + (1 as u32));
@@ -1223,7 +1229,7 @@ fn tickless_irq_catch_up() -> i64 {
     let _ = sched_last_tick_clo_set(wrapping_add(last, k * interval));
     let _ = task_run_ticks_add_at(3 as u32, k);   // skipped time was idle time
   }
-  let _ = mmio_write_u32(TIMER_C1, wrapping_add(now, interval));
+  let _ = timer_tick_program(wrapping_add(now, interval));
   return 0;
 }
 
@@ -1894,7 +1900,7 @@ fn task_d() -> i64 {
 // static estimate this task's own structure can't honestly produce.
 // BUG (RTOS-boot-time hardening, USB follow-up, 2026-11-01): same class
 // of thing as every prior raise above -- moving the deferred device0
-// probe (dwc2_probe_device0, see this task's own new DWC2_MUTEX_ID
+// probe (dwc2_probe_device0, see this task's own new USB_HC_MUTEX_ID
 // branch below) into this task's own call graph pushed the compiler's
 // static worst-case chain through dwc2_probe_device0 -> dwc2_
 // enumerate_downstream -> ... -> lan9512_reg_read -> dwc2_control_in
@@ -2018,7 +2024,7 @@ fn task_e() -> i64 {
     // the rest of this boot, not a one-shot self-test -- shows real
     // variance across a live boot instead of a single sample.
     let gc_log: i64 = if (log_state_get_mask() & (8 as u32)) != (0 as u32) { 1 } else { 0 }; // LOG_CAT_GC
-    let gc_dharafs_t0: u32 = mmio_read_u32(TIMER_CLO);
+    let gc_dharafs_t0: u32 = timer_now_us();
     if gc_log == 1 {
       let _ = uart_puts("GC: entering DharaFS critical section, eff_prio=");
       let _ = uart_put_hex32(current_eff_prio());
@@ -2056,7 +2062,7 @@ fn task_e() -> i64 {
     // CPU-frequency governor: runs here (task_e gets the CPU under load,
     // unlike the idle task it used to run in), once per iteration.
     let _ = governor_step();
-    let gc_dharafs_t1: u32 = mmio_read_u32(TIMER_CLO);
+    let gc_dharafs_t1: u32 = timer_now_us();
     let _ = dhruva_prio_unlock(3);
     let _ = fs_unlock();
     if gc_log == 1 {
@@ -2114,14 +2120,14 @@ fn task_e() -> i64 {
     // every other maintenance_mode skip -- a missed DHCP/hotplug poll
     // is simply caught on task_e's next wake.
     if maintenance_mode_is_active() == (0 as u32) {
-    let gc_dhcp_t0: u32 = mmio_read_u32(TIMER_CLO);
-    // 2026-10-23: DWC2_MUTEX_ID, not the DharaFS ceiling -- see that
+    let gc_dhcp_t0: u32 = timer_now_us();
+    // 2026-10-23: USB_HC_MUTEX_ID, not the DharaFS ceiling -- see that
     // constant's own header comment for the full "why" (this exact
     // section's own live-measured 20+ second hold was the direct
     // motivation). Not nested inside any other lock/mutex here --
     // task_e's own DharaFS section above already released ceiling=2
     // before this point, a separate, sequential, non-nested pair.
-    let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+    let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
     // RTOS-boot-time hardening, USB follow-up (2026-11-01): the one-
     // time deferred device0 enumeration -- see dwc2_init's own matching
     // comment and usb_probe0_pending's header (boot/usb_power_state.S)
@@ -2174,7 +2180,7 @@ fn task_e() -> i64 {
       let _ = governor_apply_freq_mhz(governor_freq_high());
       let _ = governor_set_last_applied_mhz(governor_freq_high());
       let _ = maintenance_mode_engage();
-      let probe_status: i64 = dwc2_probe_device0();
+      let probe_status: i64 = usb_probe_device0();
       let _ = maintenance_mode_disengage();
       let _ = uart_puts("USB: background device0 probe complete, status=");
       let _ = uart_put_hex32(probe_status as u32);
@@ -2225,23 +2231,23 @@ fn task_e() -> i64 {
     // ENDPOINT_HALT + DATA0) and see whether reception resumes.
     if (wifi_link_is_up() == 1) && (netif_fg_session_get() == (0 as u32)) {
       let rx_c: u32 = wifi_bulkin_ok_get();
-      let rx_now: u32 = mmio_read_u32(TIMER_CLO);
+      let rx_now: u32 = timer_now_us();
       if (rx_c != wifi_rxs_last_c_get()) || (wifi_rxs_last_t_get() == (0 as u32)) {
         let _ = wifi_rxs_mark(rx_c, rx_now);
       } else {
         if wrapping_sub(rx_now, wifi_rxs_last_t_get()) > (3000000 as u32) {
           let _ = uart_puts("wifi: RX STALL (no bulk-IN data for 3 s) HCCHAR0=0x");
-          let _ = uart_put_hex32(mmio_read_u32(dwc2_hcchar0_addr()));
+          let _ = uart_put_hex32(usb_hc_diag_reg(5 as u32));
           let _ = uart_puts(" HCTSIZ0=0x");
-          let _ = uart_put_hex32(mmio_read_u32(dwc2_hctsiz0_addr()));
+          let _ = uart_put_hex32(usb_hc_diag_reg(7 as u32));
           let _ = uart_puts(" HCINT0=0x");
-          let _ = uart_put_hex32(mmio_read_u32(dwc2_hcint0_addr()));
+          let _ = uart_put_hex32(usb_hc_diag_reg(8 as u32));
           let _ = uart_puts(" in_toggle=");
           let _ = uart_put_i64(usb_wifi_get_in_toggle() as i64);
           let _ = uart_puts(" -- re-syncing bulk-IN\n");
           let _ = wifi_rxq_release();
-          let _ = dwc2_build_clear_feature_endpoint_halt_setup(usb_wifi_get_bulk_in_epaddr() | (0x80 as u32));
-          let _ = dwc2_control_no_data(wifi_radio_get_devaddr(), wifi_radio_get_mps_out());
+          let _ = usb_build_clear_halt_setup(usb_wifi_get_bulk_in_epaddr() | (0x80 as u32));
+          let _ = usb_control_no_data(wifi_radio_get_devaddr(), wifi_radio_get_mps_out());
           let _ = usb_wifi_set_in_toggle(0 as u32);
           let _ = wifi_rxs_recov_bump();
           let _ = wifi_rxs_mark(rx_c, rx_now);
@@ -2255,7 +2261,7 @@ fn task_e() -> i64 {
     // no body, unprotected per 802.11), the standard station keepalive.
     if (wifi_link_is_up() == 1) && (netif_fg_session_get() == (0 as u32)) {
       let tx_c: u32 = wifi_link_count_get(WIFI_LINK_CNT_TX_OFF);
-      let ka_now: u32 = mmio_read_u32(TIMER_CLO);
+      let ka_now: u32 = timer_now_us();
       if (tx_c != wifi_ka_c_get()) || (wifi_ka_t_get() == (0 as u32)) {
         let _ = wifi_ka_mark(tx_c, ka_now);
       } else {
@@ -2272,7 +2278,7 @@ fn task_e() -> i64 {
     // lost that way. After a successful `wifi join`, task_e re-joins:
     // first try 5 s after the drop, then doubling backoff up to 5 min.
     if (wifi_aj_want_get() == (1 as u32)) && (wifi_link_is_up() == 0) && (netif_fg_session_get() == (0 as u32)) {
-      let aj_now: u32 = mmio_read_u32(TIMER_CLO);
+      let aj_now: u32 = timer_now_us();
       if wifi_aj_next_get() == (0 as u32) {
         let _ = wifi_aj_next_set(wrapping_add(aj_now, wifi_aj_backoff_get()) | (1 as u32));
       } else {
@@ -2289,8 +2295,8 @@ fn task_e() -> i64 {
     if (dhcp_retried == 1) && (wifi_link_is_up() == 1) {
       let _ = dhcp_client_pump(dhcp_my_mac, 300000 as u32);
     }
-    let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
-    let gc_dhcp_t1: u32 = mmio_read_u32(TIMER_CLO);
+    let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
+    let gc_dhcp_t1: u32 = timer_now_us();
     if gc_log == 1 {
       let _ = uart_puts("GC: DHCP poll critical section WCET DIAG: real duration=");
       let _ = uart_put_i64((gc_dhcp_t1 - gc_dhcp_t0) as i64);
@@ -2581,7 +2587,7 @@ fn task_f() -> i64 {
           // us confirm the ring's own bookkeeping is sane (head==tail,
           // as popped==0 already implies, but worth the direct
           // confirmation given how much hinges on this one diagnosis).
-          let diag_fr: u32 = mmio_read_u32(UART_FR);
+          let diag_fr: u32 = uart_diag_reg(0 as u32);
           // 2026-10-23 ROOT-CAUSE FIX (the residual stall remaining
           // after the UART_ICR/OEIC fix above, same byte-stuck-with-
           // no-interrupt-pending race the clear-before-drain reorder
@@ -2604,10 +2610,11 @@ fn task_f() -> i64 {
           // exactly as if they'd arrived via a normal interrupt.
           let recovered: i64 = 0;
           for fdi from 0 to 16 {
-            if (mmio_read_u32(UART_FR) & (0x10 as u32)) == (0 as u32) {
-              let fd_c: u32 = mmio_read_u32(UART_DR) & (0xFF as u32);
+            let fd_b: i64 = uart_rx_drain_one();
+            if fd_b >= 0 {
+              let fd_c: u32 = fd_b as u32;
               let _ = kernelupload_rx_ring_push(fd_c);
-              let _ = kernelupload_last_rx_byte_us_set(mmio_read_u32(TIMER_CLO));
+              let _ = kernelupload_last_rx_byte_us_set(timer_now_us());
               recovered = recovered + 1;
             }
           }
@@ -2618,8 +2625,8 @@ fn task_f() -> i64 {
             let _ = uart_put_i64(recovered);
             let _ = uart_puts(" byte(s) stuck in the FIFO with no pending interrupt -- stream continues\n");
           } else {
-          let diag_imsc: u32 = mmio_read_u32(UART_IMSC);
-          let diag_ris: u32 = mmio_read_u32(UART_RIS);
+          let diag_imsc: u32 = uart_diag_reg(1 as u32);
+          let diag_ris: u32 = uart_diag_reg(2 as u32);
           let diag_head: u32 = kernelupload_rx_ring_head_get();
           let diag_tail: u32 = kernelupload_rx_ring_tail_get();
           // TASK #357 follow-up (2026-10-16, real-HW recurrence): the
@@ -2644,7 +2651,7 @@ fn task_f() -> i64 {
           // OTHER sources, pointing at this one IRQ line specifically)
           // or has gone broadly quiet (pointing at something masking
           // IRQs/FIQs globally instead).
-          let diag_ic_enable2: u32 = mmio_read_u32(IC_ENABLE2);
+          let diag_ic_enable2: u32 = irq_diag_enable_word();
           let diag_irq_count: i64 = irq_count_get();
           let diag_ctxsw: i64 = context_switch_count_get();
           let diag_tick: u32 = scheduler_get_tick_count();
@@ -2894,7 +2901,7 @@ fn task_custom_demo_stuck_spin(extra_ticks: u32) -> i64 {
     // Real MMIO read as the loop's own body -- matches this codebase's
     // established tight-poll idiom (e.g. sdhost_wait_transfer_
     // complete's own loop) rather than an empty block.
-    let _ = mmio_read_u32(TIMER_CLO);
+    let _ = timer_now_us();
   }
   return 0;
 }
@@ -2950,7 +2957,8 @@ fn task_custom_demo() -> i64 {
 // `while`/`for` loop would.
 #[no_heap]
 // 2026-12-01: 100000 -> 288318: the UART TX queue is vani now (was an asm extern at a flat 10 cycles), so these prints are counted for real
-#[wcet(cycles=288318)]
+// 2026-12-01: 288318 -> 288323: honest estimate after the HAL contract refactor (inline wrappers; +2 model cycles per wrapper for its return statement)
+#[wcet(cycles=288323)]
 fn task_mutex_demo_low_wake_body() -> i64 {
   // BUG FIX (2026-11-07, real-HW kernelupload throughput investigation):
   // the 2026-10-23 round below only ever gated this demo's PRINTS behind
@@ -2992,7 +3000,7 @@ fn task_mutex_demo_low_wake_body() -> i64 {
   // this function's own pigeonhole-guaranteed-contention comment
   // above) reads it back the instant its own dhruva_mutex_lock() call
   // returns, giving a real measured unlock-to-running latency.
-  let _ = mutex_handoff_t0_set(mmio_read_u32(TIMER_CLO));
+  let _ = mutex_handoff_t0_set(timer_now_us());
   let _ = dhruva_mutex_unlock(0 as u32);
   }
   return 0;
@@ -3031,7 +3039,7 @@ fn task_mutex_demo_low_stuck_body(stuck_ticks: u32) -> i64 {
   if mlow_stuck_log == 1 {
     let _ = uart_puts("MUTEX-LOW: stuck spin finished, releasing demo mutex\n");
   }
-  let _ = mutex_handoff_t0_set(mmio_read_u32(TIMER_CLO));
+  let _ = mutex_handoff_t0_set(timer_now_us());
   let _ = dhruva_mutex_unlock(0 as u32);
   return 0;
 }
@@ -3063,7 +3071,8 @@ fn task_mutex_demo_low() -> i64 {
 // reported figure exactly.
 #[no_heap]
 // 2026-12-01: 102300 -> 360268: the UART TX queue is vani now (was an asm extern at a flat 10 cycles), so these prints are counted for real
-#[wcet(cycles=360268)]
+// 2026-12-01: 360268 -> 360273: honest estimate after the HAL contract refactor (inline wrappers; +2 model cycles per wrapper for its return statement)
+#[wcet(cycles=360273)]
 fn task_mutex_demo_high_wake_body() -> i64 {
   // 2026-10-23 (real-HW kernelupload-stream stall investigation, user
   // request): a `kernelupload stream` in progress claims the UART line
@@ -3117,7 +3126,7 @@ fn task_mutex_demo_high_wake_body() -> i64 {
   let t0: u32 = mutex_handoff_t0_get();
   if t0 != (0 as u32) {
     let _ = mutex_handoff_t0_set(0 as u32);
-    let t1: u32 = mmio_read_u32(TIMER_CLO);
+    let t1: u32 = timer_now_us();
     // BUG FIX (2026-11-01): same sibling bug class -- plain `-` on two
     // TIMER_CLO microsecond snapshots. This handoff-latency window is
     // normally tiny (microseconds), but the mutex demo tasks run for

@@ -44,6 +44,28 @@ def main():
     for f in files:
         for m in re.finditer(r'^(?:pure )?(?:fn|const|static|extern "C" fn) ([A-Za-z_]\w*)', open(f).read(), re.M):
             defined.setdefault(m.group(1), f)
+    # HAL contract names (kernel/hal/*.vani `// contract: name(...)` lines)
+    # are the sanctioned interface: boards implement them, portable code
+    # may call them.
+    contracts = set()
+    sigs = {}
+    for f in files:
+        for m in re.finditer(r'^(?:pure )?(?:fn|const|static|extern "C" fn) ([A-Za-z_]\w*)([^\n{]*)', open(f).read(), re.M):
+            sigs.setdefault(m.group(1), (f, m.group(2).strip().rstrip(';').strip()))
+    bad_contract = []
+    norm = lambda t: re.sub(r'\s+', '', t)
+    for f in sorted(glob.glob(os.path.join(K, 'hal', '*.vani'))):
+        for m in re.finditer(r'^//\s*contract:\s*([A-Za-z_]\w*)(.*)$', open(f).read(), re.M):
+            n, rest = m.group(1), m.group(2).strip()
+            contracts.add(n)
+            where_def = sigs.get(n)
+            hal = os.path.relpath(f, K)
+            if not where_def or layer_of(where_def[0]) not in SPECIFIC:
+                bad_contract.append(f'{hal}: {n} has no implementation in drivers/board/arch')
+            elif rest.startswith('(') and rest != '(const)' and '...' not in rest and norm(rest) != norm(where_def[1]):
+                bad_contract.append(f'{hal}: {n}{rest}  !=  {os.path.relpath(where_def[0], K)}: {n}{where_def[1]}')
+    for b in bad_contract:
+        print('CONTRACT MISMATCH', b)
     uses = collections.defaultdict(collections.Counter)     # (layer) -> Counter(name)
     where = collections.defaultdict(set)
     for f in files:
@@ -54,11 +76,25 @@ def main():
         for m in re.finditer(r'\b([A-Za-z_]\w*)\b', src):
             n = m.group(1)
             d = defined.get(n)
-            if d and layer_of(d) in SPECIFIC:
+            if d and layer_of(d) in SPECIFIC and n not in contracts:
                 uses[lay][n] += 1
                 where[(lay, n)].add(os.path.relpath(f, K))
+    # raw peripheral addresses (BCM283x ARM-side 0x20xxxxxx / bus-side
+    # 0x7Exxxxxx / BCM2711 0xFExxxxxx) are hardware knowledge too, even
+    # without a named reference
+    raw = collections.defaultdict(collections.Counter)
+    for f in files:
+        lay = layer_of(f)
+        if lay not in PORTABLE:
+            continue
+        for m in re.finditer(r'\b0x(20[0-9A-Fa-f]{6}|7[Ee][0-9A-Fa-f]{6}|[Ff][Ee][0-9A-Fa-f]{6})\b', strip(open(f).read())):
+            raw[lay][os.path.relpath(f, K)] += 1
     total = 0
     for lay in PORTABLE:
+        if raw[lay]:
+            uses[lay]['<raw peripheral address>'] += sum(raw[lay].values())
+            defined.setdefault('<raw peripheral address>', os.path.join(K, 'board', 'raw', 'x'))
+            where[(lay, '<raw peripheral address>')].update(raw[lay])
         c = uses[lay]
         total += sum(c.values())
         by = collections.Counter()
@@ -70,8 +106,8 @@ def main():
         mx = int(args[args.index('--max') + 1]) if '--max' in args else 40
         for n, k in uses[lay].most_common(mx):
             print(f'  {k:4d} {n:44s} <- {os.path.relpath(defined[n], K)}   used in {", ".join(sorted(where[(lay, n)]))[:80]}')
-    print(f'total portable->hardware references: {total}')
-    if '--check' in args and total:
+    print(f'total portable->hardware references: {total}  ({len(contracts)} HAL contract names allowed)')
+    if '--check' in args and (total or bad_contract):
         return 1
     return 0
 

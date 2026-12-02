@@ -124,17 +124,17 @@ fn tlsd_pump_once(my_mac: mut ref i64) -> i64 {
   // 2026-11-29: a deferred ACK is flushed after 5 ms whatever the line is
   // doing (before: only on an empty poll, so steady unrelated traffic
   // starved it and stalled an upload).
-  if (tcp_ackpend_get(TLSD_CONN) == (1 as u32)) && (wrapping_sub(mmio_read_u32(TIMER_CLO), tcp_ackpend_t_get()) > (5000 as u32)) && (tcp_conn_get_state(TLSD_CONN) == tcp_state_established()) {
+  if (tcp_ackpend_get(TLSD_CONN) == (1 as u32)) && (wrapping_sub(timer_now_us(), tcp_ackpend_t_get()) > (5000 as u32)) && (tcp_conn_get_state(TLSD_CONN) == tcp_state_established()) {
     let _ = tcp_rcvwin_override_set(TLSD_CONN, tlsd_rx_window_now());
-    let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+    let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
     let _ = tcp_conn_send_ack_now(TLSD_CONN, my_mac, tlsd_s(TS_DSTMAC));
-    let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+    let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
   }
-  let pf0: u32 = mmio_read_u32(TIMER_CLO);
-  let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+  let pf0: u32 = timer_now_us();
+  let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
   let flen: i64 = netif_recv_frame(frame, 1514);
-  let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
-  let pf1: u32 = mmio_read_u32(TIMER_CLO);
+  let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
+  let pf1: u32 = timer_now_us();
   if flen <= 0 {
     let _ = kuprof_add(1 as u32, wrapping_sub(pf1, pf0));   // empty poll time
     let _ = kuprof_add(3 as u32, 1 as u32);
@@ -146,9 +146,9 @@ fn tlsd_pump_once(my_mac: mut ref i64) -> i64 {
       let need_upd: i64 = if (tcp_lastwin_get(TLSD_CONN) < (8192 as u32)) && (wnow >= (8192 as u32)) { 1 } else { 0 };
       if (tcp_ackpend_get(TLSD_CONN) == (1 as u32)) || (need_upd == 1) {
         let _ = tcp_rcvwin_override_set(TLSD_CONN, wnow);
-        let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+        let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
         let _ = tcp_conn_send_ack_now(TLSD_CONN, my_mac, tlsd_s(TS_DSTMAC));
-        let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+        let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
       }
     }
     return 0;
@@ -166,11 +166,11 @@ fn tlsd_pump_once(my_mac: mut ref i64) -> i64 {
   let seg: mut ref i64 = tlsd_p(TLSD_SEG_OFF);
   // advertise only what the RX ring can really take (flow control)
   if tlsd_rxtune_get() == (1 as u32) { let _ = tcp_rcvwin_override_set(TLSD_CONN, tlsd_rx_window_now()); }
-  let pt0: u32 = mmio_read_u32(TIMER_CLO);
-  let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+  let pt0: u32 = timer_now_us();
+  let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
   let n: i64 = tcp_conn_handle_segment(TLSD_CONN, frame, flen, my_mac, dmac, seg, 1514);
-  let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
-  let _ = kuprof_add(4 as u32, wrapping_sub(mmio_read_u32(TIMER_CLO), pt0));   // TCP handling incl. ACK TX
+  let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
+  let _ = kuprof_add(4 as u32, wrapping_sub(timer_now_us(), pt0));   // TCP handling incl. ACK TX
   if n > 0 { let _ = kuprof_add(8 as u32, 1 as u32); }
   if n == (0 - 100) {
     // out-of-order segment: keep it (first free slot; ignore a duplicate)
@@ -195,9 +195,9 @@ fn tlsd_pump_once(my_mac: mut ref i64) -> i64 {
     if tlsd_ooo_drain() == 1 {
       // rcv_nxt jumped past stored segments: one cumulative ACK for all
       let _ = tcp_rcvwin_override_set(TLSD_CONN, tlsd_rx_window_now());
-      let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+      let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
       let _ = tcp_conn_send_ack_now(TLSD_CONN, my_mac, dmac);
-      let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+      let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
     }
   }
   let st: u32 = tcp_conn_get_state(TLSD_CONN);
@@ -274,12 +274,12 @@ fn tlsd_rx_avail() -> i64 {
 // Waits until at least `need` stream bytes are buffered. 1 ok, 0 timeout
 // / peer closed with too little data.
 fn tlsd_rx_wait(my_mac: mut ref i64, need: i64, timeout_us: u32) -> i64 {
-  let t0: u32 = mmio_read_u32(TIMER_CLO);
+  let t0: u32 = timer_now_us();
   while tlsd_rx_avail() < need {
     let _ = watchdog_kick();
     if tlsd_pump_once(my_mac) < 0 { return 0; }
     if (tlsd_st_get(TST_CLOSED) == 1) && (tlsd_rx_avail() < need) { return 0; }
-    if wrapping_sub(mmio_read_u32(TIMER_CLO), t0) > timeout_us { return 0; }
+    if wrapping_sub(timer_now_us(), t0) > timeout_us { return 0; }
   }
   return 1;
 }
@@ -299,17 +299,17 @@ fn tlsd_tcp_send(my_mac: mut ref i64, src: mut ref i64, src_off: i64, n: i64) ->
     while (acked == 0) && (tries < 12) {
       // staging area at TX+7600 (records are built below TX+5200)
       let _ = tlsd_copy(tlsd_p(TLSD_TX_OFF + 7600), 0, src, src_off + sent, take);
-      let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+      let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
       let _ = tcp_send_segment(my_mac, dmac, tcp_conn_get_local_ip(TLSD_CONN), tcp_conn_get_remote_ip(TLSD_CONN), tcp_conn_get_local_port(TLSD_CONN), tcp_conn_get_remote_port(TLSD_CONN), seq0, tcp_conn_get_remote_seq(TLSD_CONN), tcp_flag_psh() | tcp_flag_ack(), TCP_RCV_WINDOW as u32, tlsd_p(TLSD_TX_OFF + 7600), take);
-      let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+      let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
       // Our seq advances once (first try); the rtx timer in tcp_conn is
       // used only as the ACK detector: rtx_seq/len describe this segment.
       let _ = tcp_conn_set_local_seq(TLSD_CONN, target);
       let _ = tcp_conn_set_rtx_seq(TLSD_CONN, seq0);
       let _ = tcp_conn_set_rtx_len(TLSD_CONN, take as u32);
       let _ = tcp_conn_set_rtx_deadline(TLSD_CONN, 1 as u32); // nonzero = awaiting ACK
-      let t0: u32 = mmio_read_u32(TIMER_CLO);
-      while (tcp_conn_get_rtx_deadline(TLSD_CONN) != (0 as u32)) && (wrapping_sub(mmio_read_u32(TIMER_CLO), t0) < (400000 as u32)) {
+      let t0: u32 = timer_now_us();
+      while (tcp_conn_get_rtx_deadline(TLSD_CONN) != (0 as u32)) && (wrapping_sub(timer_now_us(), t0) < (400000 as u32)) {
         let _ = watchdog_kick();
         if tlsd_pump_once(my_mac) < 0 { return 0 - 1; }
         if tlsd_st_get(TST_CLOSED) == 1 { return 0 - 1; }
@@ -408,9 +408,9 @@ fn tlsd_read_record(my_mac: mut ref i64, timeout_us: u32) -> i64 {
       let iv_slot: i64 = if in_key == 1 { TS_C_HS_IV } else { TS_C_AP_IV };
       let seq: i64 = tlsd_st_get(TST_SEQ_IN);
       let nonce: mut ref i64 = tlsd_nonce(iv_slot, seq);
-      let pd0: u32 = mmio_read_u32(TIMER_CLO);
+      let pd0: u32 = timer_now_us();
       let pd_rc: i64 = chacha20_poly1305_decrypt_heap(tlsd_s(key_slot), nonce, aad, 5, rec, ct_len, tag, rec);
-      let _ = kuprof_add(6 as u32, wrapping_sub(mmio_read_u32(TIMER_CLO), pd0));
+      let _ = kuprof_add(6 as u32, wrapping_sub(timer_now_us(), pd0));
       let _ = kuprof_add(7 as u32, 1 as u32);
       if pd_rc != 0 {
         return 0 - 2;
@@ -888,7 +888,7 @@ fn tlsd_accept(my_mac: mut ref i64, port: u32, accept_timeout_us: u32) -> i64 {
   let _ = tlsd_ooo_reset();
   let _ = tcp_ackpend_set(TLSD_CONN, 0 as u32);
   let _ = tcp_rcvwin_override_clear(TLSD_CONN);
-  let t0: u32 = mmio_read_u32(TIMER_CLO);
+  let t0: u32 = timer_now_us();
   // 2026-11-30: event-driven wait -- with nothing queued, sleep; the USB RX
   // IRQ wakes this task on the next frame (it used to spin for up to the
   // whole accept timeout, 300 s for kernelupload net). Safe to sleep here:
@@ -899,18 +899,18 @@ fn tlsd_accept(my_mac: mut ref i64, port: u32, accept_timeout_us: u32) -> i64 {
   while (timed_out == 0) && (tcp_conn_get_state(TLSD_CONN) != tcp_state_established()) {
     let _ = watchdog_kick();
     let got: i64 = tlsd_pump_once(my_mac);
-    if wrapping_sub(mmio_read_u32(TIMER_CLO), t0) > accept_timeout_us { timed_out = 1; }
+    if wrapping_sub(timer_now_us(), t0) > accept_timeout_us { timed_out = 1; }
     if (timed_out == 0) && (got == 0) && (usb_rxq_on_get() == (1 as u32)) && (usb_rxq_pending() == (0 as u32)) {
       let _ = task_sleep_ms(1000);
     }
   }
   let _ = usb_rxq_fg_task_set(0xFF as u32);
   if timed_out == 1 { return 0 - 1; }
-  let ht0: u32 = mmio_read_u32(TIMER_CLO);
+  let ht0: u32 = timer_now_us();
   let r: i64 = tlsd_handshake(my_mac);
   if r == 0 {
     let _ = uart_puts("tlsd: TLS 1.3 handshake complete (X25519MLKEM768, CHACHA20_POLY1305, mutual Ed25519) in ");
-    let _ = uart_put_i64(wrapping_sub(mmio_read_u32(TIMER_CLO), ht0) as i64);
+    let _ = uart_put_i64(wrapping_sub(timer_now_us(), ht0) as i64);
     let _ = uart_puts(" us\n");
   } else {
     let _ = uart_puts("tlsd: handshake failed, code=");
@@ -936,11 +936,11 @@ fn tlsd_abort(my_mac: mut ref i64, desc: i64) -> i64 {
     let _ = tlsd_send_record(my_mac, 21, a, 0, 2);
   }
   let dmac: mut ref i64 = tlsd_s(TS_DSTMAC);
-  let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+  let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
   let _ = tcp_conn_close(TLSD_CONN, my_mac, dmac);
-  let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
-  let t0: u32 = mmio_read_u32(TIMER_CLO);
-  while (tcp_conn_get_state(TLSD_CONN) != tcp_state_closed_final()) && (wrapping_sub(mmio_read_u32(TIMER_CLO), t0) < (2000000 as u32)) {
+  let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
+  let t0: u32 = timer_now_us();
+  while (tcp_conn_get_state(TLSD_CONN) != tcp_state_closed_final()) && (wrapping_sub(timer_now_us(), t0) < (2000000 as u32)) {
     let _ = tlsd_pump_once(my_mac);
   }
   return 0;
@@ -983,11 +983,11 @@ fn tlsd_close(my_mac: mut ref i64) -> i64 {
   let _ = buf_write_byte(a, 1 as u32, 0 as u32);   // close_notify
   let _ = tlsd_send_record(my_mac, 21, a, 0, 2);
   let dmac: mut ref i64 = tlsd_s(TS_DSTMAC);
-  let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+  let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
   let _ = tcp_conn_close(TLSD_CONN, my_mac, dmac);
-  let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
-  let t0: u32 = mmio_read_u32(TIMER_CLO);
-  while (tcp_conn_get_state(TLSD_CONN) != tcp_state_closed_final()) && (wrapping_sub(mmio_read_u32(TIMER_CLO), t0) < (2000000 as u32)) {
+  let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
+  let t0: u32 = timer_now_us();
+  while (tcp_conn_get_state(TLSD_CONN) != tcp_state_closed_final()) && (wrapping_sub(timer_now_us(), t0) < (2000000 as u32)) {
     let _ = tlsd_pump_once(my_mac);
   }
   return 0;

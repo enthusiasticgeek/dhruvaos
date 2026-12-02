@@ -196,13 +196,6 @@ fn shell_dispatch_crashlog() -> i64 {
   return 0;
 }
 
-fn shell_dispatch_sdckpt() -> i64 {
-  let _ = uart_puts("\n");
-  let _ = sd_wedge_checkpoint_print_one("PRE ", SD_WEDGE_CKPT_BLOCK_PRE);
-  let _ = sd_wedge_checkpoint_print_one("POST", SD_WEDGE_CKPT_BLOCK_POST);
-  return 0;
-}
-
 // 2026-10-23 follow-up: reads back kernelupload_last_rx_byte_us/
 // _overrun_count -- see their own header comment (boot/kernelupload_
 // state.S) -- via plain uart_puts (reliable, blocking, task context),
@@ -220,7 +213,7 @@ fn shell_dispatch_sdckpt() -> i64 {
 // ordinary shell), run this to see exactly how long it's been since
 // the last real byte arrived and how many overrun events happened.
 fn shell_dispatch_rxdiag() -> i64 {
-  let now_us: u32 = mmio_read_u32(TIMER_CLO);
+  let now_us: u32 = timer_now_us();
   let last_rx_us: u32 = kernelupload_last_rx_byte_us_get();
   let _ = uart_puts("\nrxdiag: last_rx_byte_us=");
   let _ = uart_put_hex32(last_rx_us);
@@ -253,7 +246,7 @@ fn shell_dispatch_rxdiag() -> i64 {
 // board over a live serial session, without needing a full rebuild/
 // reboot cycle to test each iteration.
 //
-// Same DWC2_MUTEX_ID (ceiling=2) every other DWC2-touching command/
+// Same USB_HC_MUTEX_ID (ceiling=2) every other DWC2-touching command/
 // background task already uses -- this is about as invasive a DWC2
 // operation as exists in this driver (depowers the whole controller),
 // so it must not run concurrently with task_e's own hotplug/DHCP poll
@@ -322,7 +315,7 @@ fn shell_dispatch_usbpowercycle() -> i64 {
   // general principle (GAHBCFG/GUSBCFG are explicitly saved/restored
   // around every power-domain-affecting transition in dwc2_exit_
   // partial_power_down, never assumed to survive one). A mere 50ms
-  // settle before calling dwc2_init() left this mailbox-level
+  // settle before calling usb_host_init() left this mailbox-level
   // transition's own ~0.7s revert timer still pending when dwc2_init's
   // OWN final reassert call (inside dwc2_port_reset_and_enable, fired
   // for ITS OWN internal PRTPWR/PRTRST transition) ran and returned --
@@ -336,12 +329,12 @@ fn shell_dispatch_usbpowercycle() -> i64 {
   // Fix: wait a real ~1.02s (3300000 iterations, the same real-HW-
   // derived "genuinely exceeds the ~0.7s revert window" constant
   // dwc2_hub_power_cycle_port already uses for the identical reasoning)
-  // before dwc2_init() ever touches a DWC2 register here, so THIS
+  // before usb_host_init() ever touches a DWC2 register here, so THIS
   // event's own revert has already fired and settled before dwc2_init's
   // internal reassert becomes the last word -- not racing it.
   let _ = delay(3300000);
-  let _ = uart_puts("usbpowercycle: re-running dwc2_init()...\n");
-  let init_status: i64 = dwc2_init();
+  let _ = uart_puts("usbpowercycle: re-running usb_host_init()...\n");
+  let init_status: i64 = usb_host_init();
   let _ = uart_puts("usbpowercycle: dwc2_init status=");
   let _ = uart_put_hex32(init_status as u32);
   let _ = uart_puts(" (0=controller ready, port connected+enabled)\n");
@@ -351,10 +344,10 @@ fn shell_dispatch_usbpowercycle() -> i64 {
     return 0;
   }
   // 2026-11-14 (same investigation as the delay(3300000) fix above):
-  // dwc2_init() calls dwc2_reassert_core_config_post_port_reset() as
+  // usb_host_init() calls usb_host_recover() as
   // its own last step, correctly timed for the PRTPWR/PRTRST
-  // transition INSIDE dwc2_init() itself -- but the ordinary cold-boot
-  // path never calls dwc2_probe_device0() synchronously right after
+  // transition INSIDE usb_host_init() itself -- but the ordinary cold-boot
+  // path never calls usb_probe_device0() synchronously right after
   // that reassert the way this command does two lines below; it defers
   // the real probe to a background task, which real boot-sequence work
   // (DharaFS init, self-tests, etc.) naturally delays well past the
@@ -366,11 +359,11 @@ fn shell_dispatch_usbpowercycle() -> i64 {
   // makes is also the most recent one, with nothing left pending that
   // could still revert it out from under the probe that follows.
   let _ = delay(3300000);
-  let _ = dwc2_reassert_core_config_post_port_reset();
+  let _ = usb_host_recover();
   let _ = uart_puts("usbpowercycle: re-running device0 probe (hub + both downstream ports)...\n");
-  let probe_status: i64 = dwc2_probe_device0();
+  let probe_status: i64 = usb_probe_device0();
   // BUG FOUND 2026-11-15 (real-HW investigation, same boot that
-  // confirmed the firmware chunk-write address fix above): dwc2_init()
+  // confirmed the firmware chunk-write address fix above): usb_host_init()
   // two calls up unconditionally sets usb_probe0_pending=1 as its own
   // side effect (see its own header comment -- normally correct, since
   // the ordinary cold-boot path relies on that flag to defer the real
@@ -380,7 +373,7 @@ fn shell_dispatch_usbpowercycle() -> i64 {
   // caught the result: this command's own probe succeeded (RTL8188CU
   // firmware genuinely loaded and started), then task_e's background
   // poll saw the still-set flag on its own next turn and redundantly
-  // re-ran dwc2_probe_device0() from scratch against a device that had
+  // re-ran usb_probe_device0() from scratch against a device that had
   // already moved on, printing a confusing "GET_DESCRIPTOR(Device)
   // transfer failed" / "no response" right after a real success.
   // Clearing it here, exactly like the background path's own matching
@@ -398,7 +391,7 @@ fn shell_dispatch_usbpowercycle() -> i64 {
 // handling more resilient like linux or cutoff power to all usb
 // devices during reset (reset whole hub)"): live-testable sibling of
 // usbpowercycle (above), for the SAME already-wedged-device recovery
-// goal, but via dwc2_root_vbus_power_cycle()'s own header comment for
+// goal, but via usb_root_power_cycle()'s own header comment for
 // why this is a genuinely different mechanism from BOTH prior
 // attempts (the per-port hub PORT_POWER toggle already wired into
 // automatic retry, and usbpowercycle's own GPU-mailbox USB_HCD power
@@ -422,9 +415,9 @@ fn shell_dispatch_usbpowercycle() -> i64 {
 fn shell_dispatch_usbhubpowercycle() -> i64 {
   let _ = dhruva_prio_lock(2);
   let _ = uart_puts("usbhubpowercycle: cutting root-port VBUS (whole onboard hub + every downstream device)...\n");
-  let _ = dwc2_root_vbus_power_cycle();
-  let _ = uart_puts("usbhubpowercycle: VBUS restored, re-running dwc2_init()...\n");
-  let init_status: i64 = dwc2_init();
+  let _ = usb_root_power_cycle();
+  let _ = uart_puts("usbhubpowercycle: VBUS restored, re-running usb_host_init()...\n");
+  let init_status: i64 = usb_host_init();
   let _ = uart_puts("usbhubpowercycle: dwc2_init status=");
   let _ = uart_put_hex32(init_status as u32);
   let _ = uart_puts(" (0=controller ready, port connected+enabled)\n");
@@ -435,17 +428,17 @@ fn shell_dispatch_usbhubpowercycle() -> i64 {
   }
   // Same ~1.02s settle + final reassert immediately before the real
   // probe as usbpowercycle's own matching 2026-11-14 fix -- see that
-  // function's own comment for the full "why" (dwc2_init()'s internal
+  // function's own comment for the full "why" (usb_host_init()'s internal
   // reassert is correctly timed for ITS OWN PRTPWR transition, not for
-  // this function's own earlier dwc2_root_vbus_power_cycle() call, and
+  // this function's own earlier usb_root_power_cycle() call, and
   // this command has no naturally-occurring gap before the real
   // transfer the way the deferred-to-background-task boot path does).
   let _ = delay(3300000);
-  let _ = dwc2_reassert_core_config_post_port_reset();
+  let _ = usb_host_recover();
   let _ = uart_puts("usbhubpowercycle: re-running device0 probe (hub + both downstream ports)...\n");
-  let probe_status: i64 = dwc2_probe_device0();
+  let probe_status: i64 = usb_probe_device0();
   // Same stale-pending-flag fix as shell_dispatch_usbpowercycle's own
-  // matching 2026-11-15 comment -- dwc2_init() above already armed
+  // matching 2026-11-15 comment -- usb_host_init() above already armed
   // usb_probe0_pending=1 as a side effect; this function's own
   // synchronous probe (just completed) already did the job task_e's
   // background poll would otherwise redundantly redo against a device
@@ -455,85 +448,6 @@ fn shell_dispatch_usbhubpowercycle() -> i64 {
   let _ = uart_puts("usbhubpowercycle: device0 probe status=");
   let _ = uart_put_hex32(probe_status as u32);
   let _ = uart_puts(" (0=enumerated, nonzero=no response) -- see the per-port 'USB DIAG' lines above for which port(s), if any, now respond\n");
-  return 0;
-}
-
-// TASK #357 follow-up (2026-10-19): prints whatever resume_pc_sentinel_
-// bad's own raw dump (kernel/arch/armv6/context_switch.S) last wrote to block 8226
-// -- the second, UART-bypassing copy of the same register/SPSR/
-// current_task dump the halt path's own print already attempts, added
-// specifically because that print has truncated at an unpredictable
-// point on every single real-HW occurrence captured so far. All zeros
-// here means the sentinel has never fired on this card since it was
-// last written with this build.
-fn shell_dispatch_sentdump() -> i64 {
-  let _ = uart_puts("\n");
-  let buf: mut ref i64 = sd_wedge_ckpt_scratch_get();
-  let status: i64 = sdhost_read_block_once(9842 as i64, buf);   // was 8226 (inside critical config copy A)
-  if status != 0 {
-    let _ = uart_puts("sentdump: read failed, status=");
-    let _ = uart_put_i64(status);
-    let _ = uart_puts("\n");
-    return 0;
-  }
-  let _ = uart_puts("resume_pc=0x");
-  let _ = uart_put_hex32(buf_read_u32(buf, 0 as u32));
-  let _ = uart_puts(" true_lr=0x");
-  let _ = uart_put_hex32(buf_read_u32(buf, 4 as u32));
-  let _ = uart_puts(" spsr=0x");
-  let _ = uart_put_hex32(buf_read_u32(buf, 8 as u32));
-  let _ = uart_puts(" current_task=");
-  let _ = uart_put_i64(buf_read_u32(buf, 12 as u32) as i64);
-  let _ = uart_puts("\n");
-  let i: u32 = 0 as u32;
-  while i < (13 as u32) {
-    let _ = uart_puts("r");
-    let _ = uart_put_i64(i as i64);
-    let _ = uart_puts("=0x");
-    let _ = uart_put_hex32(buf_read_u32(buf, (16 as u32) + (i * (4 as u32))));
-    let _ = uart_puts(" ");
-    i = i + (1 as u32);
-  }
-  let _ = uart_puts("\n");
-  return 0;
-}
-
-// DIAGNOSTIC (2026-10-22, true_lr=0 investigation): read back
-// lr_capture_ring's raw-SD persisted copy (block 8227, written by
-// resume_pc_sentinel_bad right after block 8226 above -- see that
-// ring's own .bss header comment in context_switch.S for format).
-// Each entry: tag (1=FIQ-USR, 2=FIQ-SVC, 3=IRQ-USR, 4=IRQ-SVC),
-// captured true_lr, staged spsr, TIMER_CLO at capture time. Answers
-// whether a bad true_lr was ever captured live for task 3 (IDLE), or a
-// good capture gets clobbered afterward.
-fn shell_dispatch_lrdump() -> i64 {
-  let _ = uart_puts("\n");
-  let buf: mut ref i64 = sd_wedge_ckpt_scratch_get();
-  let status: i64 = sdhost_read_block_once(9843 as i64, buf);   // was 8227 (inside critical config copy A)
-  if status != 0 {
-    let _ = uart_puts("lrdump: read failed, status=");
-    let _ = uart_put_i64(status);
-    let _ = uart_puts("\n");
-    return 0;
-  }
-  let i: u32 = 0 as u32;
-  while i < (16 as u32) {
-    let base: u32 = i * (20 as u32);
-    let _ = uart_puts("[");
-    let _ = uart_put_i64(i as i64);
-    let _ = uart_puts("] tag=");
-    let _ = uart_put_i64(buf_read_u32(buf, base) as i64);
-    let _ = uart_puts(" true_lr=0x");
-    let _ = uart_put_hex32(buf_read_u32(buf, base + (4 as u32)));
-    let _ = uart_puts(" spsr=0x");
-    let _ = uart_put_hex32(buf_read_u32(buf, base + (8 as u32)));
-    let _ = uart_puts(" timer_clo=0x");
-    let _ = uart_put_hex32(buf_read_u32(buf, base + (12 as u32)));
-    let _ = uart_puts(" task=");
-    let _ = uart_put_i64(buf_read_u32(buf, base + (16 as u32)) as i64);
-    let _ = uart_puts("\n");
-    i = i + (1 as u32);
-  }
   return 0;
 }
 
@@ -748,28 +662,6 @@ fn shell_find_space(buf: mut ref i64, start: i64, line_len: i64) -> i64 {
   return line_len;
 }
 
-// True iff buf[start..end) is byte-for-byte equal to the literal
-// `word` -- the only way to test a runtime line buffer against a
-// known command name, since word is a Str literal (str_byte_at) and
-// buf is raw shell input (buf_read_byte), two different representations
-// with no shared comparison built into the language itself.
-fn shell_word_matches(buf: mut ref i64, start: i64, end: i64, word: Str) -> i64 {
-  let wlen: i64 = str_len_bytes(word);
-  if (end - start) != wlen {
-    return 0;
-  }
-  let i: i64 = 0;
-  let ok: i64 = 1;
-  while i < wlen {
-    let a: u32 = buf_read_byte(buf, (start + i) as u32);
-    let b: u32 = str_byte_at(word, i) as u32;
-    if a != b {
-      ok = 0;
-    }
-    i = i + 1;
-  }
-  return ok;
-}
 
 fn shell_copy_range(buf: mut ref i64, start: i64, end: i64, out_buf: mut ref i64) -> i64 {
   let n: i64 = end - start;
@@ -1792,7 +1684,7 @@ fn shell_dispatch_wifikey(line_buf: mut ref i64, cmd_end: i64, line_len: i64) ->
   // at its 7600-block ceiling, and even an aggressive multi-pass
   // `catchup` run didn't reclaim enough for a 36-block firmware write
   // in a reasonable time): writes the SAME already-accumulated chunk
-  // buffer to rtl8188cu_fw_raw_sd_base_block()'s own fixed 32-block
+  // buffer to wifi_radio_fw_store_base_block()'s own fixed 32-block
   // (16384-byte) raw region instead of DharaFS -- this project's own
   // pre-existing, deliberately-reserved fallback for exactly this file
   // (see that function's own header comment: "flash_sd_card.sh's own
@@ -1829,7 +1721,7 @@ fn shell_dispatch_wifikey(line_buf: mut ref i64, cmd_end: i64, line_len: i64) ->
       let _ = uart_puts(") -- not committing\n");
       return 0;
     }
-    let raw_block_count: i64 = rtl8188cu_fw_raw_sd_block_count();
+    let raw_block_count: i64 = wifi_radio_fw_store_block_count();
     let raw_cap_bytes: i64 = raw_block_count * (512 as i64);
     if wkr_total_len > raw_cap_bytes {
       let _ = uart_puts("wifikey: total_len exceeds the raw fallback region's own ");
@@ -1858,7 +1750,7 @@ fn shell_dispatch_wifikey(line_buf: mut ref i64, cmd_end: i64, line_len: i64) ->
       return 0;
     }
 
-    let raw_base: i64 = rtl8188cu_fw_raw_sd_base_block();
+    let raw_base: i64 = wifi_radio_fw_store_base_block();
     let raw_scratch: mut ref i64 = dhruva_scratch_slot(22, 512)   ;  // persistent slot 22 (was a per-call leak)
     let raw_blk: i64 = 0;
     let raw_wr_status: i64 = 0;
@@ -1878,7 +1770,7 @@ fn shell_dispatch_wifikey(line_buf: mut ref i64, cmd_end: i64, line_len: i64) ->
         let _ = buf_write_byte(raw_scratch, raw_zi as u32, raw_b);
         raw_zi = raw_zi + 1;
       }
-      let raw_this_status: i64 = sdhost_write_block(raw_base + raw_blk, raw_scratch);
+      let raw_this_status: i64 = blockdev_write(raw_base + raw_blk, raw_scratch);
       if raw_this_status != 0 {
         raw_wr_status = raw_this_status;
         raw_blk = raw_block_count; // stop, same "don't keep writing after a real I/O failure" posture as every other raw-block writer in this file
@@ -1975,7 +1867,6 @@ fn shell_dispatch_wifikey(line_buf: mut ref i64, cmd_end: i64, line_len: i64) ->
 // (sends kernelupload sig1/sig2 automatically when <img>.sig exists).
 // ===================================================================
 
-
 // `kernelsig status | setkey <hex64>` -- setkey is root-only.
 fn shell_dispatch_kernelsig(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   if cmd_end >= line_len {
@@ -2040,9 +1931,9 @@ fn shell_dispatch_kernelsig(line_buf: mut ref i64, cmd_end: i64, line_len: i64) 
     }
     let alen: i64 = shell_parse_decimal(line_buf, ls, le);
     let hs: i64 = le + 1;
-    let he: i64 = shell_find_space(line_buf, hs, line_len);
+    let hex_end: i64 = shell_find_space(line_buf, hs, line_len);
     let dtmp: mut ref i64 = kernelsig_msg_scratch_get();
-    if (alen <= 0) || ((he - hs) != 64) || (shell_parse_hex_bytes(line_buf, hs, he, dtmp, 32) != 0) {
+    if (alen <= 0) || ((hex_end - hs) != 64) || (shell_parse_hex_bytes(line_buf, hs, hex_end, dtmp, 32) != 0) {
       let _ = uart_puts("kernelsig: invalid length or sha256 hex\n");
       return 0;
     }
@@ -2143,6 +2034,9 @@ fn shell_dispatch_kernelupload(line_buf: mut ref i64, cmd_end: i64, line_len: i6
   }
 
   if shell_word_matches(line_buf, sub_start, sub_end, "net") == 1 {
+    if CONFIG_TLS == 0 {
+      return shell_feature_off("kernelupload net", "CONFIG_TLS");
+    }
     let np_s: i64 = sub_end + 1;
     let np: i64 = if sub_end < line_len { shell_parse_decimal(line_buf, np_s, shell_find_space(line_buf, np_s, line_len)) } else { 4433 };
     return kernelupload_net_cmd(line_buf, if (np > 0) && (np < 65536) { np as u32 } else { 4433 as u32 });
@@ -2228,12 +2122,12 @@ fn shell_dispatch_kernelupload(line_buf: mut ref i64, cmd_end: i64, line_len: i6
     // clock the FIQ detector's own `now` compares against -- NOT
     // scheduler_get_tick_count(), a different unit entirely).
     let _ = kernelupload_watchdog_last_total_len_set(0xFFFFFFFF as u32);
-    let _ = kernelupload_watchdog_last_progress_tick_set(mmio_read_u32(TIMER_CLO));
+    let _ = kernelupload_watchdog_last_progress_tick_set(timer_now_us());
     let _ = kernelupload_watchdog_stall_reported_set(0 as u32);
     // 2026-10-23 follow-up: reset the separate-stall evidence counters
     // too, so each fresh attempt's own overrun count/last-byte-time
     // isn't contaminated by a previous attempt's history.
-    let _ = kernelupload_last_rx_byte_us_set(mmio_read_u32(TIMER_CLO));
+    let _ = kernelupload_last_rx_byte_us_set(timer_now_us());
     let _ = kernelupload_overrun_count_set(0 as u32);
     let _ = kernelupload_uart_irq_entry_count_set(0 as u32);
     let _ = kernelupload_fifo_backlog_count_set(0 as u32);
@@ -2473,9 +2367,9 @@ fn shell_dispatch_kernelupload(line_buf: mut ref i64, cmd_end: i64, line_len: i6
     let _ = kernelupload_rx_ring_head_set(0 as u32);
     let _ = kernelupload_rx_ring_tail_set(0 as u32);
     let _ = kernelupload_watchdog_last_total_len_set(0xFFFFFFFF as u32);
-    let _ = kernelupload_watchdog_last_progress_tick_set(mmio_read_u32(TIMER_CLO));
+    let _ = kernelupload_watchdog_last_progress_tick_set(timer_now_us());
     let _ = kernelupload_watchdog_stall_reported_set(0 as u32);
-    let _ = kernelupload_last_rx_byte_us_set(mmio_read_u32(TIMER_CLO));
+    let _ = kernelupload_last_rx_byte_us_set(timer_now_us());
     let _ = kernelupload_overrun_count_set(0 as u32);
     let _ = kernelupload_uart_irq_entry_count_set(0 as u32);
     let _ = kernelupload_fifo_backlog_count_set(0 as u32);
@@ -2580,7 +2474,7 @@ fn shell_dispatch_kernelupload(line_buf: mut ref i64, cmd_end: i64, line_len: i6
         pad_i = pad_i + 1;
       }
       let tail_block_index: i64 = received_len / 512;
-      let tail_wstatus: i64 = sdhost_write_block(base_block + tail_block_index, tail_buf);
+      let tail_wstatus: i64 = blockdev_write(base_block + tail_block_index, tail_buf);
       if tail_wstatus != 0 {
         let _ = uart_puts("CHUNKFAIL ");
         let _ = uart_put_i64(chunk_index);
@@ -2651,7 +2545,7 @@ fn shell_dispatch_kernelupload(line_buf: mut ref i64, cmd_end: i64, line_len: i6
       let sbi: i64 = 0;
       let stitch_failed: i64 = 0;
       while (sbi < stitch_full_blocks) && (stitch_failed == 0) {
-        let srstatus: i64 = sdhost_read_block(whole_base_block + sbi, stitch_block_buf);
+        let srstatus: i64 = blockdev_read(whole_base_block + sbi, stitch_block_buf);
         if srstatus != 0 {
           stitch_failed = 1;
         } else {
@@ -2690,7 +2584,7 @@ fn shell_dispatch_kernelupload(line_buf: mut ref i64, cmd_end: i64, line_len: i6
       // the real bytes it expects, not leftover content from
       // whichever full block this loop happened to read last.
       if (whole_len % (512 as i64)) != (0 as i64) {
-        let _ = sdhost_read_block(whole_base_block + stitch_full_blocks, stitch_block_buf);
+        let _ = blockdev_read(whole_base_block + stitch_full_blocks, stitch_block_buf);
       }
       let _ = kernelupload_target_slot_set(advanced.target_slot);
       let _ = kernelupload_total_len_set(advanced.total_len);
@@ -2749,13 +2643,13 @@ fn shell_dispatch_kernelupload(line_buf: mut ref i64, cmd_end: i64, line_len: i6
       return 0;
     }
     let hs: i64 = sub_end + 1;
-    let he: i64 = shell_find_space(line_buf, hs, line_len);
-    if (he - hs) != 64 {
+    let hex_end: i64 = shell_find_space(line_buf, hs, line_len);
+    if (hex_end - hs) != 64 {
       let _ = uart_puts("kernelupload: expected exactly 64 hex chars per signature half\n");
       return 0;
     }
     let tmp: mut ref i64 = kernelsig_msg_scratch_get();
-    if shell_parse_hex_bytes(line_buf, hs, he, tmp, 32) != 0 {
+    if shell_parse_hex_bytes(line_buf, hs, hex_end, tmp, 32) != 0 {
       let _ = uart_puts("kernelupload: invalid signature hex\n");
       return 0;
     }
@@ -3643,158 +3537,6 @@ fn shell_dispatch_dhdl(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i6
   return 0;
 }
 
-fn shell_dispatch_gpio(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
-  let usage: Str = "usage: gpio <pin> in|out|read|write <0|1>|pull none|up|down\n";
-  if cmd_end >= line_len {
-    let _ = uart_puts(usage);
-    return 0;
-  }
-  let pin_start: i64 = cmd_end + 1;
-  let pin_end: i64 = shell_find_space(line_buf, pin_start, line_len);
-  let pin: i64 = shell_parse_decimal(line_buf, pin_start, pin_end);
-  if (pin < 0) || (pin > 53) || (pin_end >= line_len) {
-    let _ = uart_puts(usage);
-    return 0;
-  }
-
-  let sub_start: i64 = pin_end + 1;
-  let sub_end: i64 = shell_find_space(line_buf, sub_start, line_len);
-
-  if shell_word_matches(line_buf, sub_start, sub_end, "in") == 1 {
-    let _ = gpio_set_function(pin, 0 as u32);
-    let _ = uart_puts("ok\n");
-    return 0;
-  }
-  if shell_word_matches(line_buf, sub_start, sub_end, "out") == 1 {
-    let _ = gpio_set_function(pin, 1 as u32);
-    let _ = uart_puts("ok\n");
-    return 0;
-  }
-  if shell_word_matches(line_buf, sub_start, sub_end, "read") == 1 {
-    let level: u32 = gpio_read(pin);
-    let _ = uart_puts("gpio ");
-    let _ = uart_put_i64(pin);
-    let _ = uart_puts(" = ");
-    let _ = uart_put_i64(level as i64);
-    let _ = uart_puts("\n");
-    return 0;
-  }
-  if shell_word_matches(line_buf, sub_start, sub_end, "write") == 1 {
-    if sub_end >= line_len {
-      let _ = uart_puts(usage);
-      return 0;
-    }
-    let val_start: i64 = sub_end + 1;
-    let val_end: i64 = shell_find_space(line_buf, val_start, line_len);
-    let val: i64 = shell_parse_decimal(line_buf, val_start, val_end);
-    let _ = gpio_write(pin, if val != 0 { 1 as u32 } else { 0 as u32 });
-    let _ = uart_puts("ok\n");
-    return 0;
-  }
-  if shell_word_matches(line_buf, sub_start, sub_end, "pull") == 1 {
-    if sub_end >= line_len {
-      let _ = uart_puts(usage);
-      return 0;
-    }
-    let pull_start: i64 = sub_end + 1;
-    let pull_end: i64 = shell_find_space(line_buf, pull_start, line_len);
-    let pull: u32 = if shell_word_matches(line_buf, pull_start, pull_end, "up") == 1 {
-      gpio_pull_up()
-    } else {
-      if shell_word_matches(line_buf, pull_start, pull_end, "down") == 1 { gpio_pull_down() } else { gpio_pull_none() }
-    };
-    let _ = gpio_set_pull(pin, pull);
-    let _ = uart_puts("ok (not verifiable under QEMU -- see docs/TODO.md)\n");
-    return 0;
-  }
-  let _ = uart_puts(usage);
-  return 0;
-}
-
-// Round 71: shell front end for the HDMI framebuffer (see fb_init's
-// own header comment above for the mailbox protocol/verification
-// scope). `fill` takes plain decimal R/G/B (0-255 each), not a hex
-// color code -- reuses shell_parse_decimal directly rather than
-// adding a new hex-string parser this shell doesn't otherwise need.
-fn shell_dispatch_fb(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
-  let usage: Str = "usage: fb init <w> <h> <bpp>|status|fill <x> <y> <r> <g> <b>\n";
-  if cmd_end >= line_len {
-    let _ = uart_puts(usage);
-    return 0;
-  }
-  let sub_start: i64 = cmd_end + 1;
-  let sub_end: i64 = shell_find_space(line_buf, sub_start, line_len);
-
-  if shell_word_matches(line_buf, sub_start, sub_end, "status") == 1 {
-    let _ = uart_puts("fb: base=0x");
-    let _ = uart_put_hex32(fb_base_get() as u32);
-    let _ = uart_puts(" size=0x");
-    let _ = uart_put_hex32(fb_size_get() as u32);
-    let _ = uart_puts(" pitch=0x");
-    let _ = uart_put_hex32(fb_pitch_get() as u32);
-    let _ = uart_puts("\n");
-    return 0;
-  }
-
-  if shell_word_matches(line_buf, sub_start, sub_end, "init") == 1 {
-    if sub_end >= line_len {
-      let _ = uart_puts(usage);
-      return 0;
-    }
-    let w_start: i64 = sub_end + 1;
-    let w_end: i64 = shell_find_space(line_buf, w_start, line_len);
-    let h_start: i64 = w_end + 1;
-    let h_end: i64 = shell_find_space(line_buf, h_start, line_len);
-    let bpp_start: i64 = h_end + 1;
-    let bpp_end: i64 = shell_find_space(line_buf, bpp_start, line_len);
-    if (w_end >= line_len) || (h_end >= line_len) {
-      let _ = uart_puts(usage);
-      return 0;
-    }
-    let w: i64 = shell_parse_decimal(line_buf, w_start, w_end);
-    let h: i64 = shell_parse_decimal(line_buf, h_start, h_end);
-    let bpp: i64 = shell_parse_decimal(line_buf, bpp_start, bpp_end);
-    let status: i64 = fb_init(w, h, if bpp > 0 { bpp } else { 32 });
-    if status == 0 {
-      let _ = uart_puts("ok\n");
-    } else {
-      let _ = uart_puts("error\n");
-    }
-    return 0;
-  }
-
-  if shell_word_matches(line_buf, sub_start, sub_end, "fill") == 1 {
-    let x_start: i64 = sub_end + 1;
-    let x_end: i64 = shell_find_space(line_buf, x_start, line_len);
-    let y_start: i64 = x_end + 1;
-    let y_end: i64 = shell_find_space(line_buf, y_start, line_len);
-    let r_start: i64 = y_end + 1;
-    let r_end: i64 = shell_find_space(line_buf, r_start, line_len);
-    let g_start: i64 = r_end + 1;
-    let g_end: i64 = shell_find_space(line_buf, g_start, line_len);
-    let b_start: i64 = g_end + 1;
-    let b_end: i64 = shell_find_space(line_buf, b_start, line_len);
-    if (x_end >= line_len) || (y_end >= line_len) || (r_end >= line_len) || (g_end >= line_len) {
-      let _ = uart_puts(usage);
-      return 0;
-    }
-    let x: i64 = shell_parse_decimal(line_buf, x_start, x_end);
-    let y: i64 = shell_parse_decimal(line_buf, y_start, y_end);
-    let r: u32 = (shell_parse_decimal(line_buf, r_start, r_end) & 255) as u32;
-    let g: u32 = (shell_parse_decimal(line_buf, g_start, g_end) & 255) as u32;
-    let b: u32 = (shell_parse_decimal(line_buf, b_start, b_end) & 255) as u32;
-    // pixo=1 (RGB, set by fb_init) means byte0=R,byte1=G,byte2=B in
-    // memory -- a native little-endian 32-bit word write therefore
-    // packs them as r | (g<<8) | (b<<16).
-    let color: u32 = r | (g << (8 as u32)) | (b << (16 as u32));
-    let _ = fb_fill_pixel(x, y, color);
-    let _ = uart_puts("ok\n");
-    return 0;
-  }
-  let _ = uart_puts(usage);
-  return 0;
-}
-
 // Round 71: shell front end for USB HID (keyboard/mouse) -- one
 // bounded interrupt-IN poll per `hid poll` invocation (a handful of
 // tries, same "never hang on hardware/a device that just isn't
@@ -3861,7 +3603,7 @@ fn shell_dispatch_hid(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64
       if hardware_is_real_hw_get() == (1 as u32) {
         let _ = watchdog_kick();
       }
-      got_len = dwc2_hid_interrupt_in(dwc2_downstream_addr(), mps, report, mps as i64);
+      got_len = usb_hid_interrupt_in(usb_downstream_addr(), mps, report, mps as i64);
       tries = tries + 1;
     }
     if got_len < 0 {
@@ -3902,6 +3644,15 @@ fn shell_dispatch_hid(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64
 // scratch buffer here is a fresh dhruva_alloc_bytes, and this task can
 // never preempt or block anything on the hard-RT path, so the
 // restriction that protects that path doesn't need to apply here too.
+// A command whose feature the kernel config left out (config/<board>.conf)
+fn shell_feature_off(cmd: Str, key: Str) -> i64 {
+  let _ = uart_puts(cmd);
+  let _ = uart_puts(": not in this kernel build (");
+  let _ = uart_puts(key);
+  let _ = uart_puts("=n)\n");
+  return 0;
+}
+
 fn shell_dispatch() -> i64 {
   let line_len: i64 = shell_get_line_len() as i64;
   // WIFIKEY-UPLOAD RACE FIX (2026-09-14, task #164 follow-up): this used
@@ -4104,8 +3855,7 @@ fn shell_dispatch() -> i64 {
     // uart_puts returns, and watchdog_arm(1) resets within microseconds
     // -- nothing printed after `reboot` ever reached the host. Wait for
     // FR.BUSY (bit 3) to clear, bounded at 50 ms.
-    let fr_t0: u32 = mmio_read_u32(TIMER_CLO);
-    while ((mmio_read_u32(UART_FR) & (0x8 as u32)) != (0 as u32)) && (wrapping_sub(mmio_read_u32(TIMER_CLO), fr_t0) < (50000 as u32)) { }
+    let _ = uart_tx_wait_idle(50000 as u32);
     let _ = watchdog_arm(1 as u32);
     return 0;
   }
@@ -4130,6 +3880,9 @@ fn shell_dispatch() -> i64 {
   // layer it goes through, and why this is still untested against a
   // real AP as of this commit.
   if shell_word_matches(line_buf, 0, cmd_end, "wifi") == 1 {
+    if CONFIG_WIFI == 0 {
+      return shell_feature_off("wifi", "CONFIG_WIFI");
+    }
     if cmd_end >= line_len {
       let _ = uart_puts("usage: wifi join | wifi link | wifi selftest | wifi listen <channel> | wifi rxstats | wifi mgmtlog\n");
       return 0;
@@ -4140,8 +3893,8 @@ fn shell_dispatch() -> i64 {
     // successful boot's own WiFi bring-up read back all-zero on every
     // single register moments later via a manually-issued shell
     // command): every "wifi" subcommand here touches the SAME shared
-    // DWC2 channel-0 hardware dwc2_probe_device0() uses (confirmed:
-    // that call already runs inside task_e's own DWC2_MUTEX_ID section
+    // DWC2 channel-0 hardware usb_probe_device0() uses (confirmed:
+    // that call already runs inside task_e's own USB_HC_MUTEX_ID section
     // above, exactly BECAUSE concurrent channel-0 access corrupts the
     // shared HCDMA/HCTSIZ/HCCHAR state -- see that mutex's own header
     // comment, "ping's DNS/ARP/ICMP phases, sshd's three netif_recv_
@@ -4180,23 +3933,19 @@ fn shell_dispatch() -> i64 {
         let _ = uart_puts(if wifi_txhw_get() == (1 as u32) { "wifi txhw: ON (chip encrypts TX CCMP)\n" } else { "wifi txhw: OFF (software TX CCMP)\n" });
         return 0;
       }
-      let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
-      let dev: u32 = wifi_radio_get_devaddr();
-      let sc: u32 = rtl_reg_read8(dev, 64 as u32, 0x0680 as u32);
-      // TX_SEC_ENABLE (2) + TX_USE_DEFKEY (0) + TXBC_USE_DEFKEY (6), as rtl8xxxu
-      let nsc: u32 = if want == 1 { sc | (0x45 as u32) } else { sc & (0xBA as u32) };
-      let _ = rtl_reg_write8(dev, 64 as u32, 0x0680 as u32, nsc);
+      let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
+      let nsc: u32 = wifi_radio_hw_tx_encrypt_set(want);
       let _ = wifi_txhw_set(want as u32);
-      let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+      let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
       let _ = uart_puts(if want == 1 { "wifi txhw: ON, SECCFG=0x" } else { "wifi txhw: OFF, SECCFG=0x" });
       let _ = uart_put_hex32(nsc);
       let _ = uart_puts("\n");
       return 0;
     }
     if shell_word_matches(line_buf, sub_start, sub_end, "join") == 1 {
-      let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+      let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
       let jr: i64 = wifi_real_join();
-      let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+      let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
       if jr == 0 {
         let _ = wifi_aj_want_set(1 as u32);   // from now on, re-join automatically if the link drops
         let _ = wifi_aj_next_set(0 as u32);
@@ -4212,9 +3961,9 @@ fn shell_dispatch() -> i64 {
       if (a0 < line_len) && (shell_word_matches(line_buf, a0, a1, "on") == 1) { let _ = usb_rxq_want_set(1 as u32); }
       if (a0 < line_len) && (shell_word_matches(line_buf, a0, a1, "off") == 1) {
         let _ = usb_rxq_want_set(0 as u32);
-        let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+        let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
         let _ = wifi_rxq_release();
-        let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+        let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
       }
       let _ = uart_puts(if usb_rxq_want_get() == (1 as u32) { "wifi rxq: ON" } else { "wifi rxq: OFF" });
       let _ = uart_puts(if usb_rxq_on_get() == (1 as u32) { " (armed)" } else { " (idle)" });
@@ -4234,10 +3983,10 @@ fn shell_dispatch() -> i64 {
     if shell_word_matches(line_buf, sub_start, sub_end, "drop") == 1 {
       // test aid: leave the AP (Deauthentication, reason 3) and mark the
       // link down, as an AP deauth would -- the automatic re-join follows
-      let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+      let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
       let _ = wifi_send_deauth_leaving();
       let _ = wifi_link_down(2);
-      let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+      let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
       let _ = uart_puts("wifi drop: left the AP; automatic re-join is ");
       let _ = uart_puts(if wifi_aj_want_get() == (1 as u32) { "armed\n" } else { "not armed (no successful wifi join yet)\n" });
       return 0;
@@ -4288,12 +4037,12 @@ fn shell_dispatch() -> i64 {
     }
     // 2026-11-26: on-demand WPA2 + CCMP data-path self-tests (otherwise
     // boot-time only, and only with boot_debug_enabled()). Takes
-    // DWC2_MUTEX_ID because wifi_ccmp_self_test shares the live data
+    // USB_HC_MUTEX_ID because wifi_ccmp_self_test shares the live data
     // path's CCMP/frame scratch with task_e's DHCP poll. Each run
     // allocates a few KB of never-freed test buffers -- a diagnostic,
     // not something to loop.
     if shell_word_matches(line_buf, sub_start, sub_end, "selftest") == 1 {
-      let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+      let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
       let _ = wpa_handshake_self_test();
       let _ = wpa2_join_orchestrator_self_test();
       let _ = wifi_ccmp_self_test();
@@ -4302,7 +4051,7 @@ fn shell_dispatch() -> i64 {
       let _ = keccak_self_test();
       let _ = mlkem_self_test();
       let _ = mlkem768_self_test();
-      let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+      let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
       return 0;
     }
     // Passive RX-only diagnostic (2026-11-10) -- see wifi_passive_
@@ -4321,9 +4070,9 @@ fn shell_dispatch() -> i64 {
         let _ = uart_puts("usage: wifi listen <channel 1-14>\n");
         return 0;
       }
-      let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+      let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
       let _ = wifi_passive_listen(channel as u32, 300);
-      let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+      let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
       return 0;
     }
     // 2026-11-17 (remote diagnostic instrumentation): read-only, both
@@ -4367,7 +4116,7 @@ fn shell_dispatch() -> i64 {
       // ROOT-CAUSE FIX (2026-11-17): this whole live-readback section
       // touches the SAME shared DWC2 channel-0 hardware task_e's own
       // DHCP/hotplug/device0-probe critical section protects with
-      // DWC2_MUTEX_ID -- see the "wifi join"/"wifi listen" branches'
+      // USB_HC_MUTEX_ID -- see the "wifi join"/"wifi listen" branches'
       // own matching comment above for the full incident.
       // REAL ROOT CAUSE FOUND (2026-11-18, live real-HW readback still
       // all-zero even WITH the mutex above held): this diag block was
@@ -4388,82 +4137,9 @@ fn shell_dispatch() -> i64 {
       // `wifi join`/`listen` ever having run. Switching to those fixes
       // this diag block for every boot, not just ones that happened to
       // run `wifi join` first.
-      let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
-      let diag_devaddr: u32 = usb_wifi_get_devaddr();
-      let diag_mps: u32 = usb_wifi_get_bulk_out_mps();
-      let expect_mac: [u8; 6] = wifi_real_own_mac();
-      let _ = uart_puts("wifi rxstats: REG_MACID live=");
-      let dmi: i64 = 0;
-      while dmi < 6 {
-        let _ = uart_put_hex_byte(rtl_reg_read8(diag_devaddr, diag_mps, (RTL_REG_MACID as i64 + dmi) as u32) as u8);
-        dmi = dmi + 1;
-      }
-      let _ = uart_puts(" expect=");
-      let dmj: i64 = 0;
-      while dmj < 6 {
-        let _ = uart_put_hex_byte(expect_mac[dmj]);
-        dmj = dmj + 1;
-      }
-      let _ = uart_puts(" RCR=0x");
-      let _ = uart_put_hex32(rtl_reg_read32(diag_devaddr, diag_mps, RTL_REG_RCR));
-      let _ = uart_puts("\n");
-      // Live readback (2026-11-17, user: "confirm the antenna-switch
-      // register readback on the real board"): the 2026-11-16 PAPE/
-      // antenna-TX-RX-switch fix (REG_FPGA0_XAB_RF_SW_CTRL=0x0870,
-      // expect 0x07000760 -- TRSW|TRSWB|ANTSW|ANTSWB|PAPE bits plus
-      // their own ANTSW/ANTSWB/PAPE<<16 echo) was only ever confirmed
-      // via its own write-time before/after print in the boot log, not
-      // re-checked independently later in a run the way REG_MACID/RCR
-      // now are above -- this closes that gap, confirming the chip
-      // still holds it live rather than trusting the boot-time write
-      // alone. Also reads REG_FPGA0_TX_INFO (0x0804, expect
-      // 0x00000003) and REG_FPGA0_XA_RF_INT_OE (0x0860, expect
-      // 0x66f60210), the other two writes from that same fix.
-      let _ = uart_puts("wifi rxstats: REG_FPGA0_TX_INFO(0x0804) live=0x");
-      let _ = uart_put_hex32(rtl_reg_read32(diag_devaddr, diag_mps, 0x0804 as u32));
-      let _ = uart_puts(" expect=0x00000003");
-      let _ = uart_puts(" REG_FPGA0_XAB_RF_SW_CTRL(0x0870) live=0x");
-      let _ = uart_put_hex32(rtl_reg_read32(diag_devaddr, diag_mps, 0x0870 as u32));
-      let _ = uart_puts(" expect=0x07000760");
-      let _ = uart_puts(" REG_FPGA0_XA_RF_INT_OE(0x0860) live=0x");
-      let _ = uart_put_hex32(rtl_reg_read32(diag_devaddr, diag_mps, 0x0860 as u32));
-      let _ = uart_puts(" expect=0x66f60210\n");
-      // DIAGNOSTIC (2026-11-18, real-HW investigation after exhaustive
-      // register/firmware-independent auditing found no other
-      // explanation for "USB confirms every TX, AP never responds"):
-      // this driver has never once read REG_SYS_CFG (0x00f0) or checked
-      // its VENDOR_ID bit (BIT(19), confirmed against the real Linux
-      // rtl8xxxu driver's `rtl8xxxu_identify_vendor_1bit`/regs.h) --
-      // it always loads the TSMC-foundry firmware variant
-      // unconditionally, regardless of which foundry actually
-      // fabricated THIS physical chip. A UMC-fabricated chip needs a
-      // genuinely different firmware binary; running the wrong one is
-      // a textbook explanation for "RX works, TX silently does
-      // nothing" (RX is mostly PHY/baseband hardware, TX sequencing is
-      // firmware-mediated). Read-only diagnostic -- does not change
-      // firmware selection yet, just confirms which foundry this exact
-      // unit's silicon actually reports before deciding whether to act
-      // on it.
-      let diag_sys_cfg: u32 = rtl_reg_read32(diag_devaddr, diag_mps, 0x00f0 as u32);
-      let diag_vendor_bit: u32 = diag_sys_cfg & (0x00080000 as u32); // BIT(19)
-      let _ = uart_puts("wifi rxstats: REG_SYS_CFG(0x00f0) live=0x");
-      let _ = uart_put_hex32(diag_sys_cfg);
-      let _ = uart_puts(" VENDOR_ID(BIT19)=");
-      let _ = uart_puts(if diag_vendor_bit != (0 as u32) { "UMC (firmware MISMATCH -- this driver always loads the TSMC variant)" } else { "TSMC (matches firmware this driver always loads)" });
-      let _ = uart_puts("\n");
-      // DIAGNOSTIC (2026-11-18, forum research hit: a real rtl8xxxu
-      // fix for a DIFFERENT chip, RTL8192EU, found "authentication
-      // timed out" caused by REG_TXPAUSE stuck at 0xff from a stop/
-      // start cycle that left it unrestored -- doesn't structurally
-      // apply here (this driver never stops/restarts within one boot
-      // session), but the symptom match (TX silently blocked, Auth
-      // specifically timing out) is close enough to verify directly
-      // rather than trust the earlier static-code read that it's 0).
-      let diag_txpause: u32 = rtl_reg_read8(diag_devaddr, diag_mps, RTL_REG_TXPAUSE);
-      let _ = uart_puts("wifi rxstats: REG_TXPAUSE(0x0522) live=0x");
-      let _ = uart_put_hex_byte(diag_txpause);
-      let _ = uart_puts(" expect=0x00\n");
-      let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+      let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
+      let _ = wifi_radio_hw_rxstats_dump();
+      let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
       return 0;
     }
     if shell_word_matches(line_buf, sub_start, sub_end, "mgmtlog") == 1 {
@@ -4531,6 +4207,9 @@ fn shell_dispatch() -> i64 {
   // vendor-agnostic ble_radio_* layer it goes through, and why this is
   // still untested against a real peripheral as of this commit.
   if shell_word_matches(line_buf, 0, cmd_end, "ble") == 1 {
+    if CONFIG_BLE == 0 {
+      return shell_feature_off("ble", "CONFIG_BLE");
+    }
     if cmd_end >= line_len {
       let _ = uart_puts("usage: ble scan [seconds] | ble connect <AA:BB:CC:DD:EE:FF> [public|random] | ble connect (configured target)\n");
       return 0;
@@ -5377,8 +5056,10 @@ fn shell_dispatch() -> i64 {
     return shell_dispatch_crypto(line_buf, cmd_end, line_len);
   }
 
-  if shell_word_matches(line_buf, 0, cmd_end, "gpio") == 1 {
-    return shell_dispatch_gpio(line_buf, cmd_end, line_len);
+  // board-owned device diagnostics (gpio, fb, sdckpt, sentdump, lrdump,
+  // sdclock, sdmb): board/<BOARD>/shell_cmds.vani, hal/platform contract
+  if board_shell_owns(line_buf, cmd_end) == 1 {
+    return board_shell_dispatch(line_buf, cmd_end, line_len);
   }
 
   if shell_word_matches(line_buf, 0, cmd_end, "dhdl") == 1 {
@@ -5401,14 +5082,6 @@ fn shell_dispatch() -> i64 {
     return shell_dispatch_crashlog();
   }
 
-  if shell_word_matches(line_buf, 0, cmd_end, "sdckpt") == 1 {
-    return shell_dispatch_sdckpt();
-  }
-
-  if shell_word_matches(line_buf, 0, cmd_end, "sentdump") == 1 {
-    return shell_dispatch_sentdump();
-  }
-
   if shell_word_matches(line_buf, 0, cmd_end, "rxdiag") == 1 {
     return shell_dispatch_rxdiag();
   }
@@ -5421,18 +5094,13 @@ fn shell_dispatch() -> i64 {
     return shell_dispatch_usbhubpowercycle();
   }
 
-  if shell_word_matches(line_buf, 0, cmd_end, "lrdump") == 1 {
-    return shell_dispatch_lrdump();
-  }
-
-  if shell_word_matches(line_buf, 0, cmd_end, "fb") == 1 {
-    return shell_dispatch_fb(line_buf, cmd_end, line_len);
-  }
-
   if shell_word_matches(line_buf, 0, cmd_end, "latency") == 1 {
     return shell_dispatch_latency(line_buf, cmd_end, line_len);
   }
   if shell_word_matches(line_buf, 0, cmd_end, "ui") == 1 {
+    if CONFIG_UI == 0 {
+      return shell_feature_off("ui", "CONFIG_UI");
+    }
     return shell_dispatch_ui(line_buf, cmd_end, line_len);
   }
   if shell_word_matches(line_buf, 0, cmd_end, "hid") == 1 {
@@ -5518,13 +5186,13 @@ fn shell_dispatch() -> i64 {
       // directly, needing the SAME DWC2-channel-0 mutual exclusion
       // dhcp_client_poll/sshd need -- held only for this one phase's
       // own bounded worst case, not ping's whole remaining command.
-      // 2026-10-23: DWC2_MUTEX_ID (see that constant's own header
+      // 2026-10-23: USB_HC_MUTEX_ID (see that constant's own header
       // comment), not the DharaFS ceiling -- a mutex, not a ceiling,
       // so an unrelated kernelupload SD write is never blocked by
       // however long this phase takes.
-      let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+      let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
       let resolved_ip: u32 = dns_resolve(my_mac, my_ip, dns_server_ip, hostname_buf, ip_len);
-      let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+      let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
       if resolved_ip == (0 as u32) {
         let _ = uart_puts("ping: invalid IP address or could not resolve hostname\n");
         return 0;
@@ -5576,15 +5244,15 @@ fn shell_dispatch() -> i64 {
         // DNS/ICMP phases. 8 iterations (~400ms worst case) keeps a
         // real, still-generous resolve window while actually fitting
         // the budget other candidate blocking terms already respect.
-        // 2026-10-23: DWC2_MUTEX_ID, not the DharaFS ceiling -- see
+        // 2026-10-23: USB_HC_MUTEX_ID, not the DharaFS ceiling -- see
         // that constant's own header comment.
-        let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+        let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
         let _ = arp_resolve_start(my_mac, my_ip, dst_ip);
         let arp_iter: i64 = 0;
         while (arp_iter < 8) && (resolved == 0) {
           // 2026-10-25 fix (defensive consistency with every sibling
           // real-peer-wait loop fixed this same audit): this one
-          // already uses DWC2_MUTEX_ID rather than the ceiling, so it
+          // already uses USB_HC_MUTEX_ID rather than the ceiling, so it
           // does not block unrelated tasks the way wifi_real_join's
           // own shell-command context did -- lower risk, but the same
           // cheap kick costs nothing and matches this file's own
@@ -5622,7 +5290,7 @@ fn shell_dispatch() -> i64 {
           }
           arp_iter = arp_iter + 1;
         }
-        let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+        let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
       }
     }
     if resolved == 0 {
@@ -5648,12 +5316,12 @@ fn shell_dispatch() -> i64 {
     // send+reply-wait as one "request/response" phase costs nothing
     // extra (the send itself is fast) and avoids relying on an
     // unverified assumption.
-    // 2026-10-23: DWC2_MUTEX_ID, not the DharaFS ceiling -- see that
+    // 2026-10-23: USB_HC_MUTEX_ID, not the DharaFS ceiling -- see that
     // constant's own header comment.
-    let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+    let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
     let send_status: i64 = icmp_ping_start(my_mac, dst_mac, my_ip, dst_ip, identifier, seq, payload, 4);
     if send_status != 0 {
-      let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+      let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
       let _ = uart_puts("ping: send failed\n");
       return 0;
     }
@@ -5701,7 +5369,7 @@ fn shell_dispatch() -> i64 {
       }
       poll_iter = poll_iter + 1;
     }
-    let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+    let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
     if got_reply == 1 {
       let _ = uart_puts("reply from ");
       let _ = uart_put_ip(buf_read_u32_be(recv_meta, 0));
@@ -6232,7 +5900,7 @@ fn shell_dispatch() -> i64 {
     let _ = uart_puts("  uart rx budget remaining this tick: ");
     let _ = uart_put_i64(uart_rx_irq_budget_get() as i64);
     let _ = uart_puts("/");
-    let _ = uart_put_i64(UART_RX_IRQ_BUDGET_PER_TICK);
+    let _ = uart_put_i64(uart_rx_irq_budget_per_tick());
     let _ = uart_puts(" deferred=");
     let _ = uart_put_i64(uart_rx_deferred_get() as i64);
     let _ = uart_puts(" (1 = RX currently masked, a real burst exhausted the budget)\n");
@@ -6340,10 +6008,10 @@ fn shell_dispatch() -> i64 {
 
     let _ = tcp_conn_passive_open(server_id, loop_ip, server_port);
     let isn: u32 = scheduler_get_tick_count() + (1000 as u32);
-    // 2026-10-23: DWC2_MUTEX_ID -- see sshtest's own matching comment.
-    let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+    // 2026-10-23: USB_HC_MUTEX_ID -- see sshtest's own matching comment.
+    let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
     let open_status: i64 = tcp_conn_active_open(client_id, my_mac, my_mac, loop_ip, loop_ip, client_port, server_port, isn);
-    let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+    let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
     if open_status != 0 {
       let _ = uart_puts("tcpecho: SYN send failed\n");
       return 0;
@@ -6433,10 +6101,10 @@ fn shell_dispatch() -> i64 {
 
     let _ = tcp_conn_passive_open(server_id, loop_ip, server_port);
     let isn: u32 = scheduler_get_tick_count() + (2000 as u32);
-    // 2026-10-23: DWC2_MUTEX_ID -- see sshtest's own matching comment.
-    let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+    // 2026-10-23: USB_HC_MUTEX_ID -- see sshtest's own matching comment.
+    let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
     let open_status: i64 = tcp_conn_active_open(client_id, my_mac, my_mac, loop_ip, loop_ip, client_port, server_port, isn);
-    let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+    let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
     if open_status != 0 {
       let _ = uart_puts("tlsecho: SYN send failed\n");
       return 0;
@@ -6515,28 +6183,25 @@ fn shell_dispatch() -> i64 {
   // drives sshtest's own proven protocol math against that client's
   // real, unpredictable bytes instead of a synthetic self-test peer.
   if shell_word_matches(line_buf, 0, cmd_end, "sshd") == 1 {
+    if CONFIG_SSH == 0 {
+      return shell_feature_off("sshd", "CONFIG_SSH");
+    }
     return ssh_real_server_cmd();
   }
   if shell_word_matches(line_buf, 0, cmd_end, "usbstat") == 1 {
     let _ = uart_puts("usbstat: GUSBCFG/GAHBCFG reverts re-asserted=");
     let _ = uart_put_i64(dwc2_revert_count_get() as i64);
     let _ = uart_puts(" GUSBCFG=0x");
-    let _ = uart_put_hex32(mmio_read_u32(dwc2_base() + 0x0C));
+    let _ = uart_put_hex32(usb_hc_diag_reg(1 as u32));
     let _ = uart_puts(" GAHBCFG=0x");
-    let _ = uart_put_hex32(mmio_read_u32(dwc2_base() + 0x08));
+    let _ = uart_put_hex32(usb_hc_diag_reg(2 as u32));
     let _ = uart_puts(" HPRT0=0x");
-    let _ = uart_put_hex32(mmio_read_u32(dwc2_base() + 0x440));
+    let _ = uart_put_hex32(usb_hc_diag_reg(0 as u32));
     let _ = uart_puts("\n");
     return 0;
   }
   if shell_word_matches(line_buf, 0, cmd_end, "bench") == 1 {
     return bench_cmd();
-  }
-  if shell_word_matches(line_buf, 0, cmd_end, "sdclock") == 1 {
-    return sdclock_cmd(line_buf, cmd_end, line_len);
-  }
-  if shell_word_matches(line_buf, 0, cmd_end, "sdmb") == 1 {
-    return sdmb_cmd(line_buf, cmd_end, line_len);
   }
   if shell_word_matches(line_buf, 0, cmd_end, "cachectl") == 1 {
     let cs: i64 = cmd_end + 1;
@@ -6582,6 +6247,9 @@ fn shell_dispatch() -> i64 {
     return fr;
   }
   if shell_word_matches(line_buf, 0, cmd_end, "tlsd") == 1 {
+    if CONFIG_TLS == 0 {
+      return shell_feature_off("tlsd", "CONFIG_TLS");
+    }
     return shell_dispatch_tlsd(line_buf, cmd_end, line_len);
   }
   if shell_word_matches(line_buf, 0, cmd_end, "tcpsink") == 1 {
@@ -6627,10 +6295,10 @@ fn shell_dispatch() -> i64 {
 
     let _ = tcp_conn_passive_open(server_id, loop_ip, server_port);
     let isn: u32 = scheduler_get_tick_count() + (3000 as u32);
-    // 2026-10-23: DWC2_MUTEX_ID -- see sshtest's own matching comment.
-    let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+    // 2026-10-23: USB_HC_MUTEX_ID -- see sshtest's own matching comment.
+    let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
     let open_status: i64 = tcp_conn_active_open(client_id, my_mac, my_mac, loop_ip, loop_ip, client_port, server_port, isn);
-    let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+    let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
     if open_status != 0 {
       let _ = uart_puts("httpecho: SYN send failed\n");
       return 0;
@@ -6824,10 +6492,10 @@ fn shell_dispatch() -> i64 {
 
     let _ = tcp_conn_passive_open(server_id, loop_ip, server_port);
     let isn: u32 = scheduler_get_tick_count() + (4000 as u32);
-    // 2026-10-23: DWC2_MUTEX_ID -- see sshtest's own matching comment.
-    let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+    // 2026-10-23: USB_HC_MUTEX_ID -- see sshtest's own matching comment.
+    let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
     let open_status: i64 = tcp_conn_active_open(client_id, my_mac, my_mac, loop_ip, loop_ip, client_port, server_port, isn);
-    let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+    let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
     if open_status != 0 {
       let _ = uart_puts("mqttecho: SYN send failed\n");
       return 0;
@@ -7073,17 +6741,17 @@ fn shell_dispatch() -> i64 {
     // test's own established precedent for the identical requirement.
     let _ = arp_cache_insert(loop_ip, my_mac);
 
-    // 2026-10-23: DWC2_MUTEX_ID (see that constant's own header
+    // 2026-10-23: USB_HC_MUTEX_ID (see that constant's own header
     // comment) -- socket_udp_send/_recv both reach netif_send_frame/
     // netif_recv_frame directly, and (like tcp_conn_active_open) are
     // ALSO called from boot-time self-tests, so this is wrapped at
     // this live call site rather than inside those shared functions.
     // Covers the whole send+poll+echo-reply sequence in one pair,
     // same shape as tls_service's own wrap.
-    let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+    let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
     let send_status: i64 = socket_udp_send(my_mac, loop_ip, loop_ip, client_port, echo_port, payload, text_len);
     if send_status != 0 {
-      let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+      let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
       let _ = uart_puts("udpecho: send failed (destination not ARP-resolved)\n");
       return 0;
     }
@@ -7106,7 +6774,7 @@ fn shell_dispatch() -> i64 {
       }
       poll_iter = poll_iter + 1;
     }
-    let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+    let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
 
     if echoed < 0 {
       let _ = uart_puts("udpecho: no echo received\n");
@@ -7147,10 +6815,10 @@ fn shell_dispatch() -> i64 {
 
     let _ = tcp_conn_passive_open(server_id, loop_ip, server_port);
     let isn: u32 = scheduler_get_tick_count() + (2000 as u32);
-    // 2026-10-23: DWC2_MUTEX_ID -- see sshtest's own matching comment.
-    let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+    // 2026-10-23: USB_HC_MUTEX_ID -- see sshtest's own matching comment.
+    let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
     let open_status: i64 = tcp_conn_active_open(client_id, my_mac, my_mac, loop_ip, loop_ip, client_port, server_port, isn);
-    let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+    let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
     if open_status != 0 {
       let _ = uart_puts("tcprtx: SYN send failed\n");
       return 0;
@@ -7167,13 +6835,13 @@ fn shell_dispatch() -> i64 {
     // genuinely gone -- exactly the condition this test needs -- so
     // this isn't treated as a failure, just two different paths to
     // the same real loss.
-    // 2026-10-23: DWC2_MUTEX_ID (see that constant's own header
+    // 2026-10-23: USB_HC_MUTEX_ID (see that constant's own header
     // comment) -- same gap as tcp_conn_poll's own matching fix, this
     // call site is outside that function so needs its own wrap.
     let drop_buf: mut ref i64 = shell_tcprtx_drop_buf_scratch_get();
-    let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+    let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
     let _ = netif_recv_frame(drop_buf, 64);
-    let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+    let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
 
     let _ = task_sleep_ticks((tcp_rtx_timeout_ticks() + (1 as u32)) as i64);
 
@@ -7319,21 +6987,17 @@ fn auth_max_fail_attempts() -> u32 {
 // TCP transport (connection slot TLSD_CONN, foreground, polled).
 // ------------------------------------------------------------------
 
-
 // ------------------------------------------------------------------
 // Record layer
 // ------------------------------------------------------------------
-
 
 // ------------------------------------------------------------------
 // Key schedule (RFC 8446 7.1, SHA-256)
 // ------------------------------------------------------------------
 
-
 // ------------------------------------------------------------------
 // Handshake (server side)
 // ------------------------------------------------------------------
-
 
 fn shell_dispatch_tlsd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   if cmd_end >= line_len { return tlsd_usage(); }

@@ -174,7 +174,10 @@ def main():
     open(src_path, 'w').write(src)
     km = open(KM).read()
     anchor = re.search(r'^use "(?:rt|core)/runtime\.vani";[^\n]*\n', km, re.M)
-    uses = ''.join(f'use "{t}";\n' for t in sorted(moved) if f'use "{t}";' not in km)
+    # board/driver/arch modules are pulled in by the config's
+    # board/<BOARD>/modules.vani, never by kernel_main directly
+    uses = ''.join(f'use "{t}";\n' for t in sorted(moved)
+                   if f'use "{t}";' not in km and t.split('/')[0] not in ('board', 'drivers', 'arch'))
     km = km[:anchor.end()] + uses + km[anchor.end():]
     open(KM, 'w').write(km)
     return 0

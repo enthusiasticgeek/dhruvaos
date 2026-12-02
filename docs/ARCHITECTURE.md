@@ -1,6 +1,7 @@
 # DhruvaOS architecture: layers, hardware abstraction, configuration
 
-Status: design, plus a migration in progress (started 2026-12-01).
+Status: steps 1-4 done (2026-12-02); the portable layers reach hardware
+only through HAL contracts, enforced by the build. Step 5 (Pi 4) pending.
 
 Goal: networking, WiFi, BLE, storage and the scheduler stop knowing which
 board they run on, so a new board means writing drivers and a board file,
@@ -72,18 +73,86 @@ function:
 - its error values.
 
 A driver implements a contract under the contract's function names.
-Each contract also has a QEMU-testable default or stub for when the
-feature is off. The first contracts follow from the existing code:
 
-| Contract | Functions (draft) | First implementation |
+### How a contract is written and enforced
+
+A contract file holds no code, only documentation and one line per name:
+
+```
+// contract: timer_now_us() -> u32
+//   Free-running microsecond counter ... Any context, never blocks, O(1).
+```
+
+Boards and drivers implement the names, usually as `#[inline]` wrappers
+over the chip-specific function (`timer_now_us()` is
+`mmio_read_u32(TIMER_CLO)` on the Pi 1). Inlining makes the boundary free
+at run time, and vanic's WCET model charges an `#[inline]` callee no call
+overhead, so budgets don't grow either.
+
+`tools/layer_deps.py --check` runs in every `build.sh` and fails the build
+if:
+
+- a portable layer (net, wifi, bt, fs, core, services, app, crypto) names
+  anything defined in drivers/, board/ or arch/ that is not a contract
+  name;
+- a portable layer contains a raw peripheral address (0x20xxxxxx,
+  0x7Exxxxxx, 0xFExxxxxx);
+- a contract name has no implementation in drivers/board/arch;
+- a contract line's signature differs from the implementation's.
+
+`tools/gen_hal_contract.py` regenerates a contract's name list from what
+the portable layers actually use of a driver directory, and refuses
+chip-named entries (`dwc2_*`, `rtl*`, `lan9512_*`), so a generic name
+must exist first. `--add NAME...` appends hand-chosen names with their
+real signatures.
+
+### The contracts (kernel/hal/)
+
+| Contract | What it covers | Pi 1 implementation |
 |---|---|---|
-| blockdev | `blockdev_read(lba, buf)`, `blockdev_write(lba, buf)`, `blockdev_count()` | bcm2835 SDHOST |
-| netdev | `netdev_tx(frame, len)`, `netdev_rx(buf) -> len`, `netdev_mac(out)`, `netdev_link_up()` | RTL8188CU (via wifi), LAN9512 |
-| wifi_radio | the current `wifi_radio_*` table (tx/rx/channel/connect report) | RTL8188CU |
-| hci_transport | `hci_cmd_send`, `hci_evt_poll`, `hci_acl_send`, `hci_acl_poll` | USB HCI over DWC2 |
-| console | `console_putc/puts`, RX queue | PL011 (+ UART TX queue) |
-| timer | `timer_now_us()`, tick programming, one-shot hrtimer | BCM2835 system timer |
-| irq | enable/disable/ack per line, dispatch hook | BCM2835 IC |
+| timer | `timer_now_us`, `timer_tick_program`, one-shot `timer_oneshot_{init,arm,ack}`, `delay*` | board/rpi1 (system timer C1/C3) |
+| platform | watchdog, real-HW detection, boot diagnostics, hardware RNG, OTP/serial, board shell commands, DHDL describe hooks | board/rpi1, drivers/videocore |
+| cpu | barriers, WFI, halt, context-switch/IRQ statistics | arch/armv6 |
+| console | UART TX queue, RX helpers, polled panic output, diagnostics | drivers/uart (PL011) |
+| blockdev | `blockdev_{read,write}[_once]`, batch, optional USB storage | drivers/sd (SDHOST), drivers/usb (MSD) |
+| usb | host-stack calls class code needs: bulk/interrupt transfers, HCI command/event/ACL, hub, HID queue, WiFi RX queue, controller lock `USB_HC_MUTEX_ID` | drivers/usb (DWC2) |
+| netdev | `usbnet_present/tx/rx` for wired adapters | drivers/net/usbnet.vani (CDC-ECM, LAN9512) |
+| wifi_radio | `wifi_radio_bind` (fills the frame tx/rx table) plus key install, BSSID, preamble, power-off, diagnostics | drivers/wifi (RTL8188CU) |
+| display | `display_mode_{open,get,release}`, GPIO | drivers/fb (VideoCore mailbox) |
+| power | CPU frequency governor, throttle status | drivers/videocore |
+
+The BLE host binds its HCI transport the same way WiFi binds its radio
+(`ble_radio_set_send_cmd_fn(usb_bt_hci_command)`), so `bt/` has no USB
+knowledge.
+
+A new board provides: `config/<board>.conf`, `kernel/board/<board>/`
+(`modules.vani` listing its drivers, the timer/platform implementations,
+`shell_cmds.vani`), and a driver for each contract it needs. With
+`layer_deps --check` passing, nothing above the HAL needs editing.
+
+## Kernel configuration
+
+`config/<board>.conf` -> `tools/genconfig.py` -> `kernel/config/config_gen.vani`
+(generated, gitignored; `build.sh CONFIG=config/<file>.conf`, default
+`config/rpi1.conf`). genconfig knows every key and its default, rejects
+unknown keys and unmet dependencies, and checks values:
+
+| Key | Default | Effect when `n` |
+|---|---|---|
+| CONFIG_WIFI | y (needs NET) | `wifi` shell command reports "not in this kernel build"; the WiFi RX task sleeps |
+| CONFIG_BLE | y | `ble` command off |
+| CONFIG_UI | y | `ui` command off; the UI task sleeps |
+| CONFIG_SSH | y (needs NET) | `sshd` command off |
+| CONFIG_TLS | y (needs NET) | `tlsd` and `kernelupload net` off (serial upload stays) |
+| CONFIG_NET, CONFIG_DHARAFS | y | not switchable yet: the update path and persistent config need them |
+| CONFIG_TICK_HZ | 1000 | scheduler tick rate (`SCHED_TICK_US` is derived from it); 100..1000, dividing 1000000 |
+| CONFIG_TICKLESS | y | idle tick skipping allowed at boot |
+
+Gates are `if CONFIG_X == 0 { ... }` on compile-time consts, which LLVM
+folds, so an enabled feature costs nothing. Tasks keep their fixed IDs
+and stack domains either way (a disabled feature's task just sleeps).
+`config/rpi1-minimal.conf` (no WiFi, BLE, UI or SSH) is built and booted
+by `test/qemu_config_minimal_test.py`.
 
 ## Migration plan (each step behaviour-preserving and verified)
 
@@ -102,9 +171,11 @@ Verification for every mechanical step:
    services, drivers, board, app.
 2. **Introduce the HAL contracts.** Make every cross-layer call go through
    a contract name. Example: DharaFS calls `blockdev_read`, not
-   `sdhost_read_block`.
+   `sdhost_read_block`. Done 2026-12-02: 723 portable->hardware references
+   to 0, gated by `layer_deps.py --check`.
 3. **Kernel config.** Add `config/rpi1.conf`, generate
    `config_gen.vani`, and have build.sh pick drivers from the config.
+   Done, with feature gates (see Kernel configuration).
 4. **Move the assembly.** Move `boot/*.S` into `arch/armv6/` and
    `board/rpi1/`.
 5. **Pi 4.** Rebase `kernel_main_rpi4.vani` onto the shared core, net and

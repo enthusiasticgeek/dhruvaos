@@ -143,7 +143,7 @@ fn netif_get_mac(out_buf: mut ref i64) -> i64 {
 // framing is just "the frame, on the wire." A frame whose total length
 // is an exact multiple of bulk_out_mps needs an explicit zero-length
 // packet afterward so the device knows the frame is complete instead
-// of waiting for more data that never comes (dwc2_net_bulk_out(...,
+// of waiting for more data that never comes (usb_net_bulk_out(...,
 // out_len=0) is exactly that ZLP, per its own comment).
 fn netif_send_frame(buf: mut ref i64, frame_len: i64) -> i64 {
   if frame_len > netif_frame_slot_size() {
@@ -175,85 +175,9 @@ fn netif_send_frame(buf: mut ref i64, frame_len: i64) -> i64 {
   if wifi_link_is_up() == 1 {
     return wifi_link_send_eth(buf, frame_len);
   }
-  if usb_net_get_kind() == (1 as u32) {
-    let mps: u32 = usb_net_get_bulk_out_mps();
-    let devaddr: u32 = usb_net_get_devaddr();
-    // BUG FOUND 2026-11-13 (live real-HW crash, matches "FATAL:
-    // dhruva_alloc_bytes out of memory -- requested 520 bytes" exactly
-    // -- see netif_tx_wrap_scratch_addr's own comment in boot/
-    // scratch_state.S): netif_send_frame is the single egress choke
-    // point for every outgoing frame, so a fresh per-call alloc here
-    // leaks on every DHCP retry/ARP/etc.
-    let chunk_buf: mut ref i64 = netif_tx_chunk_scratch_get();
-    let sent: i64 = 0;
-    let frame_len_u: u32 = frame_len as u32;
-    while sent < frame_len {
-      let remaining: i64 = frame_len - sent;
-      let chunk_len: i64 = if (remaining as u32) > mps { mps as i64 } else { remaining };
-      let ci: i64 = 0;
-      while ci < chunk_len {
-        let b: u32 = buf_read_byte(buf, (sent + ci) as u32);
-        let _ = buf_write_byte(chunk_buf, ci as u32, b);
-        ci = ci + 1;
-      }
-      let out_status: i64 = dwc2_net_bulk_out(devaddr, mps, chunk_buf, chunk_len);
-      if out_status != 0 {
-        return 0 - 1;
-      }
-      sent = sent + chunk_len;
-    }
-    if (frame_len_u % mps) == (0 as u32) {
-      let _ = dwc2_net_bulk_out(devaddr, mps, chunk_buf, 0);
-    }
-    return 0;
-  }
-  // Round 56: real LAN9512 TX framing -- an 8-byte vendor header
-  // (TX_CMD_A/TX_CMD_B, little-endian, per smsc95xx.h) prepended before
-  // the raw frame bytes. TX_CMD_A: frame length | FIRST_SEG_ (0x2000)
-  // | LAST_SEG_ (0x1000) -- this driver never splits a frame across
-  // multiple TX_CMD_A segments, so both bits are always set together.
-  // TX_CMD_B: frame length again, no ADD_CRC_DIS_/DIS_PADDING_/
-  // CSUM_ENABLE bits set -- the chip computes its own CRC, auto-pads
-  // short frames, and this driver doesn't use TX checksum offload,
-  // matching Linux's own smsc95xx_tx_fixup non-checksum path. Unlike
-  // CDC-ECM, no ZLP terminator is needed: TX_CMD_B's own length field
-  // tells the chip exactly how many bytes to expect, so an exact-
-  // multiple-of-mps frame doesn't need a "frame is really done" signal
-  // the way CDC-ECM's short-packet convention does.
-  if usb_net_get_kind() == (2 as u32) {
-    let mps2: u32 = usb_net_get_bulk_out_mps();
-    let devaddr2: u32 = usb_net_get_devaddr();
-    let frame_len_u2: u32 = frame_len as u32;
-    let total_len: i64 = frame_len + 8;
-    // BUG FOUND 2026-11-13 -- see netif_tx_wrap_scratch_addr's own
-    // comment in boot/scratch_state.S: this exact call site is the
-    // one whose 520-byte request matches the live FATAL's own message.
-    let wrapped_buf: mut ref i64 = netif_tx_wrap_scratch_get();
-    let _ = lan9512_build_tx_header(wrapped_buf, frame_len_u2);
-    let wi: i64 = 0;
-    while wi < frame_len {
-      let wb: u32 = buf_read_byte(buf, wi as u32);
-      let _ = buf_write_byte(wrapped_buf, (8 + wi) as u32, wb);
-      wi = wi + 1;
-    }
-    let chunk_buf2: mut ref i64 = netif_tx_chunk_scratch_get();
-    let sent2: i64 = 0;
-    while sent2 < total_len {
-      let remaining2: i64 = total_len - sent2;
-      let chunk_len2: i64 = if (remaining2 as u32) > mps2 { mps2 as i64 } else { remaining2 };
-      let ci2: i64 = 0;
-      while ci2 < chunk_len2 {
-        let b2: u32 = buf_read_byte(wrapped_buf, (sent2 + ci2) as u32);
-        let _ = buf_write_byte(chunk_buf2, ci2 as u32, b2);
-        ci2 = ci2 + 1;
-      }
-      let out_status2: i64 = dwc2_net_bulk_out(devaddr2, mps2, chunk_buf2, chunk_len2);
-      if out_status2 != 0 {
-        return 0 - 1;
-      }
-      sent2 = sent2 + chunk_len2;
-    }
-    return 0;
+  // wired USB NIC (CDC-ECM / LAN9512): hal/netdev, drivers/net/usbnet.vani
+  if usbnet_present() == (1 as u32) {
+    return usbnet_tx(buf, frame_len);
   }
   if netif_get_count() >= 4 {
     return 0 - 1;
@@ -341,131 +265,19 @@ fn netif_recv_frame(out_buf: mut ref i64, max_len: i64) -> i64 {
     }
     return wlen;
   }
-  if usb_net_get_kind() == (1 as u32) {
-    let mps: u32 = usb_net_get_bulk_in_mps();
-    let devaddr: u32 = usb_net_get_devaddr();
-    // BUG FOUND 2026-11-13 -- see netif_rx_chunk_scratch_addr's own
-    // comment in boot/scratch_state.S: netif_recv_frame is the single
-    // ingress funnel, polled continuously, so a fresh per-call alloc
-    // here leaks even faster than the TX-side leak in netif_send_frame.
-    let chunk_buf: mut ref i64 = netif_rx_chunk_scratch_get();
-    let total: i64 = 0;
-    let done: i64 = 0;
-    while done == 0 {
-      let got: i64 = dwc2_net_bulk_in(devaddr, mps, chunk_buf, mps as i64);
-      if got < 0 {
-        if total == 0 {
-          return 0 - 1;
-        }
-        done = 1;
-      } else {
-        if (total + got) > max_len {
-          return 0 - 1;
-        }
-        let ci: i64 = 0;
-        while ci < got {
-          let b: u32 = buf_read_byte(chunk_buf, ci as u32);
-          let _ = buf_write_byte(out_buf, (total + ci) as u32, b);
-          ci = ci + 1;
-        }
-        total = total + got;
-        if (got as u32) < mps {
-          done = 1;
-        }
-      }
-    }
-    // Round 60: packet filtering's own hook. A denied frame is simply
-    // dropped and reported as "nothing ready" this call -- no internal
-    // retry loop for another frame, since a real NIC delivers one frame
-    // at a time anyway (unlike the loopback queue below, which CAN have
-    // more queued, but returning -1 here just means the caller's own
-    // next poll dequeues whatever's next, same as any other "nothing
-    // ready" case already does).
-    if filter_check_frame(out_buf, total, 0 as u32) == (0 as u32) {
+  // wired USB NIC (CDC-ECM / LAN9512): hal/netdev, drivers/net/usbnet.vani
+  if usbnet_present() == (1 as u32) {
+    let ulen: i64 = usbnet_rx(out_buf, max_len);
+    if ulen < 0 {
       return 0 - 1;
     }
-    if netif_maybe_auto_answer_arp(out_buf, total) == 1 {
+    if filter_check_frame(out_buf, ulen, 0 as u32) == (0 as u32) {
       return 0 - 1;
     }
-    return total;
-  }
-  // Round 56: real LAN9512 RX framing (per smsc95xx.h/smsc95xx.c's own
-  // rx_fixup): a 4-byte RX status word, then NET_IP_ALIGN (2) padding
-  // bytes (matching lan9512_reset_and_init's own HW_CFG.RXDOFF=2
-  // setup), then the frame data itself, which includes a 4-byte FCS
-  // this driver trims off the end -- RX_STS_FL_ (bits 29:16) is the
-  // reported length INCLUDING that FCS. RX_STS_ES_ (bit 15, error
-  // summary) sets the frame is dropped outright. Deliberately assumes
-  // exactly one frame per USB transfer (this driver never enables
-  // HW_CFG_MEF_/turbo mode, matching lan9512_reset_and_init's own
-  // simplification) -- a real multi-frame-per-transfer response would
-  // need the same loop rx_fixup itself uses, not implemented here.
-  if usb_net_get_kind() == (2 as u32) {
-    let mps3: u32 = usb_net_get_bulk_in_mps();
-    let devaddr3: u32 = usb_net_get_devaddr();
-    // BUG FOUND 2026-11-13 -- see netif_rx_raw_scratch_addr's own
-    // comment in boot/scratch_state.S: this 520-byte call site is the
-    // likely DOMINANT contributor to the live "FATAL: dhruva_alloc_
-    // bytes out of memory -- requested 520 bytes" crash, since RX
-    // polling runs continuously regardless of whether a frame arrived.
-    let chunk_buf3: mut ref i64 = netif_rx_chunk_scratch_get();
-    let raw_buf: mut ref i64 = netif_rx_raw_scratch_get();
-    let raw_total: i64 = 0;
-    let done3: i64 = 0;
-    while done3 == 0 {
-      let got3: i64 = dwc2_net_bulk_in(devaddr3, mps3, chunk_buf3, mps3 as i64);
-      if got3 < 0 {
-        if raw_total == 0 {
-          return 0 - 1;
-        }
-        done3 = 1;
-      } else {
-        if (raw_total + got3) > (520 as i64) {
-          return 0 - 1;
-        }
-        let ci3: i64 = 0;
-        while ci3 < got3 {
-          let b3: u32 = buf_read_byte(chunk_buf3, ci3 as u32);
-          let _ = buf_write_byte(raw_buf, (raw_total + ci3) as u32, b3);
-          ci3 = ci3 + 1;
-        }
-        raw_total = raw_total + got3;
-        if (got3 as u32) < mps3 {
-          done3 = 1;
-        }
-      }
-    }
-    if raw_total < 6 {
+    if netif_maybe_auto_answer_arp(out_buf, ulen) == 1 {
       return 0 - 1;
     }
-    let rx_status: u32 = buf_read_u32_le(raw_buf, 0);
-    if lan9512_rx_status_has_error(rx_status) == (1 as u32) {
-      return 0 - 1; // RX_STS_ES_ (error summary) -- drop
-    }
-    let reported_len: u32 = lan9512_rx_status_frame_len(rx_status);
-    if (6 + (reported_len as i64)) > raw_total {
-      return 0 - 1;
-    }
-    let usable_len: i64 = (reported_len as i64) - 4; // drop trailing FCS
-    if (usable_len < 0) || (usable_len > max_len) {
-      return 0 - 1;
-    }
-    let ri: i64 = 0;
-    while ri < usable_len {
-      let rb: u32 = buf_read_byte(raw_buf, (6 + ri) as u32);
-      let _ = buf_write_byte(out_buf, ri as u32, rb);
-      ri = ri + 1;
-    }
-    // Round 60: packet filtering's own hook -- see the CDC-ECM branch
-    // above for why a denied frame is just dropped/reported "nothing
-    // ready" rather than internally retrying for another one.
-    if filter_check_frame(out_buf, usable_len, 0 as u32) == (0 as u32) {
-      return 0 - 1;
-    }
-    if netif_maybe_auto_answer_arp(out_buf, usable_len) == 1 {
-      return 0 - 1;
-    }
-    return usable_len;
+    return ulen;
   }
   if netif_get_count() <= 0 {
     return 0 - 1;
@@ -1079,9 +891,9 @@ fn tcpsink_cmd(port: u32) -> i64 {
   let _ = uart_puts("\n");
   let ctx: Sha256Ctx = sha256_init();
   let total: i64 = 0;
-  let t_accept_deadline: u32 = mmio_read_u32(TIMER_CLO);
+  let t_accept_deadline: u32 = timer_now_us();
   let t_first: u32 = 0 as u32;
-  let t_last: u32 = mmio_read_u32(TIMER_CLO);
+  let t_last: u32 = timer_now_us();
   let done: i64 = 0;
   let n_frames: i64 = 0;
   let n_ipv4: i64 = 0;
@@ -1089,7 +901,7 @@ fn tcpsink_cmd(port: u32) -> i64 {
   let n_syn: i64 = 0;
   while done == 0 {
     let _ = watchdog_kick();
-    let now: u32 = mmio_read_u32(TIMER_CLO);
+    let now: u32 = timer_now_us();
     let st: u32 = tcp_conn_get_state(conn_id);
     if (st == tcp_state_closed()) && (wrapping_sub(now, t_accept_deadline) > (60000000 as u32)) {
       let _ = uart_puts("tcpsink: no connection within 60 s (frames=");
@@ -1111,7 +923,7 @@ fn tcpsink_cmd(port: u32) -> i64 {
     if (st == tcp_state_fin_wait()) || (st == tcp_state_closed_final()) || (st == tcp_state_closing()) {
       done = 1;
     }
-    let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+    let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
     let flen: i64 = netif_recv_frame(frame, 1514);
     if flen > 0 {
       n_frames = n_frames + 1;
@@ -1125,14 +937,14 @@ fn tcpsink_cmd(port: u32) -> i64 {
         }
         let n: i64 = tcp_conn_handle_segment(conn_id, frame, flen, my_mac, dst_mac, payload, 1514);
         if n > 0 {
-          if total == 0 { t_first = mmio_read_u32(TIMER_CLO); }
+          if total == 0 { t_first = timer_now_us(); }
           ctx = sha256_update_heap(ctx, payload, n);
           total = total + n;
-          t_last = mmio_read_u32(TIMER_CLO);
+          t_last = timer_now_us();
         }
       }
     }
-    let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+    let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
   }
   let _ = netif_fg_session_set(0 as u32);
   let digest: [u8; 32] = sha256_finalize(ref ctx);

@@ -1,0 +1,265 @@
+// kernel/board/rpi1/shell_cmds.vani -- board-owned shell commands: diagnostics for this board's own devices (SD controller checkpoints, GPIO, framebuffer, SD clock/multiblock tuning). The portable shell hands them over via board_shell_owns/board_shell_dispatch (hal/platform).
+// (the shell_dispatch_* bodies moved verbatim 2026-12-02 from app/shell.vani)
+
+// hal/platform contract: 1 if the board handles this command word
+fn board_shell_owns(line_buf: mut ref i64, cmd_end: i64) -> i64 {
+  if shell_word_matches(line_buf, 0, cmd_end, "gpio") == 1 { return 1; }
+  if shell_word_matches(line_buf, 0, cmd_end, "fb") == 1 { return 1; }
+  if shell_word_matches(line_buf, 0, cmd_end, "sdckpt") == 1 { return 1; }
+  if shell_word_matches(line_buf, 0, cmd_end, "sentdump") == 1 { return 1; }
+  if shell_word_matches(line_buf, 0, cmd_end, "lrdump") == 1 { return 1; }
+  if shell_word_matches(line_buf, 0, cmd_end, "sdclock") == 1 { return 1; }
+  if shell_word_matches(line_buf, 0, cmd_end, "sdmb") == 1 { return 1; }
+  return 0;
+}
+
+// hal/platform contract: run a command board_shell_owns accepted
+fn board_shell_dispatch(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  if shell_word_matches(line_buf, 0, cmd_end, "gpio") == 1 { return shell_dispatch_gpio(line_buf, cmd_end, line_len); }
+  if shell_word_matches(line_buf, 0, cmd_end, "fb") == 1 { return shell_dispatch_fb(line_buf, cmd_end, line_len); }
+  if shell_word_matches(line_buf, 0, cmd_end, "sdckpt") == 1 { return shell_dispatch_sdckpt(); }
+  if shell_word_matches(line_buf, 0, cmd_end, "sentdump") == 1 { return shell_dispatch_sentdump(); }
+  if shell_word_matches(line_buf, 0, cmd_end, "lrdump") == 1 { return shell_dispatch_lrdump(); }
+  if shell_word_matches(line_buf, 0, cmd_end, "sdclock") == 1 { return sdclock_cmd(line_buf, cmd_end, line_len); }
+  if shell_word_matches(line_buf, 0, cmd_end, "sdmb") == 1 { return sdmb_cmd(line_buf, cmd_end, line_len); }
+  return 0 - 1;
+}
+
+fn shell_dispatch_sdckpt() -> i64 {
+  let _ = uart_puts("\n");
+  let _ = sd_wedge_checkpoint_print_one("PRE ", SD_WEDGE_CKPT_BLOCK_PRE);
+  let _ = sd_wedge_checkpoint_print_one("POST", SD_WEDGE_CKPT_BLOCK_POST);
+  return 0;
+}
+
+// TASK #357 follow-up (2026-10-19): prints whatever resume_pc_sentinel_
+// bad's own raw dump (kernel/arch/armv6/context_switch.S) last wrote to block 8226
+// -- the second, UART-bypassing copy of the same register/SPSR/
+// current_task dump the halt path's own print already attempts, added
+// specifically because that print has truncated at an unpredictable
+// point on every single real-HW occurrence captured so far. All zeros
+// here means the sentinel has never fired on this card since it was
+// last written with this build.
+fn shell_dispatch_sentdump() -> i64 {
+  let _ = uart_puts("\n");
+  let buf: mut ref i64 = sd_wedge_ckpt_scratch_get();
+  let status: i64 = blockdev_read_once(9842 as i64, buf);   // was 8226 (inside critical config copy A)
+  if status != 0 {
+    let _ = uart_puts("sentdump: read failed, status=");
+    let _ = uart_put_i64(status);
+    let _ = uart_puts("\n");
+    return 0;
+  }
+  let _ = uart_puts("resume_pc=0x");
+  let _ = uart_put_hex32(buf_read_u32(buf, 0 as u32));
+  let _ = uart_puts(" true_lr=0x");
+  let _ = uart_put_hex32(buf_read_u32(buf, 4 as u32));
+  let _ = uart_puts(" spsr=0x");
+  let _ = uart_put_hex32(buf_read_u32(buf, 8 as u32));
+  let _ = uart_puts(" current_task=");
+  let _ = uart_put_i64(buf_read_u32(buf, 12 as u32) as i64);
+  let _ = uart_puts("\n");
+  let i: u32 = 0 as u32;
+  while i < (13 as u32) {
+    let _ = uart_puts("r");
+    let _ = uart_put_i64(i as i64);
+    let _ = uart_puts("=0x");
+    let _ = uart_put_hex32(buf_read_u32(buf, (16 as u32) + (i * (4 as u32))));
+    let _ = uart_puts(" ");
+    i = i + (1 as u32);
+  }
+  let _ = uart_puts("\n");
+  return 0;
+}
+
+// DIAGNOSTIC (2026-10-22, true_lr=0 investigation): read back
+// lr_capture_ring's raw-SD persisted copy (block 8227, written by
+// resume_pc_sentinel_bad right after block 8226 above -- see that
+// ring's own .bss header comment in context_switch.S for format).
+// Each entry: tag (1=FIQ-USR, 2=FIQ-SVC, 3=IRQ-USR, 4=IRQ-SVC),
+// captured true_lr, staged spsr, TIMER_CLO at capture time. Answers
+// whether a bad true_lr was ever captured live for task 3 (IDLE), or a
+// good capture gets clobbered afterward.
+fn shell_dispatch_lrdump() -> i64 {
+  let _ = uart_puts("\n");
+  let buf: mut ref i64 = sd_wedge_ckpt_scratch_get();
+  let status: i64 = blockdev_read_once(9843 as i64, buf);   // was 8227 (inside critical config copy A)
+  if status != 0 {
+    let _ = uart_puts("lrdump: read failed, status=");
+    let _ = uart_put_i64(status);
+    let _ = uart_puts("\n");
+    return 0;
+  }
+  let i: u32 = 0 as u32;
+  while i < (16 as u32) {
+    let base: u32 = i * (20 as u32);
+    let _ = uart_puts("[");
+    let _ = uart_put_i64(i as i64);
+    let _ = uart_puts("] tag=");
+    let _ = uart_put_i64(buf_read_u32(buf, base) as i64);
+    let _ = uart_puts(" true_lr=0x");
+    let _ = uart_put_hex32(buf_read_u32(buf, base + (4 as u32)));
+    let _ = uart_puts(" spsr=0x");
+    let _ = uart_put_hex32(buf_read_u32(buf, base + (8 as u32)));
+    let _ = uart_puts(" timer_clo=0x");
+    let _ = uart_put_hex32(buf_read_u32(buf, base + (12 as u32)));
+    let _ = uart_puts(" task=");
+    let _ = uart_put_i64(buf_read_u32(buf, base + (16 as u32)) as i64);
+    let _ = uart_puts("\n");
+    i = i + (1 as u32);
+  }
+  return 0;
+}
+
+fn shell_dispatch_gpio(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  let usage: Str = "usage: gpio <pin> in|out|read|write <0|1>|pull none|up|down\n";
+  if cmd_end >= line_len {
+    let _ = uart_puts(usage);
+    return 0;
+  }
+  let pin_start: i64 = cmd_end + 1;
+  let pin_end: i64 = shell_find_space(line_buf, pin_start, line_len);
+  let pin: i64 = shell_parse_decimal(line_buf, pin_start, pin_end);
+  if (pin < 0) || (pin > 53) || (pin_end >= line_len) {
+    let _ = uart_puts(usage);
+    return 0;
+  }
+
+  let sub_start: i64 = pin_end + 1;
+  let sub_end: i64 = shell_find_space(line_buf, sub_start, line_len);
+
+  if shell_word_matches(line_buf, sub_start, sub_end, "in") == 1 {
+    let _ = gpio_set_function(pin, 0 as u32);
+    let _ = uart_puts("ok\n");
+    return 0;
+  }
+  if shell_word_matches(line_buf, sub_start, sub_end, "out") == 1 {
+    let _ = gpio_set_function(pin, 1 as u32);
+    let _ = uart_puts("ok\n");
+    return 0;
+  }
+  if shell_word_matches(line_buf, sub_start, sub_end, "read") == 1 {
+    let level: u32 = gpio_read(pin);
+    let _ = uart_puts("gpio ");
+    let _ = uart_put_i64(pin);
+    let _ = uart_puts(" = ");
+    let _ = uart_put_i64(level as i64);
+    let _ = uart_puts("\n");
+    return 0;
+  }
+  if shell_word_matches(line_buf, sub_start, sub_end, "write") == 1 {
+    if sub_end >= line_len {
+      let _ = uart_puts(usage);
+      return 0;
+    }
+    let val_start: i64 = sub_end + 1;
+    let val_end: i64 = shell_find_space(line_buf, val_start, line_len);
+    let val: i64 = shell_parse_decimal(line_buf, val_start, val_end);
+    let _ = gpio_write(pin, if val != 0 { 1 as u32 } else { 0 as u32 });
+    let _ = uart_puts("ok\n");
+    return 0;
+  }
+  if shell_word_matches(line_buf, sub_start, sub_end, "pull") == 1 {
+    if sub_end >= line_len {
+      let _ = uart_puts(usage);
+      return 0;
+    }
+    let pull_start: i64 = sub_end + 1;
+    let pull_end: i64 = shell_find_space(line_buf, pull_start, line_len);
+    let pull: u32 = if shell_word_matches(line_buf, pull_start, pull_end, "up") == 1 {
+      gpio_pull_up()
+    } else {
+      if shell_word_matches(line_buf, pull_start, pull_end, "down") == 1 { gpio_pull_down() } else { gpio_pull_none() }
+    };
+    let _ = gpio_set_pull(pin, pull);
+    let _ = uart_puts("ok (not verifiable under QEMU -- see docs/TODO.md)\n");
+    return 0;
+  }
+  let _ = uart_puts(usage);
+  return 0;
+}
+
+// Round 71: shell front end for the HDMI framebuffer (see fb_init's
+// own header comment above for the mailbox protocol/verification
+// scope). `fill` takes plain decimal R/G/B (0-255 each), not a hex
+// color code -- reuses shell_parse_decimal directly rather than
+// adding a new hex-string parser this shell doesn't otherwise need.
+fn shell_dispatch_fb(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  let usage: Str = "usage: fb init <w> <h> <bpp>|status|fill <x> <y> <r> <g> <b>\n";
+  if cmd_end >= line_len {
+    let _ = uart_puts(usage);
+    return 0;
+  }
+  let sub_start: i64 = cmd_end + 1;
+  let sub_end: i64 = shell_find_space(line_buf, sub_start, line_len);
+
+  if shell_word_matches(line_buf, sub_start, sub_end, "status") == 1 {
+    let _ = uart_puts("fb: base=0x");
+    let _ = uart_put_hex32(fb_base_get() as u32);
+    let _ = uart_puts(" size=0x");
+    let _ = uart_put_hex32(fb_size_get() as u32);
+    let _ = uart_puts(" pitch=0x");
+    let _ = uart_put_hex32(fb_pitch_get() as u32);
+    let _ = uart_puts("\n");
+    return 0;
+  }
+
+  if shell_word_matches(line_buf, sub_start, sub_end, "init") == 1 {
+    if sub_end >= line_len {
+      let _ = uart_puts(usage);
+      return 0;
+    }
+    let w_start: i64 = sub_end + 1;
+    let w_end: i64 = shell_find_space(line_buf, w_start, line_len);
+    let h_start: i64 = w_end + 1;
+    let h_end: i64 = shell_find_space(line_buf, h_start, line_len);
+    let bpp_start: i64 = h_end + 1;
+    let bpp_end: i64 = shell_find_space(line_buf, bpp_start, line_len);
+    if (w_end >= line_len) || (h_end >= line_len) {
+      let _ = uart_puts(usage);
+      return 0;
+    }
+    let w: i64 = shell_parse_decimal(line_buf, w_start, w_end);
+    let h: i64 = shell_parse_decimal(line_buf, h_start, h_end);
+    let bpp: i64 = shell_parse_decimal(line_buf, bpp_start, bpp_end);
+    let status: i64 = fb_init(w, h, if bpp > 0 { bpp } else { 32 });
+    if status == 0 {
+      let _ = uart_puts("ok\n");
+    } else {
+      let _ = uart_puts("error\n");
+    }
+    return 0;
+  }
+
+  if shell_word_matches(line_buf, sub_start, sub_end, "fill") == 1 {
+    let x_start: i64 = sub_end + 1;
+    let x_end: i64 = shell_find_space(line_buf, x_start, line_len);
+    let y_start: i64 = x_end + 1;
+    let y_end: i64 = shell_find_space(line_buf, y_start, line_len);
+    let r_start: i64 = y_end + 1;
+    let r_end: i64 = shell_find_space(line_buf, r_start, line_len);
+    let g_start: i64 = r_end + 1;
+    let g_end: i64 = shell_find_space(line_buf, g_start, line_len);
+    let b_start: i64 = g_end + 1;
+    let b_end: i64 = shell_find_space(line_buf, b_start, line_len);
+    if (x_end >= line_len) || (y_end >= line_len) || (r_end >= line_len) || (g_end >= line_len) {
+      let _ = uart_puts(usage);
+      return 0;
+    }
+    let x: i64 = shell_parse_decimal(line_buf, x_start, x_end);
+    let y: i64 = shell_parse_decimal(line_buf, y_start, y_end);
+    let r: u32 = (shell_parse_decimal(line_buf, r_start, r_end) & 255) as u32;
+    let g: u32 = (shell_parse_decimal(line_buf, g_start, g_end) & 255) as u32;
+    let b: u32 = (shell_parse_decimal(line_buf, b_start, b_end) & 255) as u32;
+    // pixo=1 (RGB, set by fb_init) means byte0=R,byte1=G,byte2=B in
+    // memory -- a native little-endian 32-bit word write therefore
+    // packs them as r | (g<<8) | (b<<16).
+    let color: u32 = r | (g << (8 as u32)) | (b << (16 as u32));
+    let _ = fb_fill_pixel(x, y, color);
+    let _ = uart_puts("ok\n");
+    return 0;
+  }
+  let _ = uart_puts(usage);
+  return 0;
+}
+
