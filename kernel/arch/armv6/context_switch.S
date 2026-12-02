@@ -1862,6 +1862,18 @@ scheduler_switch_from_irq_if_usr:
     and r2, r2, #0x1F
     cmp r2, #0x10
     beq scheduler_switch_from_irq
+    /* 2026-12-02: an IRQ that interrupted kernel (non-USR) code cannot
+     * switch tasks, so a task it woke waits for the next switch point.
+     * Count it and keep the last interrupted cpsr + pc (irq_from_kernel_get)
+     * so `latency show` can name the code. r2/r3 are scratch here. */
+    ldr r2, =IRQ_FROM_KERNEL
+    ldr r3, [r2, #0]
+    add r3, r3, #1
+    str r3, [r2, #0]
+    ldr r3, [r0, #0]
+    str r3, [r2, #4]
+    ldr r3, [r0, #64]
+    str r3, [r2, #8]
     cmp r1, #0
     beq scheduler_switch_from_irq_if_usr_stay
     ldr r2, =tick_count

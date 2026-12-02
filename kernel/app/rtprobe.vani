@@ -28,6 +28,11 @@ const RTP_PREV: i64 = 64;        // 16 words: task run-ticks at sleep start
 const RTP_CULPRIT: i64 = 128;    // worst late wake: task that ran most meanwhile
 const RTP_CULPRIT_TICKS: i64 = 132;
 const RTP_CULPRIT_LATE: i64 = 136;
+// 2026-12-02: worst wake later than 150 us, split at the hrtimer wake
+const RTP_W_LATE: i64 = 160;     // total lateness
+const RTP_W_IRQ: i64 = 164;      // deadline -> hrtimer woke the task
+const RTP_W_TASK: i64 = 168;     // task running when it was woken | eff prio << 8
+const RTP_MYPRIO: i64 = 172;     // this task's own priority
 const RTP_GAP_WORST: i64 = 140;  // worst FIQ tick-to-tick gap (us), timer_tick_dispatch
 const RTP_GAP_PC: i64 = 144;     // interrupted pc of the tick that ended it
 const RTP_GAP_COUNT: i64 = 148;  // gaps >= 2 ticks
@@ -54,6 +59,11 @@ fn rtprobe_init() -> i64 {
   return 0;
 }
 fn rtprobe_reset() -> i64 {
+  let _ = rtp_w(RTP_W_LATE, 0);
+  let _ = irq_from_kernel_reset();
+  let _ = irq_prof_reset();
+  let _ = crit_prof_reset();
+  let _ = uart_txq_prof_reset();
   let _ = rtp_w(RTP_COUNT, 0);
   let _ = rtp_w(RTP_SUM, 0);
   let _ = rtp_w(RTP_WORST, 0);
@@ -141,6 +151,7 @@ fn rtp_find_culprit() -> i64 {
 
 fn task_rtprobe() -> i64 {
   let _ = rtp_w(RTP_TASK, current_task_get() as i64);
+  let _ = rtp_w(RTP_MYPRIO, current_eff_prio() as i64);
   while true {
     if rtp(RTP_ON) == 0 {
       let _ = task_sleep_ms(3600000);   // woken by `latency start`
@@ -152,6 +163,12 @@ fn task_rtprobe() -> i64 {
       let late: u32 = wrapping_sub(timer_now_us(), target);
       if (rtp(RTP_ON) == 1) && (late < (0x80000000 as u32)) {
         let _ = rtp_record(late as i64);
+        if ((late as i64) > 150) && ((late as i64) > rtp(RTP_W_LATE)) {
+          let me: u32 = rtp(RTP_TASK) as u32;
+          let _ = rtp_w(RTP_W_LATE, late as i64);
+          let _ = rtp_w(RTP_W_IRQ, wrapping_sub(hrtimer_wakeinfo(me, 0 as u32), target) as i64);
+          let _ = rtp_w(RTP_W_TASK, hrtimer_wakeinfo(me, 1 as u32) as i64);
+        }
         if ((late as i64) > 5000) && ((late as i64) > rtp(RTP_CULPRIT_LATE)) {
           let best: i64 = rtp_find_culprit();
           let best_d: i64 = rtp(RTP_SCRATCH);
@@ -195,6 +212,50 @@ fn rtprobe_show() -> i64 {
   let _ = uart_put_i64(hrtimer_stat(0 as u32) as i64);
   let _ = uart_puts(" armed-late ");
   let _ = uart_put_i64(hrtimer_stat(2 as u32) as i64);
+  let _ = uart_puts("\n");
+  let _ = uart_puts("  IRQ handler worst us: prelude ");
+  let _ = uart_put_i64(irq_prof_get(6 as u32) as i64);
+  let _ = uart_puts(" usb-rxq ");
+  let _ = uart_put_i64(irq_prof_get(0 as u32) as i64);
+  let _ = uart_puts(" hrtimer ");
+  let _ = uart_put_i64(irq_prof_get(1 as u32) as i64);
+  let _ = uart_puts(" uart ");
+  let _ = uart_put_i64(irq_prof_get(2 as u32) as i64);
+  let _ = uart_puts(" tx-kick ");
+  let _ = uart_put_i64(irq_prof_get(3 as u32) as i64);
+  let _ = uart_puts(" whole ");
+  let _ = uart_put_i64(irq_prof_get(4 as u32) as i64);
+  let _ = uart_puts(" (");
+  let _ = uart_put_i64(irq_prof_get(5 as u32) as i64);
+  let _ = uart_puts(" IRQs)\n");
+  let _ = uart_puts("  masked worst us: crit section ");
+  let _ = uart_put_i64(crit_prof_get(0 as u32) as i64);
+  let _ = uart_puts(" (task ");
+  let _ = uart_put_i64(crit_prof_get(1 as u32) as i64);
+  let _ = uart_puts(") uart puts ");
+  let _ = uart_put_i64(uart_txq_stat(5 as u32) as i64);
+  let _ = uart_puts(" (");
+  let _ = uart_put_i64(uart_txq_stat(6 as u32) as i64);
+  let _ = uart_puts(" bytes)\n");
+  if rtp(RTP_W_LATE) > 0 {
+    let _ = uart_puts("  worst wake > 150 us: ");
+    let _ = uart_put_i64(rtp(RTP_W_LATE));
+    let _ = uart_puts(" us = deadline->wake ");
+    let _ = uart_put_i64(rtp(RTP_W_IRQ) & 0xFFFFFFFF);
+    let _ = uart_puts(" + wake->running ");
+    let _ = uart_put_i64(rtp(RTP_W_LATE) - (rtp(RTP_W_IRQ) & 0xFFFFFFFF));
+    let _ = uart_puts(", task ");
+    let _ = uart_put_i64(rtp(RTP_W_TASK) & 0xFF);
+    let _ = uart_puts(" was running at the wake (effective priority ");
+    let _ = uart_put_i64((rtp(RTP_W_TASK) >> 8) & 0xFF);
+    let _ = uart_puts(if ((rtp(RTP_W_TASK) >> 8) & 0xFF) <= rtp(RTP_MYPRIO) { ": it held a priority-ceiling lock at or above this task's priority -- the protocol's bounded blocking, not a scheduling fault)\n" } else { ")\n" });
+  }
+  let _ = uart_puts("  IRQs in kernel code (no switch possible): ");
+  let _ = uart_put_i64(irq_from_kernel_get(0 as u32) as i64);
+  let _ = uart_puts(", last cpsr 0x");
+  let _ = uart_put_hex32(irq_from_kernel_get(1 as u32));
+  let _ = uart_puts(" pc 0x");
+  let _ = uart_put_hex32(irq_from_kernel_get(2 as u32));
   let _ = uart_puts("\n");
   let _ = uart_puts("  FIQ tick gaps >= 2 ticks: ");
   let _ = uart_put_i64(rtp(RTP_GAP_COUNT));

@@ -53,6 +53,15 @@ fn hrtimer_init() -> i64 {
 // irq_dispatch's 130000-cycle WCET budget. Two passes at most: a second
 // is needed only if the earliest deadline expires while C3 is being
 // armed; anything still missed is caught by the tick-based fallback sleep.
+// 2026-12-02: per task, when the hrtimer woke it and which task was running
+// then (word 2t = CLO at wake, 2t+1 = current task | its effective
+// priority << 8, so a priority-ceiling boost is visible) -- splits a late wake
+// into "interrupt late" and "switch late" (rtprobe)
+static HRT_WAKEINFO: [u8; 128];
+fn hrtimer_wakeinfo(t: u32, which: u32) -> u32 {
+  if (t > (15 as u32)) || (which > (1 as u32)) { return 0 as u32; }
+  return mmio_read_u32(HRT_WAKEINFO + ((t * (2 as u32) + which) as i64) * 4);
+}
 fn hrt_service_masked() -> i64 {
   for pass from 0 to 2 {
     let now: u32 = timer_now_us();
@@ -66,6 +75,8 @@ fn hrt_service_masked() -> i64 {
         let ahead: u32 = wrapping_sub(mmio_read_u32(HRT_G + (t as i64) * 4), now);
         if (ahead >= (0x80000000 as u32)) || (ahead <= HRT_GUARD_US) {
           remaining = remaining ^ bit;
+          let _ = mmio_write_u32(HRT_WAKEINFO + (t as i64) * 8, now);
+          let _ = mmio_write_u32(HRT_WAKEINFO + (t as i64) * 8 + 4, current_task_get() | (current_eff_prio() << (8 as u32)));
           let _ = dhruva_wake_task(t as u32);
         } else if (have_next == (0 as u32)) || (ahead < wrapping_sub(next, now)) {
           next = wrapping_add(now, ahead);
@@ -89,7 +100,10 @@ fn hrt_service_masked() -> i64 {
 
 // System timer 3 match (irq_dispatch).
 // 2026-12-01: 6600 -- dhruva_wake_task is vani now (was charged 10 as a C extern)
-#[wcet(cycles=6600)]
+// 2026-12-02: 9000 -- records wake time + running task and its effective
+// priority per woken task (HRT_WAKEINFO: two stores, current_task_get and
+// current_eff_prio inside the 16-task loop)
+#[wcet(cycles=9000)]
 fn hrtimer_irq() -> i64 {
   if timer_oneshot_ack() == (0 as u32) {
     return 0;

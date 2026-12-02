@@ -1,6 +1,29 @@
 // kernel/board/rpi1/irq.vani -- IRQ demultiplexer (BCM2835 interrupt controller -> handlers)
 // (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
 
+// 2026-12-02: per-section IRQ handler timing (hal/platform irq_prof_*):
+// worst-case microseconds of each irq_dispatch section since the last
+// reset, so a long handler shows up by name in `latency show`.
+// words: 0 USB RX queue, 1 hrtimer, 2 UART (RX/TX), 3 TX kick, 4 whole
+// dispatch, 5 dispatch count, 6 prelude (tickless catch-up + scheduling
+// decision)
+static IRQ_PROF: [u8; 32];
+#[inline]
+fn irq_prof_max(word: i64, v: u32) -> i64 {
+  if v > mmio_read_u32(IRQ_PROF + word * 4) {
+    let _ = mmio_write_u32(IRQ_PROF + word * 4, v);
+  }
+  return 0;
+}
+fn irq_prof_get(i: u32) -> u32 {
+  if i > (6 as u32) { return 0 as u32; }
+  return mmio_read_u32(IRQ_PROF + (i as i64) * 4);
+}
+fn irq_prof_reset() -> i64 {
+  for w from 0 to 7 { let _ = mmio_write_u32(IRQ_PROF + w * 4, 0 as u32); }
+  return 0;
+}
+
 // ROUND 2026-09-18 (task #246): simplified -- the timer tick moved to
 // its own FIQ-exclusive dispatch (timer_tick_dispatch above); this
 // function now handles only UART RX (the one remaining ordinary-IRQ
@@ -33,6 +56,7 @@
 // 2026-12-01: 610000 (estimate 604857). Not new work: the RX echo loop (128 bytes, up to 3 echoed characters each) pushes into the UART TX queue, which was asm (a flat 10 cycles per push) and is vani now, so each push is counted for real; one FIFO kick at the end instead of one per byte
 #[wcet(cycles=610000)]
 fn irq_dispatch() -> i64 {
+  let pts: u32 = timer_now_us();
   let _ = tickless_irq_catch_up();   // 2026-12-01: leave a tickless-idle skip first
   let _ = scheduling_decision_prelude();
   let was_timer_tick: i64 = 0;
@@ -40,13 +64,16 @@ fn irq_dispatch() -> i64 {
   // 2026-11-30: USB (IRQ 9) -- only DWC2 channel 1 (the permanently
   // pending WiFi bulk-IN) is unmasked: move the completed transfer into
   // the RX ring and re-arm immediately (usb_rxq_irq, runtime_stubs.c).
+  let pt0: u32 = timer_now_us();
   if (mmio_read_u32(IC_PENDING1) & (0x200 as u32)) != (0 as u32) {
     let _ = usb_rxq_irq();
   }
   // 2026-12-01: system timer compare 3 -> due task_sleep_until_us wake-ups
+  let pt1: u32 = timer_now_us();
   if (mmio_read_u32(IC_PENDING1) & (0x8 as u32)) != (0 as u32) {
     let _ = hrtimer_irq();
   }
+  let pt2: u32 = timer_now_us();
   let ic_pending2: i64 = IC_PENDING2;
   let pending2: u32 = mmio_read_u32(ic_pending2);
   if (pending2 & (0x02000000 as u32)) != (0 as u32) {
@@ -316,7 +343,16 @@ fn irq_dispatch() -> i64 {
   // function is UART-RX-only now -- was_timer_tick is always 0 here,
   // by construction, so that gated block would never have executed
   // again anyway.
+  let pt3: u32 = timer_now_us();
   let _ = uart_txq_kick_nb();   // 2026-12-01: send what this interrupt queued (one kick, not one per byte)
+  let pt4: u32 = timer_now_us();
+  let _ = irq_prof_max(0, wrapping_sub(pt1, pt0));
+  let _ = irq_prof_max(1, wrapping_sub(pt2, pt1));
+  let _ = irq_prof_max(2, wrapping_sub(pt3, pt2));
+  let _ = irq_prof_max(3, wrapping_sub(pt4, pt3));
+  let _ = irq_prof_max(4, wrapping_sub(pt4, pts));
+  let _ = irq_prof_max(6, wrapping_sub(pt0, pts));
+  let _ = mmio_write_u32(IRQ_PROF + 20, wrapping_add(mmio_read_u32(IRQ_PROF + 20), 1 as u32));
   return was_timer_tick;
 }
 
