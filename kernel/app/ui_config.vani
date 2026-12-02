@@ -1,0 +1,207 @@
+// kernel/app/ui_config.vani -- display/HID UI configuration and status
+// (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
+
+// 2026-11-30: dedicated WiFi RX task -- event-driven. The USB IRQ moves
+// each completed bulk-IN transfer into the RX ring and wakes this task
+// (usb_rxq_service -> sleep_until = now, only out of a timed sleep), so
+// frames are handled within one scheduler tick instead of the old 500 ms
+// / 100 ms poll. The 1 s sleep is only a safety net for a missed wake.
+// Stays out of foreground network sessions (they consume frames
+// themselves).
+// ---------------------------------------------------------------------
+// 2026-11-30: display + input UI (kernel/ui/ui.vani). Configuration lives in
+// critical_config key "ui" (8 bytes: version 1, display mode 0 off /
+// 1 console / 2 desktop, hid 0/1, 0, width u16, height u16; 0x0 = auto)
+// and defaults to everything off. The task always exists (one slot, its
+// stack domain is pre-reserved anyway) but with display and HID off it
+// sleeps indefinitely: no CPU, no framebuffer, no USB polling.
+// ---------------------------------------------------------------------
+
+// A keyboard character into the shell, exactly as the UART RX IRQ does it
+// (push, echo, wake on a complete line). Called from the UI task.
+#[no_mangle]
+fn ui_shell_inject(c: u32) -> i64 {
+  let crit: u32 = dhruva_crit_enter();
+  let line_len_before: u32 = shell_get_line_len();
+  let _ = shell_rx_push_char(c);
+  let echo_state: u32 = shell_get_echo_state();
+  let new_echo_state: u32 = shell_echo_char(echo_state, c, line_len_before);
+  let _ = shell_set_echo_state(new_echo_state);
+  let _ = dhruva_crit_exit(crit);
+  // the UART echo path (uart_putc_nonblocking) is not mirrored; mirror the
+  // same echo to the HDMI console here, in task context, with the same
+  // rules -- including no echo while a password is being typed
+  let suppressed: i64 = if echo_state == shell_echo_state_suppress() { 1 } else { 0 };
+  if (c == (13 as u32)) || (c == (10 as u32)) {
+    let _ = con_putc(13 as u32);
+    let _ = con_putc(10 as u32);
+  } else if (c == (8 as u32)) || (c == (127 as u32)) {
+    if (suppressed == 0) && (line_len_before > (0 as u32)) {
+      let _ = con_putc(8 as u32);
+      let _ = con_putc(32 as u32);
+      let _ = con_putc(8 as u32);
+    }
+  } else if suppressed == 0 {
+    let _ = con_putc(c);
+  }
+  if shell_line_ready_get() == (1 as u32) {
+    let _ = shell_task_wake();
+  }
+  return 0;
+}
+
+// Read the stored configuration and apply it. Caller holds the FS mutex
+// (SD read + mailbox serialization). cfg: >= 256-byte scratch.
+fn ui_config_load_and_apply(cfg: mut ref i64) -> i64 {
+  let mode: u32 = 0 as u32;
+  let hid: u32 = 0 as u32;
+  let w: u32 = 0 as u32;
+  let h: u32 = 0 as u32;
+  let n: i64 = critical_config_read("ui", cfg);
+  if (n >= 8) && (buf_read_byte(cfg, 0 as u32) == UI_CFG_VERSION) {
+    mode = buf_read_byte(cfg, 1 as u32);
+    hid = buf_read_byte(cfg, 2 as u32);
+    w = buf_read_byte(cfg, 4 as u32) | (buf_read_byte(cfg, 5 as u32) << (8 as u32));
+    h = buf_read_byte(cfg, 6 as u32) | (buf_read_byte(cfg, 7 as u32) << (8 as u32));
+  }
+  if (mode == (0 as u32)) && (hid == (0 as u32)) {
+    return 0;
+  }
+  let r: i64 = ui_apply(mode, hid, w, h);
+  let _ = uart_puts("ui: display ");
+  let _ = uart_puts(ui_mode_name(ui_mode_get()));
+  let _ = uart_puts(", hid ");
+  let _ = uart_puts(if ui_hid_get() == (1 as u32) { "on" } else { "off" });
+  if ui_mode_get() != (0 as u32) {
+    let _ = uart_puts(", ");
+    let _ = uart_put_i64(ui_fb_w_get() as i64);
+    let _ = uart_puts("x");
+    let _ = uart_put_i64(ui_fb_h_get() as i64);
+  }
+  if r != 0 {
+    let _ = uart_puts(" (display failed: ");
+    let _ = uart_put_i64(r);
+    let _ = uart_puts(")");
+  }
+  let _ = uart_puts("\n");
+  return r;
+}
+
+const UI_CFG_VERSION: u32 = 1;
+
+fn ui_mode_name(m: u32) -> Str {
+  if m == (1 as u32) { return "console"; }
+  if m == (2 as u32) { return "desktop"; }
+  return "off";
+}
+
+// Reconfigure from the shell (FS mutex already held by shell dispatch):
+// pause the UI task between steps, apply, resume, persist.
+fn ui_apply_and_save(mode: u32, hid: u32, w: u32, h: u32) -> i64 {
+  let tries: i64 = 0;
+  while (ui_pause() == (0 as u32)) && (tries < 200) {
+    let _ = task_sleep_ms(1);
+    tries = tries + 1;
+  }
+  let r: i64 = ui_apply(mode, hid, w, h);
+  let _ = ui_resume();
+  let buf: mut ref i64 = dhruva_scratch_slot(77, 8);   // 77: ui config record
+  let _ = buf_write_byte(buf, 0 as u32, UI_CFG_VERSION);
+  let _ = buf_write_byte(buf, 1 as u32, if r == 0 { mode } else { ui_mode_get() });
+  let _ = buf_write_byte(buf, 2 as u32, hid);
+  let _ = buf_write_byte(buf, 3 as u32, 0 as u32);
+  let _ = buf_write_byte(buf, 4 as u32, w & (0xFF as u32));
+  let _ = buf_write_byte(buf, 5 as u32, (w >> (8 as u32)) & (0xFF as u32));
+  let _ = buf_write_byte(buf, 6 as u32, h & (0xFF as u32));
+  let _ = buf_write_byte(buf, 7 as u32, (h >> (8 as u32)) & (0xFF as u32));
+  let wr: i64 = critical_config_write("ui", buf, 8, 0 as u32);
+  if r == (0 - 1) {
+    let _ = uart_puts("ui: out of arena memory\n");
+  }
+  if r == (0 - 2) {
+    let _ = uart_puts("ui: framebuffer refused by the firmware (or outside the mapped VideoCore window) -- display stays off\n");
+  }
+  if wr < 0 {
+    let _ = uart_puts("ui: WARNING setting applied but not saved (critical_config write failed)\n");
+  }
+  return r;
+}
+
+fn ui_print_status() -> i64 {
+  let _ = uart_puts("ui: display ");
+  let _ = uart_puts(ui_mode_name(ui_mode_get()));
+  if ui_mode_get() != (0 as u32) {
+    let _ = uart_puts(" ");
+    let _ = uart_put_i64(ui_fb_w_get() as i64);
+    let _ = uart_puts("x");
+    let _ = uart_put_i64(ui_fb_h_get() as i64);
+    let _ = uart_puts(" 16bpp");
+  }
+  let _ = uart_puts(", hid ");
+  let _ = uart_puts(if ui_hid_get() == (1 as u32) { "on" } else { "off" });
+  let _ = uart_puts(", arena ");
+  let _ = uart_put_i64((ui_arena_used_get() / (1024 as u32)) as i64);
+  let _ = uart_puts(" KB\n");
+  let _ = uart_puts("hid poller: on=");
+  let _ = uart_put_i64(usb_hq_stat_get(0 as u32) as i64);
+  let _ = uart_puts(" irqs=");
+  let _ = uart_put_i64(usb_hq_stat_get(2 as u32) as i64);
+  let _ = uart_puts(" stuck=");
+  let _ = uart_put_i64(usb_hq_stat_get(3 as u32) as i64);
+  let _ = uart_puts(" drops=");
+  let _ = uart_put_i64(usb_hq_stat_get(4 as u32) as i64);
+  let _ = uart_puts(" queued=");
+  let _ = uart_put_i64(usb_hq_stat_get(5 as u32) as i64);
+  let _ = uart_puts("\n");
+  let i: u32 = 0 as u32;
+  while i < (4 as u32) {
+    if usb_hq_get(i, 0 as u32) == (1 as u32) {
+      let _ = uart_puts("  ");
+      let _ = uart_puts(if usb_hq_get(i, 4 as u32) == (1 as u32) { "keyboard" } else { "mouse   " });
+      let _ = uart_puts(" addr=");
+      let _ = uart_put_i64(usb_hq_get(i, 1 as u32) as i64);
+      let _ = uart_puts(" ep=");
+      let _ = uart_put_i64(usb_hq_get(i, 2 as u32) as i64);
+      let _ = uart_puts(" mps=");
+      let _ = uart_put_i64(usb_hq_get(i, 3 as u32) as i64);
+      let _ = uart_puts(" every=");
+      let _ = uart_put_i64(usb_hq_get(i, 6 as u32) as i64);
+      let _ = uart_puts("ms ");
+      let _ = uart_puts(if usb_sx_route_get(usb_hq_get(i, 1 as u32)) != (0 as u32) { "split" } else { "direct" });
+      let _ = uart_puts(if usb_hq_get(i, 7 as u32) == (1 as u32) { " active" } else { " inactive" });
+      let _ = uart_puts(" polls=");
+      let _ = uart_put_i64(usb_hq_get(i, 8 as u32) as i64);
+      let _ = uart_puts(" reports=");
+      let _ = uart_put_i64(usb_hq_get(i, 9 as u32) as i64);
+      let _ = uart_puts(" naks=");
+      let _ = uart_put_i64(usb_hq_get(i, 10 as u32) as i64);
+      let _ = uart_puts(" nyets=");
+      let _ = uart_put_i64(usb_hq_get(i, 11 as u32) as i64);
+      let _ = uart_puts(" errs=");
+      let _ = uart_put_i64(usb_hq_get(i, 12 as u32) as i64);
+      let _ = uart_puts(" stalls=");
+      let _ = uart_put_i64(usb_hq_get(i, 13 as u32) as i64);
+      let _ = uart_puts("\n");
+    }
+    i = i + (1 as u32);
+  }
+  let _ = uart_puts("split control: xfers=");
+  let _ = uart_put_i64(usb_sx_stat_get(0 as u32) as i64);
+  let _ = uart_puts(" ok=");
+  let _ = uart_put_i64(usb_sx_stat_get(1 as u32) as i64);
+  let _ = uart_puts(" fail=");
+  let _ = uart_put_i64(usb_sx_stat_get(2 as u32) as i64);
+  let _ = uart_puts(" stall=");
+  let _ = uart_put_i64(usb_sx_stat_get(3 as u32) as i64);
+  let _ = uart_puts(" nyet=");
+  let _ = uart_put_i64(usb_sx_stat_get(4 as u32) as i64);
+  let _ = uart_puts(" nak-retry=");
+  let _ = uart_put_i64(usb_sx_stat_get(5 as u32) as i64);
+  let _ = uart_puts(" xacterr=");
+  let _ = uart_put_i64(usb_sx_stat_get(6 as u32) as i64);
+  let _ = uart_puts(" timeouts=");
+  let _ = uart_put_i64(usb_sx_stat_get(7 as u32) as i64);
+  let _ = uart_puts("\n");
+  return 0;
+}
+

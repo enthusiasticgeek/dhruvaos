@@ -1,0 +1,428 @@
+// kernel/core/util.vani -- byte-buffer and arithmetic helpers
+// (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
+
+// DharaFS persisted-checkpoint plan, foreground catch-up (2026-10-30):
+// dedicated buffers for the `dharafs catchup` shell command's own
+// dharafs_compact() calls -- see scratch_state.S's own comment on
+// dharafs_catchup_buf_addr for why these can't share the generic
+// scratch buffers above or task_e's own compact_buf/etc.
+// DharaFS Phase 3 (Round C, 2026-10-30): dedicated buffers for the
+// honest-ENOSPC reclaim-then-retry -- see dharafs_compact_drain_one_
+// pass's own header comment for why these can't share dharafs_catchup_
+// buf/etc above or task_e's own compact_buf/etc.
+// NAND-FTL ECC side-table one-sector RAM cache (boot/dharafs_ecc_
+// state.S) -- see its own header comment for why this is a single
+// cached sector, not the whole 577-sector table, and why it must be
+// explicitly flushed at well-known points rather than on every write.
+// DharaFS NAND-FTL wear-leveling table one-sector RAM cache
+// (boot/dharafs_wear_state.S) -- same shape/reasoning as the ECC cache
+// above.
+// DharaFS two-tier bad-block classification (2026-10-31, boot/dharafs_
+// suspect_state.S) -- see dharafs_badblock_report_failure's own header
+// comment for the full policy.
+// Bare-"ls" result cache (2026-11-21, boot/dharafs_lscache_state.S) --
+// see that file's own header comment for the full "why".
+// Runtime real-hardware-vs-QEMU detection (2026-11-21, boot/hwdetect_
+// state.S) -- see hardware_is_real_hw_get's own call site comment
+// (kernel_main, right before watchdog_init) for the full "why".
+// 2026-11-26: ML-KEM-768 polynomial pool (boot/mlkem_scratch.S).
+// Round 180: SSH-2.0 server persistent scratch -- see
+// boot/ssh_scratch.S's own header comment.
+// X25519 (RFC 7748) persistent scratch buffers -- see
+// boot/x25519_scratch.S's own header comment.
+// Round 49: dharafs_log_append_raw's own persistent scratch -- see
+// boot/scratch_state.S's own comment on each buffer's exact role.
+// Same "never dhruva_alloc_bytes on every call" discipline as every
+// other buffer in that file (a log append is meant to be called
+// repeatedly at runtime, not once at boot).
+// Round 48 bug fix (found during round 49's own audit): dharafs_write_
+// verified_raw/dharafs_read_verified_checked need persistent scratch
+// too -- see boot/scratch_state.S's own comment.
+// Round 50: dharafs_attr_check_write's own persistent scratch -- see
+// boot/scratch_state.S's own comment.
+// BUG FIX: dharafs_rename/shell `mv`'s own NEW-path buffer -- see
+// boot/scratch_state.S's own comment.
+// Round 66: gatt_att_send/_recv's own outgoing/incoming ACL+L2CAP+ATT
+// PDU buffers -- see boot/scratch_state.S's own comment.
+// Round 66: GATT's own discovered-services/characteristics tables --
+// see boot/gatt_state.S's own header comment for the full design (why
+// every accessor is single-field, at most 2 args). Every index/value
+// parameter here is deliberately u32, not i64 -- this project's own
+// well-documented AAPCS gotcha (a `mut ref i64`/single-register value
+// before an i64 forces the i64 to an even-aligned register pair,
+// shifting where a naively-assumed "next argument" actually lands;
+// see context_switch_state.S's own task_sleep_ticks comment) means two
+// i64 PARAMETERS in a row would place the second one in r2:r3, not r1
+// as this file's own two-argument asm accessors (index in r0, value in
+// r1, nothing more) actually expect. u32 sidesteps the whole class:
+// each stays in exactly one register, matching diag_ring_push's own
+// same fix for the identical reason.
+// Round 66 follow-up: 128-bit custom UUID storage for both discovery
+// tables -- see boot/gatt_state.S's own follow-up header comment.
+// Round 66 follow-up: notifications/indications -- per-characteristic
+// discovered CCCD handle, plus the most recent Notification/
+// Indication's own value handle (single global, one active connection
+// at a time in this project's own driver model). See boot/gatt_
+// state.S's own follow-up header comment.
+// Round 66: GATT SERVER's own attribute database -- see boot/gatt_
+// server_state.S's own header comment for the full design (flat,
+// handle-ordered, handle == index+1, value bytes via a caller-
+// computed combined index).
+// BUG FIX: ping/ifconfig/tcpecho/udpecho/tcprtx's own persistent
+// scratch -- see boot/scratch_state.S's own comment.
+// BUG FIX: sha256_hash's own internal working buffers -- see
+// boot/scratch_state.S's own comment on the exact worst-case sizing.
+// Real authentication: HMAC-SHA256/PBKDF2-HMAC-SHA256 state + the
+// user credential table -- see boot/auth_state.S's own file comment.
+// Task #193: SSH authorized-keys table -- see boot/ssh_auth_state.S's
+// own file comment for the full security-gap writeup.
+// Task #164 (WPA2) groundwork: a SEPARATE HMAC-SHA1/PBKDF2-HMAC-SHA1
+// scratch set (boot/wpa2_hmac_state.S) -- see that file's own header
+// comment for why this can't just reuse the HMAC-SHA256 scratch above
+// (two logically independent subsystems can genuinely run at the same
+// time on this project's preemptive scheduler).
+// Task #164 (WPA2) groundwork: AES-CCMP scratch (boot/aes_ccmp_scratch.S).
+// Task #164 (WPA2) groundwork: EAPOL-Key scratch (boot/eapol_key_scratch.S).
+// Task #164 (WPA2) groundwork: PTK derivation scratch (boot/wpa_ptk_scratch.S).
+// Task #164 (WPA2) groundwork: 4-way handshake state (boot/wpa_handshake_state.S).
+// Round 69: dedicated AEAD + per-block-metadata scratch, see
+// boot/dharafs_crypto2_state.S's own header comment for why this is
+// deliberately separate from TLS's own AEAD scratch. Fixed static
+// buffers (matching media_crypto_state.S's own style), so only a
+// getter is needed -- no boot-time _set(dhruva_alloc_bytes(...)) call.
+// ROUND 2026-09-20 (task #279): see fault_inject_state.S's own header
+// comment ("stuck:") for the full design.
+// ROUND 2026-09-20 (task #280): see fault_inject_state.S's own header
+// comment ("stuckceiling:"/"stuckmutex:") for the full design.
+// boot/usb_power_state.S (task #197 follow-up, real-HW USB bring-up
+// investigation, 2026-10-02) -- see that file's own header comment
+// for the full "why" (VideoCore mailbox SET_POWER_STATE for the USB
+// HCD power domain, a real bare-metal Pi requirement this driver has
+// never performed, untestable under QEMU since its raspi1ap model
+// never power-gates the DWC2 block at all).
+// 2026-11-09 -- see usb_power_off's own header comment (boot/
+// usb_power_state.S) for the full "why" (real-HW USB-device-wedge
+// investigation: a genuinely different, SoC-internal power gate from
+// either already-tried, already-ruled-out mechanism).
+// RTOS-boot-time hardening, USB follow-up (2026-11-01) -- see that same
+// file's own matching header comment for usb_probe0_pending's full
+// "why" (mirrors dharafs_recovery_active's own RAM-only deferred-work
+// pattern, just for USB device0 enumeration instead of DharaFS Tier 3).
+// 2026-11-20 (real-HW USB2.0 HS bring-up, root-cause follow-up): see
+// boot/usb_power_state.S's own header comment on dwc2_phy_is_hs for
+// the full "why" -- dwc2_reassert_core_config_post_port_reset() needs
+// to know which PHY mode dwc2_select_phy_mode() actually selected.
+// Round 35 (boot/scratch_state.S): dwc2_bulk_out/dwc2_bulk_in's own
+// dedicated 512-byte DMA buffer, separate from dwc2_dma_scratch (64
+// bytes, control transfers only) -- see that state file's own comment
+// for why a full sector's worth of headroom is a real, not
+// speculative, need (READ(10)/WRITE(10)).
+fn ptr_to_u32(p: mut ref i64) -> u32 { return ref_addr(p) as u32; }  // was an asm identity shim
+
+// Phase 3 task #4 -- boot/dharafs_buf.S. Every parameter here is `u32`, not
+// `i64`, specifically to avoid the AAPCS argument/return-register bug
+// classes task #3 hit -- see that file's header for why this sidesteps
+// them by construction.
+
+// Scheduler-speedup sweep follow-up (2026-10-15, user's own explicit
+// "byte-wise to word-wise copy sweep" request): generic buffer-to-
+// buffer copy, 4 bytes at a time via the existing buf_read_u32/
+// buf_write_u32 primitives above whenever dst_offset and src_offset
+// land on the SAME alignment phase mod 4 (every structured-record
+// copy this file does moves data to/from a fixed, already-4-aligned
+// header offset -- e.g. DharaFS's own record payload always starts
+// at byte 64 -- so this is the common case, not a rare one), falling
+// back to a plain byte-at-a-time copy for the unaligned lead/tail (or
+// the whole span, if the two offsets' phases don't match at all) --
+// never wrong, just not faster, when alignment doesn't line up. Both
+// buffers' own base pointers are already relied on being at least
+// 4-byte aligned throughout this entire file (every existing
+// buf_write_u32/buf_read_u32 call at a fixed offset already assumes
+// this, going all the way back to Phase 3's own dharafs_buf.S) --
+// this adds no new assumption, just a new way to use an old one.
+// Never pass `len` as a bare parameter name here -- see this
+// project's own standing memory on why.
+fn buf_copy_bytes(dst: mut ref i64, dst_offset: u32, src: mut ref i64, src_offset: u32, byte_count: u32) -> i64 {
+  let same_phase: i64 = if (dst_offset % (4 as u32)) == (src_offset % (4 as u32)) { 1 } else { 0 };
+  let lead_bytes: u32 = if same_phase == 1 { ((4 as u32) - (dst_offset % (4 as u32))) % (4 as u32) } else { byte_count };
+  let lead_bytes_capped: u32 = if lead_bytes > byte_count { byte_count } else { lead_bytes };
+  let i: u32 = 0 as u32;
+  while i < lead_bytes_capped {
+    let b: u32 = buf_read_byte(src, src_offset + i);
+    let _ = buf_write_byte(dst, dst_offset + i, b);
+    i = i + (1 as u32);
+  }
+  if same_phase == 1 {
+    let remaining_after_lead: u32 = byte_count - i;
+    let word_count: u32 = remaining_after_lead / (4 as u32);
+    let w: u32 = 0 as u32;
+    while w < word_count {
+      let word_off: u32 = i + (w * (4 as u32));
+      let v: u32 = buf_read_u32(src, src_offset + word_off);
+      let _ = buf_write_u32(dst, dst_offset + word_off, v);
+      w = w + (1 as u32);
+    }
+    i = i + (word_count * (4 as u32));
+  }
+  while i < byte_count {
+    let b2: u32 = buf_read_byte(src, src_offset + i);
+    let _ = buf_write_byte(dst, dst_offset + i, b2);
+    i = i + (1 as u32);
+  }
+  return 0;
+}
+
+// Writes v's decimal digits into buf starting at off, returns the
+// digit count written. Unsigned-only (every value this file ever
+// formats this way -- a slot number 0-31 or a crash/boot counter --
+// is naturally non-negative), simpler than uart_put_i64's own
+// negative-domain trick, which exists only to handle i64::MIN safely.
+fn u32_decimal_into(v: u32, buf: mut ref i64, off: i64) -> i64 {
+  let digits: mut ref i64 = uart_digits_scratch_get();
+  let n: i64 = 0;
+  let val: u32 = v;
+  if val == (0 as u32) {
+    let _ = buf_write_byte(digits, 0 as u32, 48 as u32);
+    n = 1;
+  } else {
+    while val != (0 as u32) {
+      let d: u32 = val - ((val / (10 as u32)) * (10 as u32));
+      let _ = buf_write_byte(digits, n as u32, (48 as u32) + d);
+      n = n + 1;
+      val = val / (10 as u32);
+    }
+  }
+  let i: i64 = n - 1;
+  let j: i64 = off;
+  while i >= 0 {
+    let b: u32 = buf_read_byte(digits, i as u32);
+    let _ = buf_write_byte(buf, j as u32, b);
+    i = i - 1;
+    j = j + 1;
+  }
+  return n;
+}
+
+// Phase 6: network byte order helpers, shared by ARP/IPv4/UDP/TCP
+// below. Every multi-byte field in a real network protocol is
+// transmitted big-endian ("network byte order"), regardless of the
+// host CPU's own endianness -- and ARM1176JZF-S here defaults to
+// little-endian, the same as the rest of this project's MMIO/buffer
+// code (buf_read_u32/buf_write_u32 from dharafs_buf.S use plain ldr/str,
+// which read/write in the HOST's native order, correct for this
+// project's own filesystem records but wrong for anything that has to
+// interoperate with a real remote host). These read/write byte-by-byte
+// in the correct wire order regardless of host endianness, exactly
+// like every multi-byte field already handled by hand in netif's own
+// MAC/ethertype writes above -- just named and reusable instead of
+// repeated inline each time.
+fn buf_write_u16_be(buf: mut ref i64, offset: i64, value: u32) -> i64 {
+  let b0: u32 = (value >> (8 as u32)) & (0xFF as u32);
+  let b1: u32 = value & (0xFF as u32);
+  let _ = buf_write_byte(buf, offset as u32, b0);
+  let _ = buf_write_byte(buf, (offset + 1) as u32, b1);
+  return 0;
+}
+
+fn buf_read_u16_be(buf: mut ref i64, offset: i64) -> u32 {
+  let b0: u32 = buf_read_byte(buf, offset as u32);
+  let b1: u32 = buf_read_byte(buf, (offset + 1) as u32);
+  return (b0 << (8 as u32)) | b1;
+}
+
+fn buf_write_u32_be(buf: mut ref i64, offset: i64, value: u32) -> i64 {
+  let b0: u32 = (value >> (24 as u32)) & (0xFF as u32);
+  let b1: u32 = (value >> (16 as u32)) & (0xFF as u32);
+  let b2: u32 = (value >> (8 as u32)) & (0xFF as u32);
+  let b3: u32 = value & (0xFF as u32);
+  let _ = buf_write_byte(buf, offset as u32, b0);
+  let _ = buf_write_byte(buf, (offset + 1) as u32, b1);
+  let _ = buf_write_byte(buf, (offset + 2) as u32, b2);
+  let _ = buf_write_byte(buf, (offset + 3) as u32, b3);
+  return 0;
+}
+
+fn buf_read_u32_be(buf: mut ref i64, offset: i64) -> u32 {
+  let b0: u32 = buf_read_byte(buf, offset as u32);
+  let b1: u32 = buf_read_byte(buf, (offset + 1) as u32);
+  let b2: u32 = buf_read_byte(buf, (offset + 2) as u32);
+  let b3: u32 = buf_read_byte(buf, (offset + 3) as u32);
+  return (b0 << (24 as u32)) | (b1 << (16 as u32)) | (b2 << (8 as u32)) | b3;
+}
+
+// Little-endian counterparts to the two above -- every multi-byte
+// field this project has built on the wire so far (Ethernet/IP/ICMP/
+// UDP/TCP/DHCP) is network byte order (big-endian), but USB's own
+// wire format (descriptors, and round 33's Bulk-Only Transport CBW/
+// CSW fields) is little-endian throughout, per spec. Kept as their
+// own small helpers rather than a byte-order parameter on the BE
+// versions, matching this project's own preference for a distinct,
+// obviously-named function over a flag that silently changes behavior.
+fn buf_write_u32_le(buf: mut ref i64, offset: i64, value: u32) -> i64 {
+  let b0: u32 = value & (0xFF as u32);
+  let b1: u32 = (value >> (8 as u32)) & (0xFF as u32);
+  let b2: u32 = (value >> (16 as u32)) & (0xFF as u32);
+  let b3: u32 = (value >> (24 as u32)) & (0xFF as u32);
+  let _ = buf_write_byte(buf, offset as u32, b0);
+  let _ = buf_write_byte(buf, (offset + 1) as u32, b1);
+  let _ = buf_write_byte(buf, (offset + 2) as u32, b2);
+  let _ = buf_write_byte(buf, (offset + 3) as u32, b3);
+  return 0;
+}
+
+fn buf_read_u32_le(buf: mut ref i64, offset: i64) -> u32 {
+  let b0: u32 = buf_read_byte(buf, offset as u32);
+  let b1: u32 = buf_read_byte(buf, (offset + 1) as u32);
+  let b2: u32 = buf_read_byte(buf, (offset + 2) as u32);
+  let b3: u32 = buf_read_byte(buf, (offset + 3) as u32);
+  return b0 | (b1 << (8 as u32)) | (b2 << (16 as u32)) | (b3 << (24 as u32));
+}
+
+// 16-bit counterparts, added round 66 for BLE's own HCI ACL/L2CAP/ATT
+// framing -- every one of those layers is little-endian throughout
+// (Bluetooth Core Spec) and uses FAR more 16-bit fields (lengths,
+// channel IDs, connection handles, attribute handles, UUIDs) than the
+// existing HCI command builders above ever needed individually
+// (those write each field inline, byte by byte -- fine for one or two
+// 16-bit fields per function, real duplication once every field in an
+// entire protocol stack is 16-bit LE).
+fn buf_write_u16_le(buf: mut ref i64, offset: i64, value: u32) -> i64 {
+  let b0: u32 = value & (0xFF as u32);
+  let b1: u32 = (value >> (8 as u32)) & (0xFF as u32);
+  let _ = buf_write_byte(buf, offset as u32, b0);
+  let _ = buf_write_byte(buf, (offset + 1) as u32, b1);
+  return 0;
+}
+
+fn buf_read_u16_le(buf: mut ref i64, offset: i64) -> u32 {
+  let b0: u32 = buf_read_byte(buf, offset as u32);
+  let b1: u32 = buf_read_byte(buf, (offset + 1) as u32);
+  return b0 | (b1 << (8 as u32));
+}
+
+// BUG (found via audit, 2026-08-27, two layers deep): this function
+// used to compute a+b/a-b/a*b directly (to compare against
+// i64_saturating_add/sub/mul and detect overflow after the fact) and
+// rely on vani's own compiler-inserted overflow trap to either not
+// fire (silent wraparound, caught by the saturating comparison) or, if
+// it ever DID fire, at least not be reached because the values stack
+// (see eval_write_value/eval_read_value above) was truncating every
+// operand to u32 before it got this far, so no real overflow was ever
+// actually happening at this layer. Fixing the values-stack truncation
+// bug first exposed the real problem underneath: once a and b actually
+// carry their full, correct magnitude, computing the plain `a * b` for
+// "999999999999*999999999999" HANGS THE ENTIRE KERNEL FOREVER on this
+// exact ARM target/build (confirmed live -- QEMU output stops dead at
+// that exact self-test line and never resumes even after 60s, whereas
+// the identical `999999999999*999999999999` compiled standalone via
+// `vanic run` panics-and-exits(3) instead of hanging; ARM-native
+// codegen and lli-interpreted bitcode disagree on whether/how the trap
+// fires -- a vani-compiler-level gap, out of scope to fix here).
+// runtime_stubs.c's exit() is an infinite halt loop with no OS to
+// return to, so ANY trap firing on this path freezes the whole kernel,
+// not just the "eval" command that triggered it -- computing the
+// overflowing operation at all, even just to compare it against a safe
+// saturating result afterward, is not survivable here.
+//
+// Fixed by never executing an operation that can overflow in the first
+// place: i64_add_would_overflow/i64_sub_would_overflow/
+// i64_mul_would_overflow below decide purely from a and b, using only
+// subtractions/comparisons/divisions that are themselves provably safe
+// across the full i64 domain (see each function's own comment), and
+// the real +/-/* only ever runs once that check has already proven it
+// cannot overflow.
+fn i64_add_would_overflow(a: i64, b: i64) -> i64 {
+  let i64_max: i64 = 9223372036854775807;
+  let i64_min: i64 = 0 - 9223372036854775807 - 1;
+  if b > 0 {
+    // b>0 here, so i64_max - b is in [0, i64_max-1] -- never overflows.
+    if a > (i64_max - b) {
+      return 1;
+    }
+    return 0;
+  }
+  if b < 0 {
+    // b<0 here (down to i64_min); i64_min - b is in [i64_min+1, -1]
+    // for b > i64_min, and exactly 0 for b == i64_min -- never
+    // overflows either way.
+    if a < (i64_min - b) {
+      return 1;
+    }
+    return 0;
+  }
+  return 0; // b == 0 never overflows
+}
+
+fn i64_sub_would_overflow(a: i64, b: i64) -> i64 {
+  let i64_max: i64 = 9223372036854775807;
+  let i64_min: i64 = 0 - 9223372036854775807 - 1;
+  if b < 0 {
+    // b<0 here, so i64_max + b is in [-1, i64_max-1] -- never overflows.
+    if a > (i64_max + b) {
+      return 1;
+    }
+    return 0;
+  }
+  if b > 0 {
+    // b>0 here, so i64_min + b is in [i64_min+1, -1] -- never overflows.
+    if a < (i64_min + b) {
+      return 1;
+    }
+    return 0;
+  }
+  return 0; // b == 0 never overflows
+}
+
+fn i64_mul_would_overflow(a: i64, b: i64) -> i64 {
+  if (a == 0) || (b == 0) {
+    return 0;
+  }
+  let i64_max: i64 = 9223372036854775807;
+  let i64_min: i64 = 0 - 9223372036854775807 - 1;
+  // i64_min is the one value that can't be negated (-i64_min doesn't
+  // fit in i64) -- handled explicitly so the abs_a/abs_b step below
+  // never has to negate it.
+  if a == i64_min {
+    if b == 1 {
+      return 0;
+    }
+    return 1;
+  }
+  if b == i64_min {
+    if a == 1 {
+      return 0;
+    }
+    return 1;
+  }
+  let abs_a: i64 = a;
+  if a < 0 {
+    abs_a = 0 - a;
+  }
+  let abs_b: i64 = b;
+  if b < 0 {
+    abs_b = 0 - b;
+  }
+  // abs_a * abs_b overflows i64 iff abs_a > i64_max / abs_b (both
+  // sides already known positive and neither is i64_min at this
+  // point, so this division is always safe).
+  if abs_a > (i64_max / abs_b) {
+    return 1;
+  }
+  return 0;
+}
+
+fn buf_equals_str(buf: mut ref i64, buf_len: i64, s: Str) -> i64 {
+  let slen: i64 = str_len_bytes(s);
+  if buf_len != slen {
+    return 0;
+  }
+  let i: i64 = 0;
+  while i < slen {
+    if buf_read_byte(buf, i as u32) != (str_byte_at(s, i) as u32) {
+      return 0;
+    }
+    i = i + 1;
+  }
+  return 1;
+}
+

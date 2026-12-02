@@ -486,3 +486,251 @@ fn fault_stuck_mutex_ticks_take() -> u32 {
   return n;
 }
 
+// ROUND 2026-09-18 (RTOS/DharaFS safety-certification audit, Gap D):
+// real measured cost of a raw i64 `/` (division) on THIS target --
+// ARM1176JZF-S has no hardware integer-divide instruction at all
+// (build.sh's own header comment: any `/` on an i64 compiles to a
+// call to `__aeabi_ldivmod`, libgcc's software division routine).
+// Directly informs a real finding in vani-compiler's own WCET
+// estimator (src/safety.rs's wcet_expr, E::Binary arm): it charges a
+// FLAT 2 cycles for every binary operator, completely ignoring which
+// one (`op: BinaryOp` is pattern-matched away via `..`) -- so a raw
+// `/`/`%` gets the exact same charge as `+`. The estimator's own
+// adjacent doc comment (wcet_builtin_cycles' header) documents an
+// INTENDED "Integer divide / modulo: 20-40 cycles (in-order cores)"
+// category, but that number is only ever applied to named stdlib
+// functions (i64_div_floor etc.), never to the raw operator itself --
+// the actual gap this measurement grounds a fix for.
+//
+// Runs enough real divisions that per-division noise (accumulated
+// timer read/loop overhead) averages out, accumulates the results
+// into a value that gets PRINTED afterward specifically so nothing
+// upstream can dead-code-eliminate the divisions as unused.
+fn i64_div_wcet_measure_self_test() -> i64 {
+  let timer_clo: i64 = TIMER_CLO;
+  let iters: i64 = 100000;
+  let acc: i64 = 0;
+  let n: i64 = 123456789;
+  let t0: u32 = mmio_read_u32(timer_clo);
+  for i from 0 to 100000 {
+    let d: i64 = n / (i + 3);
+    acc = acc + d;
+  }
+  let t1: u32 = mmio_read_u32(timer_clo);
+  let us: u32 = t1 - t0;
+  let _ = uart_puts("WCET DIAG: i64 division real cost = ");
+  let _ = uart_put_i64(us as i64);
+  let _ = uart_puts("us / ");
+  let _ = uart_put_i64(iters);
+  let _ = uart_puts(" divisions (includes loop overhead, a real upper-bound-friendly measurement, not isolated-instruction-only) acc=");
+  let _ = uart_put_i64(acc);
+  let _ = uart_puts(" -- vani's own WCET estimator currently charges a flat 2 cycles for ANY binary operator including this one (src/safety.rs wcet_expr's E::Binary arm ignores `op` entirely), a real soundness gap this measurement documents evidence for\n");
+
+  // Same loop shape, `+` instead of `/` -- an apples-to-apples
+  // comparison sharing the exact same QEMU-TCG-emulation host-speed
+  // baseline and loop overhead as the measurement above, so the RATIO
+  // between the two is meaningful evidence even though neither
+  // absolute number is literal real-ARM1176-silicon cycles (QEMU's
+  // own emulation speed depends on the host machine, not the
+  // target's real clock -- the same honest caveat this whole
+  // project's other QEMU-based timing measurements already carry).
+  let acc2: i64 = 0;
+  let n2: i64 = 123456789;
+  let t2: u32 = mmio_read_u32(timer_clo);
+  for j from 0 to 100000 {
+    let s: i64 = n2 + (j + 3);
+    acc2 = acc2 + s;
+  }
+  let t3: u32 = mmio_read_u32(timer_clo);
+  let us2: u32 = t3 - t2;
+  let _ = uart_puts("WCET DIAG: i64 addition real cost (same loop shape, for comparison) = ");
+  let _ = uart_put_i64(us2 as i64);
+  let _ = uart_puts("us / 100000 additions acc=");
+  let _ = uart_put_i64(acc2);
+  let _ = uart_puts(" -- division/addition ratio is the real, host-speed-independent evidence for how much vani's own flat 2-cycle-for-every-operator model undercounts division specifically\n");
+  return 0;
+}
+
+// ROUND 2026-09-17 (RTOS/DharaFS safety-certification audit): the
+// stack overflow canary (boot/stack_canary.S) has existed since round
+// 68 and is documented in real, specific detail (four historical
+// incidents it was built to catch faster) -- but was NEVER actually
+// exercised end-to-end: every existing verification is either the
+// static bit-construction kind (not applicable here, there's no pure
+// logic to unit-test in isolation) or "it hasn't fired a false alarm,"
+// which proves it doesn't cry wolf, not that it actually catches a
+// real breach. This deliberately, safely CORRUPTS a tracked sentinel
+// (simulating exactly what a real stack overflow would do to it) and
+// confirms stack_canary_check_all() actually flags it, then restores
+// the sentinel before returning.
+//
+// Uses task index 10 -- the fixed 6 tasks (0-5) and the 4 task_create'd
+// demo tasks kernel_main() creates (6-9, see stack_canary.S's own
+// header for the exact order) are ALL real, live, currently-running
+// tasks by the time boot-time self-tests run; corrupting one of THEIR
+// tracked slots even briefly would risk a real false alarm firing on
+// the very next tick if this self-test's own restore step is ever
+// skipped by an early return/panic elsewhere. Index 10 is genuinely
+// unused -- this test's own scratch buffer, not a real task's stack --
+// so a bug in this test itself can only ever produce a spurious
+// "task 10 breached" print, never impersonate or interfere with a real
+// task's own canary.
+fn stack_canary_self_test() -> i64 {
+  let ok: i64 = 1;
+  let scratch: mut ref i64 = dhruva_alloc_bytes(16);
+  let test_index: u32 = 10 as u32;
+
+  let _ = stack_canary_set_base(test_index, scratch);
+
+  // Baseline: freshly set, must read back clean.
+  let baseline: u32 = stack_canary_check_all();
+  if (baseline & (1 << 10)) != (0 as u32) { ok = 0; }
+
+  // Simulate an overflow: overwrite the sentinel word with something
+  // else entirely (not just any wrong value -- 0x00000000, the most
+  // likely REAL overflow pattern from a zeroed/uninitialized stack
+  // frame writing past its own bounds, rather than a value chosen to
+  // be conveniently different).
+  let _ = buf_write_u32_le(scratch, 0, 0 as u32);
+  let breached: u32 = stack_canary_check_all();
+  if (breached & (1 << 10)) == (0 as u32) { ok = 0; }
+
+  // Confirm every OTHER tracked task's own bit is unaffected -- this
+  // test must not have corrupted anything beyond its own scratch slot.
+  let others_mask: u32 = breached & ((1 << 10) as u32 ^ (0xFFFFFFFF as u32));
+  if others_mask != (0 as u32) { ok = 0; }
+
+  // Restore -- critical: stack_canary_table has no "untrack" function,
+  // so index 10 stays permanently checked by every future real tick
+  // (irq_dispatch's own stack_canary_check_all call) for the rest of
+  // this boot. Leaving it corrupted would print a false "CANARY"
+  // breach line forever after this self-test returns.
+  let _ = buf_write_u32_le(scratch, 0, 0xDEADC0DE as u32);
+  let restored: u32 = stack_canary_check_all();
+  if (restored & (1 << 10)) != (0 as u32) { ok = 0; }
+
+  let _ = uart_puts("SAFETY: stack overflow canary actually detects a live-corrupted sentinel (not just documented to)");
+  if ok == 1 {
+    let _ = uart_puts(" (PASS)\n");
+  } else {
+    let _ = uart_puts(" (FAIL)\n");
+  }
+  return 0;
+}
+
+// BCM2835 power-management watchdog (base 0x20100000) -- the same
+// peripheral real Pi firmware/Linux use to reboot the board on demand
+// (bcm2835_wdt) and to recover from a genuinely wedged system. This is
+// the *last-resort* answer to "the scheduler locked up and irq_dispatch
+// stopped running at all," a failure mode nothing at the vani/scheduler
+// level can protect against once it happens -- the intent is exactly
+// what Linux's own driver uses it for: arm a countdown, kick it once
+// per tick, let the SoC reset itself the instant the kicks stop.
+//
+// Implemented per the real, documented register semantics (matches
+// bcm2835_wdt.c's constants exactly). Confirmed empirically that
+// QEMU's raspi1ap machine model does not honor PM_WDOG's timeout field
+// at all: writing PM_RSTC with WRCFG=FULL_RESET resets the emulated
+// machine IMMEDIATELY, regardless of what's in PM_WDOG (tested at both
+// a 2-second timeout and the maximum possible 20-bit value, 0xFFFFF --
+// both reset within milliseconds; disabling only the PM_RSTC write,
+// leaving PM_WDOG alone, restores completely normal operation, which
+// isolates the immediate-reset behavior to that one write). Since this
+// project tests exclusively via QEMU's raspi1ap, unconditionally
+// arming this would make the one and only test method permanently
+// unable to boot the system at all -- a real QEMU-model limitation
+// (its watchdog isn't a faithful timing model, not a stub -- there is
+// no timeout value under it that both "does something" and "doesn't
+// fire immediately"), not a Dhruva or vani-compiler bug.
+//
+// ROUND 2026-09-17 (RTOS/DharaFS safety-certification audit): this was
+// previously left completely unwired -- fully implemented, matching
+// real hardware register semantics exactly, but never actually armed
+// anywhere in the live boot path, meaning a genuinely wedged system
+// (irq_dispatch itself stops running, or any of vectors.S's own fault
+// handlers -- fault_undef/fault_swi/fault_reserved/fault_fiq/the
+// post-diagnostic-print tail of fault_data_abort/fault_prefetch_abort,
+// every one of which ends in a bare `b .`, an infinite halt with zero
+// recovery) had NO automatic recovery path at all. For a system this
+// project's own docs already frame in ASIL-D/DO-178C-grade terms
+// (#[wcet(...)]'s own header comment), an unarmed watchdog combined
+// with halt-forever fault handlers is precisely the kind of gap real
+// safety certification would block on.
+//
+// REVISED 2026-11-21 (user: "it should auto detect qemu or real hw...
+// so you dont have to track manually"): this used to be a compile-time
+// `const`, gated via build_real_hw.sh's own sed-patch-build-revert
+// dance (vani has no preprocessor/conditional-compilation, so shipping
+// two different binaries was the only way to get this to differ at
+// all) -- and that manual two-binary tracking already caused a real
+// mistake THIS session: a fix got verified with a plain ./build.sh and
+// the stale pre-fix real-HW image got flashed instead, because the
+// second build step was never re-run. The ORIGINAL version of this
+// comment explicitly considered and rejected a runtime heuristic
+// instead, specifically worried about "a false negative under some
+// future QEMU machine type" re-arming the watchdog under an emulator
+// that resets immediately on any PM_RSTC write (the exact unbootable
+// failure this gate exists to prevent) -- a legitimate concern, not
+// dismissed here, just now outweighed by a verified, fail-safe-by-
+// default detection: hardware_is_real_hw_get() (boot/hwdetect_state.S)
+// reads a flag set ONCE, early in kernel_main, by hwdetect_probe_real_
+// hardware() -- a VideoCore mailbox GET_FIRMWARE_REVISION round trip.
+// QEMU's own real source (hw/misc/bcm2835_property.c, v10.0.0, fetched
+// and read directly before relying on this, not guessed) answers that
+// exact tag with an unconditional hardcoded literal (346337) no matter
+// how the machine model is configured, while real Pi firmware answers
+// with its own genuine, unpredictable build revision -- so "exactly
+// 346337" is a QEMU fingerprint, not an assumption. The flag defaults
+// to 0 (treat as QEMU/unknown, today's already-accepted status quo)
+// and only ever flips to 1 on a clean, positive non-346337 reply --
+// any mailbox timeout or unexpected response also stays 0. This still
+// can't rule out a FUTURE QEMU version changing that literal, which
+// would reproduce the exact risk the original comment worried about --
+// a real, bounded, residual risk, not a solved one, accepted here as
+// the explicit trade-off the user asked for in exchange for one binary
+// that self-configures instead of two that must be tracked by hand.
+
+// ROUND 2026-09-17 (RTOS/DharaFS safety-certification audit, Gap A):
+// same gating pattern as WATCHDOG_ENABLE_FOR_REAL_HARDWARE above, for
+// a completely different reason -- this one can't safely run during
+// ANY normal boot (it deliberately triggers a real, unrecoverable
+// hardware fault to prove the round-76/192 stack guard-page mechanism
+// still works), not a real-vs-QEMU distinction. See its own call site
+// (right before start_multitasking, the last thing kernel_main does)
+// for the full manual re-verification procedure.
+const GUARD_PAGE_FAULT_INJECTION_TEST: i64 = 0;
+
+// Early-warning canary for the exact heap-exhaustion bug class this
+// project has now hit twice (once in dharafs_compact's own per-pass leak,
+// once in round 10's DHCP self-tests tipping total boot-time usage
+// over the top -- see runtime_stubs.c's own dhruva_alloc_bytes comment
+// for that second incident's full story). Every dhruva_alloc_bytes
+// call so far in kernel_main (every scratch buffer, every task stack)
+// has already happened by the time this runs, but task_e's own first-
+// run setup (gc_buf/compact_buf/compact_path_buf/compact_data_buf,
+// ~1520 bytes) and any other task's own one-time first-run allocations
+// haven't yet -- so this checks for real headroom beyond what's
+// already used, not just "did we not crash yet". Graded, not just
+// informational: a future round adding enough self-test buffers to
+// eat into this margin gets a loud, specific self-test FAILURE at
+// boot instead of a silent reboot loop that only phase4_milestone.py
+// (or worse, nothing) happens to notice.
+fn heap_usage_self_test() -> i64 {
+  let used: i64 = dhruva_heap_used_bytes();
+  let capacity: i64 = 786432; // DHRUVA_HEAP_BYTES, runtime_stubs.c (round 68: 256KB -> 768KB)
+  let headroom: i64 = capacity - used;
+  let min_headroom: i64 = 16384; // generous margin for future rounds
+  let _ = uart_puts("HEAP: used=");
+  let _ = uart_put_i64(used);
+  let _ = uart_puts(" capacity=");
+  let _ = uart_put_i64(capacity);
+  let _ = uart_puts(" headroom=");
+  let _ = uart_put_i64(headroom);
+  if headroom >= min_headroom {
+    let _ = uart_puts(" (PASS)\n");
+  } else {
+    let _ = uart_puts(" (FAIL, expect headroom >= 16384)\n");
+  }
+  return 0;
+}
+

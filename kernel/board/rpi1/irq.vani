@@ -1,0 +1,322 @@
+// kernel/board/rpi1/irq.vani -- IRQ demultiplexer (BCM2835 interrupt controller -> handlers)
+// (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
+
+// ROUND 2026-09-18 (task #246): simplified -- the timer tick moved to
+// its own FIQ-exclusive dispatch (timer_tick_dispatch above); this
+// function now handles only UART RX (the one remaining ordinary-IRQ
+// source), always returning 0 (was_timer_tick) since it's never a
+// tick anymore, by construction. Round 192's own comment on this
+// being kernel-context IRQ handling, always re-restricted by
+// scheduler_pick_next before returning to task-level code, still
+// applies unchanged.
+//
+// priority=1: genuinely lower urgency than timer_tick_dispatch's own
+// priority=0 -- see that function's own comment on why these two
+// values must differ now, not just be copied from the old combined
+// function's single priority=0.
+#[no_mangle]
+#[interrupt(priority=1)]
+#[bounded_stack(bytes=1024)]
+// 2026-12-01: 141000 (was 130000). Not new work: usb_rxq_irq was a C
+// extern charged a flat 10 cycles although it services the WiFi RX ring and
+// the HID poller (usb_hq_service, 8000 on its own); now that it is vani the
+// gate sees its real 9466 (zero-copy ring -- the C version also copied each
+// frame, ~37000). dhruva_wake_task's real cost is now counted too.
+// 2026-12-01 (later): 190000 (estimate 185887). Again not new work: the
+// UART RX drain (`for i from 0 to 128`) calls shell_rx_push_char, which
+// was an asm extern at a flat 10 cycles; ported to vani, the gate now
+// counts its real body (~350 model cycles) on every one of the 128 bytes.
+// The canary check and diag ring push (also ported from asm) are counted
+// for real as well.
+// 2026-12-01: vani-compiler now costs calls inside if/match/block
+// expressions (they used to count a flat 5 cycles); this is the honest estimate.
+// 2026-12-01: 610000 (estimate 604857). Not new work: the RX echo loop (128 bytes, up to 3 echoed characters each) pushes into the UART TX queue, which was asm (a flat 10 cycles per push) and is vani now, so each push is counted for real; one FIFO kick at the end instead of one per byte
+#[wcet(cycles=610000)]
+fn irq_dispatch() -> i64 {
+  let _ = tickless_irq_catch_up();   // 2026-12-01: leave a tickless-idle skip first
+  let _ = scheduling_decision_prelude();
+  let was_timer_tick: i64 = 0;
+
+  // 2026-11-30: USB (IRQ 9) -- only DWC2 channel 1 (the permanently
+  // pending WiFi bulk-IN) is unmasked: move the completed transfer into
+  // the RX ring and re-arm immediately (usb_rxq_irq, runtime_stubs.c).
+  if (mmio_read_u32(IC_PENDING1) & (0x200 as u32)) != (0 as u32) {
+    let _ = usb_rxq_irq();
+  }
+  // 2026-12-01: system timer compare 3 -> due task_sleep_until_us wake-ups
+  if (mmio_read_u32(IC_PENDING1) & (0x8 as u32)) != (0 as u32) {
+    let _ = hrtimer_irq();
+  }
+  let ic_pending2: i64 = IC_PENDING2;
+  let pending2: u32 = mmio_read_u32(ic_pending2);
+  if (pending2 & (0x02000000 as u32)) != (0 as u32) {
+    let _ = uart_txq_isr();   // 2026-12-01: TX queue refill (no-op unless TX interrupt)
+    let uart_fr: i64 = UART_FR;
+    let uart_dr: i64 = UART_DR;
+    let uart_icr: i64 = UART_ICR;
+    let uart_ris: i64 = UART_RIS;
+    let uart_rsr_ecr: i64 = UART_RSR_ECR;
+    // Drain the RX FIFO for up to 128 iterations -- shell_line_buf's
+    // own capacity (shell_state.S), not the PL011's real 16-byte
+    // hardware FIFO depth. A `while` loop here, even one with a
+    // literal constant bound checked every iteration, is
+    // unconditionally treated as UNBOUNDED by vani's v1 WCET estimator
+    // (confirmed in src/safety.rs: `S::While { .. } => None --
+    // unbounded, no static iteration count`, with no attempt to prove
+    // a bound from the loop body at all) -- only `for i from LOW to
+    // HIGH` (vani's own range-for syntax -- not Rust's `0..N`, which
+    // the parser rejects) carries a statically-known trip count the
+    // estimator can multiply through. `break` was a red herring on the
+    // way to finding this: the *first* fix attempt (skip-instead-of-
+    // break, still inside a `while`) still failed for the real
+    // underlying reason, not the one guessed first.
+    //
+    // BUG (task #9, found by an event-driven interactive test, not a
+    // sleep-timed one -- see shell_interactive_check.py's own header
+    // for why the sleep-timed version this replaced was worthless
+    // here): 16 iterations undercounts real bursts. QEMU's stdio
+    // chardev backend hands a whole typed-then-Entered line to the
+    // emulated PL011 as one burst, faster than the guest can service
+    // interrupts -- so any line at or past 17 bytes (e.g. "cat
+    // /config/mode\r", 17 bytes) left its trailing byte (here, the
+    // terminating CR) stuck in the FIFO below the RX interrupt's own
+    // trigger threshold, so no further interrupt ever fired to deliver
+    // it, shell_line_ready never got set for that line, and every
+    // command after the first appeared to vanish without a trace --
+    // while the rest of the system (HIGH/MEDIUM/LOW/idle/GC) kept
+    // running completely normally throughout, since nothing about this
+    // hangs or blocks anything, it just silently stops delivering. 128
+    // -- shell_line_buf's own hard cap on how long a line can ever
+    // legitimately be -- comfortably covers one full line every time.
+    // ROUND 2026-09-18 (task #242): sporadic-server-style budget check
+    // -- see uart_rx_irq_budget's own header comment in boot/uart_rx_
+    // budget_state.S for the full design. Normal case (budget
+    // available, true for every real interactive typing session):
+    // drain exactly as before, then consume one unit of budget.
+    // Exhausted case (a genuine sustained burst, not physically
+    // reachable at human typing speed): do NOT drain -- mask RXIM so
+    // this level-triggered condition can't force an immediate re-entry
+    // (a real livelock this design deliberately avoids), remember to
+    // unmask at the next tick once a fresh budget exists.
+    // TASK #355 (2026-10-12): `kernelupload stream` raw-binary mode --
+    // while active, this is a DELIBERATE, scoped exception to the
+    // sporadic-server budget just below: skip it entirely and drain
+    // on every IRQ unconditionally, since the host is told (via the
+    // `GO` response) that nothing else should be on the wire until
+    // the stream's own declared length is reached or it's aborted.
+    // See kernelupload_stream_active's own header comment (boot/
+    // kernelupload_state.S) for the full reasoning and the explicit
+    // user sign-off this traded worst-case latency for other tasks
+    // (bounded to this mode's own operator-chosen duration) against
+    // throughput -- not a change to the budget's own behavior for
+    // ordinary interactive/typed traffic, which is untouched below.
+    //
+    // FIRST ATTEMPT (reverted): called kernelupload_accumulate_bytes
+    // -- which flushes to SD via sdhost_write_block -- directly from
+    // here. Build failed with a real, correct diagnostic: worst-case
+    // stack depth 2116 bytes via `irq_dispatch -> kernelupload_
+    // accumulate_bytes -> sdhost_write_block -> sdhost_init -> ...`,
+    // over double this function's own #[bounded_stack(bytes=1024)]
+    // budget, PLUS an unbounded WCET estimate (kernelupload_
+    // accumulate_bytes's own `while` loop). Both diagnostics were
+    // right: SD access belongs at task level everywhere else in this
+    // codebase (DharaFS writes, kernelupload's own pre-existing
+    // `chunk` path) and an ISR is exactly the wrong place to add the
+    // first exception -- unpredictable SD retry/reinit latency inside
+    // a hard-RT interrupt handler is a real correctness risk, not
+    // just a budget-accounting technicality.
+    //
+    // Fixed by splitting producer/consumer: this branch ONLY copies
+    // raw bytes off the hardware FIFO into kernelupload_rx_ring (a
+    // lock-free single-producer/single-consumer ring -- see its own
+    // header comment) -- O(1) per byte, no SD, no sha256, trivially
+    // within budget. task_f (see its own new branch) is the ring's
+    // sole consumer, draining it and doing the actual SD-write/
+    // sha256/ack/completion work entirely at task level, busy-polling
+    // (no sleep) while streaming instead of its usual idle-sleep --
+    // see task_f's own comment for why that's safe and necessary here.
+    if kernelupload_stream_active_get() == (1 as u32) {
+      // 2026-10-23 follow-up: count every entry into this branch --
+      // see kernelupload_uart_irq_entry_count's own header comment
+      // (boot/kernelupload_state.S).
+      let _ = kernelupload_uart_irq_entry_count_incr();
+      // ROUND (2026-10-23, real-HW kernelupload-stream stall
+      // investigation): clear RXIC|RTIC BEFORE draining, not after --
+      // matching real Linux's own fix for this exact hazard (amba-
+      // pl011.c, "tty: pl011: Avoid spuriously stuck-off interrupts",
+      // Dave Martin 2018, backported to stable 4.16). Draining first
+      // and acking after (the old order here) leaves a race: a byte
+      // landing in the FIFO in the narrow window between the drain
+      // loop's last empty FR check and the old trailing ack gets
+      // silently cleared away unread -- and since the receive-timeout
+      // condition only re-latches on a FRESH byte arrival, a byte lost
+      // this way, with no further bytes ever coming (exactly a
+      // stream's own final byte), is stuck in the FIFO forever with no
+      // further interrupt. Live-captured via a real-HW stall: STALL
+      // DIAG showed FR=0x81 (RXFE clear -- a byte genuinely still
+      // sitting there) with RIS=0x20 (neither RXRIS nor RTRIS
+      // asserting) while IMSC/IC_ENABLE2 both still correctly enabled
+      // -- confirming the interrupt path itself, not the byte, had
+      // gone quiet. Clearing first means any byte arriving at or after
+      // this point (including one that would have raced the old ack)
+      // correctly (re-)asserts on its own; the drain loop below still
+      // reads out everything currently queued regardless of ack
+      // timing, so this changes nothing about the normal/common case.
+      // 2026-11-30: no ICR write for RX/RT (was 0x50 here). Reading the FIFO
+      // clears both (PL011 TRM). Clearing them up front stranded bytes left
+      // over when the bounded drain loop ends: QEMU's PL011 raises RX only on
+      // the 0->1 FIFO transition and has no RT, so the FIFO filled and input
+      // stopped for good (qemu_shell_input_queue_test hung ~50%). Left pending,
+      // the interrupt re-enters; the per-tick budget still bounds it.
+      for i from 0 to 32 {
+        let fr: u32 = mmio_read_u32(uart_fr);
+        if (fr & (0x10 as u32)) == (0 as u32) {
+          let c: u32 = mmio_read_u32(uart_dr) & (0xFF as u32);
+          let _ = kernelupload_rx_ring_push(c);
+          // 2026-10-23 follow-up: stamp the exact moment of this real,
+          // successfully-read byte -- see kernelupload_last_rx_byte_us's
+          // own header comment (boot/kernelupload_state.S) for the
+          // separate, later-stage stall this is evidence for.
+          let _ = kernelupload_last_rx_byte_us_set(mmio_read_u32(TIMER_CLO));
+        }
+      }
+      // 2026-10-23 follow-up: is the FIFO STILL non-empty after all 32
+      // drain iterations? Direct, unambiguous evidence of incoming
+      // bytes outpacing this handler's own per-entry drain capacity --
+      // see kernelupload_fifo_backlog_count's own header comment
+      // (boot/kernelupload_state.S).
+      if (mmio_read_u32(uart_fr) & (0x10 as u32)) == (0 as u32) {
+        let _ = kernelupload_fifo_backlog_count_incr();
+      }
+      // TASK #355/#356 follow-up (2026-10-15, real-HW overrun find):
+      // a sustained, near-line-rate stream can overrun the PL011's
+      // own 16-byte RX FIFO faster than this 32-iteration drain loop
+      // and the scheduler's own IRQ-dispatch cadence keep up with it
+      // -- confirmed via a live register dump at the exact moment a
+      // real stream stalled (UARTRIS bit 10, OERIS, was set). Once
+      // set, OERIS stays latched until explicitly cleared here; left
+      // uncleared, every future iteration still has to deal with the
+      // bytes actually lost at the moment of the overrun (expected,
+      // the ring-push's own short-write handling already covers
+      // that), but clearing it keeps the status register from
+      // reporting a now-historical error as if it just happened again.
+      if (mmio_read_u32(uart_ris) & (0x400 as u32)) != (0 as u32) {
+        let _ = mmio_write_u32(uart_rsr_ecr, 0 as u32);
+        // 2026-10-23 ACTUAL ROOT-CAUSE FIX (real-HW rxgap/overrun
+        // investigation, found by checking Zephyr's own PL011 driver
+        // history -- CVE-2026-12629, "tty: pl011: ISR never
+        // acknowledged pending error bits via icr"): UART_RSR_ECR
+        // (the write above) and UART_ICR are TWO SEPARATE registers
+        // controlling TWO SEPARATE latches on real PL011 silicon --
+        // writing ECR clears the per-CHARACTER status bits in RSR,
+        // but does NOT clear the LATCHED INTERRUPT bit in RIS/MIS.
+        // Only writing UART_ICR's own OEIC bit (bit 10, 0x400) clears
+        // THAT latch. This driver only ever wrote ECR here -- RIS's
+        // own OERIS bit, once set by one genuine overrun, stayed
+        // PERMANENTLY latched for the rest of the stream, re-detected
+        // (not re-triggered) on every single subsequent, otherwise
+        // completely ordinary RX interrupt -- exactly matching the
+        // live-captured evidence (overrun_count=165907+ in under 20
+        // real seconds, a rate matching nothing but the PL011's own
+        // normal ~2-byte FIFO threshold, i.e. perfectly healthy
+        // interrupt traffic, each one just re-reading the same never-
+        // cleared bit). The barrier fix below is still real and
+        // correct (posted-write ordering on this peripheral region is
+        // a genuine separate hazard), but it was never going to fix
+        // THIS symptom -- the write it orders was clearing the wrong
+        // register all along.
+        let _ = mmio_write_u32(uart_icr, 0x400 as u32);
+        // 2026-10-23 follow-up: switched from mem_barrier() (DSB) to
+        // mem_barrier_dmb() (DMB) -- this is the highest-frequency
+        // call site of any barrier in this codebase under real
+        // sustained load, and DSB's own wait-for-completion cost is
+        // not actually needed here, only ordering -- see mem_barrier_
+        // dmb's own header comment (boot/context_switch.S) for the
+        // full "why".
+        let _ = mem_barrier_dmb();
+        // 2026-10-23 follow-up: count every real overrun event during
+        // an active stream -- see kernelupload_overrun_count's own
+        // header comment (boot/kernelupload_state.S).
+        let _ = kernelupload_overrun_count_incr();
+      }
+      // Falls through to the function's own closing brace below --
+      // deliberately does NOT touch rx_budget/uart_rx_irq_budget at
+      // all on this path, so ordinary typed-shell behavior resumes
+      // exactly where it left off once streaming ends (nothing to
+      // re-arm: the budget was never consulted or decremented while
+      // kernelupload_stream_active was 1).
+    } else {
+    let rx_budget: u32 = uart_rx_irq_budget_get();
+    if rx_budget > (0 as u32) {
+      // ROUND (2026-10-23): same clear-before-drain reorder as the
+      // streaming branch above -- see that branch's own header comment
+      // for the full "why" (real Linux amba-pl011.c precedent) and the
+      // live-captured real-HW evidence that motivated it. Interactive
+      // typing has never been fast enough to land a keystroke in the
+      // old ordering's race window AND have it be the last byte ever
+      // sent on top of that, but the hazard is structurally identical,
+      // so it gets the identical fix rather than leaving a known-bad
+      // ordering in a sibling branch.
+      // 2026-11-30: no ICR write for RX/RT (was 0x50 here). Reading the FIFO
+      // clears both (PL011 TRM). Clearing them up front stranded bytes left
+      // over when the bounded drain loop ends: QEMU's PL011 raises RX only on
+      // the 0->1 FIFO transition and has no RT, so the FIFO filled and input
+      // stopped for good (qemu_shell_input_queue_test hung ~50%). Left pending,
+      // the interrupt re-enters; the per-tick budget still bounds it.
+      for i from 0 to 128 {
+        let fr: u32 = mmio_read_u32(uart_fr);
+        if (fr & (0x10 as u32)) == (0 as u32) {
+          let c: u32 = mmio_read_u32(uart_dr) & (0xFF as u32);
+          let line_len_before: u32 = shell_get_line_len();
+          let _ = shell_rx_push_char(c);
+          // Round 72: input echo (see shell_echo_char's own header
+          // comment for why this needs to run here, and how su/passwd's
+          // password argument gets suppressed).
+          let echo_state: u32 = shell_get_echo_state();
+          let new_echo_state: u32 = shell_echo_char(echo_state, c, line_len_before);
+          let _ = shell_set_echo_state(new_echo_state);
+        }
+      }
+      let _ = uart_rx_irq_budget_set(rx_budget - (1 as u32));
+      // 2026-11-30: event-driven shell -- a completed line wakes task_f
+      // now (it used to find it on its next 1 s poll).
+      if shell_line_ready_get() == (1 as u32) {
+        let _ = shell_task_wake();
+      }
+      // Same overrun-clear as the streaming branch above (task #355/
+      // #356 follow-up) -- interactive typing has never sustained
+      // enough throughput to actually hit this in practice, but
+      // there's no reason this path should silently leave a latched
+      // OERIS around if it ever does.
+      if (mmio_read_u32(uart_ris) & (0x400 as u32)) != (0 as u32) {
+        let _ = mmio_write_u32(uart_rsr_ecr, 0 as u32);
+        // 2026-10-23: same ACTUAL root-cause fix (UART_ICR's own OEIC
+        // bit, not just UART_RSR_ECR, actually clears the LATCHED
+        // interrupt bit -- see the streaming branch's own identical
+        // fix above for the full "why", CVE-2026-12629).
+        let _ = mmio_write_u32(uart_icr, 0x400 as u32);
+        // Same missing-barrier fix as the streaming branch's own
+        // identical clear above (DMB, not DSB, for consistency with
+        // that site, though this path's own low throughput means the
+        // choice doesn't matter in practice).
+        let _ = mem_barrier_dmb();
+      }
+    } else {
+      let _ = mmio_write_u32(UART_IMSC, mmio_read_u32(UART_IMSC) & (0x20 as u32));   // RX off, keep TXIM
+      let _ = uart_rx_deferred_set(1 as u32);
+    }
+    }
+  }
+
+  // ROUND 2026-09-18 (task #246): the diag_ring_push/stack-canary/
+  // irq_tick_worst_us block that used to live here, gated on
+  // `was_timer_tick == 1`, moved to timer_tick_dispatch (see that
+  // function's own body) along with the timer branch that used to be
+  // the only way was_timer_tick ever became 1 in this function. This
+  // function is UART-RX-only now -- was_timer_tick is always 0 here,
+  // by construction, so that gated block would never have executed
+  // again anyway.
+  let _ = uart_txq_kick_nb();   // 2026-12-01: send what this interrupt queued (one kick, not one per byte)
+  return was_timer_tick;
+}
+

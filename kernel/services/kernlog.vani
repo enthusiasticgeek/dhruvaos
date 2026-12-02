@@ -325,3 +325,91 @@ fn kernlog_write_simple(label: Str, value: u32) -> i64 {
   return kernlog_flush(off);
 }
 
+// Round 2026-09-28 (log-level configurability): reads /config/loglevel
+// (a single decimal number, the LOG_CAT_* bitmask -- see log_state_get_
+// mask's own extern comment for the current bit layout) and applies it
+// via log_state_set_mask. Called once from kernel_main, right after
+// dharafs_init -- same placement as every other /config/ consumer this
+// project already has (the /config/mode demo). Missing file, empty
+// file, or content that doesn't parse as a plain decimal number all
+// fall through to the same default: leave the mask at its .bss zero
+// default (everything LOG_CAT_DEMO/LOG_CAT_GC-gated stays quiet) --
+// reusing shell_parse_decimal's own generic buffer-based parser
+// (nothing about it is UART-shell-specific; it just reads digits out
+// of a buffer between two offsets) rather than writing a second one.
+fn log_level_init() -> i64 {
+  let buf: mut ref i64 = dhruva_alloc_bytes(16);
+  let read_len: i64 = dharafs_read("/config/loglevel", buf);
+  if read_len <= 0 {
+    return 0;
+  }
+  let parsed: i64 = shell_parse_decimal(buf, 0, read_len);
+  if parsed < 0 {
+    return 0;
+  }
+  let _ = log_state_set_mask(parsed as u32);
+  return 0;
+}
+
+// Prints the log-level subsystem's OWN current live state -- reads
+// log_state_get_mask() fresh, not a cached value, same "genuinely live
+// at query time" property every future dhdl-registered subsystem is
+// expected to have. Callable two ways: as an ordinary vani fn (used
+// nowhere directly), and as the `fn() -> i64` value registered with
+// dhdl_register below, which is what `dhdl query loglevel` actually
+// reaches through dhdl_call_by_id's own indirect-call dispatch.
+fn log_level_describe() -> i64 {
+  let mask: u32 = log_state_get_mask();
+  let _ = uart_puts("loglevel: mask=0x");
+  let _ = uart_put_hex32(mask);
+  let _ = uart_puts(" (");
+  let any: i64 = 0;
+  if (mask & (4 as u32)) != (0 as u32) {
+    let _ = uart_puts("DEMO");
+    any = 1;
+  }
+  if (mask & (8 as u32)) != (0 as u32) {
+    if any == 1 {
+      let _ = uart_puts(" ");
+    }
+    let _ = uart_puts("GC");
+    any = 1;
+  }
+  // Task #318 follow-up ("clean boot, no messages for issues already
+  // resolved", 2026-10-02): bit 16 (0x10), DEBUG -- gates the 77 boot-
+  // time self-test calls, the per-tick '.' heartbeat, and every
+  // historical "*DIAG:" print this project's own past investigations
+  // left behind (see boot_debug_enabled's own header comment). OFF by
+  // default like DEMO/GC above -- a normal boot now skips all of it
+  // entirely (a real speed win, not just silenced output, since the
+  // self-tests are skipped as function calls, not merely unprinted).
+  if (mask & (16 as u32)) != (0 as u32) {
+    if any == 1 {
+      let _ = uart_puts(" ");
+    }
+    let _ = uart_puts("DEBUG");
+    any = 1;
+  }
+  if any == 0 {
+    let _ = uart_puts("none");
+  }
+  let _ = uart_puts(")\n");
+  return 0;
+}
+
+// DHDL Phase 4 (task #298): loglevel is the first -- and, per docs/
+// DHDL_ROADMAP.md's own explicit reasoning, the obvious FIRST --
+// subsystem to get a live `dhdl set`: changing the mask has no
+// hardware side effect at all, unlike SD bus width or a mid-
+// association WiFi channel change, so there's no per-subsystem safety
+// analysis to do here before wiring it up (the roadmap's own stated
+// reason every OTHER subsystem stays query-only for now). Thin
+// wrapper matching the `fn(u32) -> i64` shape `dhdl_register_setter`
+// expects -- `log_state_set_mask` itself already does the real work
+// and already has its own real caller (`log_level_init`'s config-file
+// path), so this is purely plumbing, not new logic.
+fn log_level_set(value: u32) -> i64 {
+  let _ = log_state_set_mask(value);
+  return 0;
+}
+
