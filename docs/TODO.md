@@ -469,7 +469,7 @@ of an existing driver the way most items above are.
      have caught the real bug below).
 
      **Two real bugs found and fixed along the way**: (1) a genuine
-     Data Abort — round 38's MMU table (`boot/mmu_init.S`) never
+     Data Abort — round 38's MMU table (`kernel/arch/armv6/mmu_init.S`) never
      mapped VideoCore RAM (~0x1C000000-0x1FFFFFFF, where the
      framebuffer actually lives), only ARM-side RAM and the
      peripheral block; root-caused via QEMU's own
@@ -483,7 +483,7 @@ of an existing driver the way most items above are.
      shallow as a vani/LLVM compiler bug before GDB against the
      actual failing build found the real cause. Swept the whole
      codebase afterward for the same bug class and fixed 5 more
-     genuine instances in `boot/context_switch.S` (feeding
+     genuine instances in `kernel/arch/armv6/context_switch.S` (feeding
      `diagnose`'s own counter output directly) plus a few low-priority
      latent ones. See project memory for the full writeup.
   2. *EDID query* (asking the connected monitor what modes it
@@ -589,7 +589,7 @@ SoC's *general-purpose* DMA controller (16 independent channels,
 `0x20007000`) is a different, currently-untouched peripheral — the one
 actual candidate for "faster stuff" in this codebase today is
 `sdhost_drain_fifo_to_buffer`/`sdhost_fill_fifo_from_buffer`
-(`boot/sdcard_state.S`), which still move every SD FIFO word via a
+(`kernel/drivers/sd/bcm2835_sdhost_fifo.S`), which still move every SD FIFO word via a
 plain CPU copy loop.
 
 **Recommendation**: don't build a general BCM2835 DMA-controller
@@ -1281,7 +1281,7 @@ for by name.
     recursion, no per-iteration `dhruva_alloc_bytes` or stack-growing
     pattern — re-read directly, ruled out.
 
-  **New live evidence gathered this round**: `boot/rpi1/vectors.S`'s
+  **New live evidence gathered this round**: `kernel/board/rpi1/vectors.S`'s
   `fault_data_abort` handler previously only reported DFAR/DFSR/PC/
   `current_task` — by the time it reads those (the `mrc` reads
   themselves clobber r0/r1), the ORIGINAL faulting instruction's own
@@ -1869,7 +1869,7 @@ for by name.
   contributing factor to some of this bug class's other historical
   incidents.
 
-  Extended `boot/rpi1/vectors.S`'s `fault_data_abort` handler to also
+  Extended `kernel/board/rpi1/vectors.S`'s `fault_data_abort` handler to also
   capture `lr_svc` at the moment of the fault (previous captures only
   had `r0-r3`/`pc`/fault address) — banked-register-aware: right after
   `cps #0x13` switches to SVC mode, "lr" transparently means `lr_svc`,
@@ -2604,7 +2604,7 @@ for by name.
      in this project's own MMU table but not verifiable under QEMU
      (confirmed round 70, 2026-09-04, to be a QEMU emulation scope
      limitation, not a Dhruva bug — see below), pending real hardware]`
-     The MMU is now on (`boot/mmu_init.S`), identity-mapped, with the
+     The MMU is now on (`kernel/arch/armv6/mmu_init.S`), identity-mapped, with the
      code section (vectors/.text.boot/.text/.rodata) marked read+
      execute but genuinely never writable, and data/heap/stack/
      peripherals marked read+write. `link.ld` now pads `.data` to the
@@ -2990,7 +2990,7 @@ Remaining scope for a real Pi 4 boot, now precisely identified rather
 than assumed:
 
 - ~~ARMv8-A MMU (TTBR0_EL1/TCR_EL1, radically different from ARMv6's
-  short-descriptor 1MB sections used in `boot/mmu_init.S`).~~
+  short-descriptor 1MB sections used in `kernel/arch/armv6/mmu_init.S`).~~
   **`[DONE, round 73, 2026-09-05]`** — `boot/rpi4/mmu_init.S`: a
   3-level (L1/L2, 4KB-granule) identity map, pure block descriptors
   (no L3 4KB pages needed), covering the low 4GB: PA 0x00000000-
@@ -3012,7 +3012,7 @@ than assumed:
   (QEMU's own RAM happening to start zeroed had silently papered
   over it for the two tiny `.bss` users that existed before this
   round's 16KB of page tables) — added a real clear loop, run before
-  `mmu_init_rpi4`, matching `boot/rpi1/boot.S`'s own established
+  `mmu_init_rpi4`, matching `kernel/board/rpi1/boot.S`'s own established
   ordering; (2) the new 2MB pre-`.data` alignment pushed `.bss` more
   than 1MB from `.text.boot`, breaking the three existing `adr`
   instructions targeting it (`R_AARCH64_ADR_PREL_LO21` relocation
@@ -3030,7 +3030,7 @@ than assumed:
   execution eventually hits an unrelated undefined instruction.
   Notably, THIS target's real ARMv8-A (Cortex-A72) QEMU model
   genuinely enforces execute-never, unlike the confirmed QEMU/
-  ARM1176 emulation gap on the Pi 1 side (`boot/mmu_init.S`'s own
+  ARM1176 emulation gap on the Pi 1 side (`kernel/arch/armv6/mmu_init.S`'s own
   "KNOWN LIMITATION" section) — a real, useful contrast, not assumed
   symmetric between the two targets. `test/rpi4_boot_smoke.py` and
   `test/rpi4_timer_smoke.py` both still pass unmodified with the MMU
@@ -3293,7 +3293,7 @@ than assumed:
   become part of each task's own saved frame instead (grown from 256
   to 272 bytes), or a resumed task resumes at the wrong PC. This is
   the AArch64-shaped version of the exact lesson Pi 1's own
-  `boot/irq_entry.S` learned the hard way in ARM32 terms for its own
+  `kernel/arch/armv6/irq_entry.S` learned the hard way in ARM32 terms for its own
   true-lr-vs-resume-pc conflation bug (see that file's own header
   comment) -- recognized and designed around UP FRONT this time,
   rather than discovered via a live bug. SPSR_EL1's actual value
@@ -4873,7 +4873,7 @@ than assumed:
   `boot/rpi4/task_switch.S` (127 lines) is a hardcoded 2-task
   (`task_a`/`task_b` by name) round-robin toy with no priority field,
   no mutex, no sleep/wake, no dynamic task creation at all; Pi 1's own
-  `boot/context_switch.S` (1511 lines) has a real N-task (16-slot)
+  `kernel/arch/armv6/context_switch.S` (1511 lines) has a real N-task (16-slot)
   priority scheduler with a genuinely sophisticated two-branch
   `scheduler_pick_next` algorithm (ties favor the incumbent when
   priority-boosted/holding a ceiling-protected lock, fair round-robin
@@ -5001,7 +5001,7 @@ than assumed:
   rounds 94-97 crypto-chain work) before HTTPS could land there too.
 
   A real, load-bearing infrastructure bug found and fixed along the
-  way: this project's own ARM-side RAM mapping (`boot/mmu_init.S`)
+  way: this project's own ARM-side RAM mapping (`kernel/arch/armv6/mmu_init.S`)
   has mapped only 2MB (sections 0-1) since round 38 -- and this
   round's own new code (the `http` package + `httpecho`) pushed the
   linked image's total footprint (code+data+bss+768KB heap+task
@@ -5364,7 +5364,7 @@ ones.
 - **Self-observing kernel: event counters** — `[DONE — counters round
   53, ring buffer round 66, 2026-09-01]`
   `context_switch_count` (scheduler_pick_next picked a genuinely
-  DIFFERENT task — `boot/context_switch.S`), `irq_count` (every real
+  DIFFERENT task — `kernel/arch/armv6/context_switch.S`), `irq_count` (every real
   IRQ, timer + UART RX — `kernel_main.vani`'s `irq_dispatch`), and
   `prio_lock_count` (ceiling-protected critical section entries),
   alongside round 51's `dhruva_alloc_count`/`dharafs_commit_count`, all
@@ -5382,7 +5382,7 @@ ones.
   (r4/r5) as unsaved scratch in an assembly function called from
   vani-compiled C, silently corrupting a live compiler value. See
   `feedback_aapcs_callee_saved_registers_asm` — worth reading before
-  touching `boot/context_switch.S`/`boot/irq_entry.S` again.
+  touching `kernel/arch/armv6/context_switch.S`/`kernel/arch/armv6/irq_entry.S` again.
 
   **Round 66: the ring buffer, the one genuinely separate remaining
   piece, is now built.** Deliberately does NOT touch `boot/context_
@@ -5458,7 +5458,7 @@ ones.
   when a real workload exists**: add `task_set_deadline(task_id,
   period_ticks, deadline_ticks, budget_ticks)` (a small state table,
   same shape as `eff_prio_table`/`sleep_until_table` in
-  `boot/context_switch.S`), have `scheduler_pick_next` timestamp actual
+  `kernel/arch/armv6/context_switch.S`), have `scheduler_pick_next` timestamp actual
   runtime per task using the already-real `tick_count`, and report
   actual-vs-declared in `diagnose` plus a running miss count. Build
   this the round a real timing-constrained task (a genuine sensor
@@ -5631,7 +5631,7 @@ ceiling protocol + compiler-enforced `#[wcet(...)]`/`#[bounded_stack(
 ...)]`) is genuinely real-time-grade — more rigorous than most small
 RTOS projects. But the task set is exactly 6 compile-time-hardcoded
 slots (`sp_table`/`eff_prio_table`/`sleep_until_table` in
-`boot/context_switch.S` are literal 6-word arrays; `start_multitasking`
+`kernel/arch/armv6/context_switch.S` are literal 6-word arrays; `start_multitasking`
 takes exactly 6 stack-pointer arguments) with no creation API; there is
 no user manual at all (`docs/` has only `TODO.md`/`PORTING.md`); and
 networking is loopback-only with zero real NIC/wireless hardware
@@ -5670,7 +5670,7 @@ support of any kind.
   "not started" framing was stale, caught 2026-09-02 while auditing
   Tier 1 for remaining work]`
   `task_create(entry_fn, stack_base, stack_bytes, priority) -> task_id`
-  (`boot/context_switch.S`) replaced the old hardcoded 6-word `sp_table`/
+  (`kernel/arch/armv6/context_switch.S`) replaced the old hardcoded 6-word `sp_table`/
   `eff_prio_table`/`sleep_until_table` arrays with a real
   `MAX_TASKS=16` bounded table (fixed compile-time bound, as this
   entry's own reasoning below recommended — no dynamic allocation, no
@@ -5683,7 +5683,7 @@ support of any kind.
 
 - **Real priority-inversion primitive (blocking mutex + inheritance)**
   — `[DONE, round 55, 2026-08-29]`
-  `dhruva_mutex_lock`/`dhruva_mutex_unlock` (`boot/context_switch.S`) —
+  `dhruva_mutex_lock`/`dhruva_mutex_unlock` (`kernel/arch/armv6/context_switch.S`) —
   a genuine wait queue (mutex_owner_table + mutex_waiters_table) where
   a lower-priority holder really can delay a higher-priority waiter,
   with dynamic priority inheritance (base_prio_table added alongside
@@ -5700,7 +5700,7 @@ support of any kind.
   — both deliberately out of scope for the single-mutex demo needed
   here. **Instrumentation DONE, round 59, 2026-08-30**:
   `mutex_contention_count` (genuine blocks only, not every lock call —
-  `mutex_contention_count`/`_get` in `boot/context_switch.S`) and
+  `mutex_contention_count`/`_get` in `kernel/arch/armv6/context_switch.S`) and
   `mutex_wait_worst_ticks` (longest observed gap between blocking and
   actually being handed ownership, computed in `dhruva_mutex_unlock`
   from a new per-task `mutex_block_start_tick_table` written by
@@ -6203,7 +6203,7 @@ support of any kind.
   sustained multi-word FIFO PIO transfer timing genuinely depends on
   the SD clock ticking at a sane rate.
 
-  **Fix**: added `sdhost_get_core_clock_hz()` (`boot/sdcard_state.S`,
+  **Fix**: added `sdhost_get_core_clock_hz()` (`kernel/drivers/sd/bcm2835_sdhost_fifo.S`,
   mirroring the existing `governor_state.S` mailbox pattern for the ARM
   clock) and wired a real data-transfer-speed `SDCDIV` computation into
   `sdhost_init()` (25MHz target -- the mandatory SD "default speed"
@@ -6576,8 +6576,8 @@ workload if possible to test. be thorough. wcet analysis or anything
 else expected to get rtos certified for safety and correctness." Unlike
 RTL8188CU, there's no external reference to cross-check against here
 (this scheduler/FS design is original, not a port) -- the method was
-direct correctness reading of `boot/context_switch.S` (1792 lines),
-`boot/irq_entry.S`, `boot/rpi1/vectors.S`, `boot/stack_canary.S`, real
+direct correctness reading of `kernel/arch/armv6/context_switch.S` (1792 lines),
+`kernel/arch/armv6/irq_entry.S`, `kernel/board/rpi1/vectors.S`, `boot/stack_canary.S`, real
 measurement via new permanent boot-time diagnostics, and applying (for
 the first time) this project's own existing formal-schedulability tool
 to its actual demo task set with real numbers.
@@ -7195,7 +7195,7 @@ access (it inherited this session's own context and task list) and:
 (1) created its own duplicate/extended copy of this task list (tasks
 #248/#250-252/#254-257, all now deleted as duplicates of #239-247);
 (2) wrote a COMPLETE, unrequested implementation of task #240 directly
-in `boot/irq_entry.S` and `boot/context_switch.S`'s own
+in `kernel/arch/armv6/irq_entry.S` and `kernel/arch/armv6/context_switch.S`'s own
 `scheduler_switch_from_irq` -- the single most crash-prone code path
 in this codebase (matches `scheduler_pick_next`'s own documented,
 never-fully-root-caused crash history); (3) left it in the working
@@ -7332,7 +7332,7 @@ unverified exception-vector change.
 explicitly asked to proceed with the two items left documented-only
 above: "work on 2 items you left earlier"), superseding the closure
 just above.** The timer tick is now really FIQ-routed. New
-`boot/fiq_entry.S`, `timer_tick_dispatch()`/`scheduling_decision_
+`kernel/arch/armv6/fiq_entry.S`, `timer_tick_dispatch()`/`scheduling_decision_
 prelude()` split out of the old combined `irq_dispatch` (now UART-RX-
 only), `FIQ_CONTROL`/`IC_DISABLE1` MMIO consts, `#[interrupt(priority=
 0)]` (FIQ)/`priority=1` (IRQ) correctly differentiated, 4 `cpsid i` ->
@@ -7405,7 +7405,7 @@ against. Documented and scoped rather than attempted, matching task
 
 **Task #253 REOPENED and Phase 1+2 completed, 2026-09-18 (same "work
 on 2 items you left earlier" user override that reopened #246),
-superseding the closure just above.** MMU AP rework (boot/mmu_init.S:
+superseding the closure just above.** MMU AP rework (kernel/arch/armv6/mmu_init.S:
 every AP=01 -> AP=11, code stays APX=1 read-only at both privilege
 levels now instead of privileged-only) + task_d/IDLE running in real
 ARM USR mode for the first time in this project's history -- new
@@ -7494,7 +7494,7 @@ card-specific marginality, both suggested earlier this session).
 
 **Task #253 Phase 3 attempted and partially reverted, 2026-09-18 (same
 day, after "fix vani compiler bugs first... then pivot back 253").**
-Built a real SWI syscall trap (`boot/swi_entry.S`) for `task_sleep_
+Built a real SWI syscall trap (`kernel/arch/armv6/swi_entry.S`) for `task_sleep_
 ticks`/`dhruva_mutex_lock`/`dhruva_mutex_unlock`. Found and FIXED a
 real round-68-class true-lr/resume-pc conflation bug in it live under
 QEMU (taking `swi` from SVC mode -- true for every task except IDLE --
@@ -7525,7 +7525,7 @@ is in `RTOS_GAP_ANALYSIS.md`'s own task #253 entry.
 **Task #253 Phase 3 RE-WIRED and the SD-driver/shell-dispatch bug
 CLOSED, 2026-09-19 (same day, "re-wire the trampolines and chase the
 SD/shell-dispatch bug and fix any other issues found").** Renamed the
-trampolines in `boot/swi_entry.S` back to their real names (`task_
+trampolines in `kernel/arch/armv6/swi_entry.S` back to their real names (`task_
 sleep_ticks`/`dhruva_mutex_lock`/`dhruva_mutex_unlock`) and the real
 implementations in `context_switch.S` to `_impl`, exactly reversing the
 prior revert -- then found and fixed THREE more real bugs before the
@@ -7677,7 +7677,7 @@ blind to task_a, whose base_prio literally IS the system ceiling, so
 the inequality can never fire) with an explicit
 `ceiling_depth_table[16]` counter, incremented in
 `dhruva_prio_lock_impl` and decremented (floor 0) in
-`dhruva_prio_unlock_impl`, in `boot/context_switch.S`. A counter, not a
+`dhruva_prio_unlock_impl`, in `kernel/arch/armv6/context_switch.S`. A counter, not a
 boolean, because these calls genuinely nest in this codebase --
 `task_a_wake_body`'s own explicit `dhruva_prio_lock(0)`/`unlock(0)`
 wraps a `uart_puts_bounded` call that *also* takes/releases the same
@@ -8166,7 +8166,7 @@ summarized fetch).
 
 **Root cause, finally confirmed**: `lr_usr` (r14 in USR mode) was NEVER
 restored anywhere in this project -- only `sp_usr` was (`scheduler_
-restore_usr_sp`, `boot/context_switch.S`). `lr_usr` is a single physical
+restore_usr_sp`, `kernel/arch/armv6/context_switch.S`). `lr_usr` is a single physical
 register shared by every USR-mode task; this project's own shared
 exception-return idiom (`ldmia sp!,{r0-r12,lr,pc}^`) loads its own "lr"
 word into whichever mode's bank is ACTIVE WHEN THAT INSTRUCTION EXECUTES
@@ -8420,7 +8420,7 @@ and 2/11):
 2. **No diagnostic has ever captured state DURING the write PIO loop**
    -- every prior diagnostic only ever captured the END of the fixed
    128-word loop or the eventual timeout. Added
-   `sdhost_fill_fifo_from_buffer_diag` (`boot/sdcard_state.S`): dumps
+   `sdhost_fill_fifo_from_buffer_diag` (`kernel/drivers/sd/bcm2835_sdhost_fifo.S`): dumps
    `SDEDM` immediately before the first `SDDATA` write and again after
    words 1/4/8/16, to see whether the FIRST write changes FIFO
    fill/FSM at all, or whether it looks wrong from the very first word.
@@ -8708,7 +8708,7 @@ task that IS running (or correctly blocked) but has stopped making
 its own real forward progress, since a running task's own "ready
 wait" is always 0.
 
-Three new per-task tables (`boot/context_switch.S`): `task_heartbeat_
+Three new per-task tables (`kernel/arch/armv6/context_switch.S`): `task_heartbeat_
 last_tick_table` (tick at the task's last genuine voluntary yield),
 `task_heartbeat_bound_table` (0 = unsupervised; a generous 5-10x
 multiple of each task's own declared wake period otherwise, wide
@@ -8755,7 +8755,7 @@ duration: `task_sleep_ticks_impl`'s own scheduling decision, and
 `dhruva_mutex_lock_impl`'s genuinely-contended branch.
 
 New `irq_mask_worst_us`/`_total_us`/`_count`/`_start_us` globals
-(`boot/context_switch.S`), same TIMER_CLO-bracketed start/end-stamp
+(`kernel/arch/armv6/context_switch.S`), same TIMER_CLO-bracketed start/end-stamp
 pattern already used throughout this codebase (`swi_fast_worst_us`,
 `irq_tick_worst_us`, GC's own critical-section measurement, mutex
 handoff latency). Stamped from exactly the two paths above -- start
@@ -8836,7 +8836,7 @@ the eviction takes effect the same tick it's detected), adds zero new
 control-flow paths to the scheduler itself -- just feeds its existing,
 already-verified input.
 
-New `task_wcet_enforce_evicted_count_table` (`boot/context_switch.S`,
+New `task_wcet_enforce_evicted_count_table` (`kernel/arch/armv6/context_switch.S`,
 same 16-word table shape as every other per-task counter in this
 file). On a heartbeat-bound overrun (task #269's own check), write
 `sleep_until_table[i] = now + bound` (self-healing: automatically
@@ -8975,7 +8975,7 @@ pick_next` itself (consistent with this project's own established
 caution around that function -- round 75's real, never-fully-root-
 caused crash from white-box testing it directly, see Gap B/task #234's
 own shadow-model workaround). New `spn_shadow_tick_baseline`
-(`boot/context_switch.S`, same shape as the pre-existing
+(`kernel/arch/armv6/context_switch.S`, same shape as the pre-existing
 `spn_shadow_ctxsw_baseline`), stamped via `scheduler_get_tick_count()`
 at the same moment the ctxsw baseline is stamped. The mismatch check
 now requires BOTH `ctxsw-delta<=1` AND `tick_count` still matching the
@@ -9328,7 +9328,7 @@ SDDATA write, immediately after it, and after every FIFO batch. Also
 capture CMD13/R1 immediately before CMD24."
 
 **Built**: new `sdhost_diag_dump_regs_pre_cmd24`/`_post_cmd24` entry
-points (`boot/sdcard_state.S`) plus a shared `sdhost_diag_dump_regs_
+points (`kernel/drivers/sd/bcm2835_sdhost_fifo.S`) plus a shared `sdhost_diag_dump_regs_
 body` helper, all six registers together at every checkpoint; extended
 `sdhost_fill_fifo_from_buffer_diag`'s own checkpoints from the
 original 1/4/8/16-word set to 1/16/32/48/64/80/96/112/128 (every
@@ -9423,7 +9423,7 @@ this round.
 Direct answer to the 19th round's own open question: pulled Linux's
 own `bcm2835_sdhost_write_block_pio` (raspberrypi/linux rpi-6.6.y) and
 compared its structure against this driver's `sdhost_fill_fifo_from_
-buffer` (boot/sdcard_state.S), word by word. Found a real, concrete
+buffer` (kernel/drivers/sd/bcm2835_sdhost_fifo.S), word by word. Found a real, concrete
 difference every one of the previous 19 rounds missed, because all of
 them looked at register semantics/timeouts/protocol, never at
 concurrency: **Linux wraps its entire PIO write-block loop in
@@ -9500,7 +9500,7 @@ state.S) to `sdhost_fill_fifo_from_buffer_impl` and gave it the exact
 entry, `msr cpsr_c,r12` before return, masking the ENTIRE 128-word fill
 loop for its whole duration (not per-word) since the syscall body never
 returns to USR mode until the loop is completely done. Added syscall
-#5 in boot/swi_entry.S (`swi_do_sd_fill_fifo`, dispatching to the new
+#5 in kernel/arch/armv6/swi_entry.S (`swi_do_sd_fill_fifo`, dispatching to the new
 `_impl`) and a new trampoline that keeps the ORIGINAL name and
 signature `sdhost_fill_fifo_from_buffer(buf, word_count)` -- exactly
 like task_sleep_ticks/dhruva_mutex_lock/dhruva_prio_lock's own
@@ -9559,7 +9559,7 @@ WCET-eviction and task #269's stuck-task watchdog CANNOT fire, since
 both depend on the very timer tick this window masks -- the one
 mechanism built specifically to catch a hung critical section was
 itself disabled for the worst case it would most need to catch. Fixed
-by reducing the masked loop's own retry cap (boot/sdcard_state.S's
+by reducing the masked loop's own retry cap (kernel/drivers/sd/bcm2835_sdhost_fifo.S's
 `sdhost_fill_fifo_from_buffer_impl` only -- the unmasked `_diag`
 variant and the read-side `sdhost_drain_fifo_to_buffer` both keep the
 original 100000, correctly, since neither of those blocks the whole
@@ -9782,7 +9782,7 @@ User: "fix stuckmutex gap" -- task #280's own real finding (task #271's
 eviction-skip gate protected ceiling holders but not priority-
 inheritance mutex holders) is now closed, not just logged.
 
-New `task_holds_any_mutex_get_at` accessor (`boot/context_switch.S`)
+New `task_holds_any_mutex_get_at` accessor (`kernel/arch/armv6/context_switch.S`)
 scans `mutex_owner_table`'s `MAX_MUTEXES` slots for the task index
 being checked; `scheduling_decision_prelude`'s own eviction gate
 (`kernel_main.vani`) now skips whenever EITHER `ceiling_depth_table[i]
@@ -9873,7 +9873,7 @@ critical section, MEDIUM, MUTEX-HIGH) with no sign of disturbance.
 
 Added three new write accessors this needed and didn't yet have
 (`eff_prio_table_set_at`/`ready_wait_ticks_table_set_at`/`rr_last_
-picked_set`, `boot/context_switch.S`, same `sleep_until_table_set_at`
+picked_set`, `kernel/arch/armv6/context_switch.S`, same `sleep_until_table_set_at`
 shape) -- Gap B's own originals were deliberately read-only, a
 constraint about never calling the real scheduler with synthetic
 state, not about the shadow predictor.
@@ -10363,7 +10363,7 @@ control flow have all matched a working reference and still failed.
 
 Also ruled out this round via source inspection (no live test
 needed): the SDHOST peripheral block is already correctly mapped
-Shareable Device memory (`boot/mmu_init.S`, TEX=000/C=0/B=1), not
+Shareable Device memory (`kernel/arch/armv6/mmu_init.S`, TEX=000/C=0/B=1), not
 cacheable -- rules out CPU write-buffer reordering/staleness as an
 explanation.
 
@@ -10621,7 +10621,7 @@ Three real divergences found, in order of strength:
    `mmio_read_u32`/`mmio_write_u32` compiled to bare `ldr`/`str` with
    ZERO barriers anywhere in the SD driver (`objdump -d --disassemble=
    fn_sdhost_cmd`). This project's own MMU maps the 0x20000000-
-   0x20FFFFFF peripheral block (`boot/mmu_init.S`) as Shareable Device
+   0x20FFFFFF peripheral block (`kernel/arch/armv6/mmu_init.S`) as Shareable Device
    (TEX=000/C=0/B=1), not Strongly Ordered -- writes can be posted
    with real latency before reaching the peripheral, so two back-to-
    back writes to different registers (SDARG then SDCMD, where SDCMD's
@@ -10638,7 +10638,7 @@ u32` wrappers (`kernel/kernel_main.vani`) mirroring U-Boot's `readl`/
 failure`, `sd_read_scr`, `sdhost_init_at_speed`, `sdhost_force_data_
 mode_settle`, `sdhost_wait_transfer_complete`, `sdhost_read_block_
 once`, and `sdhost_write_block_once`. Added inline DMB in the masked
-asm PIO loops (`boot/sdcard_state.S`: `sdhost_drain_fifo_to_buffer_
+asm PIO loops (`kernel/drivers/sd/bcm2835_sdhost_fifo.S`: `sdhost_drain_fifo_to_buffer_
 impl`, `sdhost_fill_fifo_from_buffer_impl`, `sd_scr_drain_diag`) --
 confirmed via disassembly that all 6 insertions landed in the exact
 intended positions. Deliberately scoped to the SD driver only.
@@ -10766,7 +10766,7 @@ every non-DRAM region (`arch/arm/lib/cache-cp15.c`'s `mmu_setup`) with
 `DCACHE_OFF`, which for this exact ARMv6/non-LPAE/non-CPU_V7A target
 (`arch/arm/include/asm/system.h`'s final `#else` branch, `DCACHE_OFF =
 0x12`) decodes to Strongly Ordered (TEX=000/C=0/B=0) plus XN=1.
-DhruvaOS's own `boot/mmu_init.S` mapped the SDHOST peripheral region
+DhruvaOS's own `kernel/arch/armv6/mmu_init.S` mapped the SDHOST peripheral region
 as Shareable Device (TEX=000/C=0/B=1, permits write buffering) with
 XN=0 -- a genuine, previously-unexamined divergence from the
 reference, invisible under QEMU (no write-buffer timing model at all).
@@ -11014,7 +11014,7 @@ that `sd_state_get_is_sdhc()` reads back **0** immediately after being set to 1 
 
 ## 39th SD round (2026-09-27): AAPCS register-pairing bug found and fixed in sd_state_set
 
-Root cause: `boot/sdcard_state.S`'s `sd_state_set(rca: i64, is_sdhc: i64)` takes TWO `i64` parameters.
+Root cause: `kernel/drivers/sd/bcm2835_sdhost_fifo.S`'s `sd_state_set(rca: i64, is_sdhc: i64)` takes TWO `i64` parameters.
 AAPCS's 64-bit register-pair rule applies to BOTH, not just the first -- `rca` occupies r0:r1, so
 `is_sdhc` actually arrives in r2:r3, not r1 as the original code assumed. It read r1 (rca's own unused,
 always-zero high word) instead of r2 -- silently storing 0 into `sd_is_sdhc` on every single call since
@@ -11080,7 +11080,7 @@ Traced why DhruvaOS still concluded failure: `sdhost_init_at_speed`'s own gating
 (scr_result != 1)` -- all four ACMD6-derived checks were false (clean success), but `scr_result` (from a
 separate `sd_read_scr` call) was 0, alone forcing the "failed" branch. Checked why: `sd_read_scr` captured
 SCR bytes `02 00 00 00 35 02 00 00`. Verified `sd_scr_dump_and_check_4bit`'s own bit-mask
-(`boot/sdcard_state.S`, checking bit 18 of the big-endian-reassembled first word) against the real SD
+(`kernel/drivers/sd/bcm2835_sdhost_fifo.S`, checking bit 18 of the big-endian-reassembled first word) against the real SD
 Physical Layer spec's SD_BUS_WIDTHS field (bits 51:48, i.e. byte[1]'s low nibble) -- the mask is
 mathematically correct. The captured byte[1]=0x00 is what's wrong: per spec, SD_BUS_WIDTHS bit 0
 ("1-bit support") is mandatory-always-1, so no real card's SCR can ever report byte[1]=0x00. The `0x35`
@@ -11143,7 +11143,7 @@ block's own read failure then triggers a retry, and the RETRY's own write attemp
 failed read, not an independent write regression (the FIRST write attempt on every block still succeeds
 cleanly before the read fails).
 
-Checked `sdhost_drain_fifo_to_buffer_impl` (`boot/sdcard_state.S`, the function behind every real-HW
+Checked `sdhost_drain_fifo_to_buffer_impl` (`kernel/drivers/sd/bcm2835_sdhost_fifo.S`, the function behind every real-HW
 block read this project has ever done, including task #217's own read-side fix): its own header comment
 confirms it ALREADY received the exact same U-Boot-matching burst-read gate fix `sd_scr_drain_diag` got in
 the 30th round (both were fixed together, not just the SCR-specific diagnostic) -- so this is not simply
@@ -11218,7 +11218,7 @@ FIFO_ERROR root cause is finally pinpointed.
 ### 41st SD round follow-up (2026-09-27): ported the FSM-during-poll fix into the PRODUCTION read path
 
 Per explicit user request ("where do the uboot and dhruvaos diverge. need to find hidden gaps"), audited the
-actual production SD driver (`boot/sdcard_state.S`'s `sdhost_drain_fifo_to_buffer_impl`/`sdhost_fill_fifo_
+actual production SD driver (`kernel/drivers/sd/bcm2835_sdhost_fifo.S`'s `sdhost_drain_fifo_to_buffer_impl`/`sdhost_fill_fifo_
 from_buffer_impl`, and `kernel_main.vani`'s `sdhost_cmd`/`sdhost_wait_transfer_complete`) function-by-function
 against real U-Boot, separately from the diagnostic C ports. Findings:
 
@@ -11807,8 +11807,8 @@ degrading into `d`/`i`/`l`/`e` fragments right at the start of multitasking, som
 Prefetch Abort at a wild PC -- two prior sessions ruled out UART-clock-tied-to-governor and power-supply
 undervoltage; open lead was the attached WiFi+BLE USB dongles) at the user's explicit request.
 
-**Root cause**: `sched_diag_putc` (`boot/context_switch.S`, fires from inside the IRQ/context-switch path
-via `sleep_ticks_diag_print`) and `sdhost_diag_putc` (`boot/sdcard_state.S`, reachable from GC's background
+**Root cause**: `sched_diag_putc` (`kernel/arch/armv6/context_switch.S`, fires from inside the IRQ/context-switch path
+via `sleep_ticks_diag_print`) and `sdhost_diag_putc` (`kernel/drivers/sd/bcm2835_sdhost_fifo.S`, reachable from GC's background
 SD retries during live multitasking) both wrote directly to `UART_DR` via their own polled TXFF-then-`strb`
 sequence, completely bypassing `uart_tx_ring`'s per-byte critical section -- the ONLY thing serializing
 every other UART writer in this project (task #185's own "uart_puts not mutually excluded" fix). A task's
@@ -11945,7 +11945,7 @@ run. Commit `6a42efc`, local-only (push window closed). Task #294 marked complet
 Done opportunistically (2026-10-01) while real hardware was unavailable -- pure QEMU-verifiable retrofit work,
 no new mechanism, exactly the Phase 1 scope docs/DHDL_ROADMAP.md already laid out. Added `sd_describe()` and
 `gpio_describe()` to `kernel_main.vani`, both thin adapters over accessors that already existed: `sd_state_
-get_rca`/`_get_is_sdhc`/`_get_is_4bit`/`_get_drain_forced_fallback_count` (`boot/sdcard_state.S`) for SD;
+get_rca`/`_get_is_sdhc`/`_get_is_4bit`/`_get_drain_forced_fallback_count` (`kernel/drivers/sd/bcm2835_sdhost_fifo.S`) for SD;
 `gpio_get_function`/`gpio_read` for GPIO, applied to the 8 pins this project's own boot code actually drives
 (14/15 = UART0 TXD/RXD, 48-53 = SDHOST CLK/CMD/DAT0-3) rather than all 54 -- same "real, meaningful state"
 posture `gpio_self_check` already takes. Registered both in `dhdl_init()`, extended `dhdl_name_for_id`'s
@@ -12626,7 +12626,7 @@ failure mode a fault handler exists to prevent, and exactly what "guard rails, s
 means in practice on this bare-metal target (no segfault in the Linux sense; the real equivalent is an abort
 with no report, or an unbounded hang).
 
-**Fixed**: both `fault_data_abort` and `fault_prefetch_abort` (`boot/rpi1/vectors.S`) now force `uart_
+**Fixed**: both `fault_data_abort` and `fault_prefetch_abort` (`kernel/board/rpi1/vectors.S`) now force `uart_
 capture_active` to 0 as their first action, before any diagnostic register read or report call -- using
 registers (r4/r5, r0/r1 respectively) that get overwritten by the real diagnostic reads a few instructions
 later anyway, so this costs nothing and risks nothing. Guarantees a fault's own report can never be silently
@@ -13631,7 +13631,7 @@ with zero/partial UART output on the first several attempts, every time in a pla
 QEMU-verified regression testing never touched. Root-caused and fixed three separate, genuinely real bugs,
 all invisible under QEMU by construction (no pipeline/prefetch-buffer model, no write-buffer timing):
 
-1. `boot/mmu_init.S`'s hardcoded page table never updated when this same task's own Phase 2 moved the real
+1. `kernel/arch/armv6/mmu_init.S`'s hardcoded page table never updated when this same task's own Phase 2 moved the real
    kernel's link base from `0x8000` to `0x00200000` — Section 2 (now the kernel's own code, including
    `mmu_init` itself) was still marked execute-never. Fixed: Sections 2/3 marked code, the guard-page
    table moved to Section 4 to match where `.data`/`.bss` actually land now (commit `e457e7a`).
@@ -13754,7 +13754,7 @@ real-HW `kernelupload` run (rapid back-to-back UART RX IRQs). Both task #273's e
 (`ctxsw_delta<=1`, `tick_now==tick_baseline`) passed, so this was a different race from the one that
 task closed.
 
-**Root-caused by reading `boot/context_switch.S` directly, not guessed**: `scheduling_decision_prelude`
+**Root-caused by reading `kernel/arch/armv6/context_switch.S` directly, not guessed**: `scheduling_decision_prelude`
 (`kernel_main.vani`) only predicts `scheduler_switch_from_irq`'s own tail-call into `scheduler_pick_next`
 (the IRQ/FIQ path) — but `task_sleep_ticks_impl` and `dhruva_mutex_lock_impl`'s block path *also* call
 `scheduler_pick_next` directly, completely outside that path (confirmed via `grep`: exactly these two
@@ -13768,7 +13768,7 @@ exactly: predicted=task_c (an IRQ-path prediction that likely tied), actual=task
 known to run its own ceiling-2 critical section with mutex/sleep calls — Gap E, task #237) — two
 independently-correct decisions from uncoordinated paths, not a real scheduler bug.
 
-**Fix**: a new `syscall_reschedule_count` (`boot/context_switch.S`), incremented unconditionally at both
+**Fix**: a new `syscall_reschedule_count` (`kernel/arch/armv6/context_switch.S`), incremented unconditionally at both
 syscall-triggered call sites (whether or not they actually switch, unlike `context_switch_count`), plus
 a matching `spn_shadow_syscall_baseline` stash. `scheduling_decision_prelude`'s guard now also requires
 this counter's delta to be exactly 0 before trusting the comparison — a third, independent signal
@@ -13878,7 +13878,7 @@ just this one. Kept alongside the existing ctxsw/tick/syscall guards (all cheap,
 redundant coverage costs nothing here).
 
 **3. A real build-breaking bug introduced by fix #2 itself, caught before it shipped (FIXED).** Adding the
-fingerprint's own backing state/accessors pushed `boot/context_switch.S`'s automatic literal pool more
+fingerprint's own backing state/accessors pushed `kernel/arch/armv6/context_switch.S`'s automatic literal pool more
 than 4KB from three pre-existing `ldr reg,=symbol` instructions -- a real assembler error ("pool needs to
 be closer"), not a false alarm. First `.ltorg` this file has ever needed. Caught specifically because
 `./build.sh`'s own exit code was checked AGAINST the actual presence of a freshly-built `dhruva.elf`
@@ -13890,7 +13890,7 @@ permission fault) pc=00200160 r0=00200020 r1=00000000 r2=E59FF018 r3=E59FF018 lr
 irqs=833440`, roughly 20 minutes into the same real stream (recovery, not the original attempt), current_
 task=3 matching the "actual" side of every shadow mismatch above. Confirmed via `addr2line` against the
 EXACT crashed binary (git worktree at commit `3d792df`, the one actually flashed) that `pc`/`lr` both
-resolve inside `diag_wait_1` (`boot/rpi1/boot.S`) -- specifically the one-time, linear, no-branch-target
+resolve inside `diag_wait_1` (`kernel/board/rpi1/boot.S`) -- specifically the one-time, linear, no-branch-target
 vector-table-copy sequence (`ldm/stmia` pairs copying `_vectors` to address 0) that only ever runs once,
 at the very start of cold boot, long before any task exists. Reaching it again with real tasks already
 switched 9,740 times is a genuine, serious signature of corrupted control flow (a wild jump/return), not a
@@ -13920,7 +13920,7 @@ Implemented the "recommended next step" above, to gather real evidence on a recu
 unresolved `diag_wait_1` crash rather than continuing to guess. New `abort_dump_task_stacks(spsr, sp_usr,
 sp_svc)` (`kernel/kernel_main.vani`, right after `abort_report_data`) prints the interrupted context's
 real CPSR (`spsr_abt`, with the mode bits broken out) plus 16 words forward from both `sp_usr` and
-`sp_svc`. `boot/rpi1/vectors.S`'s `fault_data_abort`/`fault_prefetch_abort` each gained a short sequence,
+`sp_svc`. `kernel/board/rpi1/vectors.S`'s `fault_data_abort`/`fault_prefetch_abort` each gained a short sequence,
 inserted strictly AFTER their existing `bl abort_report_data`/`bl abort_report_prefetch` call (i.e. after
 the already-proven fault report has already reached the UART): capture `spsr`, briefly `cps`-switch to
 USR mode to read `sp_usr` into a scratch register, switch back to ABT, briefly switch to SVC to read
@@ -13999,7 +13999,7 @@ Real-HW retest of the overrun fix above: the stream got further than any previou
 ORIGINAL unresolved crash from task #356 recurred -- `FATAL: Data Abort addr=00000000 status=0000080D
 pc=002001F8 current_task=00000003 r0=00200020 r1=00000000 r2=E59FF018 r3=E59FF018 lr=00200200 ctxsw=629
 irqs=82629`. Confirmed via `addr2line` against the exact flashed binary (git worktree at commit `ab12be2`)
-that `pc`/`lr` both resolve inside `diag_wait_1` (`boot/rpi1/boot.S`) -- the IDENTICAL location as the
+that `pc`/`lr` both resolve inside `diag_wait_1` (`kernel/board/rpi1/boot.S`) -- the IDENTICAL location as the
 first occurrence, now hit after only 629 context switches instead of 9,740. Likely explanation: fixing
 the host-side partial-write bug means the full continuous byte stream now reaches the board far sooner
 and far more aggressively than any earlier attempt ever managed, exposing whatever timing window causes
@@ -14018,9 +14018,9 @@ Once the first switch entered USR mode, EVERY subsequent attempt to switch back 
 the one mode actually, successfully, entered) -- explaining the identical values directly.
 
 **Fixed, more safely and more usefully than the original attempt**: dropped the live USR-mode round-trip
-entirely (`boot/rpi1/vectors.S`'s `fault_data_abort`/`fault_prefetch_abort` now only keep the single safe
+entirely (`kernel/board/rpi1/vectors.S`'s `fault_data_abort`/`fault_prefetch_abort` now only keep the single safe
 `mrs r0, spsr` read before calling `abort_dump_task_stacks`). That function (`kernel/kernel_main.vani`)
-now instead reads `current_task_get()`'s `sp_table`/`usr_sp_table` entries (`boot/context_switch.S`) --
+now instead reads `current_task_get()`'s `sp_table`/`usr_sp_table` entries (`kernel/arch/armv6/context_switch.S`) --
 the SAME per-task saved-frame state the scheduler's own context-switch code uses to resume a task, safely
 readable from ABT/SVC with no mode switch needed at all. This is also more directly useful than a live
 sp_usr read would have been: it dumps the actual SAVED resume frame (the 68-byte layout from

@@ -3,7 +3,7 @@
 glyphs for ASCII 0x20..0x7E (95 glyphs, 8x16, 1 byte per row, MSB =
 leftmost pixel) as an initialised `static`.
 
-    python3 tools/psf2c.py /usr/share/consolefonts/Lat15-Fixed16.psf.gz kernel/ui/font8x16.vani
+    python3 tools/psf2c.py /usr/share/consolefonts/Lat15-Fixed16.psf.gz kernel/app/ui/font8x16.vani
 
 (2026-12-01: emits vani -- DhruvaOS has no C or asm data tables; it used
 to emit a C header, then boot/font8x16.S.)

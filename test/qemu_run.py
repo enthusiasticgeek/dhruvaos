@@ -3,7 +3,7 @@
 capture UART output, and check for a PASS/FAIL marker.
 
 No physical hardware, no SD card -- QEMU loads the ELF directly via
--kernel and jumps to its entry point (_start, from boot/rpi1/boot.S).
+-kernel and jumps to its entry point (_start, from kernel/board/rpi1/boot.S).
 """
 
 import argparse

@@ -20,8 +20,8 @@
 #      neither boot.S nor kernel_main.vani need, but that pull in an
 #      unresolvable personality-routine symbol if left in).
 #   5. The runtime the generated code expects (strlen/memcpy/dprintf, the
-#      panic handler behind exit) is vani too: kernel/rt/runtime.vani
-#      (2026-12-01; was boot/rpi1/runtime_stubs.c). boot/rt_prim.S holds
+#      panic handler behind exit) is vani too: kernel/core/runtime.vani
+#      (2026-12-01; was boot/rpi1/runtime_stubs.c). kernel/arch/armv6/rt_prim.S holds
 #      only its logic-free machine primitives.
 #   6. -lgcc at link time -- ARMv6 (arm1176jzf-s) has no hardware
 #      integer-divide instruction, so any `/` on an i64 (first needed by
@@ -56,7 +56,7 @@ mkdir -p "${BUILD_DIR}"
 # round 166 hit. Pi 1's dynamically-created tasks (task_create, each
 # with its own real, MMU-guard-page-protected 4096-byte stack via
 # dhruva_alloc_stack_guarded -- see that function's own comment in
-# kernel/rt/runtime.vani) each deserve their own gate too, but
+# kernel/core/runtime.vani) each deserve their own gate too, but
 # gating all 4 dynamic tasks (task_custom_demo/task_mutex_demo_low/
 # task_mutex_demo_high/task_fsq) plus the 6 fixed built-in ones
 # (task_a..task_f) would add real cost to every single build.
@@ -91,9 +91,9 @@ mkdir -p "${BUILD_DIR}"
 # finding, which -- combined with `set -euo pipefail` above -- halts
 # the build; REVIEW findings are printed but non-fatal. Run it by hand
 # any time an .S file changes without a full build (`python3
-# test/asm_safety_audit.py --boot-dir boot --vani kernel/kernel_main.vani`).
+# test/asm_safety_audit.py --boot-dir boot --boot-dir kernel --vani kernel`).
 python3 "${ROOT}/test/asm_safety_audit.py" \
-  --boot-dir "${ROOT}/boot" --vani "${ROOT}/kernel/kernel_main.vani"
+  --boot-dir "${ROOT}/boot" --boot-dir "${ROOT}/kernel" --vani "${ROOT}/kernel"
 
 # Per-task stack-depth gate (user request, 2026-10-18): the kernel_main
 # gate above only ever covered kernel_main's own boot-time call chain --
@@ -110,28 +110,28 @@ python3 "${ROOT}/test/asm_safety_audit.py" \
 python3 "${ROOT}/test/task_stack_depth_check.py" "${VANIC}" "${ROOT}/kernel/kernel_main.vani"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/rpi1/boot.S" -o "${BUILD_DIR}/boot.o"
+  "${ROOT}/kernel/board/rpi1/boot.S" -o "${BUILD_DIR}/boot.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/mmu_init.S" -o "${BUILD_DIR}/mmu_init.o"
+  "${ROOT}/kernel/arch/armv6/mmu_init.S" -o "${BUILD_DIR}/mmu_init.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/context_switch.S" -o "${BUILD_DIR}/context_switch.o"
+  "${ROOT}/kernel/arch/armv6/context_switch.S" -o "${BUILD_DIR}/context_switch.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/irq_entry.S" -o "${BUILD_DIR}/irq_entry.o"
+  "${ROOT}/kernel/arch/armv6/irq_entry.S" -o "${BUILD_DIR}/irq_entry.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/fiq_entry.S" -o "${BUILD_DIR}/fiq_entry.o"
+  "${ROOT}/kernel/arch/armv6/fiq_entry.S" -o "${BUILD_DIR}/fiq_entry.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/swi_entry.S" -o "${BUILD_DIR}/swi_entry.o"
+  "${ROOT}/kernel/arch/armv6/swi_entry.S" -o "${BUILD_DIR}/swi_entry.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/rpi1/vectors.S" -o "${BUILD_DIR}/vectors.o"
+  "${ROOT}/kernel/board/rpi1/vectors.S" -o "${BUILD_DIR}/vectors.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/sdcard_state.S" -o "${BUILD_DIR}/sdcard_state.o"
+  "${ROOT}/kernel/drivers/sd/bcm2835_sdhost_fifo.S" -o "${BUILD_DIR}/sdcard_state.o"
 
 
 
@@ -203,19 +203,19 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
 
 
 
-# 2026-12-01: the kernel runtime is vani (kernel/rt/runtime.vani); this
+# 2026-12-01: the kernel runtime is vani (kernel/core/runtime.vani); this
 # is only its logic-free machine primitives + the heap arena
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
-  "${ROOT}/boot/rt_prim.S" -o "${BUILD_DIR}/rt_prim.o"
+  "${ROOT}/kernel/arch/armv6/rt_prim.S" -o "${BUILD_DIR}/rt_prim.o"
 # 2026-11-30: display/input primitives (the logic itself is vani:
-# kernel/usb_hidq.vani, kernel/ui/ui.vani)
+# kernel/drivers/usb/hidq.vani, kernel/app/ui/ui.vani)
 opt -passes=always-inline,mem2reg "${BUILD_DIR}/kernel_main.ll" -S -o "${BUILD_DIR}/kernel_main.inl.ll"
 llc -mtriple="${TRIPLE}" -mcpu="${CPU}" -filetype=obj -O1 \
   -function-sections -data-sections \
   "${BUILD_DIR}/kernel_main.inl.ll" -o "${BUILD_DIR}/kernel_main.o"
 
 arm-none-eabi-gcc -nostdlib -ffreestanding \
-  -Wl,--gc-sections -Wl,-T,"${ROOT}/boot/rpi1/link.ld" \
+  -Wl,--gc-sections -Wl,-T,"${ROOT}/kernel/board/rpi1/link.ld" \
   "${BUILD_DIR}/boot.o" "${BUILD_DIR}/mmu_init.o" "${BUILD_DIR}/context_switch.o" \
   "${BUILD_DIR}/irq_entry.o" "${BUILD_DIR}/fiq_entry.o" "${BUILD_DIR}/swi_entry.o" "${BUILD_DIR}/vectors.o" \
   "${BUILD_DIR}/sdcard_state.o" \

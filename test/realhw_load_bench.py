@@ -3,7 +3,7 @@
 
     python3 test/realhw_load_bench.py build/dhruva_real_hw.img
 
-Starts the latency probe (kernel/rtprobe.vani), then runs one full
+Starts the latency probe (kernel/app/rtprobe.vani), then runs one full
 `kernelupload net` of the given image WITHOUT --activate (the inactive
 slot is rewritten and verified, nothing changes for the next boot):
 WiFi RX at full rate, TLS 1.3 decrypt, SHA-256, SD writes. Then prints

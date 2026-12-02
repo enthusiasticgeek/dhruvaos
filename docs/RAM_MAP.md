@@ -1,28 +1,28 @@
 # DhruvaOS RAM map (Pi 1B, ARM side), 2026-11-30
 
-| Range | Use | Mapping (boot/mmu_init.S) |
+| Range | Use | Mapping (kernel/arch/armv6/mmu_init.S) |
 |---|---|---|
 | 0x00000000-0x000FFFFF | vectors, stage0 at 0x8000 (boot only) | section 0, code |
 | 0x00100000-0x001FFFFF | boot page tables | section 1 |
 | 0x00200000-0x004FFFFF | kernel code + rodata (linker ASSERT: <= 0x500000) | sections 2-4, code, cached |
 | 0x00500000-0x005FFFFF | .data/.bss/heap/boot stacks (linker ASSERT: <= 0x600000), guard pages | section 5, coarse table |
-| 0x00600000-0x006CFFFF | DharaFS directory index (kernel/state/dirindex_state.vani) | sections 6-9, RW, non-cacheable |
+| 0x00600000-0x006CFFFF | DharaFS directory index (kernel/fs/state/dirindex_state.vani) | sections 6-9, RW, non-cacheable |
 | 0x006D0000-0x006D0813 | SD write diagnostics: `sdmb trace` SDEDM transition capture, per-fill-SWI masked-time stats (kernel_main.vani SDTR) | " |
 | 0x006D0814-0x006D0FFF | free | " |
 | 0x006D1000-0x006D10FF | `ble scan` distinct-address table (kernel_main.vani BLE_SCAN_SEEN) | " |
 | 0x006D1100-0x006D110F | BLE event-endpoint halt clears; hotplug re-attach attempts per hub port 1..3 (kernel_main.vani) | " |
 | 0x006D1110-0x006D1FFF | free | " |
-| 0x006D2000-0x006D8DFF | kernel runtime state + buffers: allocator counters, ~120 runtime variables, device keys, mailbox buffers, SD batch buffers, WiFi RX-queue DMA, TLS reorder buffers (kernel/rt/runtime.vani; zeroed by rt_init) | " |
+| 0x006D2000-0x006D8DFF | kernel runtime state + buffers: allocator counters, ~120 runtime variables, device keys, mailbox buffers, SD batch buffers, WiFi RX-queue DMA, TLS reorder buffers (kernel/core/runtime.vani; zeroed by rt_init) | " |
 | 0x006D8E00-0x006DFFFF | free | " |
-| 0x006E0000-0x006E13FF | USB split routes, split-control + HID poller state, DMA buffers, report ring (kernel/usb_hidq.vani; cleared by usb_hidq_init at boot) | " |
-| 0x006E1B00-0x006E1B7F | hrtimer deadlines / valid mask / stats (kernel/hrtimer.vani) | " |
+| 0x006E0000-0x006E13FF | USB split routes, split-control + HID poller state, DMA buffers, report ring (kernel/drivers/usb/hidq.vani; cleared by usb_hidq_init at boot) | " |
+| 0x006E1B00-0x006E1B7F | hrtimer deadlines / valid mask / stats (kernel/core/hrtimer.vani) | " |
 | 0x006E1F00-0x006E1F17 | UART TX queue head/tail/ready/drops/high-water/re-kicks (boot/uart_txq.S) | " |
 | 0x006E1F40-0x006E1F4F | scheduler prelude sample counter / last tick, tick-cost sum / count (kernel_main.vani) | " |
 | 0x006E1F50-0x006E1F7F | tickless idle: on / active / skipped / skips / ended-early, then catch-up + worst-gap diagnostics TL_* (kernel_main.vani) | " |
 | 0x006E2000-0x006E5FFF | UART TX queue ring, 16 KB (boot/uart_txq.S) | " |
-| 0x006E1A00-0x006E1AFF | wake-up latency probe state (kernel/rtprobe.vani) | " |
-| 0x006F0000-0x006F0FFF | display/input UI state (kernel/ui/ui.vani; cleared by ui_init at boot) | " |
-| 0x00700000-0x009DFFFF | **optional-subsystem arena** (kernel/ui/ui.vani): terminal scrollback 256 KB + console mirror ring 32 KB, carved only when the display is first enabled | " |
+| 0x006E1A00-0x006E1AFF | wake-up latency probe state (kernel/app/rtprobe.vani) | " |
+| 0x006F0000-0x006F0FFF | display/input UI state (kernel/app/ui/ui.vani; cleared by ui_init at boot) | " |
+| 0x00700000-0x009DFFFF | **optional-subsystem arena** (kernel/app/ui/ui.vani): terminal scrollback 256 KB + console mirror ring 32 KB, carved only when the display is first enabled | " |
 | 0x009F0000-0x009FFFFF | BLACKBOX interrupt ring (survives watchdog reset) | " |
 | 0x00A00000-0x018FFFFF | per-task stack domains, 1 MB each | sections 10-24 |
 | 0x1C000000-0x1FFFFFFF | VideoCore RAM: framebuffer (allocated by the GPU, released by `ui display off`) | sections 448-511, RW, non-cacheable |

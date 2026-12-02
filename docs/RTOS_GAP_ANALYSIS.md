@@ -15,7 +15,7 @@ doesn't yet attempt.
 ## 1. Scheduling gaps
 
 - ~~**No fairness among equal-priority ready tasks.** `scheduler_pick_next`
-  (`boot/context_switch.S`) scans task slots and keeps the *first* candidate
+  (`kernel/arch/armv6/context_switch.S`) scans task slots and keeps the *first* candidate
   found whose priority beats the running best via a strict `<` comparison —
   a later-found task at the *same* priority never displaces it. Confirmed by
   reading the comparison directly (`cmp r6,r7 / movlt r7,r6 / movlt r8,r9`).
@@ -72,7 +72,7 @@ doesn't yet attempt.
   `irq_dispatch`) — Linux doesn't do that either, and it would have
   regressed task #246's own FIQ-latency work. Fixed with a second,
   narrower guard instead: a new `spn_shadow_tick_baseline`
-  (`boot/context_switch.S`), stamped alongside the existing ctxsw
+  (`kernel/arch/armv6/context_switch.S`), stamped alongside the existing ctxsw
   baseline, must also still match `tick_count` before a comparison is
   trusted — a nested FIQ always advances `tick_count` (that's what a
   timer tick IS) while an ordinary UART RX IRQ never does, so this
@@ -88,7 +88,7 @@ doesn't yet attempt.
   such protection — flagged explicitly in round 83's own comment
   (`docs/TODO.md`): "naive fixed-priority scheduling with no round-robin
   among equal/lower priorities and no aging."~~ **`[DONE, round 184,
-  2026-09-12]`** — `ready_wait_ticks_table` (`boot/context_switch.S`)
+  2026-09-12]`** — `ready_wait_ticks_table` (`kernel/arch/armv6/context_switch.S`)
   counts consecutive scheduling decisions a ready task is passed over,
   reset to 0 the instant it's picked. The fair (non-ceiling-boosted)
   path now ranks tasks by an "aged priority" (`eff_prio - min(eff_prio,
@@ -298,7 +298,7 @@ doesn't yet attempt.
   against real Linux `drivers/irqchip/irq-bcm2835.c`, not recalled from
   memory, including that specific disable-before-FIQ-config ordering
   requirement ("otherwise both handlers will fire at the same time",
-  the real driver's own words). A new `boot/fiq_entry.S` (mirroring
+  the real driver's own words). A new `kernel/arch/armv6/fiq_entry.S` (mirroring
   `irq_entry.S`'s save/relocate/dispatch/restore shape, but for FIQ's
   genuinely different register-banking — FIQ banks r8-r14, five more
   registers than IRQ's r13/r14 only, so only r0-r7 need staging/
@@ -403,7 +403,7 @@ doesn't yet attempt.
 - ~~**No per-thread execution-time supervision, only a system-wide
   watchdog.**~~ **`[DONE, 2026-09-20, commit `2e7d09c`]`** — three new
   per-task tables (`task_heartbeat_last_tick_table`/`_bound_table`/
-  `_stuck_count_table`, `boot/context_switch.S`) implement exactly the
+  `_stuck_count_table`, `kernel/arch/armv6/context_switch.S`) implement exactly the
   CMSIS-RTOS2 "thread watchdog" pattern this note called for: each
   task stamps its own last-genuine-voluntary-yield tick (from
   `task_sleep_ticks_impl`, unconditional, and `dhruva_mutex_lock_impl`'s
@@ -418,7 +418,7 @@ doesn't yet attempt.
   set's own real blocking terms. Detection/reporting only in this
   round — a real recovery action is now closed too, **`[DONE, task
   #271, 2026-09-20]`**: a new `task_wcet_enforce_evicted_count_table`
-  (`boot/context_switch.S`) forces an overrunning task OFF the CPU by
+  (`kernel/arch/armv6/context_switch.S`) forces an overrunning task OFF the CPU by
   writing `sleep_until_table[i] = now + bound`, the exact same "not
   ready" input `scheduler_pick_next` already trusts for every other
   blocking call in this codebase — no new control-flow path inside the
@@ -457,14 +457,14 @@ doesn't yet attempt.
   subsystem.~~ **`[DONE, round 76, 2026-09-05]`** — the 1MB section
   covering `.data`/`.bss`/the heap/every task stack was converted from a
   flat section descriptor to a genuine second-level (coarse) page table
-  (`boot/mmu_init.S`'s new `mmu_l2_table_data`, 256 x 4KB small-page
+  (`kernel/arch/armv6/mmu_init.S`'s new `mmu_l2_table_data`, 256 x 4KB small-page
   descriptors) — ARMv6's short-descriptor format offers no finer boundary
   than a full 1MB section otherwise. A new `dhruva_alloc_stack_guarded`
   (`boot/rpi1/runtime_stubs.c`), used only for the 10 real task-stack
   allocations (not the hundreds of ordinary scratch-buffer calls), rounds
   up to the next real page boundary, reserves one full 4KB guard page,
   then allocates the actual stack immediately after — `mmu_guard_page_
-  install` (`boot/mmu_init.S`) zeroes that one page's descriptor in the
+  install` (`kernel/arch/armv6/mmu_init.S`) zeroes that one page's descriptor in the
   LIVE table at runtime (task stacks don't exist yet when `mmu_init`
   itself builds the table at boot) and invalidates just that page's TLB
   entry. Live-verified, not just written: a temporary (not committed)
@@ -511,7 +511,7 @@ doesn't yet attempt.
   code, not just analysis.
 
   **What's actually implemented (Phase 1+2):**
-  1. **MMU permission rework (`boot/mmu_init.S`).** Every AP/APX
+  1. **MMU permission rework (`kernel/arch/armv6/mmu_init.S`).** Every AP/APX
      encoding in the page table changed from privileged-only (AP=01)
      to full access at both privilege levels (AP=11) -- code sections
      stay APX=1 (genuinely read-only, now at BOTH levels, not just
@@ -603,7 +603,7 @@ doesn't yet attempt.
 
   **Phase 3 attempted, same day: real SWI syscall trap built, a real
   bug found and fixed in it, a SEPARATE bug found and left open, ended
-  deliberately NOT wired into the live call graph.** `boot/swi_entry.S`
+  deliberately NOT wired into the live call graph.** `kernel/arch/armv6/swi_entry.S`
   now exists: a working SWI handler (dispatch on a syscall number in
   r7), per-task `usr_resume_spsr_table`/`usr_resume_pc_table` solving
   the SPSR_svc/lr_svc single-physical-register clobbering hazard
@@ -766,7 +766,7 @@ doesn't yet attempt.
   what a static estimate is), but a real runtime safety net now exists
   on top of it: task #241's `task_deadline_miss_count_table` detects a
   ready-wait deadline overrun, and task #271's `task_wcet_enforce_
-  evicted_count_table` (`boot/context_switch.S`) ACTS on task #269's
+  evicted_count_table` (`kernel/arch/armv6/context_switch.S`) ACTS on task #269's
   own execution-time-supervision overrun by forcing the offending task
   off the CPU for one cooldown window via `sleep_until_table` — real
   detection AND enforcement, not just a static rejection at build time.
@@ -908,7 +908,7 @@ doesn't yet attempt.
   task profile.
 - ~~**No deadline-miss detection or logging.**~~ **`[DONE, task #241]`**
   — `task_deadline_ticks_table`/`task_deadline_miss_count_table`
-  (`boot/context_switch.S`) track a declared per-task deadline and
+  (`kernel/arch/armv6/context_switch.S`) track a declared per-task deadline and
   increment a real miss counter, exposed via the `diagnose` shell
   command. Ties into `docs/TODO.md`'s own "Per-task runtime histograms
   + a real deadline/budget model" and "'Why is my task late' query"
@@ -917,7 +917,7 @@ doesn't yet attempt.
 
   **Partial step, `[round 189, 2026-09-12]`**: added the measurement
   primitive this will need, deliberately NOT the detection itself —
-  `task_run_ticks_table` (`boot/context_switch.S`) counts, per task,
+  `task_run_ticks_table` (`kernel/arch/armv6/context_switch.S`) counts, per task,
   one tick every time `scheduler_pick_next` picks it to run, exposed
   via `task_run_ticks_get_at(index)` and the shell's `diagnose` output
   (`task run-ticks (HIGH/MEDIUM/LOW/IDLE/GC/SHELL): ...`). This is real

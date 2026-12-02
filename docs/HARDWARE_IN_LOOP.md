@@ -279,7 +279,7 @@ cd /path/to/dhruvaos
 ./build.sh                                      # produces build/dhruva.elf
 
 # Convert to a raw binary at the Pi's own real load address, 0x8000
-# -- boot/rpi1/link.ld's own comment explicitly chose that address
+# -- kernel/board/rpi1/link.ld's own comment explicitly chose that address
 # "so this script doesn't need to change when this eventually runs
 # on the real board", i.e. this project was already built expecting
 # this exact step.
@@ -404,7 +404,7 @@ real fidelity gaps:
   "Feature Ledger" document with more detail no longer exists in this
   repo), so real-hardware testing is genuinely the first place these
   get characterized at all, not just re-confirmed.
-- **The MMU's XN (execute-never) enforcement** — `boot/mmu_init.S`'s
+- **The MMU's XN (execute-never) enforcement** — `kernel/arch/armv6/mmu_init.S`'s
   own header comment documents that write-protection (W^X's other
   half) was live-verified under QEMU, but a deliberate XN-enforcement
   test never faulted under QEMU. Round 70 (2026-09-04) confirmed why,

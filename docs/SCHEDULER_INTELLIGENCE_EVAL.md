@@ -1,7 +1,7 @@
 # Can the scheduler be made "intelligent" without losing speed or safety? (2026-12-01)
 
 Evaluated after the 2026-12-01 scheduler work, with real Pi 1B
-measurements from the latency probe (`latency`, kernel/rtprobe.vani),
+measurements from the latency probe (`latency`, kernel/app/rtprobe.vani),
 `diagnose`, and test/realhw_load_bench.py.
 
 ## Where the scheduler stands now (real hardware)

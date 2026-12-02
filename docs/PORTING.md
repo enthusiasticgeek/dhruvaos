@@ -71,7 +71,7 @@ Storage and USB are the two pieces directly relevant to the question
 that prompted this doc, but a real Pi 4/5 port touches far more:
 BCM2711/2712 use ARM Cortex-A72/A76 (ARMv8-A) rather than this
 project's ARM1176JZF-S (ARMv6) — different exception model, different
-MMU, likely EL2/EL1 handling that doesn't exist in `boot/rpi1/boot.S`
+MMU, likely EL2/EL1 handling that doesn't exist in `kernel/board/rpi1/boot.S`
 today — plus a GIC-based interrupt controller in place of BCM2835's
 simple interrupt controller (`timer_ic_init` and friends), and a
 different timer peripheral. None of that is in scope for this note;
@@ -112,7 +112,7 @@ full machine list:
   boot skips that firmware entirely and drops straight into EL3, so a
   real port's boot code must do that EL3→EL1 (or EL3→EL2→EL1) drop
   itself — `SCR_EL3`/`HCR_EL2`/`SPSR_EL3` setup + `eret`, nothing like
-  ARM1176's single flat mode-switch model in `boot/rpi1/boot.S` today.
+  ARM1176's single flat mode-switch model in `kernel/board/rpi1/boot.S` today.
 
 **Toolchain is also not a blocker**, contrary to what might be
 assumed from `vani-compiler`'s history of only ever targeting 32-bit

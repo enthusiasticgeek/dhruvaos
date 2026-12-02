@@ -1,0 +1,95 @@
+// kernel/drivers/fb/fb_state.vani -- generated 2026-12-01 by tools/asm_state_to_vani.py
+// from boot/fb_state.S (the asm state module it replaces; see git history
+// for that file's design notes). Zeroed at boot with the rest of .bss.
+// Each accessor is one volatile 32-bit load/store, as the asm was.
+
+// storage layout (144 bytes):
+//   +0     fb_mbox_buf
+//   +128   fb_base_val
+//   +132   fb_size_val
+//   +136   fb_pitch_val
+static S_FB_STATE: [u8; 144];
+
+fn fb_mbox_buf_ptr() -> mut ref i64 {
+  return addr_ref(S_FB_STATE);
+}
+fn fb_base_get() -> i64 {
+  return (mmio_read_u32(S_FB_STATE + 128)) as i64;
+}
+fn fb_base_set(v: i64) -> i64 {
+  let _ = mmio_write_u32(S_FB_STATE + 128, v as u32);
+  return 0;
+}
+fn fb_size_get() -> i64 {
+  return (mmio_read_u32(S_FB_STATE + 132)) as i64;
+}
+fn fb_size_set(v: i64) -> i64 {
+  let _ = mmio_write_u32(S_FB_STATE + 132, v as u32);
+  return 0;
+}
+fn fb_pitch_get() -> i64 {
+  return (mmio_read_u32(S_FB_STATE + 136)) as i64;
+}
+fn fb_pitch_set(v: i64) -> i64 {
+  let _ = mmio_write_u32(S_FB_STATE + 136, v as u32);
+  return 0;
+}
+
+// ---------------------------------------------------------------------
+// VideoCore property mailbox, channel 8 (hand-ported 2026-12-01 from the
+// asm in boot/fb_state.S and its five copies in throttled_state,
+// uart_clock_state, usb_power_state, hwdetect_state, governor_state --
+// now one implementation). `buf` is a 16-byte-aligned property buffer.
+// 0 = our response arrived (the caller checks buf[1]); 1 = timed out
+// waiting for room to write; 2 = timed out waiting for our response.
+// Both polls are capped at 100000 iterations, as the asm was: a dead
+// VideoCore cannot hang the kernel.
+const VC_MBOX_READ: i64 = 0x2000B880;
+const VC_MBOX_STATUS: i64 = 0x2000B898;
+const VC_MBOX_WRITE: i64 = 0x2000B8A0;
+const VC_MBOX_POLL_CAP: i64 = 100000;
+fn vc_mbox_call(buf: i64) -> i64 {
+  // the GPU must see the request words before it sees the message
+  let _ = memory_barrier();
+  let msg: u32 = ((buf as u32) & (0xFFFFFFF0 as u32)) | (8 as u32);
+  let i: i64 = 0;
+  while (mmio_read_u32(VC_MBOX_STATUS) & (0x80000000 as u32)) != (0 as u32) {   // FULL
+    i = i + 1;
+    if i >= VC_MBOX_POLL_CAP { return 1; }
+  }
+  let _ = mmio_write_u32(VC_MBOX_WRITE, msg);
+  // Shareable Device memory, not Strongly Ordered: order this write
+  // against the STATUS reads that follow (2026-10-23 audit)
+  let _ = memory_barrier();
+  let j: i64 = 0;
+  while j < VC_MBOX_POLL_CAP {
+    if (mmio_read_u32(VC_MBOX_STATUS) & (0x40000000 as u32)) == (0 as u32) {   // not EMPTY
+      if mmio_read_u32(VC_MBOX_READ) == msg { return 0; }   // else someone else's: drop it
+    }
+    j = j + 1;
+  }
+  return 2;
+}
+// buf[1] == 0x80000000: the VideoCore processed the whole request
+fn vc_mbox_ok(buf: i64) -> bool { return mmio_read_u32(buf + 4) == (0x80000000 as u32); }
+// buf[0..n) = words (a property request), via one volatile store each
+fn vc_mbox_fill(buf: i64, w0: u32, w2: u32, w3: u32, w5: u32, w6: u32, w7: u32, w8: u32) -> i64 {
+  let _ = mmio_write_u32(buf, w0);              // total size (bytes)
+  let _ = mmio_write_u32(buf + 4, 0 as u32);    // request code
+  let _ = mmio_write_u32(buf + 8, w2);          // tag
+  let _ = mmio_write_u32(buf + 12, w3);         // value buffer size
+  let _ = mmio_write_u32(buf + 16, 0 as u32);   // tag request/response code
+  let _ = mmio_write_u32(buf + 20, w5);
+  let _ = mmio_write_u32(buf + 24, w6);
+  if w0 > (28 as u32) { let _ = mmio_write_u32(buf + 28, w7); }
+  if w0 > (32 as u32) { let _ = mmio_write_u32(buf + 32, w8); }
+  return 0;
+}
+
+// Generic call for a caller-built buffer. 0 = success, 1 = failure.
+#[no_mangle]  // called from asm (dma_uart_state.S)
+fn mbox_property_call(buf: mut ref i64) -> i64 {
+  let b: i64 = ref_addr(buf);
+  if vc_mbox_call(b) != 0 { return 1; }
+  return if vc_mbox_ok(b) { 0 } else { 1 };
+}

@@ -25,12 +25,12 @@ time.
 
 | Subsystem | Real driver? | Current state |
 |---|---|---|
-| Disk (SD) | **Yes, most mature** | `sdhost_*` (~30 fns) + `boot/sdcard_state.S`. Densest existing `.bss`+accessor surface in the project — this whole session's own work lives here. |
+| Disk (SD) | **Yes, most mature** | `sdhost_*` (~30 fns) + `kernel/drivers/sd/bcm2835_sdhost_fifo.S`. Densest existing `.bss`+accessor surface in the project — this whole session's own work lives here. |
 | USB (host) | **Yes** | `dwc2_*` + 5 state files (`kernel/state/usb_{msd,net,wifi,hid,bt}_state.vani`), one per device class. |
 | WiFi | **Yes, substantial** | Full RTL8188CU register-level driver + WPA2 handshake state (`usb_wifi_state.vani`, `wpa2_hmac_state.vani`, `wpa_handshake_state.vani`, `wpa_ptk_scratch.vani`). Task #197, actively worked. |
 | Ethernet | **Yes** | LAN9512 backend on `usb_net_state.vani`. Spec-only — never live-verified against real hardware (no LAN9512 ever attached). |
 | BLE | **Yes, earlier-stage** | Real HCI ACL framing + GATT layer (`gatt_state.vani`, `gatt_server_state.vani`). |
-| Display | **Yes** | `fb_*` + `kernel/state/fb_state.vani`. Already has a shell front end (`shell_dispatch_fb`: `fb init/status/fill`). |
+| Display | **Yes** | `fb_*` + `kernel/drivers/fb/fb_state.vani`. Already has a shell front end (`shell_dispatch_fb`: `fb init/status/fill`). |
 | DMA | **Yes** | `dma_ram_copy_self_test`/`dma_uart_tx_self_test` + `boot/dma_uart_state.S`. Boot-time self-test only, no live query yet. |
 | RAM/heap | **Yes, different pattern** | `dhruva_alloc_bytes` family, already queryable via `shell_dispatch_heap` and `diagnose` — but state lives in the C runtime stub, not a `boot/*_state.S` file. Needs its own adapter, not a retrofit. |
 | Cache | **Partial — not really a subsystem** | Only `mem_barrier` (a shared DMB primitive reused everywhere). No config surface exists to query; likely stays out of scope entirely. |
@@ -105,7 +105,7 @@ there) proves the pattern live.
 
 ## Phased plan
 
-- **Phase 0 — generic mechanism.** `kernel/state/dhdl_state.vani` (registration
+- **Phase 0 — generic mechanism.** `kernel/services/state/dhdl_state.vani` (registration
   table, following the `.bss`+accessor pattern), `dhdl list`/`dhdl query`
   shell commands, zero real subsystem wiring yet — build and verify the
   mechanism itself against one trivial describe fn first.
@@ -148,7 +148,7 @@ there) proves the pattern live.
   connection state -- both real, actively-evolving surfaces (task #197
   still in-progress); richer per-subsystem state is a follow-up, not
   blocked by this round. Registration table raised 8->12 slots
-  (`kernel/state/dhdl_state.vani`) to fit; now at 10/12. QEMU-verified live: all 4
+  (`kernel/services/state/dhdl_state.vani`) to fit; now at 10/12. QEMU-verified live: all 4
   return correct state (no USB device ever enumerates under QEMU, so
   every kind reads 0/no, exactly as expected).
 - **Phase 4 — per-subsystem `dhdl set` support.** Only after Phase 1-3
@@ -156,7 +156,7 @@ there) proves the pattern live.
   a time, starting with the ones already proven safe to reconfigure live
   (log level).
   **STARTED (2026-10-01, task #298)**: generic mechanism built -- a
-  SEPARATE fixed 12-slot table in `kernel/state/dhdl_state.vani` (`dhdl_register_
+  SEPARATE fixed 12-slot table in `kernel/services/state/dhdl_state.vani` (`dhdl_register_
   setter`/`dhdl_set_by_id`), since a setter fn's `fn(u32) -> i64` shape
   can't share the describe table's zero-argument dispatch path. `dhdl
   set <name> <value>` added to the shell (deliberately 2 arguments, not
@@ -237,7 +237,7 @@ every registered `describe` fn is `fn() -> i64` printing directly via `uart_puts
 variant — meaning a `/dev` read could only ever behave like a triggered print, never a capturable byte
 stream. Fixed via a generic capture mechanism instead of threading a buffer through all 10 already-shipped
 describe fns: every print primitive in this file (`uart_puts`, `uart_put_hex32`, `uart_put_i64`, `dharafs_
-print_data`) bottoms out at exactly one function, `uart_putc`. New `kernel/state/uart_capture_state.vani` + a check at
+print_data`) bottoms out at exactly one function, `uart_putc`. New `kernel/drivers/uart/uart_capture_state.vani` + a check at
 the top of `uart_putc` means that when capture mode is active, a byte is appended to a caller-registered
 buffer instead of touching real hardware — zero changes needed to any describe fn, or to `dhdl_call_by_id`
 itself. New `dhdl_call_by_id_captured(id, out_buf, cap) -> i64` wraps `uart_capture_begin`/`dhdl_call_by_id`/
@@ -292,7 +292,7 @@ rejection (never reaches real DharaFS), and `ls /dev/<name>`/`ls /dev/bogus` sin
   N once Phase 1-3's real subsystem count is known.
 - ~~Whether `describe` fns print directly or return structured data a caller formats~~ — **RESOLVED
   2026-10-02**: neither. `describe` fns still print directly (no signature change, no touching 10
-  already-shipped functions); a generic `uart_putc`-level capture mechanism (`kernel/state/uart_capture_state.vani`,
+  already-shipped functions); a generic `uart_putc`-level capture mechanism (`kernel/drivers/uart/uart_capture_state.vani`,
   `dhdl_call_by_id_captured`) intercepts that output into a caller buffer instead, giving `/dev` reads real
   byte-buffer semantics without forcing a describe-fn-signature change. Any future non-shell consumer (an
   SSH real command loop, etc.) can reuse the exact same `dhdl_call_by_id_captured` this gave `/dev` — this

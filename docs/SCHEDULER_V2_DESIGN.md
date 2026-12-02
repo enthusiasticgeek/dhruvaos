@@ -372,7 +372,7 @@ Still open: a separate round-robin quantum (equal-priority tasks rotate
 every tick, now 1 ms), and the starvation of the low-priority demo tasks
 under sustained load.
 
-## 2026-12-01: latency work (measured with kernel/rtprobe.vani on the real Pi 1B)
+## 2026-12-01: latency work (measured with kernel/app/rtprobe.vani on the real Pi 1B)
 
 | Step | Change | Wake lateness (print load) avg / max |
 |---|---|---|
@@ -380,7 +380,7 @@ under sustained load.
 | 1 | interrupt-driven UART TX queue (boot/uart_txq.S); uart_puts no longer holds prio ceiling 0 | 1960 us / 51 ms |
 | 4 | task_c (LOW demo) ceiling-0 busy-wait 49.92 ms -> 500 us; aging confined to the best-effort band (0-2 never age, best-effort ages to 3 at most) | 1117 us / 2.1 ms |
 | 3 | prelude diet: shadow cross-check 1 in 64 preludes, deadline/heartbeat bookkeeping once per tick | (tick avg 18 us, worst 63 us; idle CPU 12% -> 8%) |
-| 2a | hrtimer: task_sleep_until_us on system-timer compare C3 (kernel/hrtimer.vani) | 30 us / 0.57 ms |
+| 2a | hrtimer: task_sleep_until_us on system-timer compare C3 (kernel/core/hrtimer.vani) | 30 us / 0.57 ms |
 | 2b | tickless idle: skip ticks while only idle runs, IRQ catch-up of the tick count, skipped time credited to idle | 30 us / 0.54 ms; 67% of ticks skipped; idle CPU 1-2% |
 
 Under a full WiFi/TLS/SD kernel upload (CPU 95%): 37 us / 0.52 ms, 0

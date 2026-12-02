@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wake-up latency benchmark on the real board (kernel/rtprobe.vani).
+"""Wake-up latency benchmark on the real board (kernel/app/rtprobe.vani).
 
     python3 test/realhw_latency_bench.py [seconds_per_phase]
 

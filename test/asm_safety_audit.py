@@ -24,7 +24,7 @@ False positives are expected and fine; false silence is not.
 Checks:
   1. CLOBBER-AFTER-CALL: a `bl <target>` whose target is a KNOWN clobberer
      of r0/r1 (currently just mem_barrier, which is fully understood --
-     see boot/context_switch.S), followed by a read of the clobbered
+     see kernel/arch/armv6/context_switch.S), followed by a read of the clobbered
      register before it's freshly reloaded/computed.
   2. STACK-IMBALANCE: within one function (from a .global label to the
      next label at the same or lower indent), every `push {reglist}` /
@@ -113,7 +113,7 @@ KNOWN_CLOBBERERS = {
     "mem_barrier": {"r0", "r1"},
     "mem_barrier_dmb": {"r0", "r1"},  # 2026-10-23, same r0/r1-only
     # contract as mem_barrier -- verified by reading its own
-    # definition (boot/context_switch.S), not guessed.
+    # definition (kernel/arch/armv6/context_switch.S), not guessed.
 }
 
 # Per-mnemonic operand read/write roles. This replaced a first attempt
@@ -494,11 +494,18 @@ def scan_stack_cost_mismatches(vani_path, boot_files_cache):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--boot-dir", default=os.path.join(os.path.dirname(__file__), "..", "boot"))
-    ap.add_argument("--vani", default=os.path.join(os.path.dirname(__file__), "..", "kernel", "kernel_main.vani"))
+    # 2026-12-01: --boot-dir may repeat (asm lives under boot/ and kernel/
+    # since the layering split) and --vani may be a directory, scanned
+    # recursively -- the #[stack_cost] externs are spread over many files
+    # now. (Pointing --vani at kernel_main.vani alone after the split
+    # silently checked 0 of 119 declarations.)
+    ap.add_argument("--boot-dir", action="append")
+    ap.add_argument("--vani", default=os.path.join(os.path.dirname(__file__), "..", "kernel"))
     args = ap.parse_args()
+    boot_dirs = args.boot_dir or [os.path.join(os.path.dirname(__file__), "..", "boot")]
+    args.boot_dir = boot_dirs[0]
 
-    boot_files = sorted(glob.glob(os.path.join(args.boot_dir, "**", "*.S"), recursive=True))
+    boot_files = sorted(f for d in boot_dirs for f in glob.glob(os.path.join(d, "**", "*.S"), recursive=True))
     boot_files_cache = {}
     for fp in boot_files:
         with open(fp, "r", errors="replace") as f:
@@ -511,10 +518,13 @@ def main():
         all_findings.extend(scan_stack_balance(lines, rel))
         all_findings.extend(scan_unsaved_callee_saved_clobber(lines, rel))
 
-    if os.path.exists(args.vani):
-        all_findings.extend(scan_stack_cost_mismatches(args.vani, boot_files_cache))
-    else:
-        print(f"WARNING: {args.vani} not found, skipping stack-cost cross-reference", file=sys.stderr)
+    vani_files = sorted(glob.glob(os.path.join(args.vani, "**", "*.vani"), recursive=True)) if os.path.isdir(args.vani) else [args.vani]
+    declared = 0
+    for vf in vani_files:
+        if os.path.exists(vf):
+            declared += sum(1 for l in open(vf, errors="replace") if re.match(r'\s*#\[stack_cost\(bytes=\d+\)\]', l))
+            all_findings.extend(scan_stack_cost_mismatches(vf, boot_files_cache))
+    print(f"asm_safety_audit: {len(boot_files)} asm files, {declared} #[stack_cost] declarations in {len(vani_files)} vani files checked")
 
     definite = [f for f in all_findings if f["confidence"] == "DEFINITE"]
     review = [f for f in all_findings if f["confidence"] == "REVIEW"]

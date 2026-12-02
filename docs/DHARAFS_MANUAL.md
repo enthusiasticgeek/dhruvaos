@@ -212,7 +212,7 @@ current file size), tracked automatically:
 |---|---|
 | 0 (default) | SDHOST — the real SD card, used for every real filesystem operation. |
 | 1 | USB mass storage (DWC2 + bulk-only transport), proven as a genuine second backend through the same abstraction. |
-| 2 | `host_virtual_disk_read`/`write` — an in-memory array, used **only** by `test/host_harness/` (the host-side ASAN/UBSAN test driver) to exercise DharaFS's real logic without touching real hardware. Dead code on real hardware; production `kernel/rt/runtime.vani` always fails this path if somehow reached. |
+| 2 | `host_virtual_disk_read`/`write` — an in-memory array, used **only** by `test/host_harness/` (the host-side ASAN/UBSAN test driver) to exercise DharaFS's real logic without touching real hardware. Dead code on real hardware; production `kernel/core/runtime.vani` always fails this path if somehow reached. |
 
 **Media (at-rest) encryption (round 62, AEAD upgrade round 69)**
 applies orthogonally to which backend above is selected — hooked
@@ -250,7 +250,7 @@ documented:
   for it, so pre-existing plaintext (from before encryption was turned
   on, or written while it was off) is never misread as ciphertext.
 - Uses **dedicated** scratch buffers
-  (`kernel/state/dharafs_crypto2_state.vani`), separate from TLS 1.3's own AEAD
+  (`kernel/fs/state/dharafs_crypto2_state.vani`), separate from TLS 1.3's own AEAD
   scratch, even though both call the same `chacha20_poly1305_encrypt`/
   `decrypt` primitive — this project's single-core, preemptible
   scheduler means a DharaFS block read/write (reachable from any task,
@@ -280,7 +280,7 @@ on boot.
 
 ## 10. Hashed directory index (round 67)
 
-`kernel/state/dirindex_state.vani`: a 256-slot open-addressed (linear probing, no
+`kernel/fs/state/dirindex_state.vani`: a 256-slot open-addressed (linear probing, no
 deletion) RAM-only hash table mapping path → latest block number,
 FNV-1a hash. Built once by `dharafs_init`'s own boot-time scan and
 kept in sync afterward by `dharafs_append_raw`/`dharafs_delete_raw` on
@@ -311,7 +311,7 @@ query against later.
 
 - `dharafs_snapshot_create(name)` — pins `next_seq - 1` (the highest
   sequence number that genuinely existed at that moment) under `name`
-  (`kernel/state/snapshot_state.vani`, 8 named slots).
+  (`kernel/fs/state/snapshot_state.vani`, 8 named slots).
 - `dharafs_snapshot_read(path, name, buf)` — finds the highest-
   sequence record for `path` with `seq <= ` the pinned sequence,
   scanning from block 1 (**not** `log_start`) — the one deliberate
@@ -336,7 +336,7 @@ is completely unchanged; this is purely additive.
 
 - `dharafs_queue_submit_write_raw`/`_submit_delete_raw`/`_submit` (a
   `Str` convenience wrapper) enqueue a request into 8 fixed slots
-  (`kernel/state/fsqueue_state.vani`), auto-tagging the calling task's own
+  (`kernel/fs/state/fsqueue_state.vani`), auto-tagging the calling task's own
   `current_eff_prio()`/`current_task_get()`.
 - `dharafs_queue_dispatch_one` always picks the numerically LOWEST
   priority value present (this project's own "0 is highest"

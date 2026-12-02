@@ -58,7 +58,7 @@ class Task:
                      # resources, but DhruvaOS's own scheduler is built
                      # specifically AROUND priority-ceiling/inheritance
                      # locking (dhruva_prio_lock/dhruva_mutex_lock,
-                     # boot/context_switch.S), so any real application of
+                     # kernel/arch/armv6/context_switch.S), so any real application of
                      # this tool to DhruvaOS's own task set without a
                      # blocking term would silently ignore exactly the
                      # mechanism this RTOS's own scheduler exists to
@@ -390,7 +390,7 @@ def dhruvaos_demo_task_set_analysis() -> int:
     # ROUND 2026-09-25 (task #285, 22nd SD round): GC's own DharaFS
     # critical section calls dharafs_block_write_raw -> sdhost_write_
     # block -> the SD PIO fill loop, which as of task #284 masks IRQ+
-    # FIQ for its own duration (syscall #5, boot/swi_entry.S). The
+    # FIQ for its own duration (syscall #5, kernel/arch/armv6/swi_entry.S). The
     # 7.689ms figure below was only ever the HEALTHY-path measured
     # total across 10 real compaction passes -- same "don't trust the
     # optimistic number" gap this function's own DHCP-poll figure
@@ -398,7 +398,7 @@ def dhruvaos_demo_task_set_analysis() -> int:
     # self-test (kernel_main.vani's sd_fill_poll_body_wcet_measure_
     # self_test) now measures the real worst case a genuinely wedged
     # SD write can add on top: originally 41.984ms (1000-iteration
-    # masked retry cap x 128 words -- see boot/sdcard_state.S's own
+    # masked retry cap x 128 words -- see kernel/drivers/sd/bcm2835_sdhost_fifo.S's own
     # sdhost_fill_fifo_from_buffer_impl header comment for why 1000,
     # not the original 100000 that measured out to ~4.19 SECONDS
     # masked before task #285 reduced it). Added, not substituted --
@@ -407,7 +407,7 @@ def dhruvaos_demo_task_set_analysis() -> int:
     #
     # 32nd SD round (2026-09-25) update: adding a DMB after every SDEDM
     # poll (matching real U-Boot's readl() -- see the disassembly
-    # comparison this round found, boot/sdcard_state.S) raised the
+    # comparison this round found, kernel/drivers/sd/bcm2835_sdhost_fifo.S) raised the
     # measured per-iteration cost enough that the OLD retry_cap=1000
     # would have pushed this figure to 71.04ms, past HIGH/MEDIUM's own
     # 49.906ms ceiling-0 budget below. Reduced retry_cap to 400

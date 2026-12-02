@@ -28,7 +28,7 @@ choice, it says so explicitly, with a pointer to `TODO.md`.
   resource, because its effective priority is already at least as
   high as anything that could contend for it). It does not use a
   runtime lock/wait-queue at all; see `dhruva_prio_lock`'s own comment
-  in `boot/context_switch.S`.
+  in `kernel/arch/armv6/context_switch.S`.
 - **Compiler-enforced timing bounds.** The vāṇी compiler supports
   `#[bounded_stack(bytes=N)]` (a hard build failure if the compiler's
   own static worst-case stack depth for that function exceeds N) and
@@ -67,7 +67,7 @@ choice, it says so explicitly, with a pointer to `TODO.md`.
 - **Packet filtering (round 60)**: a single hook in `netif_recv_frame`
   (all three backends) checks an 8-rule fixed table
   (`proto`/`src_ip`/`dst_port`/`action`, first-match-wins, a
-  `default_policy` fallback — `kernel/state/fw_state.vani`) before a frame is ever
+  `default_policy` fallback — `kernel/net/state/fw_state.vani`) before a frame is ever
   handed to a caller. `fw add/list/flush/default` manage it from the
   shell. Live-verified over the real CDC-ECM link: a real `ping
   10.0.2.2` genuinely stops getting replies once `fw add deny icmp
@@ -89,7 +89,7 @@ choice, it says so explicitly, with a pointer to `TODO.md`.
   the full investigation writeup.
 - **Real authentication (round 61)**: `su <uid> <gid> [password]` and
   a new `passwd <uid> <new_password>` command, backed by new
-  `hmac_sha256`/`pbkdf2_hmac_sha256` primitives (`kernel/state/auth_state.vani`
+  `hmac_sha256`/`pbkdf2_hmac_sha256` primitives (`kernel/app/state/auth_state.vani`
   holds the salt+hash user table). A uid with no password ever set
   keeps the original unconditional `su` behavior; once a password is
   set, it's genuinely required and checked, with 3-strike lockout.
@@ -155,7 +155,7 @@ choice, it says so explicitly, with a pointer to `TODO.md`.
   SERVER role with its own attribute database, 128-bit custom UUID
   decoding, notifications/indications, and L2CAP Connection Parameter
   Update signaling. No shell commands expose this yet — it's an
-  internal API surface (`kernel/state/gatt_state.vani`/`kernel/state/gatt_server_state.vani`)
+  internal API surface (`kernel/bt/state/gatt_state.vani`/`kernel/bt/state/gatt_server_state.vani`)
   a future round would need to wire into the shell to actually drive
   interactively.
 - **FIXED (round 65, 2026-09-01) — a long-running synchronous
@@ -232,7 +232,7 @@ choice, it says so explicitly, with a pointer to `TODO.md`.
   consecutive full boots watching for the delayed crash — zero
   crashes, confirming this was fixed as a side effect of round 65's
   task_f fix (specifically the general scheduler hardening in
-  `boot/context_switch.S`, not the SHA-256-specific part), exactly as
+  `kernel/arch/armv6/context_switch.S`, not the SHA-256-specific part), exactly as
   suspected since round 62d/62e first found the two bugs shared a
   trigger and symptom shape. Media encryption's own on-target
   self-test still deliberately avoids real SD I/O for now (a
@@ -272,7 +272,7 @@ choice, it says so explicitly, with a pointer to `TODO.md`.
   20,000 (~13s interactively on this hardware — a measured, deliberate
   tradeoff, not the old bug's own ceiling; see `TODO.md` for the full
   timing data and reasoning). Also added a permanent per-task
-  stack-overflow canary (`kernel/state/stack_canary.vani`) as independent
+  stack-overflow canary (`kernel/core/state/stack_canary.vani`) as independent
   hardening alongside the actual fix, not a replacement for it. See
   `TODO.md` round 68 for the complete mechanism writeup.
 
@@ -281,7 +281,7 @@ choice, it says so explicitly, with a pointer to `TODO.md`.
   priority-ceiling demonstration — IDLE, GC/`task_e`, and
   SHELL/`task_f`) still exist unchanged at indices 0-5. Indices 6-15
   are free slots handed out by `task_create(entry_fn, stack_base,
-  stack_bytes, priority) -> u32` (`boot/context_switch.S`), which
+  stack_bytes, priority) -> u32` (`kernel/arch/armv6/context_switch.S`), which
   returns the new task's slot index, or `0xFFFFFFFF` if all 10 are
   already taken. There is still no task-*deletion* API, so a slot is
   never reclaimed once handed out. `task_table_init()` must run once,
@@ -370,9 +370,9 @@ choice, it says so explicitly, with a pointer to `TODO.md`.
 
 ## 2. Boot process
 
-1. `boot/rpi1/boot.S` — CPU reset entry, initial stack setup, BSS
+1. `kernel/board/rpi1/boot.S` — CPU reset entry, initial stack setup, BSS
    zeroing, then jumps into vāṇी's `fn_main`.
-2. `boot/mmu_init.S` — sets up the ARMv6 short-descriptor MMU with
+2. `kernel/arch/armv6/mmu_init.S` — sets up the ARMv6 short-descriptor MMU with
    Normal/Device memory types and W^X enforcement (see round 38's own
    history for why XN can't be fully hardware-verified under this
    project's QEMU version).
@@ -390,7 +390,7 @@ choice, it says so explicitly, with a pointer to `TODO.md`.
 
 A full self-test PASS/FAIL summary prints over UART before
 multitasking starts; a genuine self-test FAILURE or a hardware fault
-(`boot/rpi1/vectors.S`'s `fault_data_abort`/`fault_prefetch_abort`)
+(`kernel/board/rpi1/vectors.S`'s `fault_data_abort`/`fault_prefetch_abort`)
 halts with a diagnostic rather than continuing into a possibly-corrupt
 state.
 

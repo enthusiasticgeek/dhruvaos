@@ -1,0 +1,1181 @@
+// kernel/core/runtime.vani -- the DhruvaOS kernel runtime, in vani.
+//
+// 2026-12-01: ported from boot/rpi1/runtime_stubs.c (deleted). DhruvaOS
+// and DharaFS are written in vani; only logic-free machine primitives
+// remain in assembly (kernel/arch/armv6/rt_prim.S: identity casts between addresses
+// and references, CPSR / frame-pointer / cycle-counter access, the heap
+// arena's .bss reservation).
+//
+// Contents:
+//   C-ABI runtime the compiler's generated code calls: strlen, memcpy,
+//     dprintf (compiler traps only ever pass zero or two i64 args, so a
+//     fixed signature matches the variadic AAPCS layout), and the panic
+//     handler behind exit (rt_panic_exit)
+//   critical sections, task wake
+//   bump allocator, guarded / per-domain task stacks, persistent scratch
+//   ~120 small pieces of runtime state (getters / setters)
+//   VideoCore mailbox users: device-key OTP + serial, clock readback
+//   BLACKBOX snapshot, WiFi USB RX queue (DWC2 channel 1, IRQ-driven)
+//
+// State lives in fixed RAM at RT (0x006D2000, docs/RAM_MAP.md; mapped
+// RW, non-cacheable, so the DMA and mailbox buffers here need no cache
+// maintenance). rt_init() -- the first call in kernel_main -- zeroes it
+// and sets the non-zero defaults the C statics had.
+//
+// The panic path (dprintf/exit/rt_oom_fatal and their helpers) uses only
+// wrapping arithmetic and raw MMIO: a checked-arithmetic trap inside it
+// would recurse into exit().
+
+// address <-> reference views (vani builtins; no asm shims)
+fn u32_to_ptr(a: u32) -> mut ref i64 { return addr_ref(a as i64); }
+extern "C" fn cpu_cpsr_get() -> u32;
+extern "C" fn cpu_mask_if() -> u32;
+extern "C" fn cpu_restore_if(token: u32) -> i64;
+extern "C" fn pmu_ctrl_write(value: u32) -> i64;
+// PMU: enable (bit0), reset CCNT (bit2), no /64 divider
+fn pmu_ccnt_start() -> i64 { return pmu_ctrl_write(5 as u32); }
+extern "C" fn pmu_ccnt_read() -> u32;
+extern "C" fn rt_heap_base() -> u32;
+extern "C" fn dhruva_swi_crit_enter() -> u32;
+extern "C" fn dhruva_swi_crit_exit(token: u32) -> i64;
+extern "C" fn dhruva_swi_fatal_halt() -> i64;
+extern "C" fn mmu_guard_page_install(addr: u32) -> i64;
+extern "C" fn mmu_guard_page_install_domain(addr: u32, task_index: u32) -> i64;
+extern "C" fn mmu_task_domains_set_cacheable(on: u32) -> u32;
+extern "C" fn dcache_enable_seq() -> i64;
+extern "C" fn dcache_disable_seq() -> i64;
+
+// ---------------------------------------------------------------------
+// Fixed RAM layout (offsets from RT)
+// ---------------------------------------------------------------------
+const RT: i64 = 0x006D2000;
+const RT_BYTES: i64 = 0x6E00;
+const V_FATAL: i64 = 0x000;
+const V_HEAP_USED: i64 = 0x004;
+const V_ALLOC_COUNT: i64 = 0x008;
+const V_FAULT_CD: i64 = 0x00C;
+const V_STACK_CACHE: i64 = 0x010;
+const V_MEDIA_KEY_STATE: i64 = 0x014;
+const V_CC_VALID: i64 = 0x018;
+const V_CC_GEN: i64 = 0x020;          // i64
+const V_WIFI_PW: i64 = 0x028;
+const V_SD_MB_EN: i64 = 0x02C;
+const V_SD_CUR_HZ: i64 = 0x030;       // i64
+const V_DCC_SEQ: i64 = 0x038;
+const V_DCC_VALID: i64 = 0x03C;
+const V_POST_REC: i64 = 0x040;
+const V_GOV_IDLE: i64 = 0x044;
+const V_GOV_TICK: i64 = 0x048;
+const V_GOV_VALID: i64 = 0x04C;
+const V_GOV_BUSY: i64 = 0x050;
+const V_STALE_IDX: i64 = 0x054;
+const V_TXHW: i64 = 0x058;
+const V_TX_SECT: i64 = 0x05C;
+const V_BULKIN_OK: i64 = 0x060;
+const V_RXS_C: i64 = 0x064;
+const V_RXS_T: i64 = 0x068;
+const V_RXS_RECOV: i64 = 0x06C;
+const V_REPLAY_N: i64 = 0x070;
+const V_DEVKEY_READY: i64 = 0x074;
+const V_DEVKEY_XFER: i64 = 0x078;
+const V_MEDIA_EVER: i64 = 0x07C;
+const V_MEDIA_META: i64 = 0x080;      // i64
+const V_TX_RATE: i64 = 0x088;
+const V_TX_IS_DATA: i64 = 0x08C;
+const V_OOO_SEQ: i64 = 0x090;
+const V_OOO_LEN: i64 = 0x094;
+const V_RXTUNE: i64 = 0x098;
+const V_ACKPEND_T: i64 = 0x09C;
+const V_KUNET_PUMP: i64 = 0x0A0;
+const V_SCHED_LAST: i64 = 0x0A4;
+const V_SCHED_SLOW: i64 = 0x0A8;
+const V_CLK_ARM: i64 = 0x0AC;
+const V_CLK_SDP: i64 = 0x0B0;
+const V_CLK_SDD: i64 = 0x0B4;
+const V_CLK_SDT: i64 = 0x0B8;
+const V_BB_IDX: i64 = 0x0BC;
+const V_BB_VALID: i64 = 0x0C0;
+const V_BB_GEN: i64 = 0x0C4;
+const V_SHELL_TASK: i64 = 0x0C8;      // 0xFFFFFFFF = none
+const V_RXQ_SLOT: i64 = 0x0CC;        // ring storage address (heap)
+const V_RXQ_HEAD: i64 = 0x0D0;
+const V_RXQ_TAIL: i64 = 0x0D4;
+const V_RXQ_ON: i64 = 0x0D8;
+const V_RXQ_DEV: i64 = 0x0DC;
+const V_RXQ_EP: i64 = 0x0E0;
+const V_RXQ_MPS: i64 = 0x0E4;
+const V_RXQ_PID: i64 = 0x0E8;
+const V_RXQ_WANT: i64 = 0x0EC;
+const V_RXQ_WAKE: i64 = 0x0F0;
+const V_RXQ_FG: i64 = 0x0F4;
+const V_BULKIN_CAP: i64 = 0x0F8;
+const V_KA_C: i64 = 0x0FC;
+const V_KA_T: i64 = 0x100;
+const V_KA_SENT: i64 = 0x104;
+const V_AJ_WANT: i64 = 0x108;
+const V_AJ_NEXT: i64 = 0x10C;
+const V_AJ_BACKOFF: i64 = 0x110;
+const V_AJ_COUNT: i64 = 0x114;
+const V_AJ_DUE: i64 = 0x118;
+const V_RXDROP_N: i64 = 0x11C;
+const V_RXDROP_CTR: i64 = 0x120;
+const A_KUPROF: i64 = 0x200;          // 16 x u32
+const A_SDMB_STAT: i64 = 0x240;       // 8 x u32
+const A_TCP_RCVWIN: i64 = 0x260;      // 8 x u32 each
+const A_TCP_RCVWIN_SET: i64 = 0x280;
+const A_TCP_DELACK: i64 = 0x2A0;
+const A_TCP_ACKPEND: i64 = 0x2C0;
+const A_TCP_LASTWIN: i64 = 0x2E0;
+const A_TCP_OOO_EN: i64 = 0x300;
+const A_TLSD_OOO_SEQ: i64 = 0x320;
+const A_TLSD_OOO_LEN: i64 = 0x340;
+const A_TLSD_OOO_VALID: i64 = 0x360;
+const A_RXQ_STAT: i64 = 0x380;        // 8 x u32
+const A_FS_HELD: i64 = 0x3A0;         // 16 x u8
+const A_TID_VALID: i64 = 0x3B0;       // 17 x u8
+const A_TID_PN: i64 = 0x3C8;          // 17 x 8 bytes
+const A_CLK_TAB: i64 = 0x460;         // 5 x 3 x u32
+const A_CLK_MBOX: i64 = 0x4C0;        // 8 x u32, 16-aligned
+const A_VC_BUF: i64 = 0x500;          // 32 x u32, 16-aligned
+const A_FAKE_OTP: i64 = 0x580;        // 8 x u32 (QEMU stand-in)
+const A_DEVKEY_CC: i64 = 0x5A0;       // 32 bytes each
+const A_DEVKEY_MEDIA: i64 = 0x5C0;
+const A_DEVKEY_EPH_SK: i64 = 0x5E0;
+const A_DEVKEY_EPH_PK: i64 = 0x600;
+const A_DEVKEY_PEER_PK: i64 = 0x620;
+const A_SCRATCH_PTR: i64 = 0x640;     // 96 x u32
+const A_SCRATCH_LEN: i64 = 0x800;     // 96 x i64
+const A_RXQ_LEN: i64 = 0xB00;         // 64 x u32
+const A_BB_PREV: i64 = 0xC00;         // 64 x 4 x u32
+const B_RXQ_DMA: i64 = 0x1100;        // 2048 bytes, DMA target
+const B_SD_MB_RBUF: i64 = 0x1A00;     // 512 bytes
+const B_SD_MB: i64 = 0x2000;          // 16 x 512 bytes
+const B_TLSD_OOO: i64 = 0x4000;       // 8 x 1472 bytes
+
+const RT_HEAP_BYTES: u32 = 786432;
+const RT_SCRATCH_SLOTS: i64 = 96;
+const SD_MB_MAX: u32 = 16;
+
+fn rt_r(off: i64) -> u32 { return mmio_read_u32(RT + off); }
+fn rt_w(off: i64, v: u32) -> i64 { return mmio_write_u32(RT + off, v); }
+fn rt_r64(off: i64) -> i64 {
+  let lo: u32 = mmio_read_u32(RT + off);
+  let hi: u32 = mmio_read_u32(RT + off + 4);
+  return ((hi as i64) << 32) | (lo as i64);
+}
+fn rt_w64(off: i64, v: i64) -> i64 {
+  let _ = mmio_write_u32(RT + off, (v & 0xFFFFFFFF) as u32);
+  return mmio_write_u32(RT + off + 4, ((v >> 32) & 0xFFFFFFFF) as u32);
+}
+fn rt_addr(off: i64) -> u32 { return (RT + off) as u32; }
+
+// First call in kernel_main: zero the block, then the non-zero defaults.
+fn rt_init() -> i64 {
+  for i from 0 to 7040 {
+    let _ = mmio_write_u32(RT + (i as i64) * 4, 0 as u32);
+  }
+  let _ = rt_w64(V_CC_GEN, 0 - 1);
+  let _ = rt_w(V_SD_MB_EN, 1 as u32);          // multi-block SD, verified on real HW 2026-11-29
+  let _ = rt_w64(V_MEDIA_META, 0 - 1);
+  let _ = rt_w(V_TXHW, 1 as u32);              // WiFi TX CCMP offload
+  let _ = rt_w(V_TX_RATE, 8 as u32);           // 24 Mbps OFDM data frames
+  let _ = rt_w(V_RXTUNE, 1 as u32);
+  let _ = rt_w(V_SHELL_TASK, 0xFFFFFFFF as u32);
+  let _ = rt_w(V_RXQ_WANT, 1 as u32);          // WiFi RX queue on
+  let _ = rt_w(V_RXQ_WAKE, 0xFF as u32);
+  let _ = rt_w(V_RXQ_FG, 0xFF as u32);
+  let _ = rt_w(V_AJ_BACKOFF, 5000000 as u32);
+  return 0;
+}
+
+// ---------------------------------------------------------------------
+// C-ABI runtime for compiler-generated code (panic-safe: wrapping only)
+// ---------------------------------------------------------------------
+#[no_mangle]
+fn strlen(s: u32) -> u32 {
+  let n: u32 = 0 as u32;
+  while mmio_read_u8(wrapping_add(s, n) as i64) != (0 as u8) {
+    n = wrapping_add(n, 1 as u32);
+  }
+  return n;
+}
+
+// Also satisfies libgcc's unwinder (size_t n in r2): the IR prelude's
+// i64 n arrives in r2:r3, low word in r2 either way.
+#[no_mangle]
+fn memcpy(dst: u32, src: u32, n: u32) -> u32 {
+  let i: u32 = 0 as u32;
+  while i < n {
+    let _ = mmio_write_u8(wrapping_add(dst, i) as i64, mmio_read_u8(wrapping_add(src, i) as i64));
+    i = wrapping_add(i, 1 as u32);
+  }
+  return dst;
+}
+
+fn rt_raw_putc(c: u32) -> i64 {
+  while (mmio_read_u32(0x20201018) & (0x20 as u32)) != (0 as u32) {
+    let _ = 0;
+  }
+  return mmio_write_u32(0x20201000, c & (0xFF as u32));
+}
+
+fn rt_raw_puts_addr(s: u32) -> i64 {
+  let p: u32 = s;
+  while mmio_read_u8(p as i64) != (0 as u8) {
+    let _ = rt_raw_putc(mmio_read_u8(p as i64) as u32);
+    p = wrapping_add(p, 1 as u32);
+  }
+  return 0;
+}
+
+fn rt_raw_puts(s: Str) -> i64 {
+  let _ = uart_txq_flush_sync();     // what the TX queue still holds goes first
+  return rt_raw_puts_addr(str_addr(s) as u32);
+}
+
+// Unsigned decimal without division (no trap paths): subtract powers of ten.
+fn rt_raw_put_u64(v: u64) -> i64 {
+  let x: u64 = v;
+  let started: u32 = 0 as u32;
+  let p: u64 = 10000000000000000000 as u64;
+  while p > (0 as u64) {
+    let d: u32 = 0 as u32;
+    while x >= p {
+      x = wrapping_sub(x, p);
+      d = wrapping_add(d, 1 as u32);
+    }
+    if (d != (0 as u32)) || (started == (1 as u32)) || (p == (1 as u64)) {
+      let _ = rt_raw_putc(wrapping_add(48 as u32, d));
+      started = 1 as u32;
+    }
+    p = rt_div10_u64(p);
+  }
+  return 0;
+}
+// p is always an exact power of ten here
+fn rt_div10_u64(p: u64) -> u64 {
+  let q: u64 = 1 as u64;
+  let t: u64 = 10 as u64;
+  if p < t { return 0 as u64; }
+  while t < p {
+    t = wrapping_mul(t, 10 as u64);
+    q = wrapping_mul(q, 10 as u64);
+  }
+  return q;
+}
+
+fn rt_raw_put_hex32(v: u32) -> i64 {
+  let shift: u32 = 28 as u32;
+  let more: u32 = 1 as u32;
+  while more == (1 as u32) {
+    let nib: u32 = (v >> shift) & (0xF as u32);
+    let _ = rt_raw_putc(if nib < (10 as u32) { wrapping_add(48 as u32, nib) } else { wrapping_add(55 as u32, nib) });
+    if shift == (0 as u32) { more = 0 as u32; } else { shift = wrapping_sub(shift, 4 as u32); }
+  }
+  return 0;
+}
+
+// The compiler's trap paths call dprintf(2, msg) or dprintf(2, msg, a, b)
+// with i64 a/b; %lld (or %d/%ld) prints the next i64, anything else is
+// echoed. fd is ignored: everything goes to the UART.
+#[no_mangle]
+fn dprintf(_fd: i32, fmt: u32, a: i64, b: i64) -> i32 {
+  let _ = uart_txq_flush_sync();
+  let p: u32 = fmt;
+  let argi: u32 = 0 as u32;
+  while mmio_read_u8(p as i64) != (0 as u8) {
+    let c: u32 = mmio_read_u8(p as i64) as u32;
+    let nx: u32 = mmio_read_u8(wrapping_add(p, 1 as u32) as i64) as u32;
+    if (c == (37 as u32)) && (nx != (0 as u32)) {
+      p = wrapping_add(p, 1 as u32);
+      let spec: u32 = mmio_read_u8(p as i64) as u32;
+      if (spec == (100 as u32)) || (spec == (108 as u32)) {
+        while mmio_read_u8(p as i64) == (108 as u8) {
+          p = wrapping_add(p, 1 as u32);
+        }
+        let v: i64 = if argi == (0 as u32) { a } else { b };
+        argi = wrapping_add(argi, 1 as u32);
+        if v < 0 {
+          let _ = rt_raw_putc(45 as u32);
+          let _ = rt_raw_put_u64(wrapping_sub(0 as u64, v as u64));
+        } else {
+          let _ = rt_raw_put_u64(v as u64);
+        }
+      } else {
+        let _ = rt_raw_putc(37 as u32);
+        let _ = rt_raw_putc(spec);
+      }
+    } else {
+      let _ = rt_raw_putc(c);
+    }
+    p = wrapping_add(p, 1 as u32);
+  }
+  return 0 as i32;
+}
+
+// Last-resort 2 s watchdog reset (PM_WDOG/PM_RSTC, as watchdog_arm) for a
+// panic/FATAL on real hardware; watchdog_kick stops kicking once set.
+fn rt_panic_watchdog_arm() -> i64 {
+  let _ = rt_w(V_FATAL, 1 as u32);
+  let _ = mmio_write_u32(0x20100024, (0x5A000000 as u32) | (((2 as u32) << (16 as u32)) & (0xFFFFF as u32)));
+  let cur: u32 = mmio_read_u32(0x2010001C);
+  return mmio_write_u32(0x2010001C, (0x5A000000 as u32) | (cur & (0xFFFFFFCF as u32)) | (0x20 as u32));
+}
+
+#[no_mangle]
+fn dhruva_panic_watchdog_arm_public() -> i64 { return rt_panic_watchdog_arm(); }
+
+fn dhruva_fatal_halt_get() -> u32 { return rt_r(V_FATAL); }
+
+// Stop the machine: from a USR task the halt goes through SWI #11 (a USR
+// task cannot mask the scheduler); privileged callers mask I+F here.
+fn rt_halt_forever() -> i64 {
+  if (cpu_cpsr_get() & (0x1F as u32)) == (0x10 as u32) {
+    let _ = dhruva_swi_fatal_halt();
+  }
+  let _ = cpu_mask_if();
+  while true {
+    let _ = 0;
+  }
+  return 0;
+}
+
+// Panic sink for every compiler-inserted trap: the trap path calls
+// exit(3) straight from the trapping function; kernel/arch/armv6/rt_prim.S's `exit`
+// entry passes that return address here (caller), so the line names the
+// trapping call site.
+#[no_mangle]
+fn rt_panic_exit(_code: i32, caller: u32) -> i64 {
+  let _ = rt_raw_puts("panic caller LR=0x");
+  let _ = rt_raw_put_hex32(caller);
+  let _ = rt_raw_putc(10 as u32);
+  if hardware_is_real_hw_get() == (1 as u32) {
+    let _ = rt_raw_puts("panic: arming a last-resort 2s watchdog reset before halting\n");
+    let _ = rt_panic_watchdog_arm();
+  }
+  return rt_halt_forever();
+}
+
+// ---------------------------------------------------------------------
+// Critical sections and task wake
+// ---------------------------------------------------------------------
+// cpsid is a no-op in USR mode, where tasks run: they go through SWI #9/#10,
+// which set/clear I+F in the task's saved CPSR. Privileged callers mask
+// directly. The token is the previous I/F bits.
+fn dhruva_crit_enter() -> u32 {
+  if (cpu_cpsr_get() & (0x1F as u32)) == (0x10 as u32) {
+    return dhruva_swi_crit_enter();
+  }
+  return cpu_mask_if();
+}
+fn dhruva_crit_exit(token: u32) -> i64 {
+  if (cpu_cpsr_get() & (0x1F as u32)) == (0x10 as u32) {
+    return dhruva_swi_crit_exit(token);
+  }
+  return cpu_restore_if(token);
+}
+
+// Wake task `id` out of a TIMED sleep (sleep_until 0x7FFFFFFF = parked on
+// a mutex / blocking wait, never touched). Callable from IRQ or task
+// context; signed comparison as the scheduler's.
+fn dhruva_wake_task(id: u32) -> i64 {
+  if id >= (16 as u32) {
+    return 0;
+  }
+  let su: u32 = sleep_until_table_get_at(id);
+  let tick: u32 = scheduler_get_tick_count();
+  if (su != (0x7FFFFFFF as u32)) && ((su ^ (0x80000000 as u32)) > (tick ^ (0x80000000 as u32))) {
+    let _ = sleep_until_table_set_at(id, tick);
+    return 1;
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------------
+// Allocator (bump, never freed) -- exhaustion is a loud whole-system halt
+// ---------------------------------------------------------------------
+fn rt_oom_fatal(requested: u32, used: u32, injected: u32) -> i64 {
+  let _ = cpu_mask_if();
+  let _ = rt_raw_puts("\nFATAL: dhruva_alloc_bytes out of memory -- requested ");
+  let _ = rt_raw_put_u64(requested as u64);
+  let _ = rt_raw_puts(" bytes, ");
+  let _ = rt_raw_put_u64(used as u64);
+  let _ = rt_raw_puts(" of ");
+  let _ = rt_raw_put_u64(RT_HEAP_BYTES as u64);
+  if injected == (1 as u32) {
+    let _ = rt_raw_puts(" already used. This is a DELIBERATELY INJECTED fault (dhruva_fault_inject_alloc_arm), not genuine exhaustion -- real heap space may still remain. Halting anyway, exactly as a real exhaustion would, to exercise this path's actual behavior.\n");
+  } else {
+    let _ = rt_raw_puts(" already used. Halting -- heap_usage_self_test's own boot-time headroom check should have caught this before it ever reached here; if it fires here instead, some runtime code path is allocating far more than boot-time self-tests account for.\n");
+  }
+  if hardware_is_real_hw_get() == (1 as u32) {
+    let _ = rt_raw_puts("FATAL: arming a last-resort 2s watchdog reset before halting\n");
+    let _ = rt_panic_watchdog_arm();
+  }
+  return rt_halt_forever();
+}
+
+fn dhruva_fault_inject_alloc_arm(after_n: i64) -> i64 {
+  let _ = rt_w(V_FAULT_CD, if after_n > 0 { (after_n & 0xFFFFFFFF) as u32 } else { 0 as u32 });
+  return 0;
+}
+fn dhruva_alloc_count_get() -> i64 { return rt_r(V_ALLOC_COUNT) as i64; }
+fn dhruva_heap_used_bytes() -> i64 { return rt_r(V_HEAP_USED) as i64; }
+
+// zero n bytes at a (word stores while aligned, then bytes)
+fn rt_zero(a: u32, n: u32) -> i64 {
+  let i: u32 = 0 as u32;
+  if (a & (3 as u32)) == (0 as u32) {
+    let words: u32 = n >> (2 as u32);
+    while i < words {
+      let _ = mmio_write_u32((a + (i << (2 as u32))) as i64, 0 as u32);
+      i = i + (1 as u32);
+    }
+    i = words << (2 as u32);
+  }
+  while i < n {
+    let _ = mmio_write_u8((a + i) as i64, 0 as u8);
+    i = i + (1 as u32);
+  }
+  return 0;
+}
+
+fn dhruva_alloc_bytes(n: i64) -> mut ref i64 {
+  let need: u32 = (n & 0xFFFFFFFF) as u32;
+  let crit: u32 = dhruva_crit_enter();
+  let cd: u32 = rt_r(V_FAULT_CD);
+  if cd > (0 as u32) {
+    let _ = rt_w(V_FAULT_CD, cd - (1 as u32));
+    if cd == (1 as u32) {
+      // IRQ stays masked into the halt: no task switch in between
+      let _ = rt_oom_fatal(need, rt_r(V_HEAP_USED), 1 as u32);
+    }
+  }
+  let used: u32 = rt_r(V_HEAP_USED);
+  let aligned: u32 = wrapping_add(used, 7 as u32) & (0xFFFFFFF8 as u32);
+  if (need > RT_HEAP_BYTES) || (aligned > (RT_HEAP_BYTES - need)) {
+    let _ = rt_oom_fatal(need, used, 0 as u32);
+  }
+  let p: u32 = rt_heap_base() + aligned;
+  let _ = rt_w(V_HEAP_USED, aligned + need);
+  let _ = rt_w(V_ALLOC_COUNT, wrapping_add(rt_r(V_ALLOC_COUNT), 1 as u32));
+  let _ = dhruva_crit_exit(crit);
+  let _ = rt_zero(p, need);
+  return u32_to_ptr(p);
+}
+
+// Task stack with a 4 KB guard page below it (Data Abort on overflow).
+fn dhruva_alloc_stack_guarded(n: i64) -> mut ref i64 {
+  let need: u32 = (n & 0xFFFFFFFF) as u32;
+  let crit: u32 = dhruva_crit_enter();
+  let base: u32 = rt_heap_base();
+  let used: u32 = rt_r(V_HEAP_USED);
+  let aligned_abs: u32 = wrapping_add(base + used, 4095 as u32) & (0xFFFFF000 as u32);
+  let guard_off: u32 = aligned_abs - base;
+  let usable_off: u32 = guard_off + (4096 as u32);
+  if (need > RT_HEAP_BYTES) || (usable_off > (RT_HEAP_BYTES - need)) {
+    let _ = rt_oom_fatal(need, used, 0 as u32);
+  }
+  let _ = rt_w(V_HEAP_USED, usable_off + need);
+  let _ = rt_w(V_ALLOC_COUNT, wrapping_add(rt_r(V_ALLOC_COUNT), 1 as u32));
+  let _ = dhruva_crit_exit(crit);
+  let _ = mmu_guard_page_install(base + guard_off);
+  let _ = rt_zero(base + usable_off, need);
+  return u32_to_ptr(base + usable_off);
+}
+
+// Per-task 1 MB domain (0x00A00000 + i MB): SVC stack at +0x1000 with its
+// guard page at +0; tasks 15+ fall back to the shared guarded heap.
+fn dhruva_alloc_stack_domain(n: u32, task_index: u32) -> mut ref i64 {
+  if task_index > (14 as u32) {
+    return dhruva_alloc_stack_guarded(n as i64);
+  }
+  let domain_base: u32 = (0x00A00000 as u32) + task_index * (0x00100000 as u32);
+  if n > (0x000FF000 as u32) {
+    let _ = rt_oom_fatal(n, 0 as u32, 0 as u32);
+  }
+  let _ = mmu_guard_page_install_domain(domain_base, task_index);
+  let _ = rt_zero(domain_base + (4096 as u32), n);
+  return u32_to_ptr(domain_base + (4096 as u32));
+}
+
+// USR-mode stack in the same domain at +0x80000 (guard page there).
+fn dhruva_alloc_usrstack_domain(n: u32, task_index: u32) -> mut ref i64 {
+  if task_index > (14 as u32) {
+    return dhruva_alloc_stack_guarded(n as i64);
+  }
+  let guard: u32 = (0x00A00000 as u32) + task_index * (0x00100000 as u32) + (0x00080000 as u32);
+  if n > (0x0007F000 as u32) {
+    let _ = rt_oom_fatal(n, 0 as u32, 0 as u32);
+  }
+  let _ = mmu_guard_page_install_domain(guard, task_index);
+  let _ = rt_zero(guard + (4096 as u32), n);
+  return u32_to_ptr(guard + (4096 as u32));
+}
+
+// Persistent per-call-site scratch: allocated once, zeroed on every use.
+fn dhruva_scratch_slot(id: i64, n: i64) -> mut ref i64 {
+  if (id < 0) || (id >= RT_SCRATCH_SLOTS) || (n <= 0) {
+    return dhruva_alloc_bytes(n);
+  }
+  let crit: u32 = dhruva_crit_enter();
+  let pslot: i64 = A_SCRATCH_PTR + id * 4;
+  let lslot: i64 = A_SCRATCH_LEN + id * 8;
+  if (rt_r(pslot) == (0 as u32)) || (n > rt_r64(lslot)) {
+    let _ = rt_w(pslot, ptr_to_u32(dhruva_alloc_bytes(n)));
+    let _ = rt_w64(lslot, n);
+  }
+  let _ = dhruva_crit_exit(crit);
+  let p: u32 = rt_r(pslot);
+  let _ = rt_zero(p, (n & 0xFFFFFFFF) as u32);
+  return u32_to_ptr(p);
+}
+
+// Data cache for task-stack pages (SWI #8 -- privileged). On: pages
+// cacheable first, then SCTLR.C; off: clean+invalidate + SCTLR.C off first.
+#[no_mangle]
+fn dhruva_stack_cache_set_impl(on: u32) -> u32 {
+  let saved: u32 = cpu_mask_if();
+  let pages: u32 = 0 as u32;
+  if on != (0 as u32) {
+    pages = mmu_task_domains_set_cacheable(1 as u32);
+    if rt_r(V_STACK_CACHE) == (0 as u32) { let _ = dcache_enable_seq(); }
+    let _ = rt_w(V_STACK_CACHE, 1 as u32);
+  } else {
+    if rt_r(V_STACK_CACHE) != (0 as u32) { let _ = dcache_disable_seq(); }
+    pages = mmu_task_domains_set_cacheable(0 as u32);
+    let _ = rt_w(V_STACK_CACHE, 0 as u32);
+  }
+  let _ = cpu_restore_if(saved);
+  return pages;
+}
+fn dhruva_stack_cache_get() -> u32 { return rt_r(V_STACK_CACHE); }
+
+// dev==2 block backend exists only in the host harness: fail loudly.
+fn host_virtual_disk_read(_block_num: i64, _buf: mut ref i64) -> i64 { return 0 - 1; }
+fn host_virtual_disk_write(_block_num: i64, _buf: mut ref i64) -> i64 { return 0 - 1; }
+
+// ---------------------------------------------------------------------
+// Buffers and copy helpers
+// ---------------------------------------------------------------------
+fn sd_mb_block(i: u32) -> mut ref i64 {
+  let k: u32 = if i < SD_MB_MAX { i } else { 0 as u32 };
+  return u32_to_ptr(rt_addr(B_SD_MB) + k * (512 as u32));
+}
+// one 256-byte half of batch block i (h = 0 or 1), for in-place SHA
+fn sd_mb_half(i: u32, h: u32) -> mut ref [u8; 256] {
+  let k: u32 = if i < SD_MB_MAX { i } else { 0 as u32 };
+  return addr_bytes((rt_addr(B_SD_MB) + k * (512 as u32) + (if h != (0 as u32) { 256 as u32 } else { 0 as u32 })) as i64, 256);
+}
+fn sd_mb_rbuf_get() -> mut ref i64 { return u32_to_ptr(rt_addr(B_SD_MB_RBUF)); }
+
+fn rt_copy(d: u32, s: u32, n: u32) -> i64 {
+  let i: u32 = 0 as u32;
+  if ((d | s | n) & (3 as u32)) == (0 as u32) {
+    while i < n {
+      let _ = mmio_write_u32((d + i) as i64, mmio_read_u32((s + i) as i64));
+      i = i + (4 as u32);
+    }
+    return 0;
+  }
+  while i < n {
+    let _ = mmio_write_u8((d + i) as i64, mmio_read_u8((s + i) as i64));
+    i = i + (1 as u32);
+  }
+  return 0;
+}
+fn dh_memcpy_off(dst: mut ref i64, dst_off: u32, src: mut ref i64, src_off: u32, n: u32) -> i64 {
+  return rt_copy(ptr_to_u32(dst) + dst_off, ptr_to_u32(src) + src_off, n);
+}
+fn dh_copy_from_arr(dst: mut ref i64, off: u32, src: ref [u8; 64], n: u32) -> i64 {
+  return rt_copy(ptr_to_u32(dst) + off, ref_addr(src) as u32, n);
+}
+// 0 when equal, else 1 + the first differing index
+fn dh_memcmp_off(a: mut ref i64, b: mut ref i64, n: u32) -> i64 {
+  let x: u32 = ptr_to_u32(a);
+  let y: u32 = ptr_to_u32(b);
+  let i: u32 = 0 as u32;
+  while i < n {
+    if mmio_read_u8((x + i) as i64) != mmio_read_u8((y + i) as i64) {
+      return (i as i64) + 1;
+    }
+    i = i + (1 as u32);
+  }
+  return 0;
+}
+// typed views into a heap buffer for fixed-array crypto cores
+fn heap_view256(base: mut ref i64, off: u32) -> ref [u8; 256] { return addr_view(ref_addr(base) + (off as i64), 256); }
+fn heap_view64(base: mut ref i64, off: u32) -> ref [u8; 64] { return addr_view(ref_addr(base) + (off as i64), 64); }
+
+// ---------------------------------------------------------------------
+// Small runtime state
+// ---------------------------------------------------------------------
+fn dharafs_media_key_state_get() -> u32 { return rt_r(V_MEDIA_KEY_STATE); }
+fn dharafs_media_key_state_set(v: u32) -> u32 { let _ = rt_w(V_MEDIA_KEY_STATE, v); return 0 as u32; }
+fn critconfig_cache_valid_get() -> u32 { return rt_r(V_CC_VALID); }
+fn critconfig_cache_valid_set(v: u32) -> i64 { return rt_w(V_CC_VALID, v); }
+fn critconfig_cache_gen_get() -> i64 { return rt_r64(V_CC_GEN); }
+fn critconfig_cache_gen_set(g: i64) -> i64 { return rt_w64(V_CC_GEN, g); }
+fn wifi_pw_loaded_get() -> u32 { return rt_r(V_WIFI_PW); }
+fn wifi_pw_loaded_set(v: u32) -> i64 { return rt_w(V_WIFI_PW, v); }
+
+fn kuprof_add(i: u32, v: u32) -> i64 {
+  if i < (16 as u32) { let o: i64 = A_KUPROF + (i as i64) * 4; let _ = rt_w(o, wrapping_add(rt_r(o), v)); }
+  return 0;
+}
+fn kuprof_get(i: u32) -> u32 { return if i < (16 as u32) { rt_r(A_KUPROF + (i as i64) * 4) } else { 0 as u32 }; }
+fn kuprof_reset() -> i64 {
+  for k from 0 to 16 { let _ = rt_w(A_KUPROF + (k as i64) * 4, 0 as u32); }
+  return 0;
+}
+
+fn sd_cur_hz_get() -> i64 { return rt_r64(V_SD_CUR_HZ); }
+fn sd_cur_hz_set(v: i64) -> i64 { return rt_w64(V_SD_CUR_HZ, v); }
+fn sd_mb_enabled_get() -> u32 { return rt_r(V_SD_MB_EN); }
+fn sd_mb_enabled_set(v: u32) -> i64 { return rt_w(V_SD_MB_EN, v); }
+fn sd_mb_stat_get(i: u32) -> u32 { return if i < (8 as u32) { rt_r(A_SDMB_STAT + (i as i64) * 4) } else { 0 as u32 }; }
+fn sd_mb_stat_add(i: u32, v: u32) -> i64 {
+  if i < (8 as u32) { let o: i64 = A_SDMB_STAT + (i as i64) * 4; let _ = rt_w(o, wrapping_add(rt_r(o), v)); }
+  return 0;
+}
+fn sd_mb_stat_max(i: u32, v: u32) -> i64 {
+  if i < (8 as u32) { let o: i64 = A_SDMB_STAT + (i as i64) * 4; if v > rt_r(o) { let _ = rt_w(o, v); } }
+  return 0;
+}
+fn sd_mb_stat_reset() -> i64 {
+  for k from 0 to 8 { let _ = rt_w(A_SDMB_STAT + (k as i64) * 4, 0 as u32); }
+  return 0;
+}
+
+fn dharafs_compact_clean_seq_get() -> u32 { return rt_r(V_DCC_SEQ); }
+fn dharafs_compact_clean_valid_get() -> u32 { return rt_r(V_DCC_VALID); }
+fn dharafs_compact_clean_mark(seq: u32) -> i64 { let _ = rt_w(V_DCC_SEQ, seq); return rt_w(V_DCC_VALID, 1 as u32); }
+fn post_recovery_pending_get() -> u32 { return rt_r(V_POST_REC); }
+fn post_recovery_pending_set(v: u32) -> i64 { return rt_w(V_POST_REC, v); }
+fn gov_util_idle_get() -> u32 { return rt_r(V_GOV_IDLE); }
+fn gov_util_tick_get() -> u32 { return rt_r(V_GOV_TICK); }
+fn gov_util_valid_get() -> u32 { return rt_r(V_GOV_VALID); }
+fn gov_util_mark(idle: u32, tick: u32) -> i64 {
+  let _ = rt_w(V_GOV_IDLE, idle);
+  let _ = rt_w(V_GOV_TICK, tick);
+  return rt_w(V_GOV_VALID, 1 as u32);
+}
+fn gov_util_busy_pct_get() -> u32 { return rt_r(V_GOV_BUSY); }
+fn gov_util_busy_pct_set(v: u32) -> i64 { return rt_w(V_GOV_BUSY, v); }
+fn dharafs_stale_index_count_bump() -> i64 { return rt_w(V_STALE_IDX, wrapping_add(rt_r(V_STALE_IDX), 1 as u32)); }
+fn dharafs_stale_index_count_get() -> u32 { return rt_r(V_STALE_IDX); }
+
+fn wifi_txhw_get() -> u32 { return rt_r(V_TXHW); }
+fn wifi_txhw_set(v: u32) -> i64 { return rt_w(V_TXHW, v); }
+fn wifi_tx_sectype_next_get() -> u32 { return rt_r(V_TX_SECT); }
+fn wifi_tx_sectype_next_set(v: u32) -> i64 { return rt_w(V_TX_SECT, v); }
+fn wifi_bulkin_ok_bump() -> i64 { return rt_w(V_BULKIN_OK, wrapping_add(rt_r(V_BULKIN_OK), 1 as u32)); }
+fn wifi_bulkin_ok_get() -> u32 { return rt_r(V_BULKIN_OK); }
+fn wifi_rxs_last_c_get() -> u32 { return rt_r(V_RXS_C); }
+fn wifi_rxs_last_t_get() -> u32 { return rt_r(V_RXS_T); }
+fn wifi_rxs_mark(c: u32, t: u32) -> i64 { let _ = rt_w(V_RXS_C, c); return rt_w(V_RXS_T, t); }
+fn wifi_rxs_recov_bump() -> i64 { return rt_w(V_RXS_RECOV, wrapping_add(rt_r(V_RXS_RECOV), 1 as u32)); }
+fn wifi_rxs_recov_get() -> u32 { return rt_r(V_RXS_RECOV); }
+
+// per-TID unicast CCMP replay counters: TIDs 0..15, slot 16 = non-QoS
+fn rt_tid(tid: i64) -> i64 { return if (tid < 0) || (tid > 16) { 16 } else { tid }; }
+fn wifi_rx_tid_pn_ptr(tid: i64) -> mut ref i64 { return u32_to_ptr(rt_addr(A_TID_PN + rt_tid(tid) * 8)); }
+fn wifi_rx_tid_valid_get(tid: i64) -> u32 {
+  if (tid < 0) || (tid > 16) { return 0 as u32; }
+  return mmio_read_u8(RT + A_TID_VALID + tid) as u32;
+}
+fn wifi_rx_tid_valid_set(tid: i64, v: u32) -> i64 {
+  if (tid >= 0) && (tid <= 16) { let _ = mmio_write_u8(RT + A_TID_VALID + tid, (v & (0xFF as u32)) as u8); }
+  return 0;
+}
+fn wifi_rx_tid_reset() -> i64 {
+  for k from 0 to 17 {
+    let _ = mmio_write_u8(RT + A_TID_VALID + (k as i64), 0 as u8);
+    let _ = mmio_write_u32(RT + A_TID_PN + (k as i64) * 8, 0 as u32);
+    let _ = mmio_write_u32(RT + A_TID_PN + (k as i64) * 8 + 4, 0 as u32);
+  }
+  return 0;
+}
+fn wifi_replay_log_bump() -> u32 {
+  let n: u32 = rt_r(V_REPLAY_N);
+  let _ = rt_w(V_REPLAY_N, wrapping_add(n, 1 as u32));
+  return n;
+}
+
+fn devkey_cc_key_ptr() -> mut ref i64 { return u32_to_ptr(rt_addr(A_DEVKEY_CC)); }
+fn devkey_media_key_ptr() -> mut ref i64 { return u32_to_ptr(rt_addr(A_DEVKEY_MEDIA)); }
+fn devkey_eph_sk_ptr() -> mut ref i64 { return u32_to_ptr(rt_addr(A_DEVKEY_EPH_SK)); }
+fn devkey_eph_pk_ptr() -> mut ref i64 { return u32_to_ptr(rt_addr(A_DEVKEY_EPH_PK)); }
+fn devkey_peer_pk_ptr() -> mut ref i64 { return u32_to_ptr(rt_addr(A_DEVKEY_PEER_PK)); }
+fn devkey_ready_get() -> u32 { return rt_r(V_DEVKEY_READY); }
+fn devkey_ready_set(v: u32) -> i64 { return rt_w(V_DEVKEY_READY, v); }
+fn devkey_xfer_state_get() -> u32 { return rt_r(V_DEVKEY_XFER); }
+fn devkey_xfer_state_set(v: u32) -> i64 { return rt_w(V_DEVKEY_XFER, v); }
+fn media_crypto_ever_get() -> u32 { return rt_r(V_MEDIA_EVER); }
+fn media_crypto_ever_set(v: u32) -> i64 { return rt_w(V_MEDIA_EVER, v); }
+fn media_meta_cached_get() -> i64 { return rt_r64(V_MEDIA_META); }
+fn media_meta_cached_set(s: i64) -> i64 { return rt_w64(V_MEDIA_META, s); }
+
+// per-connection TCP receive policy (8 connections)
+fn rt_c8(arr: i64, c: u32) -> u32 { return if c < (8 as u32) { rt_r(arr + (c as i64) * 4) } else { 0 as u32 }; }
+fn rt_c8_set(arr: i64, c: u32, v: u32) -> i64 {
+  if c < (8 as u32) { let _ = rt_w(arr + (c as i64) * 4, v); }
+  return 0;
+}
+fn tcp_rcvwin_override_get(c: u32) -> i32 {
+  if (c < (8 as u32)) && (rt_c8(A_TCP_RCVWIN_SET, c) != (0 as u32)) {
+    return (rt_c8(A_TCP_RCVWIN, c) & (0x7FFFFFFF as u32)) as i32;
+  }
+  return 0 - (1 as i32);
+}
+fn tcp_rcvwin_override_set(c: u32, w: u32) -> i64 {
+  let _ = rt_c8_set(A_TCP_RCVWIN, c, w);
+  return rt_c8_set(A_TCP_RCVWIN_SET, c, 1 as u32);
+}
+fn tcp_rcvwin_override_clear(c: u32) -> i64 { return rt_c8_set(A_TCP_RCVWIN_SET, c, 0 as u32); }
+fn tcp_delack_get(c: u32) -> u32 { return rt_c8(A_TCP_DELACK, c); }
+fn tcp_delack_set(c: u32, v: u32) -> i64 { return rt_c8_set(A_TCP_DELACK, c, v); }
+fn tcp_ackpend_get(c: u32) -> u32 { return rt_c8(A_TCP_ACKPEND, c); }
+fn tcp_ackpend_set(c: u32, v: u32) -> i64 { return rt_c8_set(A_TCP_ACKPEND, c, v); }
+fn tcp_lastwin_get(c: u32) -> u32 { return rt_c8(A_TCP_LASTWIN, c); }
+fn tcp_lastwin_set(c: u32, v: u32) -> i64 { return rt_c8_set(A_TCP_LASTWIN, c, v); }
+fn tcp_ooo_en_get(c: u32) -> u32 { return rt_c8(A_TCP_OOO_EN, c); }
+fn tcp_ooo_en_set(c: u32, v: u32) -> i64 { return rt_c8_set(A_TCP_OOO_EN, c, v); }
+fn tcp_ooo_seq_get() -> u32 { return rt_r(V_OOO_SEQ); }
+fn tcp_ooo_len_get() -> u32 { return rt_r(V_OOO_LEN); }
+fn tcp_ooo_note(seq: u32, seg_len: u32) -> i64 { let _ = rt_w(V_OOO_SEQ, seq); return rt_w(V_OOO_LEN, seg_len); }
+fn tlsd_ooo_buf_ptr(i: u32) -> mut ref i64 {
+  let k: u32 = if i > (7 as u32) { 0 as u32 } else { i };
+  return u32_to_ptr(rt_addr(B_TLSD_OOO) + k * (1472 as u32));
+}
+fn tlsd_ooo_seq_get(i: u32) -> u32 { return rt_c8(A_TLSD_OOO_SEQ, i); }
+fn tlsd_ooo_len_get(i: u32) -> u32 { return rt_c8(A_TLSD_OOO_LEN, i); }
+fn tlsd_ooo_valid_get(i: u32) -> u32 { return rt_c8(A_TLSD_OOO_VALID, i); }
+fn tlsd_ooo_store(i: u32, seq: u32, seg_len: u32) -> i64 {
+  if i < (8 as u32) {
+    let _ = rt_c8_set(A_TLSD_OOO_SEQ, i, seq);
+    let _ = rt_c8_set(A_TLSD_OOO_LEN, i, seg_len);
+    let _ = rt_c8_set(A_TLSD_OOO_VALID, i, 1 as u32);
+  }
+  return 0;
+}
+fn tlsd_ooo_drop(i: u32) -> i64 { return rt_c8_set(A_TLSD_OOO_VALID, i, 0 as u32); }
+fn tlsd_ooo_reset() -> i64 {
+  for k from 0 to 8 { let _ = rt_w(A_TLSD_OOO_VALID + (k as i64) * 4, 0 as u32); }
+  return 0;
+}
+
+fn wifi_tx_data_rate_get() -> u32 { return rt_r(V_TX_RATE); }
+fn wifi_tx_data_rate_set(v: u32) -> i64 { return rt_w(V_TX_RATE, v & (0x1F as u32)); }
+fn wifi_tx_is_data_get() -> u32 { return rt_r(V_TX_IS_DATA); }
+fn wifi_tx_is_data_set(v: u32) -> i64 { return rt_w(V_TX_IS_DATA, v); }
+fn tlsd_rxtune_get() -> u32 { return rt_r(V_RXTUNE); }
+fn tlsd_rxtune_set(v: u32) -> i64 { return rt_w(V_RXTUNE, v); }
+fn tcp_ackpend_t_get() -> u32 { return rt_r(V_ACKPEND_T); }
+fn tcp_ackpend_t_set(v: u32) -> i64 { return rt_w(V_ACKPEND_T, v); }
+fn kunet_pump_get() -> u32 { return rt_r(V_KUNET_PUMP); }
+fn kunet_pump_set(v: u32) -> i64 { return rt_w(V_KUNET_PUMP, v); }
+// test-only: drop every Nth frame on the tlsd connection (0 = off)
+fn tlsd_rxdrop_n_get() -> u32 { return rt_r(V_RXDROP_N); }
+fn tlsd_rxdrop_n_set(v: u32) -> i64 { let _ = rt_w(V_RXDROP_N, v); return rt_w(V_RXDROP_CTR, 0 as u32); }
+fn tlsd_rxdrop_tick() -> u32 {
+  let n: u32 = rt_r(V_RXDROP_N);
+  if n == (0 as u32) { return 0 as u32; }
+  let c: u32 = wrapping_add(rt_r(V_RXDROP_CTR), 1 as u32);
+  let _ = rt_w(V_RXDROP_CTR, c);
+  return if (c % n) == (0 as u32) { 1 as u32 } else { 0 as u32 };
+}
+
+fn sched_last_tick_clo_get() -> u32 { return rt_r(V_SCHED_LAST); }
+fn sched_last_tick_clo_set(v: u32) -> i64 { return rt_w(V_SCHED_LAST, v); }
+fn sched_slow_last_clo_get() -> u32 { return rt_r(V_SCHED_SLOW); }
+fn sched_slow_last_clo_set(v: u32) -> i64 { return rt_w(V_SCHED_SLOW, v); }
+
+fn fs_held_get(t: u32) -> u32 { return if t < (16 as u32) { mmio_read_u8(RT + A_FS_HELD + (t as i64)) as u32 } else { 0 as u32 }; }
+fn fs_held_set(t: u32, v: u32) -> i64 {
+  if t < (16 as u32) { let _ = mmio_write_u8(RT + A_FS_HELD + (t as i64), (v & (0xFF as u32)) as u8); }
+  return 0;
+}
+fn shell_task_id_set(id: u32) -> i64 { return rt_w(V_SHELL_TASK, id); }
+fn shell_task_wake() -> i64 { return dhruva_wake_task(rt_r(V_SHELL_TASK)); }
+
+fn wifi_aj_want_get() -> u32 { return rt_r(V_AJ_WANT); }
+fn wifi_aj_want_set(v: u32) -> i64 { return rt_w(V_AJ_WANT, v); }
+fn wifi_aj_next_get() -> u32 { return rt_r(V_AJ_NEXT); }
+fn wifi_aj_next_set(v: u32) -> i64 { return rt_w(V_AJ_NEXT, v); }
+fn wifi_aj_backoff_get() -> u32 { return rt_r(V_AJ_BACKOFF); }
+fn wifi_aj_backoff_set(v: u32) -> i64 { return rt_w(V_AJ_BACKOFF, v); }
+fn wifi_aj_count_get() -> u32 { return rt_r(V_AJ_COUNT); }
+fn wifi_aj_count_bump() -> i64 { return rt_w(V_AJ_COUNT, wrapping_add(rt_r(V_AJ_COUNT), 1 as u32)); }
+fn wifi_aj_due_get() -> u32 { return rt_r(V_AJ_DUE); }
+fn wifi_aj_due_set(v: u32) -> i64 { return rt_w(V_AJ_DUE, v); }
+fn wifi_ka_c_get() -> u32 { return rt_r(V_KA_C); }
+fn wifi_ka_t_get() -> u32 { return rt_r(V_KA_T); }
+fn wifi_ka_sent_get() -> u32 { return rt_r(V_KA_SENT); }
+fn wifi_ka_mark(c: u32, t: u32) -> i64 { let _ = rt_w(V_KA_C, c); return rt_w(V_KA_T, t); }
+fn wifi_ka_sent_bump() -> i64 { return rt_w(V_KA_SENT, wrapping_add(rt_r(V_KA_SENT), 1 as u32)); }
+fn wifi_bulkin_cap_get() -> u32 { return rt_r(V_BULKIN_CAP); }
+fn wifi_bulkin_cap_set(v: u32) -> i64 { return rt_w(V_BULKIN_CAP, v); }
+
+// ---------------------------------------------------------------------
+// VideoCore property mailbox users
+// ---------------------------------------------------------------------
+// Generic call on the 16-aligned buffer at A_VC_BUF (channel 8). 0 = ok.
+fn rt_vc_prop_call() -> i64 {
+  let addr: u32 = (rt_addr(A_VC_BUF) & (0xFFFFFFF0 as u32)) | (8 as u32);
+  let _ = mem_barrier_dmb();
+  let i: i64 = 0;
+  while (i < 1000000) && ((mmio_read_u32(0x2000B898) & (0x80000000 as u32)) != (0 as u32)) { i = i + 1; }
+  if (mmio_read_u32(0x2000B898) & (0x80000000 as u32)) != (0 as u32) { return 0 - 1; }
+  let _ = mmio_write_u32(0x2000B8A0, addr);
+  for n from 0 to 4 {
+    let j: i64 = 0;
+    while (j < 2000000) && ((mmio_read_u32(0x2000B898) & (0x40000000 as u32)) != (0 as u32)) { j = j + 1; }
+    if (mmio_read_u32(0x2000B898) & (0x40000000 as u32)) != (0 as u32) { return 0 - 1; }
+    if mmio_read_u32(0x2000B880) == addr {
+      let _ = mem_barrier_dmb();
+      return if rt_r(A_VC_BUF + 4) == (0x80000000 as u32) { 0 } else { 0 - 1 };
+    }
+  }
+  return 0 - 1;
+}
+fn rt_vc_w(word: i64, v: u32) -> i64 { return rt_w(A_VC_BUF + word * 4, v); }
+
+// out: 8 bytes (board serial, little-endian words). QEMU: fixed stand-in.
+fn devkey_serial_read(out: mut ref i64) -> i64 {
+  let w0: u32 = 0x12345678 as u32;
+  let w1: u32 = 0x9abcdef0 as u32;
+  if hardware_is_real_hw_get() == (1 as u32) {
+    let _ = rt_vc_w(0, 32 as u32);
+    let _ = rt_vc_w(1, 0 as u32);
+    let _ = rt_vc_w(2, 0x00010004 as u32);
+    let _ = rt_vc_w(3, 8 as u32);
+    for k from 4 to 8 { let _ = rt_vc_w(k as i64, 0 as u32); }
+    if rt_vc_prop_call() != 0 { return 0 - 1; }
+    w0 = rt_r(A_VC_BUF + 20);
+    w1 = rt_r(A_VC_BUF + 24);
+  }
+  let o: u32 = ptr_to_u32(out);
+  let _ = mmio_write_u32(o as i64, w0);
+  let _ = mmio_write_u32((o + (4 as u32)) as i64, w1);
+  return 0;
+}
+
+// out: 32 bytes (customer OTP rows 0..7). QEMU: RAM stand-in.
+fn devkey_otp_read(out: mut ref i64) -> i64 {
+  let o: u32 = ptr_to_u32(out);
+  if hardware_is_real_hw_get() != (1 as u32) {
+    for k from 0 to 8 { let _ = mmio_write_u32((o as i64) + (k as i64) * 4, rt_r(A_FAKE_OTP + (k as i64) * 4)); }
+    return 0;
+  }
+  let _ = rt_vc_w(0, 64 as u32);
+  let _ = rt_vc_w(1, 0 as u32);
+  let _ = rt_vc_w(2, 0x00030021 as u32);
+  let _ = rt_vc_w(3, 40 as u32);
+  let _ = rt_vc_w(4, 0 as u32);
+  let _ = rt_vc_w(5, 0 as u32);
+  let _ = rt_vc_w(6, 8 as u32);
+  for k from 7 to 16 { let _ = rt_vc_w(k as i64, 0 as u32); }
+  if rt_vc_prop_call() != 0 { return 0 - 1; }
+  for k from 0 to 8 { let _ = mmio_write_u32((o as i64) + (k as i64) * 4, rt_r(A_VC_BUF + 28 + (k as i64) * 4)); }
+  return 0;
+}
+
+// PERMANENT on real hardware. inp: 32 bytes. The caller reads back
+// all-zero rows first and re-reads afterwards to verify.
+fn devkey_otp_write(inp: mut ref i64) -> i64 {
+  let s: u32 = ptr_to_u32(inp);
+  if hardware_is_real_hw_get() != (1 as u32) {
+    for k from 0 to 8 { let _ = rt_w(A_FAKE_OTP + (k as i64) * 4, mmio_read_u32((s as i64) + (k as i64) * 4)); }
+    return 0;
+  }
+  let _ = rt_vc_w(0, 64 as u32);
+  let _ = rt_vc_w(1, 0 as u32);
+  let _ = rt_vc_w(2, 0x00038021 as u32);
+  let _ = rt_vc_w(3, 40 as u32);
+  let _ = rt_vc_w(4, 0 as u32);
+  let _ = rt_vc_w(5, 0 as u32);
+  let _ = rt_vc_w(6, 8 as u32);
+  for k from 0 to 8 { let _ = rt_vc_w(7 + (k as i64), mmio_read_u32((s as i64) + (k as i64) * 4)); }
+  let _ = rt_vc_w(15, 0 as u32);
+  return rt_vc_prop_call();
+}
+
+// Clock readback (the firmware owns every clock). Slot -> id: ARM 3,
+// CORE 4, SDRAM 8, UART 2, EMMC 1. Mailbox use after boot happens under
+// the DharaFS mutex, so calls never interleave.
+fn clk_id_at(slot: u32) -> u32 {
+  if slot == (0 as u32) { return 3 as u32; }
+  if slot == (1 as u32) { return 4 as u32; }
+  if slot == (2 as u32) { return 8 as u32; }
+  if slot == (3 as u32) { return 2 as u32; }
+  if slot == (4 as u32) { return 1 as u32; }
+  return 0 as u32;
+}
+#[no_mangle]
+fn clk_query(tag: u32, id: u32) -> u32 {
+  let m: i64 = A_CLK_MBOX;
+  let _ = rt_w(m, 32 as u32);
+  let _ = rt_w(m + 4, 0 as u32);
+  let _ = rt_w(m + 8, tag);
+  let _ = rt_w(m + 12, 8 as u32);
+  let _ = rt_w(m + 16, 0 as u32);
+  let _ = rt_w(m + 20, id);
+  let _ = rt_w(m + 24, 0 as u32);
+  let _ = rt_w(m + 28, 0 as u32);
+  if mbox_property_call(u32_to_ptr(rt_addr(m))) != 0 { return 0 as u32; }
+  if ((rt_r(m + 16) & (0x80000000 as u32)) == (0 as u32)) || (rt_r(m + 20) != id) { return 0 as u32; }
+  return rt_r(m + 24);
+}
+fn clk_live_hz(id: u32) -> u32 { return clk_query(0x00030002 as u32, id); }
+// ARM cycle counter against the 1 MHz system timer over ~2 ms: an
+// independent check of the firmware's ARM rate (MHz x10). Real HW only.
+fn rt_clk_measure_arm_x10() -> u32 {
+  let _ = pmu_ccnt_start();
+  let t0: u32 = mmio_read_u32(TIMER_CLO);
+  while mmio_read_u32(TIMER_CLO) == t0 { let _ = 0; }
+  t0 = mmio_read_u32(TIMER_CLO);
+  let c0: u32 = pmu_ccnt_read();
+  let t1: u32 = mmio_read_u32(TIMER_CLO);
+  while wrapping_sub(t1, t0) < (2000 as u32) { t1 = mmio_read_u32(TIMER_CLO); }
+  let c1: u32 = pmu_ccnt_read();
+  let dt: u32 = wrapping_sub(t1, t0);
+  if dt == (0 as u32) { return 0 as u32; }
+  let dc: u32 = wrapping_sub(c1, c0);
+  return (dc / dt) * (10 as u32) + ((dc % dt) * (10 as u32)) / dt;
+}
+fn clk_boot_readback(real_hw: u32) -> i64 {
+  for i from 0 to 5 {
+    let id: u32 = clk_id_at(i as u32);
+    let o: i64 = A_CLK_TAB + (i as i64) * 12;
+    let _ = rt_w(o, clk_query(0x00030002 as u32, id));
+    let _ = rt_w(o + 4, clk_query(0x00030007 as u32, id));
+    let _ = rt_w(o + 8, clk_query(0x00030004 as u32, id));
+  }
+  if real_hw == (1 as u32) { let _ = rt_w(V_CLK_ARM, rt_clk_measure_arm_x10()); }
+  return 0;
+}
+fn clk_tab_get(slot: u32, kind: u32) -> u32 {
+  if (slot >= (5 as u32)) || (kind >= (3 as u32)) { return 0 as u32; }
+  return rt_r(A_CLK_TAB + (slot as i64) * 12 + (kind as i64) * 4);
+}
+fn clk_arm_meas_x10_get() -> u32 { return rt_r(V_CLK_ARM); }
+fn clk_sd_rec_set(parent_hz: u32, div: u32, target_hz: u32) -> i64 {
+  let _ = rt_w(V_CLK_SDP, parent_hz);
+  let _ = rt_w(V_CLK_SDD, div);
+  return rt_w(V_CLK_SDT, target_hz);
+}
+fn clk_sd_parent_get() -> u32 { return rt_r(V_CLK_SDP); }
+fn clk_sd_div_get() -> u32 { return rt_r(V_CLK_SDD); }
+fn clk_sd_target_get() -> u32 { return rt_r(V_CLK_SDT); }
+
+// ---------------------------------------------------------------------
+// BLACKBOX (ring at 0x009F0000 survives a watchdog reset; BB_RECORD in
+// kernel/arch/armv6/fiq_entry.S writes it). Copy the previous boot's ring, re-arm.
+// ---------------------------------------------------------------------
+const BB_ADDR: i64 = 0x009F0000;
+const BB_MAGIC: u32 = 0xB1ACB0C5;
+fn bb_boot_snapshot() -> i64 {
+  let gen: u32 = 1 as u32;
+  if mmio_read_u32(BB_ADDR) == BB_MAGIC {
+    for i from 0 to 256 {
+      let _ = rt_w(A_BB_PREV + (i as i64) * 4, mmio_read_u32(BB_ADDR + 64 + (i as i64) * 4));
+    }
+    let _ = rt_w(V_BB_IDX, mmio_read_u32(BB_ADDR + 4) & (63 as u32));
+    let _ = rt_w(V_BB_GEN, mmio_read_u32(BB_ADDR + 8));
+    let _ = rt_w(V_BB_VALID, 1 as u32);
+    gen = wrapping_add(mmio_read_u32(BB_ADDR + 8), 1 as u32);
+  }
+  for i from 0 to 256 {
+    let _ = mmio_write_u32(BB_ADDR + 64 + (i as i64) * 4, 0 as u32);
+  }
+  let _ = mmio_write_u32(BB_ADDR + 4, 0 as u32);
+  let _ = mmio_write_u32(BB_ADDR + 8, gen);
+  return mmio_write_u32(BB_ADDR, BB_MAGIC);
+}
+fn bb_prev_valid_get() -> u32 { return rt_r(V_BB_VALID); }
+fn bb_prev_gen_get() -> u32 { return rt_r(V_BB_GEN); }
+// k = 0 is the NEWEST entry, 63 the oldest. field 0 clo, 1 task|kind<<8, 2 pc, 3 cpsr
+fn bb_prev_get(k: u32, field: u32) -> u32 {
+  if (k > (63 as u32)) || (field > (3 as u32)) { return 0 as u32; }
+  let slot: u32 = (rt_r(V_BB_IDX) + (63 as u32) - k) & (63 as u32);
+  return rt_r(A_BB_PREV + (slot as i64) * 16 + (field as i64) * 4);
+}
+fn bb_live_get(k: u32, field: u32) -> u32 {
+  if (k > (63 as u32)) || (field > (3 as u32)) { return 0 as u32; }
+  let slot: u32 = ((mmio_read_u32(BB_ADDR + 4) & (63 as u32)) + (63 as u32) - k) & (63 as u32);
+  return mmio_read_u32(BB_ADDR + 64 + (slot as i64) * 16 + (field as i64) * 4);
+}
+
+// ---------------------------------------------------------------------
+// WiFi RX queue: a permanently pending bulk-IN transfer on DWC2 host
+// channel 1 (as Linux keeps RX URBs queued -- frames arriving with no
+// transfer pending are lost). usb_rxq_service moves a completed transfer
+// into a 64-slot ring and re-arms at once; it runs from the USB IRQ and,
+// as a fallback, from task context. Channel 0 stays the control /
+// bulk-OUT channel. DMA targets are non-cacheable RAM, bus alias 0x4xxxxxxx.
+// 2026-12-01: zero-copy -- the channel DMAs straight into the ring slot
+// at `head` (free whenever the ring is not full); completion just records
+// the length and advances head. The C version copied every frame (up to
+// 2 KB) inside the USB interrupt. With the ring full, the transfer lands
+// in B_RXQ_DMA and is dropped (counted), as before.
+// ---------------------------------------------------------------------
+const RXQ_HC: i64 = 0x20980520;     // DWC2 0x500 + channel 1 * 0x20
+const RXQ_SLOTS: u32 = 64;
+const RXQ_MAX: u32 = 2048;
+
+fn rxq_stat_inc(i: i64) -> i64 {
+  let o: i64 = A_RXQ_STAT + i * 4;
+  return rt_w(o, wrapping_add(rt_r(o), 1 as u32));
+}
+const V_RXQ_ARMED_SLOT: i64 = 0x124;   // 1 = the pending transfer targets ring slot head
+fn rxq_arm() -> i64 {
+  let mps: u32 = rt_r(V_RXQ_MPS);
+  let head: u32 = rt_r(V_RXQ_HEAD);
+  let to_slot: u32 = if wrapping_sub(head, rt_r(V_RXQ_TAIL)) < RXQ_SLOTS { 1 as u32 } else { 0 as u32 };
+  let dma: u32 = if to_slot == (1 as u32) { rt_r(V_RXQ_SLOT) + (head % RXQ_SLOTS) * RXQ_MAX } else { rt_addr(B_RXQ_DMA) };
+  let _ = rt_w(V_RXQ_ARMED_SLOT, to_slot);
+  let pk: u32 = RXQ_MAX / (if mps != (0 as u32) { mps } else { 512 as u32 });
+  let _ = mmio_write_u32(RXQ_HC + 0x08, 0xFFFFFFFF as u32);                    // clear HCINT
+  let _ = mmio_write_u32(RXQ_HC + 0x04, 0 as u32);                              // no split
+  let _ = mmio_write_u32(RXQ_HC + 0x10, (rt_r(V_RXQ_PID) << (29 as u32)) | (pk << (19 as u32)) | RXQ_MAX);
+  let _ = mmio_write_u32(RXQ_HC + 0x14, dma | (0x40000000 as u32));
+  let _ = mem_barrier_dmb();
+  let _ = mmio_write_u32(RXQ_HC, (0x80000000 as u32) | (rt_r(V_RXQ_DEV) << (22 as u32)) | ((1 as u32) << (20 as u32)) | ((2 as u32) << (18 as u32)) | ((1 as u32) << (15 as u32)) | (rt_r(V_RXQ_EP) << (11 as u32)) | mps);
+  return rxq_stat_inc(3);
+}
+
+// Completed transfer -> ring, re-arm. Returns 1 if something completed.
+fn usb_rxq_service() -> i64 {
+  if rt_r(V_RXQ_ON) == (0 as u32) { return 0; }
+  let hi: u32 = mmio_read_u32(RXQ_HC + 0x08);
+  if (hi & (2 as u32)) == (0 as u32) { return 0; }                         // still pending
+  let tsz: u32 = mmio_read_u32(RXQ_HC + 0x10);
+  if (hi & (1 as u32)) != (0 as u32) {                                     // XFERCOMPL
+    let got: u32 = RXQ_MAX - (tsz & (0x7FFFF as u32));
+    let npid: u32 = (tsz >> (29 as u32)) & (3 as u32);
+    if (npid == (0 as u32)) || (npid == (2 as u32)) { let _ = rt_w(V_RXQ_PID, npid); }   // hardware's next DATA0/DATA1
+    if (got > (0 as u32)) && (got <= RXQ_MAX) {
+      let head: u32 = rt_r(V_RXQ_HEAD);
+      if rt_r(V_RXQ_ARMED_SLOT) == (1 as u32) {
+        let h: u32 = head % RXQ_SLOTS;
+        let _ = rt_w(A_RXQ_LEN + (h as i64) * 4, got);
+        let _ = mem_barrier_dmb();
+        let _ = rt_w(V_RXQ_HEAD, wrapping_add(head, 1 as u32));
+        let _ = rxq_stat_inc(0);
+        // event-driven consumers: out of a timed sleep only
+        let _ = dhruva_wake_task(rt_r(V_RXQ_WAKE));
+        let _ = dhruva_wake_task(rt_r(V_RXQ_FG));
+      } else {
+        let _ = rxq_stat_inc(1);
+      }
+    }
+  } else if (hi & (0x7BC as u32)) != (0 as u32) {                         // AHB/STALL/XACT/BBL/FRMOVR/DATATGL
+    let _ = rxq_stat_inc(2);
+    if (hi & (0x400 as u32)) != (0 as u32) {
+      let _ = rt_w(V_RXQ_PID, if rt_r(V_RXQ_PID) == (0 as u32) { 2 as u32 } else { 0 as u32 });
+    }
+  } else {
+    let _ = rxq_stat_inc(5);                                               // halted for no reason (CHDIS)
+  }
+  if rt_r(V_RXQ_ON) != (0 as u32) { let _ = rxq_arm(); }
+  return 1;
+}
+
+fn usb_rxq_start(dev: u32, ep: u32, mps: u32, toggle: u32) -> i64 {
+  if rt_r(V_RXQ_SLOT) == (0 as u32) {
+    let _ = rt_w(V_RXQ_SLOT, ptr_to_u32(dhruva_alloc_bytes((RXQ_SLOTS * RXQ_MAX) as i64)));
+  }
+  let _ = rt_w(V_RXQ_DEV, dev);
+  let _ = rt_w(V_RXQ_EP, ep & (0xF as u32));
+  let _ = rt_w(V_RXQ_MPS, mps);
+  let _ = rt_w(V_RXQ_PID, if toggle != (0 as u32) { 2 as u32 } else { 0 as u32 });
+  let _ = rt_w(V_RXQ_HEAD, 0 as u32);
+  let _ = rt_w(V_RXQ_TAIL, 0 as u32);
+  let _ = rt_w(V_RXQ_ON, 1 as u32);
+  // only channel 1's halt reaches the USB IRQ line (GINTMSK = HCINT,
+  // HAINTMSK = channel 1, + channel 2 from the HID poller)
+  let _ = mmio_write_u32(RXQ_HC + 0x0C, 2 as u32);                       // HCINTMSK1: CHHLTD
+  let c: u32 = dhruva_crit_enter();                                       // the FIQ tick sets HAINTMSK bit 2
+  let _ = mmio_write_u32(0x20980418, mmio_read_u32(0x20980418) | (2 as u32));
+  let _ = dhruva_crit_exit(c);
+  let _ = mmio_write_u32(0x20980018, (1 as u32) << (25 as u32));          // GINTMSK: HCINT
+  let _ = mmio_write_u32(0x20980008, mmio_read_u32(0x20980008) | (1 as u32));   // GAHBCFG: GLBL_INTR_EN
+  let _ = mmio_write_u32(0x2000B210, (1 as u32) << (9 as u32));           // IC_ENABLE1: USB (IRQ 9)
+  return rxq_arm();
+}
+
+// USB IRQ (irq_dispatch): channel 1 -> ring + re-arm; channel 2 -> HID poller
+// static estimate 9466 (8000 of it the HID poller service), zero-copy ring
+// 2026-12-01: vani-compiler now costs calls inside if/match/block
+// expressions (they used to count a flat 5 cycles); this is the honest estimate.
+#[wcet(cycles=9800)]
+fn usb_rxq_irq() -> i64 {
+  let _ = rxq_stat_inc(4);
+  let haint: u32 = mmio_read_u32(0x20980414);
+  if (haint & (2 as u32)) != (0 as u32) { let _ = usb_rxq_service(); }
+  if (haint & (4 as u32)) != (0 as u32) { let _ = usb_hq_service(); }
+  if rt_r(V_RXQ_ON) == (0 as u32) { let _ = mmio_write_u32(RXQ_HC + 0x08, 0xFFFFFFFF as u32); }   // never leave the line asserted
+  return 0;
+}
+
+// Halt the channel; returns the data toggle to resume with (0/1).
+fn usb_rxq_stop() -> i64 {
+  if rt_r(V_RXQ_ON) == (0 as u32) { return if rt_r(V_RXQ_PID) == (2 as u32) { 1 } else { 0 }; }
+  let crit: u32 = dhruva_crit_enter();
+  let _ = mmio_write_u32(0x20980418, mmio_read_u32(0x20980418) & (0xFFFFFFFD as u32));   // mask channel 1 first
+  let _ = rt_w(V_RXQ_ON, 0 as u32);
+  let _ = dhruva_crit_exit(crit);
+  let c: u32 = mmio_read_u32(RXQ_HC);
+  if (c & (0x80000000 as u32)) != (0 as u32) {
+    let _ = mmio_write_u32(RXQ_HC, c | (0xC0000000 as u32));               // CHENA|CHDIS
+    let t0: u32 = mmio_read_u32(TIMER_CLO);
+    while ((mmio_read_u32(RXQ_HC + 0x08) & (2 as u32)) == (0 as u32)) && (wrapping_sub(mmio_read_u32(TIMER_CLO), t0) < (250000 as u32)) { let _ = 0; }
+  }
+  let hi: u32 = mmio_read_u32(RXQ_HC + 0x08);
+  let tsz: u32 = mmio_read_u32(RXQ_HC + 0x10);
+  if (hi & (1 as u32)) != (0 as u32) {
+    let npid: u32 = (tsz >> (29 as u32)) & (3 as u32);
+    if (npid == (0 as u32)) || (npid == (2 as u32)) { let _ = rt_w(V_RXQ_PID, npid); }
+  }
+  let _ = mmio_write_u32(RXQ_HC + 0x08, 0xFFFFFFFF as u32);
+  let _ = rt_w(V_RXQ_HEAD, 0 as u32);
+  let _ = rt_w(V_RXQ_TAIL, 0 as u32);
+  return if rt_r(V_RXQ_PID) == (2 as u32) { 1 } else { 0 };
+}
+
+// Next received USB transfer into dst (at most max bytes); waits up to
+// wait_us. The IRQ normally services the channel; the fallback here
+// (e.g. if the interrupt enable was lost) runs at most every 200 us,
+// masked so it cannot interleave with the IRQ's own service.
+fn usb_rxq_recv(dst: mut ref i64, max: u32, wait_us: u32) -> i64 {
+  let t0: u32 = mmio_read_u32(TIMER_CLO);
+  let last_svc: u32 = wrapping_sub(t0, 1000 as u32);
+  let d: u32 = ptr_to_u32(dst);
+  while true {
+    if (rt_r(V_RXQ_TAIL) == rt_r(V_RXQ_HEAD)) && (wrapping_sub(mmio_read_u32(TIMER_CLO), last_svc) >= (200 as u32)) {
+      let crit: u32 = dhruva_crit_enter();
+      let _ = usb_rxq_service();
+      let _ = dhruva_crit_exit(crit);
+      last_svc = mmio_read_u32(TIMER_CLO);
+    }
+    let tail: u32 = rt_r(V_RXQ_TAIL);
+    if tail != rt_r(V_RXQ_HEAD) {
+      let t: u32 = tail % RXQ_SLOTS;
+      let n0: u32 = rt_r(A_RXQ_LEN + (t as i64) * 4);
+      let n: u32 = if n0 > max { max } else { n0 };
+      let _ = rt_copy(d, rt_r(V_RXQ_SLOT) + t * RXQ_MAX, n);
+      let _ = mem_barrier_dmb();
+      let _ = rt_w(V_RXQ_TAIL, wrapping_add(tail, 1 as u32));
+      return n as i64;
+    }
+    if wrapping_sub(mmio_read_u32(TIMER_CLO), t0) >= wait_us { return 0 - 1; }
+  }
+  return 0 - 1;
+}
+fn usb_rxq_on_get() -> u32 { return rt_r(V_RXQ_ON); }
+fn usb_rxq_want_get() -> u32 { return rt_r(V_RXQ_WANT); }
+fn usb_rxq_want_set(v: u32) -> i64 { return rt_w(V_RXQ_WANT, v); }
+fn usb_rxq_wake_task_set(id: u32) -> i64 { return rt_w(V_RXQ_WAKE, id); }
+fn usb_rxq_fg_task_set(id: u32) -> i64 { return rt_w(V_RXQ_FG, id); }
+fn usb_rxq_pending() -> u32 { return wrapping_sub(rt_r(V_RXQ_HEAD), rt_r(V_RXQ_TAIL)); }
+fn usb_rxq_stat_get(i: u32) -> u32 { return if i < (8 as u32) { rt_r(A_RXQ_STAT + (i as i64) * 4) } else { 0 as u32 }; }

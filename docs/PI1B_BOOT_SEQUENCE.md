@@ -3,7 +3,7 @@
 Real, current boot path for the Pi 1B target (BCM2835, ARM1176JZF-S,
 ARMv6), from cold power-on through `kernel_main` reaching its idle
 loop. Register names/values and the checkpoint numbering below match
-`boot/rpi1/boot.S`, `kernel/kernel_main.vani`'s SD driver
+`kernel/board/rpi1/boot.S`, `kernel/kernel_main.vani`'s SD driver
 (`sdhost_init`/`sdhost_read_block`/`sdhost_write_block`), and the
 `BOOT DIAG`/`SD DIAG` UART instrumentation added during the 2026-09-15
 real-hardware timing investigation (see project memory
@@ -91,7 +91,7 @@ Pi 1B specifically:
   +-------------------------+
 
 ================================================================
- STAGE 1 -- boot_entry (boot/rpi1/boot.S), ARM core, no UART yet
+ STAGE 1 -- boot_entry (kernel/board/rpi1/boot.S), ARM core, no UART yet
             (this is the file/region the 2026-09-15 investigation
             is actively instrumenting -- see "Known gaps" below)
 ================================================================
