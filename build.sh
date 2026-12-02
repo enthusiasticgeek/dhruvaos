@@ -36,8 +36,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_DIR="${BUILD_DIR:-${ROOT}/build}"   # override to build elsewhere (e.g. while a test suite uses build/)
 VANIC="${VANIC:-/home/virgo/source/vani-compiler/target/release/vanic}"
-CPU="arm1176jzf-s"
-TRIPLE="armv6-none-eabi"
+# Kernel configuration (docs/ARCHITECTURE.md): board, CPU, LLVM target and
+# feature switches come from config/<board>.conf; tools/genconfig.py turns it
+# into kernel/config/config_gen.vani (consts + the board's module list).
+CONFIG="${CONFIG:-${ROOT}/config/rpi1.conf}"
+python3 "${ROOT}/tools/genconfig.py" "${CONFIG}"
+CPU="$(python3 "${ROOT}/tools/genconfig.py" "${CONFIG}" --print CPU)"
+TRIPLE="$(python3 "${ROOT}/tools/genconfig.py" "${CONFIG}" --print TRIPLE)"
 
 mkdir -p "${BUILD_DIR}"
 
