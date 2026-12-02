@@ -103,7 +103,7 @@ mkdir -p "${BUILD_DIR}"
 "${CC}" -c -mgeneral-regs-only -ffreestanding \
   "${ROOT}/boot/rpi4/netconfig_state.S" -o "${BUILD_DIR}/rpi4_netconfig_state.o"
 
-# 2026-12-01: the runtime is vani (kernel/rt/runtime_rpi4.vani); this is
+# 2026-12-01: the runtime is vani (kernel/core/runtime_rpi4.vani); this is
 # only its logic-free primitives
 "${CC}" -c -mgeneral-regs-only -ffreestanding \
   "${ROOT}/boot/rpi4/rt_prim_rpi4.S" -o "${BUILD_DIR}/rpi4_rt_prim.o"

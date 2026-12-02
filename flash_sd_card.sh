@@ -131,7 +131,7 @@ done
 
 # A/B kernel slots (task #308): the file GPU firmware loads at the fixed
 # physical address 0x8000 is now permanently stage-0, NOT the real
-# kernel -- the real kernel moved to 0x00200000 (boot/rpi1/link.ld) and
+# kernel -- the real kernel moved to 0x00200000 (kernel/board/rpi1/link.ld) and
 # would crash immediately if loaded at 0x8000 directly (every absolute/
 # PC-relative reference in it is baked in for the relocated address).
 
