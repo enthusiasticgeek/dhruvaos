@@ -1,0 +1,205 @@
+// kernel/bt/l2cap.vani -- BLE host: L2CAP fixed channels and signalling
+// (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
+
+// L2CAP B-frame (Basic frame, Bluetooth Core Spec Vol 3 Part A §3.1)
+// -- carried as the payload of one ACL data packet above.
+// [Length:2 bytes LE][Channel_ID:2 bytes LE][payload]. Length covers
+// the payload only, not this 4-byte header itself. LE has a small,
+// fixed set of predefined channel IDs (§3.2 Table 3.2, "LE-U logical
+// link"); this round only needs the Attribute Protocol's own fixed
+// channel, but l2cap_signaling_channel_id is included alongside it
+// since any real connection setup (LE credit-based flow control,
+// connection parameter updates) runs over L2CAP Signaling, the next
+// genuinely separate piece above what this round builds.
+fn l2cap_att_channel_id() -> u32 {
+  return 0x0004 as u32;
+}
+
+fn l2cap_signaling_channel_id() -> u32 {
+  return 0x0005 as u32;
+}
+
+fn l2cap_build_header(out_buf: mut ref i64, length: u32, channel_id: u32) -> i64 {
+  let _ = buf_write_u16_le(out_buf, 0, length);
+  let _ = buf_write_u16_le(out_buf, 2, channel_id);
+  return 4;
+}
+
+fn l2cap_get_length(buf: mut ref i64) -> u32 {
+  return buf_read_u16_le(buf, 0);
+}
+
+fn l2cap_get_channel_id(buf: mut ref i64) -> u32 {
+  return buf_read_u16_le(buf, 2);
+}
+
+// Round 66 follow-up: L2CAP Signaling (§4, fixed channel 0x0005) --
+// specifically just Connection Parameter Update Request/Response
+// (§4.20-21), the one Signaling exchange a GAP CENTRAL (Dhruva's own
+// only implemented role, see hci_build_le_create_connection_command's
+// own comment) is actually expected to handle: a connected peripheral
+// asks to change the connection interval/latency/timeout, and the
+// central must respond (accept or reject) -- every other Signaling
+// command (L2CAP connection-oriented channel creation, disconnection,
+// ...) is genuinely out of scope, this project's own BLE work never
+// uses anything but the ATT fixed channel for actual data. Command
+// format (§4, Fig 4.1): [Code (1)][Identifier (1)][Length (2, LE)]
+// [Data (Length bytes)].
+fn l2cap_sig_code_connection_parameter_update_request() -> u32 { return 0x12 as u32; }
+
+fn l2cap_sig_code_connection_parameter_update_response() -> u32 { return 0x13 as u32; }
+
+fn l2cap_conn_param_update_result_accepted() -> u32 { return 0x0000 as u32; }
+
+fn l2cap_conn_param_update_result_rejected() -> u32 { return 0x0001 as u32; }
+
+fn l2cap_sig_get_code(buf: mut ref i64) -> u32 {
+  return buf_read_byte(buf, 0 as u32);
+}
+
+fn l2cap_sig_get_identifier(buf: mut ref i64) -> u32 {
+  return buf_read_byte(buf, 1 as u32);
+}
+
+fn l2cap_sig_get_length(buf: mut ref i64) -> u32 {
+  return buf_read_u16_le(buf, 2);
+}
+
+// Connection Parameter Update Request (§4.20): Data = [Interval_Min
+// (2, LE)][Interval_Max (2, LE)][Slave_Latency (2, LE)][Timeout_
+// Multiplier (2, LE)], all in the standard 1.25ms/10ms Bluetooth LE
+// units -- this round doesn't convert them to real time, just exposes
+// the raw fields (a caller wanting to actually validate/apply them
+// would do that conversion itself).
+fn l2cap_conn_param_update_request_get_interval_min(buf: mut ref i64) -> u32 {
+  return buf_read_u16_le(buf, 4);
+}
+
+fn l2cap_conn_param_update_request_get_interval_max(buf: mut ref i64) -> u32 {
+  return buf_read_u16_le(buf, 6);
+}
+
+fn l2cap_conn_param_update_request_get_slave_latency(buf: mut ref i64) -> u32 {
+  return buf_read_u16_le(buf, 8);
+}
+
+fn l2cap_conn_param_update_request_get_timeout_multiplier(buf: mut ref i64) -> u32 {
+  return buf_read_u16_le(buf, 10);
+}
+
+// Connection Parameter Update Response (§4.21): Data = [Result (2,
+// LE)] (0x0000 Accepted, 0x0001 Rejected).
+fn l2cap_build_conn_param_update_response(out_buf: mut ref i64, identifier: u32, result: u32) -> i64 {
+  let _ = buf_write_byte(out_buf, 0 as u32, l2cap_sig_code_connection_parameter_update_response());
+  let _ = buf_write_byte(out_buf, 1 as u32, identifier);
+  let _ = buf_write_u16_le(out_buf, 2, 2 as u32);
+  let _ = buf_write_u16_le(out_buf, 4, result);
+  return 6;
+}
+
+// one L2CAP basic frame on a fixed channel (ATT 4, signalling 5, SMP 6)
+fn l2cap_send_cid(devaddr: u32, mps: u32, conn_handle: u32, cid: u32, pdu: mut ref i64, pdu_len: i64) -> i64 {
+  let buf: mut ref i64 = gatt_send_scratch_get();
+  let _ = hci_acl_build_header(buf, conn_handle, hci_acl_pb_flag_le_host_first(), hci_acl_bc_flag_point_to_point(), (4 + pdu_len) as u32);
+  let _ = buf_write_u16_le(buf, 4, pdu_len as u32);
+  let _ = buf_write_u16_le(buf, 6, cid);
+  for i from 0 to 64 {
+    if (i as i64) < pdu_len { let _ = buf_write_byte(buf, (8 + i) as u32, buf_read_byte(pdu, i as u32)); }
+  }
+  return dwc2_bt_bulk_out(devaddr, mps, buf, 8 + pdu_len);
+}
+
+// Round 66 follow-up: the L2CAP Signaling twin of gatt_att_send above
+// -- identical ACL/L2CAP envelope, just the Signaling fixed channel
+// (0x0005) instead of ATT (0x0004). Reuses gatt_send_scratch (same
+// "repeatable real caller needs persistent scratch" reasoning as that
+// function's own comment -- Signaling and ATT traffic are never
+// in-flight at the same instant in this project's own single-
+// threaded, one-frame-per-transfer BLE driver model, so sharing the
+// scratch buffer is safe, not a real conflict).
+fn l2cap_sig_send(devaddr: u32, mps: u32, conn_handle: u32, sig_pdu: mut ref i64, sig_pdu_len: i64) -> i64 {
+  let buf: mut ref i64 = gatt_send_scratch_get();
+  let l2cap_total_len: u32 = (4 + sig_pdu_len) as u32;
+  let _ = hci_acl_build_header(buf, conn_handle, hci_acl_pb_flag_le_host_first(), hci_acl_bc_flag_point_to_point(), l2cap_total_len);
+  let _ = buf_write_u16_le(buf, 4, sig_pdu_len as u32);
+  let _ = buf_write_u16_le(buf, 6, l2cap_signaling_channel_id());
+  let i: i64 = 0;
+  while i < sig_pdu_len {
+    let b: u32 = buf_read_byte(sig_pdu, i as u32);
+    let _ = buf_write_byte(buf, (8 + i) as u32, b);
+    i = i + 1;
+  }
+  return dwc2_bt_bulk_out(devaddr, mps, buf, 8 + sig_pdu_len);
+}
+
+// The L2CAP Signaling twin of gatt_att_recv -- same "one frame per
+// transfer" simplification and "reject, don't guess" length checks,
+// same shared gatt_recv_scratch. A REAL limitation, stated plainly
+// rather than hidden: a caller polling for Signaling commands via
+// this function and ATT PDUs via gatt_att_recv on two SEPARATE calls
+// will silently drop whichever type's packet arrives while polling
+// for the other (each function only accepts its own channel ID and
+// discards anything else) -- this project's BLE work has no frame
+// queue/demux layer. In practice this is fine: a caller runs GATT
+// operations in their own tight request/response loop and calls
+// l2cap_sig_poll BETWEEN them (e.g. once per gatt_client_poll_
+// notifications iteration), not concurrently with an in-flight GATT
+// request -- matching how a real peripheral's own Connection
+// Parameter Update Request timing works in practice (sent once,
+// shortly after connection, not mid-transaction).
+fn l2cap_sig_recv(devaddr: u32, mps: u32, out_sig_pdu: mut ref i64) -> i64 {
+  let buf: mut ref i64 = gatt_recv_scratch_get();
+  let recv_len: i64 = dwc2_bt_bulk_in(devaddr, mps, buf, mps as i64);
+  if recv_len < 8 {
+    return 0 - 1;
+  }
+  let channel_id: u32 = buf_read_u16_le(buf, 6);
+  if channel_id != l2cap_signaling_channel_id() {
+    return 0 - 1;
+  }
+  let sig_pdu_len: i64 = buf_read_u16_le(buf, 4) as i64;
+  if (8 + sig_pdu_len) > recv_len {
+    return 0 - 1;
+  }
+  let i: i64 = 0;
+  while i < sig_pdu_len {
+    let b: u32 = buf_read_byte(buf, (8 + i) as u32);
+    let _ = buf_write_byte(out_sig_pdu, i as u32, b);
+    i = i + 1;
+  }
+  return sig_pdu_len;
+}
+
+// Receives and dispatches ONE Signaling command: Connection Parameter
+// Update Request gets auto-accepted (0x0000) and answered, matching
+// many real central stacks' own default behavior of not second-
+// guessing a peripheral's requested interval/latency/timeout this
+// round (a caller wanting real validation would read the raw fields
+// via l2cap_conn_param_update_request_get_* itself instead of calling
+// this). Any other Signaling command is genuinely out of scope (see
+// this file's own l2cap_sig_code_connection_parameter_update_request
+// comment) and is simply ignored, not rejected -- L2CAP Signaling has
+// no generic "Command Reject" response built here since nothing this
+// round's own driver does would trigger sending one. Returns 0 on a
+// normal receive-dispatch-respond cycle, -1 if nothing was waiting or
+// it wasn't a Connection Parameter Update Request.
+fn l2cap_sig_poll(devaddr: u32, mps: u32, conn_handle: u32) -> i64 {
+  let req: mut ref i64 = dhruva_scratch_slot(12, 256)   ;  // persistent slot 12 (was a per-call leak)
+  let req_len: i64 = l2cap_sig_recv(devaddr, mps, req);
+  if req_len < 0 {
+    return 0 - 1;
+  }
+  let code: u32 = l2cap_sig_get_code(req);
+  if code != l2cap_sig_code_connection_parameter_update_request() {
+    return 0 - 1;
+  }
+  let identifier: u32 = l2cap_sig_get_identifier(req);
+  let rsp: mut ref i64 = dhruva_scratch_slot(13, 6)   ;  // persistent slot 13 (was a per-call leak)
+  let rsp_len: i64 = l2cap_build_conn_param_update_response(rsp, identifier, l2cap_conn_param_update_result_accepted());
+  let send_status: i64 = l2cap_sig_send(devaddr, mps, conn_handle, rsp, rsp_len);
+  if send_status != 0 {
+    return 0 - 1;
+  }
+  return 0;
+}
+

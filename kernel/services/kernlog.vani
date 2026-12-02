@@ -1,0 +1,327 @@
+// kernel/services/kernlog.vani -- kernel log
+// (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
+
+// Round 38: called directly from vectors.S's fault_data_abort/
+// fault_prefetch_abort -- see that file's own comment on why these
+// exist now (MMU permission faults, this round's own W^X enforcement,
+// are a genuinely expected event rather than an unrecoverable bug,
+// and a silent halt would make any real page-table mistake here
+// undebuggable). #[no_mangle] so assembly can `bl` these by plain
+// name, the same convention irq_dispatch/scheduler_switch_from_irq
+// already establish. #[no_heap]: both only ever call uart_puts/
+// uart_put_hex32 (already proven not to allocate, used from task_d's
+// own #[no_heap] idle loop), and a fault handler is exactly the place
+// that must never depend on heap state being sane -- the fault itself
+// could have been caused by heap corruption. Neither function ever
+// returns in practice (the assembly caller always follows with `b .`
+// regardless of what these do), so the return value is unused.
+//
+// kernlog: a rotating, severity-gated crash/diagnostic log persisted
+// to DharaFS, built directly on dharafs_log_append_raw (see that
+// function's own header comment for the on-disk layout: numbered
+// /logs/kernlog-NNNN.log files + a /logs/kernlog.hdr header tracking
+// the current generation).
+//
+// Scoped 2026-10-03 at the user's own explicit request, directly
+// motivated by task #325's real-HW Prefetch Abort during idle: this
+// project's fault reports only ever reached the live UART before this
+// -- genuinely lost if nobody happened to be watching when the crash
+// occurred. This persists the highest-value lines (Data/Prefetch
+// Abort reports, USB enumeration failures) to DharaFS instead,
+// surviving across reboots for later diagnosis.
+//
+// Severity-gated by the user's own explicit choice -- CRITICAL+FATAL
+// only by default, not every uart_puts call project-wide. Keeping
+// this project's single most-called primitive (uart_puts) completely
+// untouched avoids turning a logging feature into a stability/
+// performance risk of its own for the sake of a completeness nothing
+// here actually needs.
+//
+// Timestamps are ISO8601 DURATION format (PT<seconds>.<microseconds>S)
+// measured from TIMER_CLO, NOT a real calendar date-time -- this board
+// has no RTC and no NTP client (confirmed: no wall-clock time source
+// exists anywhere in this codebase, grep for "rtc"/"ntp" turns up
+// nothing). Per the user's own explicit design: check for a real time
+// source first (RTC, then NTP-synced), fall back to this boot-relative
+// duration when neither is present -- which is always, today, so the
+// fallback is what every entry actually uses in practice. Written as
+// its own check rather than a bare constant specifically so a future
+// RTC/NTP addition slots in without touching any caller.
+fn kernlog_level_critical() -> u32 { return 2 as u32; }
+
+fn kernlog_level_fatal() -> u32 { return 3 as u32; }
+
+fn kernlog_min_level_default() -> u32 { return 2 as u32; } // CRITICAL
+
+fn kernlog_maxsize_default() -> i64 { return 2048; }
+
+fn kernlog_backups_default() -> i64 { return 3; }
+
+fn kernlog_min_level() -> u32 {
+  let v: u32 = kernlog_state_get_min_level();
+  if v == (0 as u32) { return kernlog_min_level_default(); }
+  return v;
+}
+
+fn kernlog_maxsize() -> i64 {
+  let v: u32 = kernlog_state_get_maxsize();
+  if v == (0 as u32) { return kernlog_maxsize_default(); }
+  return v as i64;
+}
+
+fn kernlog_backups() -> i64 {
+  let v: u32 = kernlog_state_get_backups();
+  if v == (0 as u32) { return kernlog_backups_default(); }
+  return v as i64;
+}
+
+// Reads /config/kernlog_maxsize + /config/kernlog_backups at boot,
+// same dharafs_read()-then-parse shape as log_level_init() above --
+// missing/unreadable leaves the field at 0 (unset), meaning kernlog_
+// maxsize()/kernlog_backups() fall back to their own defaults above.
+fn kernlog_config_init() -> i64 {
+  let buf: mut ref i64 = dhruva_alloc_bytes(16);
+  let size_len: i64 = dharafs_read("/config/kernlog_maxsize", buf);
+  if size_len > 0 {
+    let parsed: i64 = shell_parse_decimal(buf, 0, size_len);
+    if parsed > 0 {
+      let _ = kernlog_state_set_maxsize(parsed as u32);
+    }
+  }
+  let buf2: mut ref i64 = dhruva_alloc_bytes(16);
+  let backups_len: i64 = dharafs_read("/config/kernlog_backups", buf2);
+  if backups_len > 0 {
+    let parsed2: i64 = shell_parse_decimal(buf2, 0, backups_len);
+    if parsed2 > 0 {
+      let _ = kernlog_state_set_backups(parsed2 as u32);
+    }
+  }
+  return 0;
+}
+
+// Checks for a real time source (RTC, then NTP-synced) before falling
+// back to the boot-relative duration timestamp below -- neither exists
+// in this codebase today, so kernlog_write_timestamp always takes the
+// fallback branch in practice, but written this way so a future
+// addition of either slots in without touching any caller.
+fn kernlog_has_rtc() -> i64 { return 0; }
+
+fn kernlog_has_ntp_synced() -> i64 { return 0; }
+
+// Writes `value`'s decimal digits (no leading zeros, at least "0") at
+// out_buf[offset), returning the digit count written -- the seconds
+// half of the timestamp below, variable-width since a boot-relative
+// elapsed-seconds count has no natural fixed width.
+fn kernlog_write_decimal(out_buf: mut ref i64, offset: i64, value: u32) -> i64 {
+  let count: i64 = 1;
+  let probe: u32 = value;
+  while probe >= (10 as u32) {
+    probe = probe / (10 as u32);
+    count = count + 1;
+  }
+  let divisor: u32 = 1 as u32;
+  let k: i64 = 1;
+  while k < count {
+    divisor = divisor * (10 as u32);
+    k = k + 1;
+  }
+  let i: i64 = 0;
+  let remaining: u32 = value;
+  while i < count {
+    let d: u32 = (remaining / divisor) % (10 as u32);
+    let _ = buf_write_byte(out_buf, (offset + i) as u32, (48 as u32) + d);
+    divisor = divisor / (10 as u32);
+    i = i + 1;
+  }
+  return count;
+}
+
+// Writes a zero-padded 6-digit decimal (000000-999999) for `value`
+// starting at out_buf[offset) -- the microsecond-fraction half of the
+// timestamp below. Same fixed-width-digit shape as dharafs_log_write_
+// index_digits (4 digits), just 6.
+fn kernlog_write_6digits(out_buf: mut ref i64, offset: i64, value: u32) -> i64 {
+  let d0: u32 = (value / (100000 as u32)) % (10 as u32);
+  let d1: u32 = (value / (10000 as u32)) % (10 as u32);
+  let d2: u32 = (value / (1000 as u32)) % (10 as u32);
+  let d3: u32 = (value / (100 as u32)) % (10 as u32);
+  let d4: u32 = (value / (10 as u32)) % (10 as u32);
+  let d5: u32 = value % (10 as u32);
+  let _ = buf_write_byte(out_buf, offset as u32, (48 as u32) + d0);
+  let _ = buf_write_byte(out_buf, (offset + 1) as u32, (48 as u32) + d1);
+  let _ = buf_write_byte(out_buf, (offset + 2) as u32, (48 as u32) + d2);
+  let _ = buf_write_byte(out_buf, (offset + 3) as u32, (48 as u32) + d3);
+  let _ = buf_write_byte(out_buf, (offset + 4) as u32, (48 as u32) + d4);
+  let _ = buf_write_byte(out_buf, (offset + 5) as u32, (48 as u32) + d5);
+  return 6;
+}
+
+// Writes "PT<seconds>.<6-digit-microseconds>S" at out_buf[offset),
+// returning the total length written -- see this section's own header
+// comment for why this is boot-relative (TIMER_CLO, a free-running
+// microsecond counter since boot), not a real calendar timestamp.
+fn kernlog_write_timestamp(out_buf: mut ref i64, offset: i64) -> i64 {
+  let timer_clo: i64 = TIMER_CLO;
+  let now_us: u32 = mmio_read_u32(timer_clo);
+  let secs: u32 = now_us / (1000000 as u32);
+  let frac_us: u32 = now_us % (1000000 as u32);
+  let _ = buf_write_byte(out_buf, offset as u32, 80 as u32);       // 'P'
+  let _ = buf_write_byte(out_buf, (offset + 1) as u32, 84 as u32); // 'T'
+  let secs_len: i64 = kernlog_write_decimal(out_buf, offset + 2, secs);
+  let dot_off: i64 = offset + 2 + secs_len;
+  let _ = buf_write_byte(out_buf, dot_off as u32, 46 as u32); // '.'
+  let _ = kernlog_write_6digits(out_buf, dot_off + 1, frac_us);
+  let s_off: i64 = dot_off + 7;
+  let _ = buf_write_byte(out_buf, s_off as u32, 83 as u32); // 'S'
+  return (s_off + 1) - offset;
+}
+
+fn kernlog_write_hex32(out_buf: mut ref i64, offset: i64, v: u32) -> i64 {
+  let shift: i64 = 28;
+  let i: i64 = 0;
+  while shift >= 0 {
+    let nibble: u32 = (v >> (shift as u32)) & (0xF as u32);
+    let n: i64 = nibble as i64;
+    let c: u32 = if n < 10 { (48 + n) as u32 } else { (55 + n) as u32 };
+    let _ = buf_write_byte(out_buf, (offset + i) as u32, c);
+    shift = shift - 4;
+    i = i + 1;
+  }
+  return 8;
+}
+
+fn kernlog_write_str(out_buf: mut ref i64, offset: i64, s: Str) -> i64 {
+  let s_len: i64 = str_len_bytes(s);
+  let i: i64 = 0;
+  while i < s_len {
+    let _ = buf_write_byte(out_buf, (offset + i) as u32, str_byte_at(s, i) as u32);
+    i = i + 1;
+  }
+  return s_len;
+}
+
+// Shared tail for every kernlog_write_* variant below: names the one
+// log ("kernlog") this entire feature ever writes to and hands the
+// already-formatted line (kernlog_line_scratch, length `line_len`) to
+// dharafs_log_append_raw with kernlog's own independently-configurable
+// maxsize/backups -- decoupled from the shared dharafs_log_rollover_
+// threshold()/dharafs_log_retention_count() constants the generic
+// `log <name> <text>` shell command still uses unchanged.
+fn kernlog_flush(line_len: i64) -> i64 {
+  let buf: mut ref i64 = kernlog_line_scratch_get();
+  let name: Str = "kernlog";
+  let name_len: i64 = str_len_bytes(name);
+  let name_buf: mut ref i64 = dharafs_path_scratch_get();
+  let i: i64 = 0;
+  while i < name_len {
+    let _ = buf_write_byte(name_buf, i as u32, str_byte_at(name, i) as u32);
+    i = i + 1;
+  }
+  return dharafs_log_append_raw(name_buf, name_len, buf, line_len, dharafs_user_get_uid(), dharafs_user_get_gid(), dharafs_default_mode(), kernlog_maxsize(), kernlog_backups());
+}
+
+// Tailored to the Data/Prefetch Abort handlers' own exact data shape
+// (both pass the identical 7 numeric fields) -- the highest-value
+// target this feature exists for. #[no_heap]-safe: every buffer here
+// is persistent scratch (kernlog_line_scratch/dharafs_path_scratch),
+// and dharafs_log_append_raw's own call chain is already proven safe
+// to call from these exact fault handlers -- crashlog_record_crash
+// already does so, right alongside this function's own call sites.
+fn kernlog_write_fault(level: u32, label: Str, addr: u32, status: u32, pc: u32, r0: u32, r1: u32, r2: u32, r3: u32, lr: u32) -> i64 {
+  if level < kernlog_min_level() {
+    return 0;
+  }
+  let buf: mut ref i64 = kernlog_line_scratch_get();
+  let off: i64 = 0;
+  off = off + kernlog_write_timestamp(buf, off);
+  off = off + kernlog_write_str(buf, off, " [");
+  let level_label: Str = if level >= kernlog_level_fatal() { "FATAL" } else { "CRITICAL" };
+  off = off + kernlog_write_str(buf, off, level_label);
+  off = off + kernlog_write_str(buf, off, "] ");
+  off = off + kernlog_write_str(buf, off, label);
+  off = off + kernlog_write_str(buf, off, " addr=");
+  off = off + kernlog_write_hex32(buf, off, addr);
+  off = off + kernlog_write_str(buf, off, " status=");
+  off = off + kernlog_write_hex32(buf, off, status);
+  off = off + kernlog_write_str(buf, off, " pc=");
+  off = off + kernlog_write_hex32(buf, off, pc);
+  off = off + kernlog_write_str(buf, off, " r0=");
+  off = off + kernlog_write_hex32(buf, off, r0);
+  off = off + kernlog_write_str(buf, off, " r1=");
+  off = off + kernlog_write_hex32(buf, off, r1);
+  off = off + kernlog_write_str(buf, off, " r2=");
+  off = off + kernlog_write_hex32(buf, off, r2);
+  off = off + kernlog_write_str(buf, off, " r3=");
+  off = off + kernlog_write_hex32(buf, off, r3);
+  off = off + kernlog_write_str(buf, off, " lr=");
+  off = off + kernlog_write_hex32(buf, off, lr);
+  off = off + kernlog_write_str(buf, off, "\n");
+  return kernlog_flush(off);
+}
+
+// Tailored to the USB enumeration failure prints (dwc2_control_in's
+// own SETUP/DATA/STATUS stage diagnostics, task #325's own own
+// original audit target): label + HCINT + HPRT0, CRITICAL by default.
+// Task #325 real-HW diagnostic (round 7): six real register-level
+// bring-up fixes (MULTICNT, DMAEN, FSLSPclkSel/FSLSSupp, TOUTCAL,
+// XactErr retry, PHYSEL -- the last two cross-checked against
+// Raspberry Pi's own real dwc_otg_cil.c, not just U-Boot/Linux) have
+// now all been real-HW-retested without changing the symptom at all:
+// HCINT=0x00000000 on the SETUP stage, i.e. the channel never raises
+// ANY interrupt, not even a NAK or XACTERR. Since none of the fields
+// already tried explain that, this captures a live, point-in-time
+// snapshot of every other register a wrong bring-up step could have
+// left in a bad state -- GUSBCFG (PHYSEL/FORCEHOSTMODE/TOUTCAL all
+// live here), GAHBCFG (GLBLINTRMSK/DMAEN/HBSTLEN), HCFG (FSLSPclkSel/
+// FSLSSupp), GINTSTS (is the core even still in host mode by the time
+// the transfer is attempted), and HCCHAR0 itself read back right
+// after the write that was supposed to start the channel (CHENA
+// should read back as 1 if the write actually took -- if it reads
+// back 0, the channel was never really enabled at all, which would
+// fully explain zero interrupts ever firing).
+fn kernlog_write_usb_regs(label: Str, hcint: u32) -> i64 {
+  if kernlog_level_critical() < kernlog_min_level() {
+    return 0;
+  }
+  let buf: mut ref i64 = kernlog_line_scratch_get();
+  let off: i64 = 0;
+  off = off + kernlog_write_timestamp(buf, off);
+  off = off + kernlog_write_str(buf, off, " [CRITICAL] ");
+  off = off + kernlog_write_str(buf, off, label);
+  off = off + kernlog_write_str(buf, off, " HCINT=0x");
+  off = off + kernlog_write_hex32(buf, off, hcint);
+  off = off + kernlog_write_str(buf, off, " HPRT0=0x");
+  off = off + kernlog_write_hex32(buf, off, mmio_read_u32(dwc2_hprt0_addr()));
+  off = off + kernlog_write_str(buf, off, " GUSBCFG=0x");
+  off = off + kernlog_write_hex32(buf, off, mmio_read_u32(dwc2_base() + 0x0C));
+  off = off + kernlog_write_str(buf, off, " GAHBCFG=0x");
+  off = off + kernlog_write_hex32(buf, off, mmio_read_u32(dwc2_base() + 0x08));
+  off = off + kernlog_write_str(buf, off, " HCFG=0x");
+  off = off + kernlog_write_hex32(buf, off, mmio_read_u32(dwc2_base() + 0x400));
+  off = off + kernlog_write_str(buf, off, " GINTSTS=0x");
+  off = off + kernlog_write_hex32(buf, off, mmio_read_u32(dwc2_base() + 0x14));
+  off = off + kernlog_write_str(buf, off, " HCCHAR0=0x");
+  off = off + kernlog_write_hex32(buf, off, mmio_read_u32(dwc2_hcchar0_addr()));
+  off = off + kernlog_write_str(buf, off, " HCINTMSK0=0x");
+  off = off + kernlog_write_hex32(buf, off, mmio_read_u32(dwc2_hcintmsk0_addr()));
+  off = off + kernlog_write_str(buf, off, "\n");
+  return kernlog_flush(off);
+}
+
+// Tailored to dwc2_init's own single nonzero-status report: label +
+// one value, CRITICAL by default.
+fn kernlog_write_simple(label: Str, value: u32) -> i64 {
+  if kernlog_level_critical() < kernlog_min_level() {
+    return 0;
+  }
+  let buf: mut ref i64 = kernlog_line_scratch_get();
+  let off: i64 = 0;
+  off = off + kernlog_write_timestamp(buf, off);
+  off = off + kernlog_write_str(buf, off, " [CRITICAL] ");
+  off = off + kernlog_write_str(buf, off, label);
+  off = off + kernlog_write_str(buf, off, "=0x");
+  off = off + kernlog_write_hex32(buf, off, value);
+  off = off + kernlog_write_str(buf, off, "\n");
+  return kernlog_flush(off);
+}
+

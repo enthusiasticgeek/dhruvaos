@@ -1,0 +1,1156 @@
+// kernel/net/core.vani -- network interface core: netif queues, sockets, frame dispatch
+// (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
+
+// Phase 6: generic netif abstraction (DHRUVA_ARCHITECTURE.md §4's own
+// "get-go hook": "send/receive a raw frame, MTU, MAC address... just
+// an interface, no implementation. Both the LAN9512 wired path and
+// the WiFi dongle plug into the same upper-stack path without a
+// redesign"). This is the ONE implementation that exists so far: a
+// loopback netif, backing everything built on top of it (ARP/IPv4/
+// UDP/TCP) for QEMU testing, per §4's own note that no real network
+// hardware is emulated for any Pi generation QEMU models. vani has no
+// dynamic dispatch -- no way to swap netif implementations at runtime
+// via a function-pointer table, since a function's address can't be
+// taken as arbitrary integer data (an established finding from this
+// project's own Phase 1 work) -- so "the interface" here is a
+// naming/layering convention (ARP/IPv4 call netif_send_frame/
+// netif_recv_frame by name) rather than a true runtime-swappable
+// vtable, consistent with how every other layer in this project
+// (dharafs_*, shell_*) is already structured, and the only netif
+// implementation that will ever exist under QEMU regardless of how
+// this is designed.
+//
+// Frames are raw Ethernet: [dst_mac(6)][src_mac(6)][ethertype(2)]
+// [payload...] -- the same framing a real hardware netif (LAN9512,
+// the WiFi dongle) will need later, so ARP/IPv4 above this get written
+// hardware-realistic from the start, not as a loopback-only shortcut.
+fn netif_init() -> i64 {
+  let buf: mut ref i64 = dhruva_alloc_bytes(4 * netif_frame_slot_size());
+  let _ = netif_set_queue_buf(buf);
+  return 0;
+}
+
+// Round 66 fix: the whole-frame slot size (Ethernet header + payload),
+// now a real 1500-byte-MTU-sized 1514 bytes -- a single shared
+// accessor every buffer/cap derived from frame size must call, the
+// same discipline netif_get_mtu() below already established for the
+// send-path payload bound. Previously a bare 512 (deliberately
+// smaller than a real Ethernet MTU, since nothing this project could
+// test end-to-end under QEMU needed a full-size frame) was hand-
+// copied as a literal at every netif_recv_frame call site instead of
+// derived from one place -- exactly the "loopback-era assumption"
+// docs/TODO.md's own bug entry describes: a real DHCPOFFER (590
+// bytes, options included) exceeds 512 and got silently dropped by
+// dhcp_client_poll specifically, though every 512-sized receive
+// buffer/cap in this file shared the same latent limit. Fixed by
+// introducing this accessor and updating every send- and receive-side
+// site that used to hardcode 512 to call it instead (netif_init's
+// ring-buffer allocation and netif_send_frame's slot arithmetic/cap
+// in this same file; net_send_scratch/net_recv_scratch/dhcp_frame_
+// scratch's own allocations; and icmp_poll/socket_udp_recv/tcp_conn_
+// poll/dhcp_client_poll's own netif_recv_frame calls) -- raising
+// netif_get_mtu() alone, without raising net_send_scratch's own
+// allocation in lockstep, would have reintroduced a real heap buffer
+// overflow instead (ipv4_send/udp_send/tcp_send_segment write
+// directly into that scratch buffer up to netif_get_mtu()'s own bound
+// with no independent bounds check of their own -- confirmed by
+// reading their bodies directly, not assumed). Self-test-local
+// buffers (DHCP/TCP self-tests' own synthetic frames, all well under
+// the old 512 already) were deliberately left untouched -- they
+// construct their own bounded test data and don't exercise this path.
+fn netif_frame_slot_size() -> i64 {
+  return 1514;
+}
+
+// Payload MTU: netif_frame_slot_size() minus the 14-byte Ethernet
+// header -- a real 1500-byte Ethernet MTU as of round 66 (previously
+// 498, deliberately smaller -- see netif_frame_slot_size's own comment
+// for the full round-66 fix).
+//
+// RE-AUDITED (round 20, 2026-08-28), no drift found: ipv4_send/
+// udp_send/tcp_send_segment (round 11 fix) still derive their bounds
+// from this function alone, still boundary-exact (max payload always
+// produces exactly a full-slot-sized frame, matching netif_send_
+// frame's own cutoff with zero slack), and no new hardcoded literal
+// duplicating this value has crept back in anywhere since. Receive-
+// side callers (socket_udp_recv, tcp_conn_handle_segment, dhcp_
+// client_poll) take the caller's real buffer capacity as a required
+// parameter rather than re-deriving a number, so they were never
+// exposed to this class of drift in the first place -- confirmed
+// every call site's allocation still matches what it passes. Also
+// checked dhcp_find_option_byte/u32's own TLV parsing (untouched by
+// round 11, since that round's scope was send-path bounds only):
+// already correctly bounds-checks every option read against `end`
+// before dereferencing, including the malicious-opt_len case, so no
+// over-read is possible even from a hostile DHCP reply.
+fn netif_get_mtu() -> i64 {
+  return netif_frame_slot_size() - 14;
+}
+
+// Loopback's own placeholder MAC: a locally-administered address (bit
+// 1 of the first octet set, per IEEE 802 convention for non-vendor
+// addresses) rather than a real vendor OUI, so it can never collide
+// with an actual NIC's burned-in address. Round 56: when a CDC-ECM
+// device was enumerated AND its MAC string fetch succeeded (usb_net_
+// mac_scratch_ptr genuinely set, not just usb_net_kind==1 -- the fetch
+// can fail independently of detection itself succeeding), return the
+// device's OWN real MAC instead. LAN9512 falls through to this same
+// placeholder: this driver doesn't read the chip's EEPROM-programmed
+// MAC (no EEPROM read implemented), so it assigns this address to the
+// hardware via ADDRL/ADDRH instead (see the LAN9512 backend's own
+// comment) -- one consistent address either way, not a real vs. fake
+// mismatch.
+fn netif_get_mac(out_buf: mut ref i64) -> i64 {
+  if wifi_link_is_up() == 1 {
+    return wifi_link_get_mac(out_buf);
+  }
+  if usb_net_get_kind() == (1 as u32) {
+    let mac_ptr: mut ref i64 = usb_net_get_mac_scratch_ptr();
+    if ptr_to_u32(mac_ptr) != (0 as u32) {
+      let mi: i64 = 0;
+      while mi < 6 {
+        let mb: u32 = buf_read_byte(mac_ptr, mi as u32);
+        let _ = buf_write_byte(out_buf, mi as u32, mb);
+        mi = mi + 1;
+      }
+      return 0;
+    }
+  }
+  let _ = buf_write_byte(out_buf, 0 as u32, 0x02 as u32);
+  let _ = buf_write_byte(out_buf, 1 as u32, 0 as u32);
+  let _ = buf_write_byte(out_buf, 2 as u32, 0 as u32);
+  let _ = buf_write_byte(out_buf, 3 as u32, 0 as u32);
+  let _ = buf_write_byte(out_buf, 4 as u32, 0 as u32);
+  let _ = buf_write_byte(out_buf, 5 as u32, 0x01 as u32);
+  return 0;
+}
+
+// Sends a raw frame (buf[0..len)) by copying it into the next free
+// queue slot. Returns 0 on success, -1 if the queue is already full
+// (dropped, matching real best-effort networking behavior under
+// congestion -- nothing here can afford to block) or the frame is too
+// big for a slot.
+//
+// Round 56: dispatches to the real CDC-ECM bulk path when one was
+// enumerated (usb_net_get_kind()==1), falling through to the original
+// loopback queue otherwise (kind==0, or a real LAN9512 -- see its own
+// backend below for why it has a separate send path, not this one).
+// CDC-ECM's own TX framing (confirmed against QEMU's hw/usb/dev-
+// network.c usb_net_handle_dataout, the non-RNDIS branch): the raw
+// frame bytes, chunked into bulk_out_mps-sized OUT packets, with NO
+// vendor header of any kind (unlike the real LAN9512's own TX_CMD_A/B
+// wrapper) -- CDC-ECM is a standard class specifically because the
+// framing is just "the frame, on the wire." A frame whose total length
+// is an exact multiple of bulk_out_mps needs an explicit zero-length
+// packet afterward so the device knows the frame is complete instead
+// of waiting for more data that never comes (dwc2_net_bulk_out(...,
+// out_len=0) is exactly that ZLP, per its own comment).
+fn netif_send_frame(buf: mut ref i64, frame_len: i64) -> i64 {
+  if frame_len > netif_frame_slot_size() {
+    return 0 - 1;
+  }
+  // Round 72: packet filtering's egress half -- the SAME single choke
+  // point every outgoing frame (ARP/IPv4/ICMP/UDP/TCP) already passes
+  // through, mirroring netif_recv_frame's own three ingress hook
+  // points. A denied frame is silently dropped and reported as success
+  // -- deliberately the SAME "the sender never learns" shape
+  // fault_netdrop_maybe_inject immediately below already established
+  // for this exact function, not a new convention.
+  if filter_check_frame(buf, frame_len, 1 as u32) == (0 as u32) {
+    return 0;
+  }
+  // Round 62 (fault injection): `fault netdrop <n>` -- see
+  // fault_netdrop_maybe_inject's own comment. Every outgoing frame
+  // (ARP/IPv4/ICMP/UDP/TCP) passes through this single choke point,
+  // so this one check covers all of them. Reports success (matching
+  // what a real dropped packet looks like to the sender, which never
+  // learns the frame didn't actually go out) while silently
+  // discarding it -- letting existing timeout/retransmission logic
+  // (round 37) be exercised on demand in a live session.
+  if fault_netdrop_maybe_inject() == (1 as u32) {
+    return 0;
+  }
+  // 2026-11-26: a joined WPA2 link takes precedence over the wired/
+  // loopback backends -- see the wifi_link_* section's header.
+  if wifi_link_is_up() == 1 {
+    return wifi_link_send_eth(buf, frame_len);
+  }
+  if usb_net_get_kind() == (1 as u32) {
+    let mps: u32 = usb_net_get_bulk_out_mps();
+    let devaddr: u32 = usb_net_get_devaddr();
+    // BUG FOUND 2026-11-13 (live real-HW crash, matches "FATAL:
+    // dhruva_alloc_bytes out of memory -- requested 520 bytes" exactly
+    // -- see netif_tx_wrap_scratch_addr's own comment in boot/
+    // scratch_state.S): netif_send_frame is the single egress choke
+    // point for every outgoing frame, so a fresh per-call alloc here
+    // leaks on every DHCP retry/ARP/etc.
+    let chunk_buf: mut ref i64 = netif_tx_chunk_scratch_get();
+    let sent: i64 = 0;
+    let frame_len_u: u32 = frame_len as u32;
+    while sent < frame_len {
+      let remaining: i64 = frame_len - sent;
+      let chunk_len: i64 = if (remaining as u32) > mps { mps as i64 } else { remaining };
+      let ci: i64 = 0;
+      while ci < chunk_len {
+        let b: u32 = buf_read_byte(buf, (sent + ci) as u32);
+        let _ = buf_write_byte(chunk_buf, ci as u32, b);
+        ci = ci + 1;
+      }
+      let out_status: i64 = dwc2_net_bulk_out(devaddr, mps, chunk_buf, chunk_len);
+      if out_status != 0 {
+        return 0 - 1;
+      }
+      sent = sent + chunk_len;
+    }
+    if (frame_len_u % mps) == (0 as u32) {
+      let _ = dwc2_net_bulk_out(devaddr, mps, chunk_buf, 0);
+    }
+    return 0;
+  }
+  // Round 56: real LAN9512 TX framing -- an 8-byte vendor header
+  // (TX_CMD_A/TX_CMD_B, little-endian, per smsc95xx.h) prepended before
+  // the raw frame bytes. TX_CMD_A: frame length | FIRST_SEG_ (0x2000)
+  // | LAST_SEG_ (0x1000) -- this driver never splits a frame across
+  // multiple TX_CMD_A segments, so both bits are always set together.
+  // TX_CMD_B: frame length again, no ADD_CRC_DIS_/DIS_PADDING_/
+  // CSUM_ENABLE bits set -- the chip computes its own CRC, auto-pads
+  // short frames, and this driver doesn't use TX checksum offload,
+  // matching Linux's own smsc95xx_tx_fixup non-checksum path. Unlike
+  // CDC-ECM, no ZLP terminator is needed: TX_CMD_B's own length field
+  // tells the chip exactly how many bytes to expect, so an exact-
+  // multiple-of-mps frame doesn't need a "frame is really done" signal
+  // the way CDC-ECM's short-packet convention does.
+  if usb_net_get_kind() == (2 as u32) {
+    let mps2: u32 = usb_net_get_bulk_out_mps();
+    let devaddr2: u32 = usb_net_get_devaddr();
+    let frame_len_u2: u32 = frame_len as u32;
+    let total_len: i64 = frame_len + 8;
+    // BUG FOUND 2026-11-13 -- see netif_tx_wrap_scratch_addr's own
+    // comment in boot/scratch_state.S: this exact call site is the
+    // one whose 520-byte request matches the live FATAL's own message.
+    let wrapped_buf: mut ref i64 = netif_tx_wrap_scratch_get();
+    let _ = lan9512_build_tx_header(wrapped_buf, frame_len_u2);
+    let wi: i64 = 0;
+    while wi < frame_len {
+      let wb: u32 = buf_read_byte(buf, wi as u32);
+      let _ = buf_write_byte(wrapped_buf, (8 + wi) as u32, wb);
+      wi = wi + 1;
+    }
+    let chunk_buf2: mut ref i64 = netif_tx_chunk_scratch_get();
+    let sent2: i64 = 0;
+    while sent2 < total_len {
+      let remaining2: i64 = total_len - sent2;
+      let chunk_len2: i64 = if (remaining2 as u32) > mps2 { mps2 as i64 } else { remaining2 };
+      let ci2: i64 = 0;
+      while ci2 < chunk_len2 {
+        let b2: u32 = buf_read_byte(wrapped_buf, (sent2 + ci2) as u32);
+        let _ = buf_write_byte(chunk_buf2, ci2 as u32, b2);
+        ci2 = ci2 + 1;
+      }
+      let out_status2: i64 = dwc2_net_bulk_out(devaddr2, mps2, chunk_buf2, chunk_len2);
+      if out_status2 != 0 {
+        return 0 - 1;
+      }
+      sent2 = sent2 + chunk_len2;
+    }
+    return 0;
+  }
+  if netif_get_count() >= 4 {
+    return 0 - 1;
+  }
+  let qbuf: mut ref i64 = netif_get_queue_buf();
+  let head: i64 = netif_get_head();
+  let base: i64 = head * netif_frame_slot_size();
+  let i: i64 = 0;
+  while i < frame_len {
+    let b: u32 = buf_read_byte(buf, i as u32);
+    let _ = buf_write_byte(qbuf, (base + i) as u32, b);
+    i = i + 1;
+  }
+  let _ = netif_set_slot_len(head, frame_len);
+  let _ = netif_advance_head();
+  return 0;
+}
+
+// Protocol audit (compared against u-boot's net/arp.c arp_receive()
+// and Linux's net/ipv4/arp.c arp_process()) found this project had NO
+// code path that ever answered an incoming ARP REQUEST from a real
+// peer -- only arp_resolve_poll existed, and it only ever looks for
+// REPLIES (op==2); arp_build_reply itself was only ever called from
+// self-tests. On real hardware, any peer that ARPs for this board's
+// IP -- which every peer eventually does, whenever its own cache
+// entry for us expires -- would get no answer and could never learn
+// our MAC, silently breaking all real-world INBOUND connectivity
+// (SSH, HTTP, MQTT, the UDP/TCP echo servers) the first time a
+// peer's cache doesn't already happen to hold it. Invisible under
+// QEMU, where every existing self-test either resolves itself
+// (ping's own dst_ip==my_ip shortcut) or pre-seeds the ARP cache
+// directly (socket_udp_send's own arp_cache_insert for loopback), so
+// nothing ever sent a real, unanswered ARP REQUEST onto the wire
+// before this.
+//
+// Fixed at netif_recv_frame's own single shared funnel (not inside
+// any one protocol's own poller) so it answers regardless of which
+// consumer happens to be the one draining the queue when the request
+// arrives -- matching both references, which handle ARP centrally
+// rather than leaving it to whichever upper-layer socket polls next.
+// Returns 1 if the frame was a REQUEST for us (answered and
+// consumed -- the caller should treat this as "nothing ready," same
+// as a filter-denied frame), 0 otherwise (deliver the frame to the
+// caller as usual).
+fn netif_maybe_auto_answer_arp(frame: mut ref i64, frame_len: i64) -> i64 {
+  if frame_len < 42 {
+    return 0;
+  }
+  if arp_is_arp_frame(frame) != 1 {
+    return 0;
+  }
+  if arp_get_operation(frame) != (1 as u32) {
+    return 0; // only intercept REQUESTs; replies still go to arp_resolve_poll
+  }
+  let my_ip: u32 = dhcp_state_get_leased_ip();
+  if my_ip == (0 as u32) {
+    return 0; // no lease: never answer ARP for any address (LAN safety)
+  }
+  if arp_get_target_ip(frame) != my_ip {
+    return 0; // not asking about us
+  }
+  let requester_mac: mut ref i64 = netif_arp_autoanswer_sender_mac_scratch_get();
+  let _ = arp_get_sender_mac(frame, requester_mac);
+  let requester_ip: u32 = arp_get_sender_ip(frame);
+  let my_mac: mut ref i64 = netif_arp_autoanswer_my_mac_scratch_get();
+  let _ = netif_get_mac(my_mac);
+  let reply_frame: mut ref i64 = netif_arp_autoanswer_reply_scratch_get();
+  let reply_len: i64 = arp_build_reply(reply_frame, my_mac, my_ip, requester_mac, requester_ip);
+  let _ = netif_send_frame(reply_frame, reply_len);
+  return 1;
+}
+
+fn netif_recv_frame(out_buf: mut ref i64, max_len: i64) -> i64 {
+  // 2026-11-26: WiFi backend (see netif_send_frame's matching branch).
+  if wifi_link_is_up() == 1 {
+    let wlen: i64 = wifi_link_recv_eth(out_buf, max_len);
+    if wlen < 0 {
+      return 0 - 1;
+    }
+    if filter_check_frame(out_buf, wlen, 0 as u32) == (0 as u32) {
+      return 0 - 1;
+    }
+    if netif_maybe_auto_answer_arp(out_buf, wlen) == 1 {
+      return 0 - 1;
+    }
+    return wlen;
+  }
+  if usb_net_get_kind() == (1 as u32) {
+    let mps: u32 = usb_net_get_bulk_in_mps();
+    let devaddr: u32 = usb_net_get_devaddr();
+    // BUG FOUND 2026-11-13 -- see netif_rx_chunk_scratch_addr's own
+    // comment in boot/scratch_state.S: netif_recv_frame is the single
+    // ingress funnel, polled continuously, so a fresh per-call alloc
+    // here leaks even faster than the TX-side leak in netif_send_frame.
+    let chunk_buf: mut ref i64 = netif_rx_chunk_scratch_get();
+    let total: i64 = 0;
+    let done: i64 = 0;
+    while done == 0 {
+      let got: i64 = dwc2_net_bulk_in(devaddr, mps, chunk_buf, mps as i64);
+      if got < 0 {
+        if total == 0 {
+          return 0 - 1;
+        }
+        done = 1;
+      } else {
+        if (total + got) > max_len {
+          return 0 - 1;
+        }
+        let ci: i64 = 0;
+        while ci < got {
+          let b: u32 = buf_read_byte(chunk_buf, ci as u32);
+          let _ = buf_write_byte(out_buf, (total + ci) as u32, b);
+          ci = ci + 1;
+        }
+        total = total + got;
+        if (got as u32) < mps {
+          done = 1;
+        }
+      }
+    }
+    // Round 60: packet filtering's own hook. A denied frame is simply
+    // dropped and reported as "nothing ready" this call -- no internal
+    // retry loop for another frame, since a real NIC delivers one frame
+    // at a time anyway (unlike the loopback queue below, which CAN have
+    // more queued, but returning -1 here just means the caller's own
+    // next poll dequeues whatever's next, same as any other "nothing
+    // ready" case already does).
+    if filter_check_frame(out_buf, total, 0 as u32) == (0 as u32) {
+      return 0 - 1;
+    }
+    if netif_maybe_auto_answer_arp(out_buf, total) == 1 {
+      return 0 - 1;
+    }
+    return total;
+  }
+  // Round 56: real LAN9512 RX framing (per smsc95xx.h/smsc95xx.c's own
+  // rx_fixup): a 4-byte RX status word, then NET_IP_ALIGN (2) padding
+  // bytes (matching lan9512_reset_and_init's own HW_CFG.RXDOFF=2
+  // setup), then the frame data itself, which includes a 4-byte FCS
+  // this driver trims off the end -- RX_STS_FL_ (bits 29:16) is the
+  // reported length INCLUDING that FCS. RX_STS_ES_ (bit 15, error
+  // summary) sets the frame is dropped outright. Deliberately assumes
+  // exactly one frame per USB transfer (this driver never enables
+  // HW_CFG_MEF_/turbo mode, matching lan9512_reset_and_init's own
+  // simplification) -- a real multi-frame-per-transfer response would
+  // need the same loop rx_fixup itself uses, not implemented here.
+  if usb_net_get_kind() == (2 as u32) {
+    let mps3: u32 = usb_net_get_bulk_in_mps();
+    let devaddr3: u32 = usb_net_get_devaddr();
+    // BUG FOUND 2026-11-13 -- see netif_rx_raw_scratch_addr's own
+    // comment in boot/scratch_state.S: this 520-byte call site is the
+    // likely DOMINANT contributor to the live "FATAL: dhruva_alloc_
+    // bytes out of memory -- requested 520 bytes" crash, since RX
+    // polling runs continuously regardless of whether a frame arrived.
+    let chunk_buf3: mut ref i64 = netif_rx_chunk_scratch_get();
+    let raw_buf: mut ref i64 = netif_rx_raw_scratch_get();
+    let raw_total: i64 = 0;
+    let done3: i64 = 0;
+    while done3 == 0 {
+      let got3: i64 = dwc2_net_bulk_in(devaddr3, mps3, chunk_buf3, mps3 as i64);
+      if got3 < 0 {
+        if raw_total == 0 {
+          return 0 - 1;
+        }
+        done3 = 1;
+      } else {
+        if (raw_total + got3) > (520 as i64) {
+          return 0 - 1;
+        }
+        let ci3: i64 = 0;
+        while ci3 < got3 {
+          let b3: u32 = buf_read_byte(chunk_buf3, ci3 as u32);
+          let _ = buf_write_byte(raw_buf, (raw_total + ci3) as u32, b3);
+          ci3 = ci3 + 1;
+        }
+        raw_total = raw_total + got3;
+        if (got3 as u32) < mps3 {
+          done3 = 1;
+        }
+      }
+    }
+    if raw_total < 6 {
+      return 0 - 1;
+    }
+    let rx_status: u32 = buf_read_u32_le(raw_buf, 0);
+    if lan9512_rx_status_has_error(rx_status) == (1 as u32) {
+      return 0 - 1; // RX_STS_ES_ (error summary) -- drop
+    }
+    let reported_len: u32 = lan9512_rx_status_frame_len(rx_status);
+    if (6 + (reported_len as i64)) > raw_total {
+      return 0 - 1;
+    }
+    let usable_len: i64 = (reported_len as i64) - 4; // drop trailing FCS
+    if (usable_len < 0) || (usable_len > max_len) {
+      return 0 - 1;
+    }
+    let ri: i64 = 0;
+    while ri < usable_len {
+      let rb: u32 = buf_read_byte(raw_buf, (6 + ri) as u32);
+      let _ = buf_write_byte(out_buf, ri as u32, rb);
+      ri = ri + 1;
+    }
+    // Round 60: packet filtering's own hook -- see the CDC-ECM branch
+    // above for why a denied frame is just dropped/reported "nothing
+    // ready" rather than internally retrying for another one.
+    if filter_check_frame(out_buf, usable_len, 0 as u32) == (0 as u32) {
+      return 0 - 1;
+    }
+    if netif_maybe_auto_answer_arp(out_buf, usable_len) == 1 {
+      return 0 - 1;
+    }
+    return usable_len;
+  }
+  if netif_get_count() <= 0 {
+    return 0 - 1;
+  }
+  let qbuf: mut ref i64 = netif_get_queue_buf();
+  let tail: i64 = netif_get_tail();
+  let base: i64 = tail * netif_frame_slot_size();
+  let frame_len: i64 = netif_get_slot_len(tail);
+  if frame_len > max_len {
+    let _ = netif_advance_tail();
+    return 0 - 1;
+  }
+  let i: i64 = 0;
+  while i < frame_len {
+    let b: u32 = buf_read_byte(qbuf, (base + i) as u32);
+    let _ = buf_write_byte(out_buf, i as u32, b);
+    i = i + 1;
+  }
+  let _ = netif_advance_tail();
+  // Round 60: packet filtering applies here too, for consistency --
+  // the tail already advanced above regardless of the verdict (this
+  // queued slot is consumed either way, matching how a real NIC would
+  // also have already delivered the frame off the wire by the time
+  // filtering happens).
+  if filter_check_frame(out_buf, frame_len, 0 as u32) == (0 as u32) {
+    return 0 - 1;
+  }
+  if netif_maybe_auto_answer_arp(out_buf, frame_len) == 1 {
+    return 0 - 1;
+  }
+  return frame_len;
+}
+
+// Boot-time self-test: builds a tiny synthetic Ethernet frame
+// (broadcast destination, our own loopback MAC as source, ethertype
+// 0x0800 = IPv4, payload "hi"), sends it, receives it back, and checks
+// every field round-tripped correctly -- plus the empty-queue and
+// full-queue edge cases, both real conditions netif_send_frame/
+// netif_recv_frame handle explicitly above.
+fn netif_self_test() -> i64 {
+  let ok: i64 = 1;
+
+  let empty_len: i64 = netif_recv_frame(dhruva_alloc_bytes(64), 64);
+  if empty_len != (0 - 1) {
+    ok = 0;
+  }
+
+  let frame: mut ref i64 = dhruva_alloc_bytes(64);
+  let mac: mut ref i64 = dhruva_alloc_bytes(8);
+  let _ = netif_get_mac(mac);
+  let i: i64 = 0;
+  while i < 6 {
+    let _ = buf_write_byte(frame, i as u32, 0xFF as u32); // dst: broadcast
+    i = i + 1;
+  }
+  let j: i64 = 0;
+  while j < 6 {
+    let mb: u32 = buf_read_byte(mac, j as u32);
+    let _ = buf_write_byte(frame, (6 + j) as u32, mb); // src: our own MAC
+    j = j + 1;
+  }
+  let _ = buf_write_byte(frame, 12 as u32, 0x08 as u32); // ethertype hi (IPv4)
+  let _ = buf_write_byte(frame, 13 as u32, 0x00 as u32); // ethertype lo
+  let _ = buf_write_byte(frame, 14 as u32, 104 as u32);  // 'h'
+  let _ = buf_write_byte(frame, 15 as u32, 105 as u32);  // 'i'
+
+  let send_status: i64 = netif_send_frame(frame, 16);
+  if send_status != 0 {
+    ok = 0;
+  }
+
+  let recv_buf: mut ref i64 = dhruva_alloc_bytes(64);
+  let recv_len: i64 = netif_recv_frame(recv_buf, 64);
+  if recv_len != 16 {
+    ok = 0;
+  }
+  let et_hi: u32 = buf_read_byte(recv_buf, 12 as u32);
+  let et_lo: u32 = buf_read_byte(recv_buf, 13 as u32);
+  if (et_hi != (0x08 as u32)) || (et_lo != (0x00 as u32)) {
+    ok = 0;
+  }
+  let c0: u32 = buf_read_byte(recv_buf, 14 as u32);
+  let c1: u32 = buf_read_byte(recv_buf, 15 as u32);
+  if (c0 != (104 as u32)) || (c1 != (105 as u32)) {
+    ok = 0;
+  }
+
+  // Queue-full: 4 slots total: send 4 more (filling the queue from
+  // empty, since the one above was already drained) then a 5th, which
+  // must be dropped.
+  let k: i64 = 0;
+  while k < 4 {
+    let _ = netif_send_frame(frame, 16);
+    k = k + 1;
+  }
+  let overflow_status: i64 = netif_send_frame(frame, 16);
+  if overflow_status != (0 - 1) {
+    ok = 0;
+  }
+  // Drain the 4 real frames back out before anything else uses the
+  // queue, so this self-test doesn't leave stale frames behind for
+  // the ARP/IPv4/UDP self-tests that follow it at boot.
+  let m: i64 = 0;
+  while m < 4 {
+    let _ = netif_recv_frame(recv_buf, 64);
+    m = m + 1;
+  }
+
+  // Regression test for the missing-destination-capacity fix found by
+  // audit (2026-08-27, see netif_recv_frame's own comment): a queued
+  // frame larger than the caller's own buffer must be dropped, not
+  // used as a copy-loop bound that overflows that buffer. Queues a
+  // real 16-byte frame (the same one used above) and asks for it with
+  // a deliberately too-small max_len -- it must be rejected AND
+  // actually dequeued (so a caller with a too-small buffer can't
+  // permanently wedge the queue on a frame it will never fit).
+  let small_send_status: i64 = netif_send_frame(frame, 16);
+  if small_send_status != 0 {
+    ok = 0;
+  }
+  let too_small_buf: mut ref i64 = dhruva_alloc_bytes(4);
+  let too_small_status: i64 = netif_recv_frame(too_small_buf, 4);
+  if too_small_status != (0 - 1) {
+    ok = 0;
+  }
+  if netif_get_count() != 0 {
+    ok = 0; // must have been dequeued despite being rejected
+  }
+
+  // Regression test for netif_maybe_auto_answer_arp (protocol audit,
+  // 2026-10-03 -- see its own comment for the full story): no QEMU
+  // test before this one ever sent a real, unanswered ARP REQUEST
+  // onto the wire (ping's self-ping shortcuts ARP entirely; udpecho/
+  // socket_udp_send pre-seed the cache directly) -- every existing
+  // path was blind to this bug. Builds a synthetic REQUEST exactly as
+  // a real external peer would send it (sender=a fake peer MAC/IP,
+  // target=our own leased IP), queues it via the real netif (as if it
+  // had arrived off the wire), and checks: (1) the request itself is
+  // NOT delivered raw to netif_recv_frame's caller (it must be
+  // answered and consumed, same as a filter-denied frame), and (2) a
+  // correctly-addressed REPLY was auto-queued in response -- right
+  // operation (2), right sender (us), right target (the fake peer).
+  let saved_leased_ip: u32 = dhcp_state_get_leased_ip();
+  let test_my_ip: u32 = 0xC0A80164 as u32; // 192.168.1.100
+  let _ = dhcp_state_set_leased_ip(test_my_ip);
+
+  let peer_mac: mut ref i64 = dhruva_alloc_bytes(8);
+  let pmi: i64 = 0;
+  while pmi < 6 {
+    let _ = buf_write_byte(peer_mac, pmi as u32, 0x02 as u32);
+    pmi = pmi + 1;
+  }
+  let _ = buf_write_byte(peer_mac, 5 as u32, 0x63 as u32); // 02:02:02:02:02:63
+  let peer_ip: u32 = 0xC0A80101 as u32; // 192.168.1.1
+
+  let req_frame: mut ref i64 = dhruva_alloc_bytes(64);
+  let req_len: i64 = arp_build_request(req_frame, peer_mac, peer_ip, test_my_ip);
+  let req_send_status: i64 = netif_send_frame(req_frame, req_len);
+  if req_send_status != 0 {
+    ok = 0;
+  }
+
+  let not_delivered_buf: mut ref i64 = dhruva_alloc_bytes(64);
+  let not_delivered_len: i64 = netif_recv_frame(not_delivered_buf, 64);
+  if not_delivered_len != (0 - 1) {
+    ok = 0; // the REQUEST must have been auto-answered and consumed, not handed to us
+  }
+
+  let auto_reply: mut ref i64 = dhruva_alloc_bytes(64);
+  let auto_reply_len: i64 = netif_recv_frame(auto_reply, 64);
+  if auto_reply_len < 42 {
+    ok = 0;
+  }
+  if arp_is_arp_frame(auto_reply) != 1 {
+    ok = 0;
+  }
+  if arp_get_operation(auto_reply) != (2 as u32) {
+    ok = 0;
+  }
+  if arp_get_sender_ip(auto_reply) != test_my_ip {
+    ok = 0;
+  }
+  if arp_get_target_ip(auto_reply) != peer_ip {
+    ok = 0;
+  }
+  let real_mac: mut ref i64 = dhruva_alloc_bytes(8);
+  let _ = netif_get_mac(real_mac);
+  let reply_sender_mac: mut ref i64 = dhruva_alloc_bytes(8);
+  let _ = arp_get_sender_mac(auto_reply, reply_sender_mac);
+  let rmi: i64 = 0;
+  while rmi < 6 {
+    if buf_read_byte(reply_sender_mac, rmi as u32) != buf_read_byte(real_mac, rmi as u32) {
+      ok = 0;
+    }
+    rmi = rmi + 1;
+  }
+
+  let _ = dhcp_state_set_leased_ip(saved_leased_ip);
+
+  let _ = uart_puts("NETIF: loopback send/recv + empty/full edge cases");
+  if ok == 1 {
+    let _ = uart_puts(" (PASS)\n");
+  } else {
+    let _ = uart_puts(" (FAIL)\n");
+  }
+  return 0;
+}
+
+// Round 26 (2026-08-28): dotted-quad IP address string <-> u32
+// conversion -- every self-test in this file so far has only ever
+// used hex literals (0xC0A80101) for an IP, fine for code but useless
+// for an interactive shell command a human actually types. Returns
+// the parsed address as a non-negative i64 on success (safe to do,
+// since `u32 as i64` zero-extends rather than sign-extends in vani --
+// so a genuine 255.255.255.255 still comes back as a large POSITIVE
+// i64, never colliding with the -1 error sentinel below) or -1 on any
+// malformed input: not exactly
+// four dot-separated segments, an empty segment (covers both "a..b.c"
+// and a leading/trailing dot), a non-digit character, more than three
+// digits in one segment, or any segment's own value exceeding 255.
+// Rejecting rather than clamping or guessing matches this project's
+// own "reject, don't guess" posture for every other untrusted-input
+// parse (DHCP's TLV options, the UDP/TCP length-validation fixes).
+fn ip_parse_dotted_quad(buf: mut ref i64, start: i64, end: i64) -> i64 {
+  let result: u32 = 0 as u32;
+  let octet_val: i64 = 0;
+  let octet_digits: i64 = 0;
+  let octet_count: i64 = 0;
+  let pos: i64 = start;
+  while pos < end {
+    let c: u32 = buf_read_byte(buf, pos as u32);
+    if c == (46 as u32) { // '.'
+      if (octet_digits == 0) || (octet_val > (255 as i64)) || (octet_count >= (3 as i64)) {
+        return 0 - 1;
+      }
+      result = (result << (8 as u32)) | (octet_val as u32);
+      octet_val = 0;
+      octet_digits = 0;
+      octet_count = octet_count + 1;
+    } else {
+      if (c < (48 as u32)) || (c > (57 as u32)) {
+        return 0 - 1; // not a digit
+      }
+      if octet_digits >= (3 as i64) {
+        return 0 - 1; // more digits than "255" could ever need
+      }
+      octet_val = (octet_val * (10 as i64)) + ((c - (48 as u32)) as i64);
+      octet_digits = octet_digits + 1;
+    }
+    pos = pos + 1;
+  }
+  // The fourth segment has no trailing dot to end it -- checked here,
+  // after the loop, against the same rules every other segment above
+  // already enforced.
+  if (octet_digits == 0) || (octet_val > (255 as i64)) || (octet_count != (3 as i64)) {
+    return 0 - 1;
+  }
+  result = (result << (8 as u32)) | (octet_val as u32);
+  return result as i64;
+}
+
+// TEST-ONLY: copies a vani string literal's bytes into buf, returning
+// its length -- this project's own self-tests everywhere else build
+// byte sequences by hand (one buf_write_byte call per byte, e.g.
+// udp_self_test's own "hello" payload), which would make eight
+// dotted-quad test strings unreadable; str_byte_at/str_len_bytes are
+// generic vani builtins, not anything specific to this test.
+fn ip_test_write_str(buf: mut ref i64, s: Str) -> i64 {
+  let slen: i64 = str_len_bytes(s);
+  let i: i64 = 0;
+  while i < slen {
+    let b: i64 = str_byte_at(s, i);
+    let _ = buf_write_byte(buf, i as u32, b as u32);
+    i = i + 1;
+  }
+  return slen;
+}
+
+// Boot-time self-test: round-trips several known addresses through
+// the parser and confirms the exact reject cases named in
+// ip_parse_dotted_quad's own comment are all actually rejected, not
+// just the happy path.
+fn ip_parse_self_test() -> i64 {
+  let ok: i64 = 1;
+  let buf: mut ref i64 = dhruva_alloc_bytes(24);
+
+  let l1: i64 = ip_test_write_str(buf, "192.168.1.1");
+  if ip_parse_dotted_quad(buf, 0, l1) != (0xC0A80101 as i64) { ok = 0; }
+
+  let l2: i64 = ip_test_write_str(buf, "0.0.0.0");
+  if ip_parse_dotted_quad(buf, 0, l2) != 0 { ok = 0; }
+
+  let l3: i64 = ip_test_write_str(buf, "255.255.255.255");
+  if ip_parse_dotted_quad(buf, 0, l3) != (0xFFFFFFFF as i64) { ok = 0; }
+
+  let l4: i64 = ip_test_write_str(buf, "256.1.1.1"); // segment > 255
+  if ip_parse_dotted_quad(buf, 0, l4) != (0 - 1) { ok = 0; }
+
+  let l5: i64 = ip_test_write_str(buf, "1.2.3"); // too few segments
+  if ip_parse_dotted_quad(buf, 0, l5) != (0 - 1) { ok = 0; }
+
+  let l6: i64 = ip_test_write_str(buf, "1.2.3.4.5"); // too many segments
+  if ip_parse_dotted_quad(buf, 0, l6) != (0 - 1) { ok = 0; }
+
+  let l7: i64 = ip_test_write_str(buf, "1..3.4"); // empty segment
+  if ip_parse_dotted_quad(buf, 0, l7) != (0 - 1) { ok = 0; }
+
+  let l8: i64 = ip_test_write_str(buf, "1.2.3.a"); // non-digit
+  if ip_parse_dotted_quad(buf, 0, l8) != (0 - 1) { ok = 0; }
+
+  let _ = uart_puts("IP: dotted-quad parse round-trip + reject cases");
+  if ok == 1 {
+    let _ = uart_puts(" (PASS)\n");
+  } else {
+    let _ = uart_puts(" (FAIL)\n");
+  }
+  return 0;
+}
+
+// Phase 6's "small socket-style API" (DHRUVA_ARCHITECTURE.md §4): a
+// thin, deliberately minimal wrapper hiding the raw Ethernet/IP/UDP
+// plumbing above. This demo stack has exactly one implicit "socket" --
+// no per-port binding/filtering table exists yet, so socket_udp_recv
+// just reports whatever the next queued UDP frame's own header says
+// it's addressed to/from, silently skipping (returning -1 for) any
+// non-UDP frame rather than actually demultiplexing by port. A real
+// multi-socket implementation would need that; this is enough to
+// prove the layers below it end-to-end, per this phase's own scope.
+// BUG (round 21 audit, 2026-08-28): this used to hardcode `my_mac` as
+// the destination MAC unconditionally -- a loopback-only assumption
+// baked directly into the one layer explicitly documented as hiding
+// this exact plumbing from callers. It happened to "work" only
+// because there is no other real host on this project's only tested
+// link: whatever remote_ip claims, the frame still had to physically
+// go to yourself to be receivable at all. On real hardware
+// (LAN9512/WiFi), a genuinely different peer's MAC has to actually be
+// known before a unicast frame can reach it -- arp_cache_lookup/
+// arp_cache_insert/arp_build_request/arp_build_reply were all already
+// implemented and self-tested (arp_self_test), but had ZERO live
+// callers anywhere in the codebase, the same "correct function nobody
+// calls" bug class rounds 8 and 11 already found in this file. Fixed
+// by requiring the destination to already be ARP-resolved (a cache
+// hit) before sending -- matching every other layer in this project's
+// established poll-don't-block design (DHCP/TCP never block inside a
+// single call waiting on a live round trip either): a synchronous
+// send function has no way to synchronously wait for an ARP reply
+// without restructuring this whole layer into a stateful poll loop,
+// so a cache miss is reported as a real, honest failure (-1, "no
+// route to host") rather than silently substituting a MAC that's
+// certain to be wrong for any real off-loopback destination.
+fn socket_udp_send(my_mac: mut ref i64, local_ip: u32, remote_ip: u32, local_port: u32, remote_port: u32, payload: mut ref i64, payload_len: i64) -> i64 {
+  let dst_mac: mut ref i64 = udp_send_arp_scratch_get();
+  if arp_cache_lookup(remote_ip, dst_mac) != 1 {
+    return 0 - 1;
+  }
+  return udp_send(my_mac, dst_mac, local_ip, remote_ip, local_port, remote_port, payload, payload_len);
+}
+
+// Receives the next queued frame; if it's UDP, copies its payload into
+// out_payload and writes [src_ip(4, BE)][src_port(2, BE)][dst_port(2,
+// BE)] into out_meta (8 bytes), returning the payload length. Returns
+// -1 if nothing is queued, the frame isn't UDP, or the segment fails
+// the sanity checks below (see the comment at those checks for what
+// they guard against and why they're not optional). `frame` is
+// net_recv_scratch, not a fresh allocation -- see ipv4_send's own
+// comment on the identical fix for the send side.
+fn socket_udp_recv(out_payload: mut ref i64, out_meta: mut ref i64, max_payload_len: i64) -> i64 {
+  let frame: mut ref i64 = net_recv_scratch_get();
+  let frame_len: i64 = netif_recv_frame(frame, netif_frame_slot_size());
+  if frame_len < 0 {
+    return 0 - 1;
+  }
+  if buf_read_u16_be(frame, 12) != (0x0800 as u32) {
+    return 0 - 1;
+  }
+  if ipv4_get_protocol(frame, 14) != (17 as u32) {
+    return 0 - 1;
+  }
+  let udp_len: u32 = udp_get_length(frame, 34);
+  let payload_len: i64 = (udp_len as i64) - 8;
+  // BUG (found via audit, 2026-08-27, never actually triggered since
+  // nothing exercises this against real/malformed network input yet):
+  // payload_len came entirely from the UDP header's OWN self-reported
+  // length field -- untrusted data carried INSIDE the very frame this
+  // function is parsing, not validated against anything. A field
+  // claiming an absurd length (corrupted on the wire, or crafted, on
+  // any real non-loopback link) would drive the copy loop below to
+  // read far past frame's real bounds and write far past out_payload's
+  // real allocated size -- a heap buffer over-read/overflow, the exact
+  // kind of bug a from-scratch network stack has to guard against at
+  // exactly this boundary (untrusted bytes off the wire), not trust
+  // the way this project trusts its own already-checksummed FS
+  // records. Three checks, all required: the declared length can't be
+  // negative (a UDP length < 8 doesn't even cover its own header), the
+  // declared segment can't claim to extend past what netif actually
+  // received (frame_len), and the payload can't be larger than the
+  // caller's own out_payload buffer (max_payload_len, now a required
+  // parameter -- there is no way to ask a dhruva_alloc_bytes result
+  // its own size at runtime, so the caller has to say). Any violation
+  // is treated as a malformed/hostile segment and dropped outright,
+  // never silently truncated -- same "reject, don't guess" posture as
+  // dharafs_init's own checksum-based recovery scan.
+  if payload_len < 0 {
+    return 0 - 1;
+  }
+  if (34 + (udp_len as i64)) > frame_len {
+    return 0 - 1;
+  }
+  if payload_len > max_payload_len {
+    return 0 - 1;
+  }
+  // Protocol audit: this function never validated the IP header
+  // itself (version/IHL, or its own checksum via ipv4_verify_
+  // checksum) before trusting the hardcoded udp_offset=34 -- only
+  // icmp_poll did. See ipv4_header_is_well_formed's own comment for
+  // the full u-boot/Linux citation.
+  if ipv4_header_is_well_formed(frame, 14) != 1 {
+    return 0 - 1;
+  }
+  if ipv4_verify_checksum(frame, 14) != 1 {
+    return 0 - 1;
+  }
+  // BUG (round 8 audit, 2026-08-27): this function never checked the
+  // datagram's own checksum against anything -- see udp_verify_
+  // checksum's own comment for the full story. Checked here, after
+  // the length/bounds validation above (so the checksum is computed
+  // over a range already known to be in-bounds) and before the
+  // payload copy, same "reject, don't guess" posture as every other
+  // check in this function.
+  let src_ip_for_checksum: u32 = ipv4_get_src_ip(frame, 14);
+  let dst_ip_for_checksum: u32 = ipv4_get_dst_ip(frame, 14);
+  if udp_verify_checksum(src_ip_for_checksum, dst_ip_for_checksum, frame, 34, udp_len as i64) != 1 {
+    return 0 - 1;
+  }
+  let i: i64 = 0;
+  while i < payload_len {
+    let b: u32 = buf_read_byte(frame, (42 + i) as u32); // 14 + 20 + 8
+    let _ = buf_write_byte(out_payload, i as u32, b);
+    i = i + 1;
+  }
+  let src_ip: u32 = ipv4_get_src_ip(frame, 14);
+  let src_port: u32 = udp_get_src_port(frame, 34);
+  let dst_port: u32 = udp_get_dst_port(frame, 34);
+  let _ = buf_write_u32_be(out_meta, 0, src_ip);
+  let _ = buf_write_u16_be(out_meta, 4, src_port);
+  let _ = buf_write_u16_be(out_meta, 6, dst_port);
+  return payload_len;
+}
+
+// Round 32: closes the feature ledger's last open item -- a permanent
+// regression test for the shared-netif-queue hazard task_e's own
+// comment has documented (and named more live consumers of, rounds
+// 27/29/30) since round 27, but that was only ever documented, never
+// actually exercised by a test. netif_recv_frame (see its own
+// comment) unconditionally dequeues the OLDEST queued frame regardless
+// of what the caller actually wants -- every *_poll/*_recv function
+// relies on that, checking the frame's own type only AFTER dequeuing
+// it, and silently dropping (not requeuing) a mismatch. That's the
+// real mechanism behind the live hazard: task_e's periodic
+// dhcp_client_poll and the shell's ping/tcpecho/udpecho are
+// independently-scheduled concurrent consumers of that same queue, so
+// whichever one happens to poll next can steal-and-drop a frame a
+// different one was actually waiting for.
+//
+// Reproducing the live timing-dependent version directly would need
+// real preemption luck (and DHCP never receives anything live under
+// this project's loopback-only QEMU netif to even compete over -- see
+// dhcp_client_poll's own "never actually binds" note). Instead this
+// proves the underlying MECHANISM deterministically, with no timing
+// dependency at all: queue a real ICMP echo request first, a real UDP
+// datagram second (both self-to-self over loopback, reusing the exact
+// same already-proven send paths icmp_self_test/udp_self_test/
+// icmp_poll/socket_udp_recv individually rely on), then deliberately
+// poll for UDP before ICMP. socket_udp_recv dequeues the OLDEST frame
+// (the ICMP one), rejects it (protocol != 17), and drops it --
+// icmp_poll then dequeues the only frame left (the UDP one), rejects
+// it too (protocol != 1), and drops that as well. Neither caller ever
+// sees the frame it was actually waiting for, even though both were
+// valid and genuinely queued -- exactly the failure mode task_e's
+// comment describes, reproduced without needing any specific
+// interleaving to get lucky on.
+fn netif_queue_contention_self_test() -> i64 {
+  let ok: i64 = 1;
+  let my_mac: mut ref i64 = dhruva_alloc_bytes(8);
+  let _ = netif_get_mac(my_mac);
+  let loop_ip: u32 = 0x7F000001 as u32; // 127.0.0.1
+
+  // Drain any leftover queue state from earlier self-tests so the two
+  // enqueues below land in a known, empty queue.
+  let drain: mut ref i64 = dhruva_alloc_bytes(512);
+  let drain_iter: i64 = 0;
+  while (drain_iter < 8) && (netif_recv_frame(drain, 512) >= 0) {
+    drain_iter = drain_iter + 1;
+  }
+
+  // Frame 1, queued first (so it's the oldest -- dequeued first):
+  // a real ICMP echo request.
+  let icmp_payload: mut ref i64 = dhruva_alloc_bytes(4);
+  let _ = buf_write_byte(icmp_payload, 0 as u32, 104 as u32); // 'h'
+  let send1: i64 = icmp_ping_start(my_mac, my_mac, loop_ip, loop_ip, 4242 as u32, 1 as u32, icmp_payload, 1);
+  if send1 != 0 {
+    ok = 0;
+  }
+
+  // Frame 2, queued second: a real UDP datagram. socket_udp_send
+  // needs an ARP-cache hit (round 21) -- same self-insert precedent
+  // udp_self_test/udpecho already established.
+  let _ = arp_cache_insert(loop_ip, my_mac);
+  let udp_payload: mut ref i64 = dhruva_alloc_bytes(4);
+  let _ = buf_write_byte(udp_payload, 0 as u32, 117 as u32); // 'u'
+  let send2: i64 = socket_udp_send(my_mac, loop_ip, loop_ip, 54399 as u32, 54398 as u32, udp_payload, 1);
+  if send2 != 0 {
+    ok = 0;
+  }
+  if netif_get_count() != 2 {
+    ok = 0; // exactly one frame per send call -- both queued, neither
+             // dequeued yet
+  }
+
+  // Poll for UDP FIRST, even though the ICMP frame is queued ahead of
+  // it -- proves the steal: socket_udp_recv dequeues the oldest frame
+  // (ICMP, protocol 1 != 17), rejects it, and drops it. Its own real
+  // UDP datagram is still queued behind, unseen by this call.
+  let recv_payload: mut ref i64 = dhruva_alloc_bytes(4);
+  let recv_meta: mut ref i64 = dhruva_alloc_bytes(8);
+  let udp_result: i64 = socket_udp_recv(recv_payload, recv_meta, 4);
+  if udp_result != (0 - 1) {
+    ok = 0; // if this ever starts succeeding, the queue got demuxed
+             // by something else -- worth re-examining this test, not
+             // silently trusting a changed assumption.
+  }
+
+  // Now poll for ICMP -- but its frame was already stolen-and-dropped
+  // above. Only the UDP frame is left; icmp_poll rejects (protocol 17
+  // != 1) and drops that one too.
+  let icmp_meta: mut ref i64 = dhruva_alloc_bytes(8);
+  let icmp_result: i64 = icmp_poll(my_mac, loop_ip, recv_payload, 4, icmp_meta);
+  if icmp_result != (0 - 1) {
+    ok = 0;
+  }
+
+  // Both frames are now gone -- neither caller ever got the one it
+  // was actually waiting for. This is the hazard, reproduced.
+  if netif_get_count() != 0 {
+    ok = 0;
+  }
+
+  let _ = uart_puts("NETIF: shared-queue contention hazard reproduced as documented");
+  if ok == 1 {
+    let _ = uart_puts(" (PASS)\n");
+  } else {
+    let _ = uart_puts(" (FAIL)\n");
+  }
+  return 0;
+}
+
+// ROUND 2026-09-17 (RTOS/DharaFS safety-certification audit, Gap F):
+// bounded sibling of dwc2_wait_chan0_done, used ONLY by dwc2_net_
+// bulk_in (see that function's own call site) -- NOT a change to the
+// shared 1000000-iteration primitive every OTHER USB transfer class
+// (control transfers/enumeration, WiFi bulk, BLE bulk, mass storage)
+// still uses unchanged. Deliberately parallel code, not a shared
+// helper parameterized by tries -- same reasoning as dacr_stash's own
+// "keep this path a plain independent straight line" choice earlier
+// this same audit: this poll loop is the single hottest, most-called
+// primitive in the whole USB stack, not worth risking an extra branch
+// or parameter-passing subtlety on its hot path for the sake of
+// sharing four lines of code with a function that has fundamentally
+// different real-time requirements.
+//
+// Why THIS specific caller can safely use a far shorter cap: dwc2_net_
+// bulk_in has exactly one caller-family, netif_recv_frame, and EVERY
+// caller of netif_recv_frame (DHCP, TCP/UDP tests, the DHCP/SSH polls
+// in task_e and ssh_real_accept/_deliver_one_frame) is already a
+// speculative "is a frame ready right now" poll with its own retry-
+// on-nothing-ready contract (task_sleep_ticks + loop, or "caller polls
+// again next tick") -- never a "this transfer MUST complete" case the
+// way a control-transfer SETUP/DATA/STATUS stage or a firmware-
+// download chunk is. A real, in-flight bulk-IN transfer that's
+// actually going to succeed sets HCINT0 within microseconds of being
+// armed (real USB bus speed, not software-bounded) -- the full 1000000/
+// ~325ms budget only ever gets spent on the "genuinely nothing to
+// receive" case, which is the COMMON case for this specific caller
+// (a network stack polling for the next frame is idle far more often
+// than it's actively receiving), not an edge case worth defending with
+// a 325ms worst case. NET_BULK_IN_POLL_CAP's own real worst-case cost
+// is measured live by dwc2_net_bulk_in_poll_wcet_measure_self_test
+// below, not assumed from a linear scaling guess.
+const NET_BULK_IN_POLL_CAP: i64 = 20000;
+
+fn ethernet_describe() -> i64 {
+  let _ = uart_puts("ethernet: usb_net_kind=");
+  let _ = uart_put_i64(usb_net_get_kind() as i64);
+  let _ = uart_puts(" (0=none enumerated)\n");
+  return 0;
+}
+
+fn tcpsink_cmd(port: u32) -> i64 {
+  let conn_id: u32 = 1 as u32;
+  let my_mac: mut ref i64 = shell_my_mac_scratch_get();
+  let _ = netif_get_mac(my_mac);
+  let dst_mac: mut ref i64 = ssh_dst_mac_get();
+  let frame: mut ref i64 = tcpsink_frame_scratch_get();
+  let payload: mut ref i64 = tcpsink_payload_scratch_get();
+  let _ = tcp_conn_passive_open(conn_id, dhcp_state_get_leased_ip(), port);
+  let _ = netif_fg_session_set(1 as u32);
+  let _ = uart_puts("tcpsink: listening on ");
+  let _ = uart_put_ip(dhcp_state_get_leased_ip());
+  let _ = uart_puts(":");
+  let _ = uart_put_i64(port as i64);
+  let _ = uart_puts("\n");
+  let ctx: Sha256Ctx = sha256_init();
+  let total: i64 = 0;
+  let t_accept_deadline: u32 = mmio_read_u32(TIMER_CLO);
+  let t_first: u32 = 0 as u32;
+  let t_last: u32 = mmio_read_u32(TIMER_CLO);
+  let done: i64 = 0;
+  let n_frames: i64 = 0;
+  let n_ipv4: i64 = 0;
+  let n_tcp_port: i64 = 0;
+  let n_syn: i64 = 0;
+  while done == 0 {
+    let _ = watchdog_kick();
+    let now: u32 = mmio_read_u32(TIMER_CLO);
+    let st: u32 = tcp_conn_get_state(conn_id);
+    if (st == tcp_state_closed()) && (wrapping_sub(now, t_accept_deadline) > (60000000 as u32)) {
+      let _ = uart_puts("tcpsink: no connection within 60 s (frames=");
+      let _ = uart_put_i64(n_frames);
+      let _ = uart_puts(" ipv4=");
+      let _ = uart_put_i64(n_ipv4);
+      let _ = uart_puts(" tcp_to_port=");
+      let _ = uart_put_i64(n_tcp_port);
+      let _ = uart_puts(" syn=");
+      let _ = uart_put_i64(n_syn);
+      let _ = uart_puts(")\n");
+      let _ = netif_fg_session_set(0 as u32);
+      return 0 - 1;
+    }
+    if (st != tcp_state_closed()) && (wrapping_sub(now, t_last) > (30000000 as u32)) {
+      let _ = uart_puts("tcpsink: 30 s idle, giving up\n");
+      done = 1;
+    }
+    if (st == tcp_state_fin_wait()) || (st == tcp_state_closed_final()) || (st == tcp_state_closing()) {
+      done = 1;
+    }
+    let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+    let flen: i64 = netif_recv_frame(frame, 1514);
+    if flen > 0 {
+      n_frames = n_frames + 1;
+      if buf_read_u16_be(frame, 12) == (0x0800 as u32) { n_ipv4 = n_ipv4 + 1; }
+      if (buf_read_u16_be(frame, 12) == (0x0800 as u32)) && (ipv4_get_protocol(frame, 14) == (6 as u32)) && (tcp_get_dst_port(frame, 34) == port) {
+        n_tcp_port = n_tcp_port + 1;
+        if (tcp_get_flags(frame, 34) & tcp_flag_syn()) != (0 as u32) { n_syn = n_syn + 1; }
+        if tcp_conn_get_state(conn_id) == tcp_state_closed() {
+          let mi: i64 = 0;
+          while mi < 6 { let _ = buf_write_byte(dst_mac, mi as u32, buf_read_byte(frame, (6 + mi) as u32)); mi = mi + 1; }
+        }
+        let n: i64 = tcp_conn_handle_segment(conn_id, frame, flen, my_mac, dst_mac, payload, 1514);
+        if n > 0 {
+          if total == 0 { t_first = mmio_read_u32(TIMER_CLO); }
+          ctx = sha256_update_heap(ctx, payload, n);
+          total = total + n;
+          t_last = mmio_read_u32(TIMER_CLO);
+        }
+      }
+    }
+    let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+  }
+  let _ = netif_fg_session_set(0 as u32);
+  let digest: [u8; 32] = sha256_finalize(ref ctx);
+  let el: u32 = wrapping_sub(t_last, t_first);
+  let _ = uart_puts("tcpsink: received ");
+  let _ = uart_put_i64(total);
+  let _ = uart_puts(" bytes sha256=");
+  let di: i64 = 0;
+  while di < 32 { let _ = uart_put_hex_byte(digest[di] as u32); di = di + 1; }
+  let _ = uart_puts(" in ");
+  let _ = uart_put_i64(el as i64);
+  let _ = uart_puts(" us");
+  if el > (0 as u32) {
+    let _ = uart_puts(" (");
+    let _ = uart_put_i64((total * 1000000) / (el as i64));
+    let _ = uart_puts(" B/s)");
+  }
+  let _ = uart_puts("\n");
+  return 0;
+}
+

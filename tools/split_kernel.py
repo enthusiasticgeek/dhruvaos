@@ -87,8 +87,10 @@ def scan_items(lines):
                 j += 1
             e = j
         else:
+            # ends at the first line whose code (trailing // comment
+            # stripped) ends with ';' -- `const X: i64 = 5;  // note`
             j = i
-            while j < n and not lines[j].rstrip().endswith(';'):
+            while j < n and not re.sub(r'\s*//.*$', '', lines[j]).rstrip().endswith(';'):
                 j += 1
             e = j + 1
         items.append((s, e, head[0], head[1]))

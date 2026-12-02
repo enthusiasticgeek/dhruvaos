@@ -1,0 +1,1792 @@
+// kernel/services/update.vani -- kernel update: upload (UART/net), A/B slots, signatures, stage0 OTA, device key
+// (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
+
+fn devkey_otp_is_blank(otp: mut ref i64) -> i64 {
+  let i: i64 = 0;
+  while i < 32 { if buf_read_byte(otp, i as u32) != (0 as u32) { return 0; } i = i + 1; }
+  return 1;
+}
+
+// 1 = device key derived and ready, 0 = OTP not provisioned (or unreadable).
+fn devkey_ensure() -> i64 {
+  let st: u32 = devkey_ready_get();
+  if st == (1 as u32) { return 1; }
+  if st == (2 as u32) { return 0; }
+  let ikm: mut ref i64 = dhruva_scratch_slot(42, 40);
+  if devkey_otp_read(ikm) != 0 { return 0; }
+  if devkey_otp_is_blank(ikm) == 1 {
+    let _ = devkey_ready_set(2 as u32);
+    return 0;
+  }
+  let ser: mut ref i64 = dhruva_scratch_slot(41, 8);
+  if devkey_serial_read(ser) != 0 { return 0; }
+  let _ = buf_copy_bytes(ikm, 32 as u32, ser, 0 as u32, 8 as u32);
+  let salt: mut ref i64 = dhruva_scratch_slot(43, 32);
+  let _ = str_copy_to_buf("dhruva-devkey-v2", salt);
+  let prk: mut ref i64 = dhruva_scratch_slot(44, 32);
+  let _ = hkdf_extract(salt, 16, ikm, 40, prk);
+  let info: mut ref i64 = dhruva_scratch_slot(47, 32);
+  let t_s: mut ref i64 = dhruva_scratch_slot(45, 32);
+  let hin: mut ref i64 = dhruva_scratch_slot(46, 128);
+  let _ = str_copy_to_buf("dhruva critconfig key v2", info);
+  let _ = hkdf_expand(prk, 32, info, str_len_bytes("dhruva critconfig key v2"), 32, t_s, hin, devkey_cc_key_ptr());
+  let _ = str_copy_to_buf("dhruva media key v2", info);
+  let _ = hkdf_expand(prk, 32, info, str_len_bytes("dhruva media key v2"), 32, t_s, hin, devkey_media_key_ptr());
+  // wipe the root material from scratch
+  let z: i64 = 0;
+  while z < 40 { let _ = buf_write_byte(ikm, z as u32, 0 as u32); z = z + 1; }
+  z = 0;
+  while z < 32 { let _ = buf_write_byte(prk, z as u32, 0 as u32); let _ = buf_write_byte(t_s, z as u32, 0 as u32); z = z + 1; }
+  let _ = devkey_ready_set(1 as u32);
+  return 1;
+}
+
+fn kernelslot_state_block_a() -> i64 { return 9216; }
+
+fn kernelslot_state_block_b() -> i64 { return 9217; }
+
+fn kernelslot_a_base_block() -> i64 { return 10240; }
+
+fn kernelslot_b_base_block() -> i64 { return 22528; }
+
+fn kernelslot_size_bytes() -> i64 { return 12288 * 512; }
+
+// Standard IEEE 802.3/zlib CRC32 (reflected, poly 0xEDB88320) -- matches
+// test/kernel_slot_layout.py's zlib.crc32 and boot/stage0/stage0_main.c's
+// own crc32_bytes byte-for-byte; a third from-scratch implementation of
+// one completely standard algorithm (every language this record
+// crosses needs its own -- there's no shared library to link against
+// either stage-0 or the host tool).
+fn kernelslot_crc32(buf: mut ref i64, buf_len: i64) -> u32 {
+  let crc: u32 = 4294967295 as u32;
+  let i: i64 = 0;
+  while i < buf_len {
+    crc = crc ^ (buf_read_byte(buf, i as u32) as u32);
+    let j: i64 = 0;
+    while j < 8 {
+      if (crc & (1 as u32)) != (0 as u32) {
+        crc = (crc >> (1 as u32)) ^ (3988292384 as u32);
+      } else {
+        crc = crc >> (1 as u32);
+      }
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  return crc ^ (4294967295 as u32);
+}
+
+// Task #308 follow-up ("I need unattended debugging"/"reset reason"):
+// decodes last_reset_reason -- see stage0_main.c's own REASON_*
+// constants and the struct field's own comment for exactly how each
+// value gets decided.
+fn kernelslot_reset_reason_name(reason: u8) -> Str {
+  if reason == (1 as u8) {
+    return "clean reboot";
+  }
+  if reason == (2 as u8) {
+    return "watchdog/hang recovery";
+  }
+  if reason == (3 as u8) {
+    return "auto-fallback (bootlimit exceeded)";
+  }
+  return "power-on";
+}
+
+// Flattened: no nested struct (KernelSlotRecord embedding another
+// struct type is untested in this codebase, deliberately avoided).
+// `valid`/`chosen_block` are lookup metadata, not part of the on-disk
+// record itself -- kernelslot_build below only serializes the other
+// 11 fields.
+struct KernelSlotRecord {
+  valid: i64,
+  chosen_block: i64,
+  generation: u32,
+  active_slot: u8,
+  preferred_slot: u8,
+  last_reset_reason: u8,
+  attempt_count: u32,
+  bootlimit: u32,
+  slot_a_ready: u8,
+  slot_b_ready: u8,
+  slot_a_len: u32,
+  slot_b_len: u32,
+  slot_a_sha256: [u8; 32],
+  slot_b_sha256: [u8; 32],
+}
+
+fn kernelslot_record_crc_valid(raw: mut ref i64) -> i64 {
+  let magic: u32 = buf_read_u32_le(raw, 0);
+  if magic != (0x44485342 as u32) {
+    return 0;
+  }
+  let crc_stored: u32 = buf_read_u32_le(raw, 96);
+  let crc_actual: u32 = kernelslot_crc32(raw, 96);
+  if crc_actual != crc_stored {
+    return 0;
+  }
+  return 1;
+}
+
+// Only meaningful when kernelslot_record_crc_valid(raw) == 1 -- caller
+// checks first, same two-step shape as this file's other raw-block
+// parsers.
+fn kernelslot_parse(raw: mut ref i64, chosen_block: i64) -> KernelSlotRecord {
+  let sa: [u8; 32] = [0 as u8; 32];
+  let sb: [u8; 32] = [0 as u8; 32];
+  let i: i64 = 0;
+  while i < 32 {
+    sa[i] = buf_read_byte(raw, (32 + i) as u32) as u8;
+    sb[i] = buf_read_byte(raw, (64 + i) as u32) as u8;
+    i = i + 1;
+  }
+  return KernelSlotRecord {
+    valid: 1,
+    chosen_block: chosen_block,
+    generation: buf_read_u32_le(raw, 4),
+    active_slot: buf_read_byte(raw, 8) as u8,
+    preferred_slot: buf_read_byte(raw, 9) as u8,
+    last_reset_reason: buf_read_byte(raw, 10) as u8,
+    attempt_count: buf_read_u32_le(raw, 12),
+    bootlimit: buf_read_u32_le(raw, 16),
+    slot_a_ready: buf_read_byte(raw, 20) as u8,
+    slot_b_ready: buf_read_byte(raw, 21) as u8,
+    slot_a_len: buf_read_u32_le(raw, 24),
+    slot_b_len: buf_read_u32_le(raw, 28),
+    slot_a_sha256: sa,
+    slot_b_sha256: sb,
+  };
+}
+
+fn kernelslot_build(rec: ref KernelSlotRecord, out: mut ref i64) -> i64 {
+  let i: i64 = 0;
+  while i < 512 {
+    let _ = buf_write_byte(out, i as u32, 0 as u32);
+    i = i + 1;
+  }
+  let _ = buf_write_u32_le(out, 0, 0x44485342 as u32);
+  let _ = buf_write_u32_le(out, 4, rec.generation);
+  let _ = buf_write_byte(out, 8, rec.active_slot as u32);
+  let _ = buf_write_byte(out, 9, rec.preferred_slot as u32);
+  let _ = buf_write_byte(out, 10, rec.last_reset_reason as u32);
+  let _ = buf_write_u32_le(out, 12, rec.attempt_count);
+  let _ = buf_write_u32_le(out, 16, rec.bootlimit);
+  let _ = buf_write_byte(out, 20, rec.slot_a_ready as u32);
+  let _ = buf_write_byte(out, 21, rec.slot_b_ready as u32);
+  let _ = buf_write_u32_le(out, 24, rec.slot_a_len);
+  let _ = buf_write_u32_le(out, 28, rec.slot_b_len);
+  let j: i64 = 0;
+  while j < 32 {
+    let _ = buf_write_byte(out, (32 + j) as u32, rec.slot_a_sha256[j] as u32);
+    let _ = buf_write_byte(out, (64 + j) as u32, rec.slot_b_sha256[j] as u32);
+    j = j + 1;
+  }
+  let crc: u32 = kernelslot_crc32(out, 96);
+  let _ = buf_write_u32_le(out, 96, crc);
+  return 0;
+}
+
+// Reads both ping-pong copies, returns the CRC-valid one with the
+// higher generation (matching boot/stage0/stage0_main.c's own
+// identical tie-break). rec.valid==0 if neither copy is CRC-valid --
+// callers must check this before trusting any other field.
+fn kernelslot_lookup() -> KernelSlotRecord {
+  let buf: mut ref i64 = kernelslot_record_buf_get();
+
+  let status_a: i64 = sdhost_read_block(kernelslot_state_block_a(), buf);
+  let valid_a: i64 = if status_a == 0 { kernelslot_record_crc_valid(buf) } else { 0 };
+  let rec_a: KernelSlotRecord = kernelslot_parse(buf, kernelslot_state_block_a());
+
+  let status_b: i64 = sdhost_read_block(kernelslot_state_block_b(), buf);
+  let valid_b: i64 = if status_b == 0 { kernelslot_record_crc_valid(buf) } else { 0 };
+  let rec_b: KernelSlotRecord = kernelslot_parse(buf, kernelslot_state_block_b());
+
+  if (valid_a == 1) && (valid_b == 1) {
+    if rec_a.generation >= rec_b.generation {
+      return rec_a;
+    } else {
+      return rec_b;
+    }
+  }
+  if valid_a == 1 {
+    return rec_a;
+  }
+  if valid_b == 1 {
+    return rec_b;
+  }
+  let invalid: KernelSlotRecord = rec_a;
+  invalid.valid = 0;
+  return invalid;
+}
+
+fn kernelslot_stale_block(rec: ref KernelSlotRecord) -> i64 {
+  if rec.chosen_block == kernelslot_state_block_a() {
+    return kernelslot_state_block_b();
+  }
+  return kernelslot_state_block_a();
+}
+
+fn kernelslot_write_record(rec: ref KernelSlotRecord, block_num: i64) -> i64 {
+  let buf: mut ref i64 = kernelslot_record_buf_get();
+  let _ = kernelslot_build(rec, buf);
+  return sdhost_write_block(block_num, buf);
+}
+
+// ======================================================================
+// 2026-11-30 STAGE0 OVER WIFI (`stage0 status`, `stage0 net`).
+// One-time card prep (test/stage0_ota_prep.py) creates two fixed-size,
+// contiguous files on the FAT32 boot partition, STAGE0A.IMG/STAGE0B.IMG,
+// pads config.txt to one sector with `kernel=STAGE0A.IMG`, and writes this
+// geometry table to raw block 9840. An update writes the INACTIVE file's
+// data sectors (the FAT never changes), reads them back, then flips the one
+// A/B letter in the config.txt sector -- a single-sector write. The active
+// file is always taken from config.txt itself, never from the table, so an
+// interrupted update can't leave the two disagreeing. The Pi 1 firmware has
+// no boot fallback: a stage0 that verifies but can't boot needs the card
+// (edit config.txt back to the other file, or to kernel.img).
+// Signed with the kernel-signing key under its own tag, DHRUVA-S0SIG-v1, so
+// a kernel image can never be installed as stage0 (or the reverse); its own
+// header magic DS01 and its own command keep kernel uploads from touching it.
+// ======================================================================
+fn stage0ota_table_block() -> i64 { return 9840; }
+
+const STAGE0OTA_MAGIC: u32 = 0x54305344;   // "DS0T"
+
+fn stage0ota_table_load(t: mut ref i64) -> i64 {
+  if sdhost_read_block(stage0ota_table_block(), t) != 0 { return 0 - 1; }
+  if buf_read_u32_le(t, 0) != STAGE0OTA_MAGIC { return 0 - 2; }
+  if buf_read_u32_le(t, 4) != (1 as u32) { return 0 - 3; }
+  if kernelslot_crc32(t, 72) != buf_read_u32_le(t, 72) { return 0 - 4; }
+  let cap: u32 = buf_read_u32_le(t, 12);
+  if (cap < (4096 as u32)) || (cap > (65536 as u32)) || ((cap % (512 as u32)) != (0 as u32)) { return 0 - 5; }
+  if buf_read_u32_le(t, 28) >= (512 as u32) { return 0 - 6; }
+  return 0;
+}
+
+// 0 = A, 1 = B, negative = config sector doesn't look like the prepared one
+fn stage0ota_active_from_config(t: mut ref i64, cfg: mut ref i64) -> i64 {
+  if sdhost_read_block(buf_read_u32_le(t, 24) as i64, cfg) != 0 { return 0 - 1; }
+  let off: i64 = buf_read_u32_le(t, 28) as i64;
+  if off < 13 { return 0 - 2; }
+  let want: Str = "kernel=STAGE0";
+  let i: i64 = 0;
+  while i < 13 {
+    if buf_read_byte(cfg, (off - 13 + i) as u32) != (str_byte_at(want, i) as u32) { return 0 - 3; }
+    i = i + 1;
+  }
+  let c: u32 = buf_read_byte(cfg, off as u32);
+  if c == (0x41 as u32) { return 0; }
+  if c == (0x42 as u32) { return 1; }
+  return 0 - 4;
+}
+
+fn stage0ota_status() -> i64 {
+  let t: mut ref i64 = dhruva_scratch_slot(71, 512);
+  let r: i64 = stage0ota_table_load(t);
+  if r != 0 {
+    let _ = uart_puts("stage0: card not prepared for over-the-air updates (table at block 9840 missing/invalid, code ");
+    let _ = uart_put_i64(r);
+    let _ = uart_puts(") -- run test/stage0_ota_prep.py on the card once\n");
+    return 0;
+  }
+  let cfg: mut ref i64 = dhruva_scratch_slot(72, 512);
+  let a: i64 = stage0ota_active_from_config(t, cfg);
+  let _ = uart_puts("stage0: config.txt boots ");
+  let _ = uart_puts(if a == 0 { "STAGE0A.IMG" } else { if a == 1 { "STAGE0B.IMG" } else { "?? (config.txt sector not as prepared)" } });
+  let _ = uart_puts(", capacity ");
+  let _ = uart_put_i64(buf_read_u32_le(t, 12) as i64);
+  let _ = uart_puts(" bytes per file, updates so far ");
+  let _ = uart_put_i64(buf_read_u32_le(t, 32) as i64);
+  let _ = uart_puts("\n");
+  return 0;
+}
+
+fn stage0ota_contains(buf: mut ref i64, n: i64, needle: Str) -> i64 {
+  let m: i64 = str_len_bytes(needle);
+  let i: i64 = 0;
+  while i + m <= n {
+    let j: i64 = 0;
+    while (j < m) && (buf_read_byte(buf, (i + j) as u32) == (str_byte_at(needle, j) as u32)) { j = j + 1; }
+    if j == m { return 1; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn stage0ota_net_cmd(line_buf: mut ref i64, port: u32) -> i64 {
+  let _ = netif_fg_session_set(1 as u32);
+  let r: i64 = stage0ota_net_inner(line_buf, port);
+  let _ = netif_fg_session_set(0 as u32);
+  return r;
+}
+
+fn stage0ota_net_inner(line_buf: mut ref i64, port: u32) -> i64 {
+  let my_mac: mut ref i64 = shell_my_mac_scratch_get();
+  let _ = netif_get_mac(my_mac);
+  if tlsd_load_identity() != 0 { return 0 - 1; }
+  if kernelsig_load_pub() != 32 {
+    let _ = uart_puts("stage0 net: no trusted signing key provisioned -- refusing\n");
+    return 0 - 1;
+  }
+  let t: mut ref i64 = dhruva_scratch_slot(71, 512);
+  if stage0ota_table_load(t) != 0 {
+    let _ = stage0ota_status();
+    return 0 - 1;
+  }
+  let cfg: mut ref i64 = dhruva_scratch_slot(72, 512);
+  let active: i64 = stage0ota_active_from_config(t, cfg);
+  if active < 0 {
+    let _ = uart_puts("stage0 net: config.txt sector is not as prepared -- refusing\n");
+    return 0 - 1;
+  }
+  let target: i64 = 1 - active;
+  let cap: i64 = buf_read_u32_le(t, 12) as i64;
+  let _ = uart_puts("stage0 net: waiting for the uploader on ");
+  let _ = uart_put_ip(dhcp_state_get_leased_ip());
+  let _ = uart_puts(":");
+  let _ = uart_put_i64(port as i64);
+  let _ = uart_puts(" (target STAGE0");
+  let _ = uart_puts(if target == 0 { "A" } else { "B" });
+  let _ = uart_puts(".IMG)\n");
+  if tlsd_accept(my_mac, port, 300000000 as u32) != 0 { return 0 - 1; }
+  let rec: mut ref i64 = tlsd_p(TLSD_REC_OFF);
+  let img: mut ref i64 = dhruva_scratch_slot(70, 65536);
+  let have: i64 = 0;
+  let n: i64 = 0;
+  let pos: i64 = 0;
+  while have < 108 {
+    n = tlsd_app_read(my_mac, 30000000 as u32);
+    if n <= 0 {
+      let _ = uart_puts("stage0 net: connection ended inside the header\n");
+      let _ = tlsd_close(my_mac);
+      return 0 - 1;
+    }
+    pos = 0;
+    while (pos < n) && (have < 108) {
+      let _ = buf_write_byte(line_buf, have as u32, buf_read_byte(rec, pos as u32));
+      have = have + 1;
+      pos = pos + 1;
+    }
+  }
+  if (buf_read_byte(line_buf, 0 as u32) != (0x44 as u32)) || (buf_read_byte(line_buf, 1 as u32) != (0x53 as u32)) || (buf_read_byte(line_buf, 2 as u32) != (0x30 as u32)) || (buf_read_byte(line_buf, 3 as u32) != (0x31 as u32)) {
+    let _ = kunet_reply(my_mac, "FAIL bad header magic (expected DS01)\n");
+    let _ = tlsd_close(my_mac);
+    return 0 - 1;
+  }
+  let total: i64 = buf_read_u32_le(line_buf, 4 as u32) as i64;
+  if (total < 1024) || (total > cap) {
+    let _ = kunet_reply(my_mac, "FAIL stage0 length out of range\n");
+    let _ = tlsd_close(my_mac);
+    return 0 - 1;
+  }
+  let received: i64 = 0;
+  while pos < n {
+    if received >= total {
+      let _ = kunet_reply(my_mac, "FAIL more data than the header length\n");
+      let _ = tlsd_close(my_mac);
+      return 0 - 1;
+    }
+    let _ = buf_write_byte(img, received as u32, buf_read_byte(rec, pos as u32));
+    received = received + 1;
+    pos = pos + 1;
+  }
+  while received < total {
+    n = tlsd_app_read(my_mac, 30000000 as u32);
+    if n <= 0 {
+      let _ = uart_puts("stage0 net: connection ended after ");
+      let _ = uart_put_i64(received);
+      let _ = uart_puts(" bytes -- nothing written\n");
+      let _ = tlsd_close(my_mac);
+      return 0 - 1;
+    }
+    if (received + n) > total {
+      let _ = kunet_reply(my_mac, "FAIL more data than the header length\n");
+      let _ = tlsd_close(my_mac);
+      return 0 - 1;
+    }
+    let _ = tlsd_copy(img, received, rec, 0, n);
+    received = received + n;
+  }
+  // digest + signature (own tag) + content checks, before touching the card
+  let dg: mut ref i64 = dhruva_scratch_slot(73, 256);
+  let _ = sha256_hash(img, total, dg);
+  let k: i64 = 0;
+  let dmatch: i64 = 1;
+  while k < 32 {
+    if buf_read_byte(dg, k as u32) != buf_read_byte(line_buf, (12 + k) as u32) { dmatch = 0; }
+    k = k + 1;
+  }
+  if dmatch == 0 {
+    let _ = kunet_reply(my_mac, "FAIL SHA-256 mismatch -- nothing written\n");
+    let _ = tlsd_close(my_mac);
+    return 0 - 1;
+  }
+  let msg: mut ref i64 = kernelsig_msg_scratch_get();
+  let tag: Str = "DHRUVA-S0SIG-v1";
+  k = 0;
+  while k < 16 {
+    let b: u32 = if k < 15 { str_byte_at(tag, k) as u32 } else { 0 as u32 };
+    let _ = buf_write_byte(msg, k as u32, b);
+    k = k + 1;
+  }
+  let _ = buf_write_u32_le(msg, 16, total as u32);
+  k = 0;
+  while k < 32 { let _ = buf_write_byte(msg, (20 + k) as u32, buf_read_byte(dg, k as u32)); k = k + 1; }
+  let sigb: mut ref i64 = dhruva_scratch_slot(74, 64);
+  k = 0;
+  while k < 64 { let _ = buf_write_byte(sigb, k as u32, buf_read_byte(line_buf, (44 + k) as u32)); k = k + 1; }
+  let pk: mut ref i64 = kernelsig_pub_scratch_get();
+  if ed25519_verify_heap(pk, msg, 52, sigb) != 1 {
+    let _ = kunet_reply(my_mac, "FAIL signature not valid for the trusted key (stage0 tag) -- nothing written\n");
+    let _ = tlsd_close(my_mac);
+    return 0 - 1;
+  }
+  if stage0ota_contains(img, total, "A/B kernel-slot loader") == 0 {
+    let _ = kunet_reply(my_mac, "FAIL not a stage0 image (marker missing) -- nothing written\n");
+    let _ = tlsd_close(my_mac);
+    return 0 - 1;
+  }
+  // 1. write the inactive file (zero-padded to capacity), 2. read back
+  let lba: i64 = buf_read_u32_le(t, if target == 0 { 16 } else { 20 }) as i64;
+  let blk: mut ref i64 = dhruva_scratch_slot(75, 512);
+  let nb: i64 = cap / 512;
+  let bi: i64 = 0;
+  let wfail: i64 = 0;
+  while (bi < nb) && (wfail == 0) {
+    k = 0;
+    while k < 512 {
+      let o: i64 = bi * 512 + k;
+      let _ = buf_write_byte(blk, k as u32, if o < total { buf_read_byte(img, o as u32) } else { 0 as u32 });
+      k = k + 1;
+    }
+    if sdhost_write_block(lba + bi, blk) != 0 { wfail = 1; }
+    bi = bi + 1;
+  }
+  bi = 0;
+  while (bi < nb) && (wfail == 0) {
+    if sdhost_read_block(lba + bi, blk) != 0 { wfail = 2; }
+    k = 0;
+    while (k < 512) && (wfail == 0) {
+      let o: i64 = bi * 512 + k;
+      let want: u32 = if o < total { buf_read_byte(img, o as u32) } else { 0 as u32 };
+      if buf_read_byte(blk, k as u32) != want { wfail = 3; }
+      k = k + 1;
+    }
+    bi = bi + 1;
+  }
+  if wfail != 0 {
+    let _ = kunet_reply(my_mac, "FAIL writing/verifying the inactive stage0 file -- config.txt unchanged, old stage0 still boots\n");
+    let _ = tlsd_close(my_mac);
+    return 0 - 1;
+  }
+  // 3. flip the one letter in the config.txt sector, 4. verify
+  let off: i64 = buf_read_u32_le(t, 28) as i64;
+  let _ = buf_write_byte(cfg, off as u32, if target == 0 { 0x41 as u32 } else { 0x42 as u32 });
+  let cfg_lba: i64 = buf_read_u32_le(t, 24) as i64;
+  if sdhost_write_block(cfg_lba, cfg) != 0 {
+    let _ = kunet_reply(my_mac, "FAIL config.txt write -- check with 'stage0 status' before rebooting\n");
+    let _ = tlsd_close(my_mac);
+    return 0 - 1;
+  }
+  if stage0ota_active_from_config(t, cfg) != target {
+    let _ = kunet_reply(my_mac, "FAIL config.txt readback -- check with 'stage0 status' before rebooting\n");
+    let _ = tlsd_close(my_mac);
+    return 0 - 1;
+  }
+  // bookkeeping only (geometry unchanged): update count, last length/digest
+  let _ = buf_write_u32_le(t, 8, target as u32);
+  let _ = buf_write_u32_le(t, 32, buf_read_u32_le(t, 32) + (1 as u32));
+  let _ = buf_write_u32_le(t, 36, total as u32);
+  k = 0;
+  while k < 32 { let _ = buf_write_byte(t, (40 + k) as u32, buf_read_byte(dg, k as u32)); k = k + 1; }
+  let _ = buf_write_u32_le(t, 72, kernelslot_crc32(t, 72));
+  let _ = sdhost_write_block(stage0ota_table_block(), t);
+  let _ = uart_puts("stage0 net: installed ");
+  let _ = uart_put_i64(total);
+  let _ = uart_puts(" bytes as STAGE0");
+  let _ = uart_puts(if target == 0 { "A" } else { "B" });
+  let _ = uart_puts(".IMG; config.txt now boots it (takes effect on the next reboot)\n");
+  let _ = kunet_reply(my_mac, if target == 0 { "OK stage0 installed as STAGE0A.IMG\n" } else { "OK stage0 installed as STAGE0B.IMG\n" });
+  let _ = tlsd_close(my_mac);
+  return 0;
+}
+
+// Task #308 Phase 5: called once, immediately after the existing,
+// unconditional "PASS\n" banner further below -- a kernel that reached
+// PASS is, by definition, healthy enough to run the shell, so this
+// confirms that to the NEXT boot by resetting attempt_count back to 0
+// for whichever slot stage-0 says it just booted (boot_diag_get_boot_
+// slot_index(), stashed from r0 by boot/rpi1/boot.S's own first
+// instructions). Deliberately never touches active_slot or
+// preferred_slot -- which slot to prefer stays a fully separate, manual
+// `kernelslot activate` decision (the user's own confirmed "lasting
+// switch" semantics), not something a successful boot should silently
+// change.
+//
+// Only acts when the booted slot matches the record's own active_slot:
+// a mismatch means stage-0 and this kernel disagree about what's
+// running (stale/corrupt record, or this kernel was loaded directly
+// rather than chain-loaded through stage-0 at all) -- guessing which
+// side is right is worse than leaving the counter alone until a real
+// stage-0 boot resolves it. A no-op (no SD write) when the counter is
+// already 0, the common case once a slot has been confirmed good once.
+// 2026-11-30: mark the upload's TARGET slot not-ready before any of its
+// blocks are overwritten. Without this a partial upload (link loss, reset)
+// left the slot flagged ready=1 with half-new data; activating it (or a
+// later fallback to it) made stage0 fail its SHA-256 check and halt until
+// the boot limit forced the other slot (seen on real HW 2026-11-30). The
+// final commit sets ready=1 again with the new length/SHA. Idempotent: no
+// write if the slot is already not-ready (resumed uploads).
+fn kernelslot_invalidate_target(target: u32) -> i64 {
+  let lookup: KernelSlotRecord = kernelslot_lookup();
+  if lookup.valid != 1 { return 0 - 1; }
+  if (target as u8) == lookup.active_slot { return 0 - 1; }   // never the running slot
+  let cur_ready: u8 = if target == (0 as u32) { lookup.slot_a_ready } else { lookup.slot_b_ready };
+  if cur_ready == (0 as u8) { return 0; }
+  let stale: i64 = kernelslot_stale_block(ref lookup);
+  let new_rec: KernelSlotRecord = KernelSlotRecord {
+    valid: 1, chosen_block: lookup.chosen_block,
+    generation: lookup.generation + 1,
+    active_slot: lookup.active_slot,
+    preferred_slot: lookup.preferred_slot,
+    last_reset_reason: lookup.last_reset_reason,
+    attempt_count: lookup.attempt_count,
+    bootlimit: lookup.bootlimit,
+    slot_a_ready: if target == (0 as u32) { 0 as u8 } else { lookup.slot_a_ready },
+    slot_b_ready: if target == (1 as u32) { 0 as u8 } else { lookup.slot_b_ready },
+    slot_a_len: lookup.slot_a_len,
+    slot_b_len: lookup.slot_b_len,
+    slot_a_sha256: lookup.slot_a_sha256,
+    slot_b_sha256: lookup.slot_b_sha256,
+  };
+  return kernelslot_write_record(ref new_rec, stale);
+}
+
+// 2026-10-23 (resumable chunked upload, user request: "keep track
+// successful chunk transfer to know where to resume if stalled at
+// prior attempt... divide 3MB kernel file into 10 chunks... needs
+// attempt limit as well as timeout or board boots last known good
+// slot"). Same ping-pong-block/generation-tie-break convention as
+// KernelSlotRecord just above, deliberately a SEPARATE block pair
+// (9218/9219, immediately after the slot-state record's own 9216/
+// 9217) rather than sharing a block with it -- this record is purely
+// advisory (a crash losing it just means the next attempt restarts
+// from chunk 0, never anything stage0 depends on to boot), so it gets
+// its own blast radius, never risking a read-modify-write mistake
+// touching the boot-critical slot-state fields.
+//
+// Safety property this whole mechanism leans on, verified by
+// construction: nothing below ever writes active_slot/preferred_slot
+// (KernelSlotRecord's own fields) or ready flags except the EXISTING,
+// unchanged `kernelupload commit` path, which only runs once ALL
+// chunks are confirmed. A chunked upload that stalls, fails
+// repeatedly, or is abandoned therefore leaves the CURRENTLY ACTIVE
+// slot completely untouched -- the board keeps booting it exactly as
+// if no upload had ever been attempted, with no separate "fallback"
+// logic needed here at all.
+fn kernelupload_chunk_state_block_a() -> i64 { return 9218; }
+
+fn kernelupload_chunk_state_block_b() -> i64 { return 9219; }
+
+// 2026-10-23: how many times `kernelupload chunkbegin` may RESUME an
+// already-in-progress upload (one increment per watchdog-reboot-
+// triggered restart, NOT per individual chunk retry -- see
+// shell_dispatch_kernelupload_chunkbegin's own comment) before this
+// mechanism refuses to continue at all, forcing an explicit
+// `kernelupload chunkabort` before anything further is accepted. Low
+// enough to genuinely bound a bootloop (5 resumes x whatever a single
+// attempt's own real-world duration is, stays a bounded, human-
+// noticeable amount of time, never indefinite), high enough that a
+// single unlucky stall (the exact real-HW class this whole session
+// chased) doesn't burn the whole budget on its own.
+const KERNELUPLOAD_CHUNK_ATTEMPT_LIMIT: i64 = 5;
+
+struct KernelUploadChunkProgress {
+  valid: i64,
+  chosen_block: i64,
+  generation: u32,
+  target_slot: u32,
+  total_len: u32,
+  chunk_size: u32,
+  chunk_count: u32,
+  chunks_confirmed: u32,
+  attempt_count: u32,
+  final_sha256: [u8; 32],
+}
+
+fn kernelupload_chunk_progress_crc_valid(raw: mut ref i64) -> i64 {
+  let magic: u32 = buf_read_u32_le(raw, 0);
+  if magic != (0x4B554350 as u32) {
+    return 0;
+  }
+  let crc_stored: u32 = buf_read_u32_le(raw, 64);
+  let crc_actual: u32 = kernelslot_crc32(raw, 64);
+  if crc_actual != crc_stored {
+    return 0;
+  }
+  return 1;
+}
+
+fn kernelupload_chunk_progress_parse(raw: mut ref i64, chosen_block: i64) -> KernelUploadChunkProgress {
+  let sha: [u8; 32] = [0 as u8; 32];
+  let i: i64 = 0;
+  while i < 32 {
+    sha[i] = buf_read_byte(raw, (32 + i) as u32) as u8;
+    i = i + 1;
+  }
+  return KernelUploadChunkProgress {
+    valid: 1,
+    chosen_block: chosen_block,
+    generation: buf_read_u32_le(raw, 4),
+    target_slot: buf_read_u32_le(raw, 8),
+    total_len: buf_read_u32_le(raw, 12),
+    chunk_size: buf_read_u32_le(raw, 16),
+    chunk_count: buf_read_u32_le(raw, 20),
+    chunks_confirmed: buf_read_u32_le(raw, 24),
+    attempt_count: buf_read_u32_le(raw, 28),
+    final_sha256: sha,
+  };
+}
+
+fn kernelupload_chunk_progress_build(rec: ref KernelUploadChunkProgress, out: mut ref i64) -> i64 {
+  let i: i64 = 0;
+  while i < 512 {
+    let _ = buf_write_byte(out, i as u32, 0 as u32);
+    i = i + 1;
+  }
+  let _ = buf_write_u32_le(out, 0, 0x4B554350 as u32);
+  let _ = buf_write_u32_le(out, 4, rec.generation);
+  let _ = buf_write_u32_le(out, 8, rec.target_slot);
+  let _ = buf_write_u32_le(out, 12, rec.total_len);
+  let _ = buf_write_u32_le(out, 16, rec.chunk_size);
+  let _ = buf_write_u32_le(out, 20, rec.chunk_count);
+  let _ = buf_write_u32_le(out, 24, rec.chunks_confirmed);
+  let _ = buf_write_u32_le(out, 28, rec.attempt_count);
+  let j: i64 = 0;
+  while j < 32 {
+    let _ = buf_write_byte(out, (32 + j) as u32, rec.final_sha256[j] as u32);
+    j = j + 1;
+  }
+  let crc: u32 = kernelslot_crc32(out, 64);
+  let _ = buf_write_u32_le(out, 64, crc);
+  return 0;
+}
+
+// rec.valid==0 if neither ping-pong copy is CRC-valid, OR if the
+// higher-generation valid copy has chunk_count==0 -- the deliberate
+// "cleared, nothing in progress" sentinel (see kernelupload_chunk_
+// progress_clear's own comment below for why a real invalidation,
+// corrupting the magic/CRC, is NOT how that's represented here).
+fn kernelupload_chunk_progress_lookup() -> KernelUploadChunkProgress {
+  let buf: mut ref i64 = kernelupload_chunk_record_buf_get();
+
+  let status_a: i64 = sdhost_read_block(kernelupload_chunk_state_block_a(), buf);
+  let valid_a: i64 = if status_a == 0 { kernelupload_chunk_progress_crc_valid(buf) } else { 0 };
+  let rec_a: KernelUploadChunkProgress = kernelupload_chunk_progress_parse(buf, kernelupload_chunk_state_block_a());
+
+  let status_b: i64 = sdhost_read_block(kernelupload_chunk_state_block_b(), buf);
+  let valid_b: i64 = if status_b == 0 { kernelupload_chunk_progress_crc_valid(buf) } else { 0 };
+  let rec_b: KernelUploadChunkProgress = kernelupload_chunk_progress_parse(buf, kernelupload_chunk_state_block_b());
+
+  let chosen: KernelUploadChunkProgress = if (valid_a == 1) && (valid_b == 1) {
+    if rec_a.generation >= rec_b.generation { rec_a } else { rec_b }
+  } else {
+    if valid_a == 1 { rec_a } else { if valid_b == 1 { rec_b } else { rec_a } }
+  };
+  if (valid_a == 0) && (valid_b == 0) {
+    let invalid: KernelUploadChunkProgress = chosen;
+    invalid.valid = 0;
+    return invalid;
+  }
+  if chosen.chunk_count == (0 as u32) {
+    let cleared: KernelUploadChunkProgress = chosen;
+    cleared.valid = 0;
+    return cleared;
+  }
+  return chosen;
+}
+
+fn kernelupload_chunk_progress_stale_block(rec: ref KernelUploadChunkProgress) -> i64 {
+  if rec.chosen_block == kernelupload_chunk_state_block_a() {
+    return kernelupload_chunk_state_block_b();
+  }
+  return kernelupload_chunk_state_block_a();
+}
+
+fn kernelupload_chunk_progress_write(rec: ref KernelUploadChunkProgress, block_num: i64) -> i64 {
+  let buf: mut ref i64 = kernelupload_chunk_record_buf_get();
+  let _ = kernelupload_chunk_progress_build(rec, buf);
+  return sdhost_write_block(block_num, buf);
+}
+
+// Called once a chunked upload's own `kernelupload commit` succeeds
+// (the whole image is verified and the slot is marked ready -- see
+// that command's own call to this function), or by `kernelupload
+// chunkabort`. Writes chunk_count=0 to whichever block is currently
+// STALE relative to the last real lookup, which is what makes the
+// NEXT lookup's own generation tie-break pick THIS cleared copy --
+// deliberately not a magic/CRC corruption (an actually-invalid block
+// would just make lookup silently fall back to the OTHER, still-
+// "in progress" copy instead of reporting "nothing in progress").
+fn kernelupload_chunk_progress_clear() -> i64 {
+  let lookup: KernelUploadChunkProgress = kernelupload_chunk_progress_lookup();
+  let prior_gen: u32 = lookup.generation;
+  let stale: i64 = if lookup.chosen_block == kernelupload_chunk_state_block_a() { kernelupload_chunk_state_block_b() } else { kernelupload_chunk_state_block_a() };
+  let empty: [u8; 32] = [0 as u8; 32];
+  let cleared: KernelUploadChunkProgress = KernelUploadChunkProgress {
+    valid: 0, chosen_block: stale,
+    generation: prior_gen + (1 as u32),
+    target_slot: 0 as u32, total_len: 0 as u32, chunk_size: 0 as u32,
+    chunk_count: 0 as u32, chunks_confirmed: 0 as u32, attempt_count: 0 as u32,
+    final_sha256: empty,
+  };
+  return kernelupload_chunk_progress_write(ref cleared, stale);
+}
+
+// Shared by `kernelupload chunkverify` (one chunk's own range) -- NOT
+// used by the existing, unchanged `kernelupload commit` (which keeps
+// its own inline readback loop exactly as it was before this round;
+// duplicated here deliberately rather than refactored, so a mistake
+// in this NEW code path can never affect the already-proven commit
+// path). Fresh sha256_init() each call -- no dependency on any
+// incremental ctx, so this is correct even immediately after a reboot
+// mid-upload, which is the entire point of this mechanism.
+fn kernelupload_chunk_verify_range(base_block: i64, range_len: i64, want_sha256: mut ref i64) -> i64 {
+  let block_buf: mut ref i64 = kernelupload_block_buf_get();
+  let ctx: Sha256Ctx = sha256_init();
+  let nblocks: i64 = (range_len + 511) / 512;
+  let partial_bytes: i64 = range_len % 512;
+  let rb: i64 = 0;
+  while rb < nblocks {
+    // Same missing-watchdog-kick bug as kernelupload commit's own
+    // readback loop (see that loop's own 2026-11-22 comment) -- same
+    // fix, same reason, before a sufficiently large chunk range can
+    // hit the same self-reset mid-verify.
+    if hardware_is_real_hw_get() == (1 as u32) {
+      let _ = watchdog_kick();
+    }
+    let rstatus: i64 = sdhost_read_block(base_block + rb, block_buf);
+    if rstatus != 0 {
+      return 0 - 1;
+    }
+    let is_last: i64 = if (rb + 1) == nblocks { 1 } else { 0 };
+    let valid_in_block: i64 = if is_last == 1 { (if partial_bytes == 0 { 512 } else { partial_bytes }) } else { 512 };
+    let chunk1: [u8; 256] = zero256_bytes();
+    let chunk2: [u8; 256] = zero256_bytes();
+    let ci: i64 = 0;
+    while ci < 256 {
+      chunk1[ci] = buf_read_byte(block_buf, ci as u32) as u8;
+      ci = ci + 1;
+    }
+    let first_n: i64 = if valid_in_block < 256 { valid_in_block } else { 256 };
+    ctx = sha256_update(ref ctx, mut ref chunk1, first_n);
+    if valid_in_block > 256 {
+      let cj: i64 = 0;
+      while cj < 256 {
+        chunk2[cj] = buf_read_byte(block_buf, (256 + cj) as u32) as u8;
+        cj = cj + 1;
+      }
+      ctx = sha256_update(ref ctx, mut ref chunk2, valid_in_block - 256);
+    }
+    rb = rb + 1;
+  }
+  let digest: [u8; 32] = sha256_finalize(ref ctx);
+  let cmp_buf: mut ref i64 = dharafs_sd_scratch_get();
+  let di: i64 = 0;
+  while di < 32 {
+    let _ = buf_write_byte(cmp_buf, di as u32, digest[di] as u32);
+    di = di + 1;
+  }
+  if sha256_bytes_equal(cmp_buf, want_sha256, 32) != 1 {
+    return 1;
+  }
+  return 0;
+}
+
+// Persistent incremental SHA-256 context for `kernelupload chunk` --
+// serialized into kernelupload_sha_ctx's 112-byte scratch between
+// separate shell-command invocations (vani-crypto-hash's own Sha256Ctx
+// only lives as long as a single function call otherwise). carry_len/
+// total_len stored as their low 32 bits only -- safe here since one
+// kernelupload session is bounded by the 6MiB slot size, nowhere near
+// either field's full 64-bit range.
+fn kernelupload_ctx_load() -> Sha256Ctx {
+  let buf: mut ref i64 = kernelupload_sha_ctx_get();
+  let h: [u32; 8] = [0 as u32; 8];
+  let i: i64 = 0;
+  while i < 8 {
+    h[i] = buf_read_u32_le(buf, i * 4);
+    i = i + 1;
+  }
+  let carry: [u8; 64] = [0 as u8; 64];
+  let j: i64 = 0;
+  while j < 64 {
+    carry[j] = buf_read_byte(buf, (32 + j) as u32) as u8;
+    j = j + 1;
+  }
+  let carry_len: i64 = buf_read_u32_le(buf, 96) as i64;
+  let total_len: u64 = buf_read_u32_le(buf, 100) as u64;
+  return Sha256Ctx { h: h, carry: carry, carry_len: carry_len, total_len: total_len };
+}
+
+fn kernelupload_ctx_store(ctx: ref Sha256Ctx) -> i64 {
+  let buf: mut ref i64 = kernelupload_sha_ctx_get();
+  let i: i64 = 0;
+  while i < 8 {
+    let _ = buf_write_u32_le(buf, i * 4, ctx.h[i]);
+    i = i + 1;
+  }
+  let j: i64 = 0;
+  while j < 64 {
+    let _ = buf_write_byte(buf, (32 + j) as u32, ctx.carry[j] as u32);
+    j = j + 1;
+  }
+  let _ = buf_write_u32_le(buf, 96, ctx.carry_len as u32);
+  let _ = buf_write_u32_le(buf, 100, ctx.total_len as u32);
+  return 0;
+}
+
+// 2026-11-29: while a WiFi upload processes a record (SHA + SD batch
+// writes, ~20 ms), keep pulling frames into tlsd's receive ring so the
+// dongle never overflows and the sender keeps going. Only into free ring
+// space that can hold a full window plus a segment; stops at the first
+// empty poll (one costs ~2.5 ms). The record being processed lives in a
+// separate buffer (TLSD_REC_OFF), which pumping never touches.
+fn kunet_pump_some() -> i64 {
+  let my_mac: mut ref i64 = shell_my_mac_scratch_get();
+  // short bulk-IN polls (~0.25 ms, default ~3 ms): only take frames that
+  // are already waiting in the dongle, never sit idle in here
+  let _ = wifi_bulkin_cap_set(1500 as u32);
+  let k: i64 = 0;
+  let go: i64 = 1;
+  let iters: i64 = 0;
+  while (go == 1) && (k < 6) && (iters < 12) {   // bounded even if only non-data frames keep arriving
+    iters = iters + 1;
+    if tlsd_rx_window_now() < (5840 as u32) { go = 0; }
+    else {
+      // stop only when no USB transfer arrived (a beacon is not "empty")
+      let rx_c0: u32 = wifi_bulkin_ok_get();
+      if tlsd_pump_once(my_mac) <= 0 {
+        if wifi_bulkin_ok_get() == rx_c0 { go = 0; }
+      } else { k = k + 1; }
+    }
+  }
+  let _ = wifi_bulkin_cap_set(0 as u32);
+  return k;
+}
+
+fn kernelupload_accumulate_bytes(src_buf: mut ref i64, count: i64) -> i64 {
+  let total_len: i64 = kernelupload_total_len_get() as i64;
+  let target_slot: u32 = kernelupload_target_slot_get();
+  // 2026-10-23 (resumable chunked upload): chunk_base_block_offset is 0
+  // for the legacy `kernelupload stream`; nonzero only while
+  // `kernelupload resumechunk` streams a chunk with index > 0.
+  let base_block: i64 = (if target_slot == (0 as u32) { kernelslot_a_base_block() } else { kernelslot_b_base_block() }) + (kernelupload_chunk_base_block_offset_get() as i64);
+  let block_buf: mut ref i64 = kernelupload_block_buf_get();
+  let ctx: Sha256Ctx = kernelupload_ctx_load();
+
+  // 2026-11-29 (upload profile: SD writes 29 s, SHA + copy 5.7 s per 4 MB):
+  // bytes are copied in spans, each completed block is staged in the
+  // multi-block batch (sd_mb_block) and hashed in place there, and the
+  // batch is written with one CMD25 (sdhost_write_batch). The batch is
+  // always flushed before this call returns, so a partial block is the
+  // only state carried across calls -- in block_buf, exactly as before
+  // (kernelupload_commit_cmd writes and hashes that tail).
+  let batch_first: i64 = 0 - 1;
+  let batch_n: i64 = 0;
+  let bi: i64 = 0;
+  let status: i64 = 0;
+  while (bi < count) && (status == 0) {
+    let off_in_block: i64 = total_len % 512;
+    let take0: i64 = 512 - off_in_block;
+    let take: i64 = if (count - bi) < take0 { count - bi } else { take0 };
+    let _ = dh_memcpy_off(block_buf, off_in_block as u32, src_buf, bi as u32, take as u32);
+    total_len = total_len + take;
+    bi = bi + take;
+    if (total_len % 512) == 0 {
+      let block_index: i64 = (total_len / 512) - 1;
+      if batch_n == 0 { batch_first = block_index; }
+      let _ = dh_memcpy_off(sd_mb_block(batch_n as u32), 0 as u32, block_buf, 0 as u32, 512 as u32);
+      let th0: u32 = mmio_read_u32(TIMER_CLO);
+      ctx = sha256_update(ref ctx, sd_mb_half(batch_n as u32, 0 as u32), 256);
+      ctx = sha256_update(ref ctx, sd_mb_half(batch_n as u32, 1 as u32), 256);
+      let _ = kuprof_add(14 as u32, wrapping_sub(mmio_read_u32(TIMER_CLO), th0));   // SHA
+      batch_n = batch_n + 1;
+    }
+    if (batch_n == 16) || ((batch_n > 0) && (bi >= count)) {
+      let sdw_t0: u32 = mmio_read_u32(TIMER_CLO);
+      let wstatus: i64 = sdhost_write_batch(base_block + batch_first, batch_n);
+      // TIMER_CLO wraps every ~71.6 min: wrapping_sub, never plain `-`
+      // (2026-11-01 real-HW panic).
+      let sdw_us: u32 = wrapping_sub(mmio_read_u32(TIMER_CLO), sdw_t0);
+      let _ = kuprof_add(13 as u32, sdw_us);   // total SD write time
+      if kunet_pump_get() == (1 as u32) {
+        let _ = kuprof_add(15 as u32, kunet_pump_some() as u32);   // frames taken mid-processing
+      }
+      if sdw_us > kernelupload_sd_write_worst_us_get() {
+        let _ = kernelupload_sd_write_worst_us_set(sdw_us);
+      }
+      if wstatus != 0 {
+        // report progress only up to the last block known written
+        total_len = batch_first * 512;
+        status = 0 - 1;
+      }
+      batch_n = 0;
+    }
+  }
+  if status != 0 {
+    let _ = kernelupload_total_len_set(total_len as u32);
+    return 0 - 1;
+  }
+  let _ = kernelupload_ctx_store(ref ctx);
+  let _ = kernelupload_total_len_set(total_len as u32);
+  return 0;
+}
+
+const KERNELUPLOAD_RX_RING_MASK: i64 = 4095;
+
+// 2026-10-23 (aged-SD-card stall investigation, true ACK-driven flow
+// control): was 65536, a pure progress heartbeat the host never
+// waited on. Reduced to 512 (one SD block -- matches sdhost_write_
+// block's own per-call boundary in kernelupload_accumulate_bytes) so
+// test/kernel_upload.py's send_raw_ack_paced can treat this ACK as a
+// real flow-control signal: it blocks the NEXT window's send on
+// seeing this board confirm the PREVIOUS window (<=KERNELUPLOAD_ACK_
+// INTERVAL_BYTES, grown past 512 since -- see that constant's own
+// header below) was fully absorbed -- ring-popped, SD-written (including any wedge
+// retries), hashed -- before any more bytes leave the host. That
+// guarantees zero bytes are ever in flight while sdhost_write_block's
+// own masked (IRQ+FIQ disabled) critical section is running, however
+// long it actually takes on a given card -- see
+// kernelupload_sd_write_worst_us's own header (boot/
+// kernelupload_state.S) for the real-HW measurement (139ms on a
+// 13-year-old card) that motivated this over the old fixed-delay host
+// pacing it replaces.
+//
+// REVERTED 2026-11-10 (real-HW investigation, recurring kernelupload
+// stream overruns: "RXDIAG: overrun_count" genuinely incrementing,
+// not the rare physical-adapter-drop class an earlier investigation
+// characterized -- that one specifically measured overrun_count==0
+// throughout; this one doesn't). Root-caused to exactly the race the
+// 2026-11-08 growth below (512->2048) introduced and never checked
+// for: kernelupload_rx_ring_pop_batch is NON-BLOCKING (returns
+// whatever's in the ring right now, up to max_count, not "wait for
+// the full amount") -- see its own header. task_f's streaming loop
+// busy-polls it in a tight loop and hands WHATEVER it gets straight
+// to kernelupload_accumulate_bytes, which fires an IRQ+FIQ-masked
+// sdhost_write_block (measured up to ~140ms on this hardware, see
+// kernelupload_sd_write_worst_us's own header) the instant its own
+// running total crosses ANY 512-byte boundary -- it does not wait for
+// a full ACK-interval's worth of bytes first. With the interval at
+// 2048 (4 blocks), the host's own send_raw_ack_paced sends all 2048
+// bytes of one window in a single continuous burst with NO pause
+// until the window's own trailing ACK -- so on an early poll, before
+// the LATER 3 blocks of that same window have even finished arriving
+// over the wire, task_f can already be deep inside block 1's masked
+// write. Any UART bytes arriving during that mask (for blocks 2-4 of
+// the SAME in-flight window) overflow the PL011's 16-byte hardware
+// FIFO (which drains in ~1.4ms at 115200 baud, nowhere close to a
+// ~140ms mask) and are silently lost -- not a rare edge case, close
+// to guaranteed whenever any one block's write is slow relative to
+// how fast the REST of that window arrives, which this card's own
+// measured timings make common, not rare. The send_raw_ack_paced
+// docstring's own "zero bytes ever in flight while a masked write is
+// in progress... unaffected either way [by the interval's value]"
+// claim was simply wrong for any interval > 512: it reasoned about
+// the gap BETWEEN windows (correctly protected, host blocks for the
+// ACK) and never accounted for task_f's own incremental, early-write-
+// as-soon-as-one-block-is-ready behavior WITHIN a window. The ONLY
+// value of this constant that is actually safe is one SD block (512):
+// with exactly one write per ACK interval, the single write that
+// CAN happen has, by construction, already consumed every byte of
+// its own interval -- there is no "rest of the window" still arriving
+// over the wire for it to race against. This closes that gap, trading
+// back the 2026-11-08 throughput win (fewer round trips) for
+// correctness -- the lock-contention problem that growth was chasing
+// (~0.5-1.5s of dhruva_prio_lock(2) contention per window, see this
+// constant's own prior header, preserved in git history) is real but
+// separate, and needs its own fix that doesn't reopen this race --
+// not yet attempted.
+const KERNELUPLOAD_ACK_INTERVAL_BYTES: u32 = 512;
+
+// TASK #355 round 2: push ONE byte -- called ONLY from irq_dispatch
+// (the ring's sole producer, always interrupt context). O(1), no
+// loop, no SD/sha256 -- see kernelupload_rx_ring_buf's own header
+// comment (boot/kernelupload_state.S) for why this needs no masking.
+// Returns -1 (byte dropped) if the ring is genuinely full -- sized
+// with real margin (see that same comment) so this is not expected to
+// ever actually happen, but a dropped byte here fails safely: it
+// shows up as a total_len that falls short of the stream's own
+// declared length, which the commit step's length check (already
+// existing, unchanged) will catch rather than silently accepting a
+// truncated image.
+fn kernelupload_rx_ring_push(c: u32) -> i64 {
+  let head: i64 = kernelupload_rx_ring_head_get() as i64;
+  let tail: i64 = kernelupload_rx_ring_tail_get() as i64;
+  let next_head: i64 = (head + 1) & KERNELUPLOAD_RX_RING_MASK;
+  if next_head == tail {
+    return -1;
+  }
+  let buf: mut ref i64 = kernelupload_rx_ring_buf_get();
+  let _ = buf_write_byte(buf, head as u32, c);
+  let _ = kernelupload_rx_ring_head_set(next_head as u32);
+  return 0;
+}
+
+// Pop up to max_count bytes into dst -- called ONLY from task_f (the
+// ring's sole consumer), busy-polling while kernelupload_stream_
+// active==1. Not WCET-bounded (task_f, like shell_dispatch, is
+// deliberately never given a #[wcet(...)] tag -- see task_f's own
+// header comment), so a plain `while` is fine here, unlike anything
+// called from irq_dispatch.
+fn kernelupload_rx_ring_pop_batch(dst: mut ref i64, max_count: i64) -> i64 {
+  let n: i64 = 0;
+  while n < max_count {
+    let head: i64 = kernelupload_rx_ring_head_get() as i64;
+    let tail: i64 = kernelupload_rx_ring_tail_get() as i64;
+    if head == tail {
+      return n;
+    }
+    let buf: mut ref i64 = kernelupload_rx_ring_buf_get();
+    let c: u32 = buf_read_byte(buf, tail as u32);
+    let _ = buf_write_byte(dst, n as u32, c);
+    let next_tail: i64 = (tail + 1) & KERNELUPLOAD_RX_RING_MASK;
+    let _ = kernelupload_rx_ring_tail_set(next_tail as u32);
+    n = n + 1;
+  }
+  return n;
+}
+
+// TASK #355: periodic liveness/progress signal for `kernelupload
+// stream`, sent every 64KB from task_f's own new streaming branch
+// (round 2: moved out of irq_dispatch along with the rest of the
+// SD/sha256 work -- see that branch's own comment). Still built from
+// the same IRQ-safe-only primitives (uart_putc_nonblocking/uart_put_
+// hex32_irq) purely because they already existed and work fine from
+// task level too, not because this still runs in interrupt context.
+// (uart_putc_nonblocking/uart_put_hex32_irq, same discipline as
+// spn_shadow_report_mismatch's own header comment). Includes a cheap
+// first-4-bytes prefix of the running SHA-256 digest-so-far: cloning
+// the persisted ctx and finalizing the CLONE is a bounded, fixed-cost
+// operation (sha256_finalize only ever processes the last <64-byte
+// partial block plus an 8-byte length field -- the cost of everything
+// already folded into ctx.h by prior sha256_update calls is NOT
+// re-done), so this never grows more expensive as the transfer gets
+// longer, and never touches the real persisted ctx kernelupload_
+// accumulate_bytes is still actively extending. This is a genuine,
+// real integrity signal (not just a progress heartbeat) -- a dropped
+// or corrupted byte earlier in the stream changes every digest prefix
+// printed after it, so a host watching these can abort on the first
+// divergence instead of only finding out at the very end via commit's
+// own (still authoritative, unchanged) full-file check.
+fn kernelupload_stream_report_ack(total_len: u32) -> i64 {
+  let snapshot: Sha256Ctx = kernelupload_ctx_load();
+  let digest: [u8; 32] = sha256_finalize(ref snapshot);
+  let pfx: u32 = ((digest[0] as u32) << (24 as u32)) | ((digest[1] as u32) << (16 as u32)) | ((digest[2] as u32) << (8 as u32)) | (digest[3] as u32);
+  let _ = uart_putc_nonblocking(65);  // A
+  let _ = uart_putc_nonblocking(67);  // C
+  let _ = uart_putc_nonblocking(75);  // K
+  let _ = uart_putc_nonblocking(32);  // ' '
+  let _ = uart_put_hex32_irq(total_len);
+  let _ = uart_putc_nonblocking(32);  // ' '
+  let _ = uart_put_hex32_irq(pfx);
+  let _ = uart_putc_nonblocking(13);
+  let _ = uart_putc_nonblocking(10);
+  return 0;
+}
+
+// Sent once, the instant task_f's own streaming branch sees total_len
+// reach the stream's own declared length -- tells the host the raw-binary phase
+// is over and normal shell-line processing has resumed, so it's safe
+// to send the EXISTING, unchanged `kernelupload commit <len>
+// <sha256>` command next (full readback-and-rehash verification
+// happens there, same as the `chunk` path always did).
+fn kernelupload_stream_report_done(total_len: u32) -> i64 {
+  let _ = uart_putc_nonblocking(68);  // D
+  let _ = uart_putc_nonblocking(79);  // O
+  let _ = uart_putc_nonblocking(78);  // N
+  let _ = uart_putc_nonblocking(69);  // E
+  let _ = uart_putc_nonblocking(32);  // ' '
+  let _ = uart_put_hex32_irq(total_len);
+  let _ = uart_putc_nonblocking(13);
+  let _ = uart_putc_nonblocking(10);
+  return 0;
+}
+
+const KERNELSIG_MSG_LEN: i64 = 52;
+
+// kernelupload_sig scratch layout: [0,64) signature, 64/65 half-received
+// flags, 66 authorized flag, [68,72) authorized length (u32 LE),
+// [72,104) authorized digest.
+const KERNELSIG_PENDING_SIZE: i64 = 112;
+
+const KERNELSIG_AUTH_FLAG_OFF: i64 = 66;
+
+const KERNELSIG_AUTH_LEN_OFF: i64 = 68;
+
+const KERNELSIG_AUTH_DIGEST_OFF: i64 = 72;
+
+fn kernelsig_build_msg(digest: mut ref i64, digest_off: i64, image_len: i64, out: mut ref i64) -> i64 {
+  let tag: Str = "DHRUVA-KSIG-v1";
+  let i: i64 = 0;
+  while i < 16 {
+    let b: u32 = if i < 14 { str_byte_at(tag, i) as u32 } else { 0 as u32 };
+    let _ = buf_write_byte(out, i as u32, b);
+    i = i + 1;
+  }
+  let _ = buf_write_u32_le(out, 16, image_len as u32);
+  i = 0;
+  while i < 32 { let _ = buf_write_byte(out, (20 + i) as u32, buf_read_byte(digest, (digest_off + i) as u32)); i = i + 1; }
+  return KERNELSIG_MSG_LEN;
+}
+
+// Returns 32 if a trusted key is provisioned (now in kernelsig_pub
+// scratch), otherwise <= 0.
+fn kernelsig_load_pub() -> i64 {
+  let pk: mut ref i64 = kernelsig_pub_scratch_get();
+  let n: i64 = critical_config_read("ksig_pub", pk);
+  if n != 32 { return 0; }
+  return 32;
+}
+
+fn kernelsig_print_fingerprint(pk: mut ref i64) -> i64 {
+  let i: i64 = 0;
+  while i < 8 {
+    let _ = uart_put_hex_byte(buf_read_byte(pk, i as u32));
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn kernelsig_clear_pending() -> i64 {
+  let sig: mut ref i64 = kernelupload_sig_scratch_get();
+  let i: i64 = 0;
+  while i < KERNELSIG_PENDING_SIZE { let _ = buf_write_byte(sig, i as u32, 0 as u32); i = i + 1; }
+  return 0;
+}
+
+// Verifies the pending signature over (digest, image_len) and, if
+// valid, records that exact pair as authorized. Run as its own shell
+// step (`kernelsig authorize <len> <sha256>`, straight off
+// shell_dispatch) rather than inside commit: Ed25519 verification
+// (~600 bytes of arrays + SHA-512) nested under the commit handler's
+// own SHA chunk buffers pushed task_f past its #[bounded_stack] budget.
+// Security is unchanged -- commit still requires a signature-verified
+// (len, digest) pair identical to the one it re-hashes off the card.
+// Returns 0 on success.
+// The candidate digest must already be staged at
+// kernelupload_sig[KERNELSIG_AUTH_DIGEST_OFF, +32) (the shell handler
+// does that); it only counts as authorized once the flag is set below.
+fn kernelsig_authorize_staged(image_len: i64) -> i64 {
+  let sig: mut ref i64 = kernelupload_sig_scratch_get();
+  let _ = buf_write_byte(sig, KERNELSIG_AUTH_FLAG_OFF as u32, 0 as u32);
+  if kernelsig_load_pub() != 32 {
+    let _ = uart_puts("kernelsig: no trusted key provisioned -- nothing to authorize against\n");
+    return 1;
+  }
+  let pk: mut ref i64 = kernelsig_pub_scratch_get();
+  if (buf_read_byte(sig, 64 as u32) != (1 as u32)) || (buf_read_byte(sig, 65 as u32) != (1 as u32)) {
+    let _ = uart_puts("kernelsig: no complete signature pending (send kernelupload sig1/sig2 first)\n");
+    return 2;
+  }
+  let msg: mut ref i64 = kernelsig_msg_scratch_get();
+  let mlen: i64 = kernelsig_build_msg(sig, KERNELSIG_AUTH_DIGEST_OFF, image_len, msg);
+  if ed25519_verify_heap(pk, msg, mlen, sig) != 1 {
+    let _ = kernelsig_clear_pending();
+    let _ = uart_puts("kernelsig: image signature INVALID for trusted key ");
+    let _ = kernelsig_print_fingerprint(pk);
+    let _ = uart_puts("...\n");
+    return 3;
+  }
+  let _ = buf_write_u32_le(sig, KERNELSIG_AUTH_LEN_OFF, image_len as u32);
+  let _ = buf_write_byte(sig, KERNELSIG_AUTH_FLAG_OFF as u32, 1 as u32);
+  let _ = uart_puts("ok, image signature valid (key ");
+  let _ = kernelsig_print_fingerprint(pk);
+  let _ = uart_puts("...) -- authorized for commit\n");
+  return 0;
+}
+
+// Commit-time gate (no crypto here -- see kernelsig_authorize).
+// 0 = proceed (authorized pair matches exactly, or no key provisioned
+// yet -- warned), nonzero = refuse. Always consumes the pending state.
+fn kernelsig_check_commit(digest: mut ref i64, image_len: i64) -> i64 {
+  let sig: mut ref i64 = kernelupload_sig_scratch_get();
+  if kernelsig_load_pub() != 32 {
+    let _ = kernelsig_clear_pending();
+    let _ = uart_puts("kernelupload: WARNING committing an UNSIGNED-checked image -- no trusted signing key provisioned (see 'kernelsig setkey')\n");
+    return 0;
+  }
+  let match_ok: i64 = 1;
+  if buf_read_byte(sig, KERNELSIG_AUTH_FLAG_OFF as u32) != (1 as u32) { match_ok = 0; }
+  if buf_read_u32_le(sig, KERNELSIG_AUTH_LEN_OFF) != (image_len as u32) { match_ok = 0; }
+  let i: i64 = 0;
+  while i < 32 {
+    if buf_read_byte(sig, (KERNELSIG_AUTH_DIGEST_OFF + i) as u32) != buf_read_byte(digest, i as u32) { match_ok = 0; }
+    i = i + 1;
+  }
+  let _ = kernelsig_clear_pending();
+  if match_ok == 0 {
+    let _ = uart_puts("kernelupload: signature REQUIRED -- this (length, sha256) was not authorized by 'kernelsig authorize' with a valid signature\n");
+    return 1;
+  }
+  let _ = uart_puts("kernelupload: commit matches the signature-authorized image\n");
+  return 0;
+}
+
+// `kernelupload chunk <hex>` / `kernelupload commit <len> <sha256>` /
+// `kernelupload abort` -- same 48-byte/96-hex-char per-line cap as
+// `wifikey chunk` (shared 128-byte shell line buffer, see
+// shell_dispatch_wifikey's own comment). Unlike wifikey (buffers the
+// whole blob in a 16KB bss buffer -- a multi-MB kernel image doesn't
+// fit in this project's 768KB heap, let alone .bss), this streams:
+// accumulate into one 512-byte block buffer, flush+hash every time it
+// fills, never holding more than one block of the image in memory.
+// 2026-11-26: split out of shell_dispatch_kernelupload so the commit
+// path's worst-case stack (now including Ed25519 verification via
+// kernelsig_check_commit) doesn't also carry every other subcommand's
+// locals -- task_f's #[bounded_stack] gate (16747 > 16384) caught it.
+// 2026-11-27: `kernelupload net [port]` -- receive a new kernel into the
+// INACTIVE A/B slot over the network, inside the board's TLS 1.3 server
+// (tlsd: X25519MLKEM768 + CHACHA20_POLY1305, mutual Ed25519 -- only the
+// pinned uploader key gets in). Nothing new is trusted on the board side:
+// the bytes go through the exact UART-stream path (kernelupload_
+// accumulate_bytes: SD writes + running SHA-256), the image must carry a
+// valid Ed25519 signature from the provisioned kernelsig key (mandatory
+// here -- unsigned network uploads are refused), and the unchanged
+// `kernelupload commit` handler then re-reads the whole slot from SD and
+// re-hashes it before marking it ready. Host side: test/kernel_upload_net.py.
+//
+// Wire format, first 108 bytes of the TLS application stream:
+//   "DKU1" | len u32 LE | flags u32 LE (bit0: activate slot after commit)
+//   | sha256[32] | ed25519 sig[64]  -- then exactly `len` image bytes.
+// Reply: one line, "OK <len> slot=<a|b>[ activated]\n" or "FAIL <why>\n".
+fn kunet_put_str(buf: mut ref i64, off: i64, txt: Str) -> i64 {
+  let i: i64 = 0;
+  while i < str_len_bytes(txt) { let _ = buf_write_byte(buf, (off + i) as u32, str_byte_at(txt, i) as u32); i = i + 1; }
+  return off + i;
+}
+
+fn kunet_put_dec(buf: mut ref i64, off: i64, v: i64) -> i64 {
+  let digits: [u8; 32] = zero32_bytes_heap();
+  let n: i64 = 0;
+  let x: i64 = v;
+  if x == 0 { digits[0] = 48 as u8; n = 1; }
+  while x > 0 { digits[n] = (48 + (x % 10)) as u8; x = x / 10; n = n + 1; }
+  let i: i64 = 0;
+  while i < n { let _ = buf_write_byte(buf, (off + i) as u32, digits[n - 1 - i] as u32); i = i + 1; }
+  return off + n;
+}
+
+fn kunet_put_hex(buf: mut ref i64, off: i64, src: mut ref i64, src_off: i64, n: i64) -> i64 {
+  let i: i64 = 0;
+  while i < n {
+    let b: u32 = buf_read_byte(src, (src_off + i) as u32);
+    let hi: u32 = (b >> (4 as u32)) & (0xf as u32);
+    let lo: u32 = b & (0xf as u32);
+    let _ = buf_write_byte(buf, (off + 2 * i) as u32, if hi < (10 as u32) { hi + (48 as u32) } else { hi + (87 as u32) });
+    let _ = buf_write_byte(buf, (off + 2 * i + 1) as u32, if lo < (10 as u32) { lo + (48 as u32) } else { lo + (87 as u32) });
+    i = i + 1;
+  }
+  return off + 2 * n;
+}
+
+fn kunet_reply(my_mac: mut ref i64, txt: Str) -> i64 {
+  let rb: mut ref i64 = tlsd_s(TS_TMP);
+  let e: i64 = kunet_put_str(rb, 0, txt);
+  let _ = tlsd_app_write(my_mac, rb, 0, e);
+  let _ = uart_puts("kernelupload net: ");
+  let _ = uart_puts(txt);
+  return 0;
+}
+
+fn kernelupload_net_cmd(line_buf: mut ref i64, port: u32) -> i64 {
+  let _ = netif_fg_session_set(1 as u32);
+  let r: i64 = kernelupload_net_inner(line_buf, port);
+  let _ = netif_fg_session_set(0 as u32);
+  return r;
+}
+
+fn kuprof_label(pk: u32) -> Str {
+  if pk == (0 as u32) { return " rx_frame_us="; }
+  if pk == (1 as u32) { return " rx_empty_us="; }
+  if pk == (2 as u32) { return " frames="; }
+  if pk == (3 as u32) { return " empty_polls="; }
+  if pk == (4 as u32) { return " tcp_us="; }
+  if pk == (5 as u32) { return " ooo_seen="; }
+  if pk == (6 as u32) { return " decrypt_us="; }
+  if pk == (7 as u32) { return " records="; }
+  if pk == (8 as u32) { return " data_segs="; }
+  if pk == (9 as u32) { return " tx_ccmp_us="; }
+  if pk == (10 as u32) { return " tx_usb_us="; }
+  if pk == (11 as u32) { return " tx_frames="; }
+  if pk == (12 as u32) { return " ooo_kept="; }
+  if pk == (13 as u32) { return " sd_write_us="; }
+  if pk == (14 as u32) { return " sha_copy_us="; }
+  return " midpump_frames=";
+}
+
+fn kernelupload_net_inner(line_buf: mut ref i64, port: u32) -> i64 {
+  let my_mac: mut ref i64 = shell_my_mac_scratch_get();
+  let _ = netif_get_mac(my_mac);
+  if tlsd_load_identity() != 0 { return 0 - 1; }
+  if kernelsig_load_pub() != 32 {
+    let _ = uart_puts("kernelupload net: no trusted kernelsig key provisioned -- refusing (network uploads must be signed)\n");
+    return 0 - 1;
+  }
+  let before: KernelSlotRecord = kernelslot_lookup();
+  if before.valid != 1 {
+    let _ = uart_puts("kernelupload net: no valid slot-state record -- card not seeded?\n");
+    return 0 - 1;
+  }
+  let target: u32 = if before.active_slot == (0 as u8) { 1 as u32 } else { 0 as u32 };
+  let _ = uart_puts("kernelupload net: waiting for the uploader on ");
+  let _ = uart_put_ip(dhcp_state_get_leased_ip());
+  let _ = uart_puts(":");
+  let _ = uart_put_i64(port as i64);
+  let _ = uart_puts(" (target slot ");
+  let _ = uart_puts(if target == (0 as u32) { "A" } else { "B" });
+  let _ = uart_puts(")\n");
+  if tlsd_accept(my_mac, port, 300000000 as u32) != 0 { return 0 - 1; }
+  // ---- header ----
+  let rec: mut ref i64 = tlsd_p(TLSD_REC_OFF);
+  let have: i64 = 0;
+  let n: i64 = 0;
+  let pos: i64 = 0;
+  while have < 108 {
+    n = tlsd_app_read(my_mac, 30000000 as u32);
+    if n <= 0 {
+      let _ = uart_puts("kernelupload net: connection ended inside the header\n");
+      let _ = tlsd_close(my_mac);
+      return 0 - 1;
+    }
+    pos = 0;
+    while (pos < n) && (have < 108) {
+      let _ = buf_write_byte(line_buf, have as u32, buf_read_byte(rec, pos as u32));
+      have = have + 1;
+      pos = pos + 1;
+    }
+  }
+  if (buf_read_byte(line_buf, 0 as u32) != (0x44 as u32)) || (buf_read_byte(line_buf, 1 as u32) != (0x4b as u32)) || (buf_read_byte(line_buf, 2 as u32) != (0x55 as u32)) || (buf_read_byte(line_buf, 3 as u32) != (0x31 as u32)) {
+    let _ = kunet_reply(my_mac, "FAIL bad header magic\n");
+    let _ = tlsd_close(my_mac);
+    return 0 - 1;
+  }
+  let total: i64 = buf_read_u32_le(line_buf, 4 as u32) as i64;
+  let flags: u32 = buf_read_u32_le(line_buf, 8 as u32);
+  if (total <= 0) || (total > kernelslot_size_bytes()) {
+    let _ = kunet_reply(my_mac, "FAIL image length out of range\n");
+    let _ = tlsd_close(my_mac);
+    return 0 - 1;
+  }
+  let sigb: mut ref i64 = kernelupload_sig_scratch_get();
+  let k: i64 = 0;
+  while k < 64 { let _ = buf_write_byte(sigb, k as u32, buf_read_byte(line_buf, (44 + k) as u32)); k = k + 1; }
+  let _ = buf_write_byte(sigb, 64 as u32, 1 as u32);
+  let _ = buf_write_byte(sigb, 65 as u32, 1 as u32);
+  k = 0;
+  while k < 32 { let _ = buf_write_byte(sigb, (KERNELSIG_AUTH_DIGEST_OFF + k) as u32, buf_read_byte(line_buf, (12 + k) as u32)); k = k + 1; }
+  // ---- stream state: same fields `kernelupload stream` initializes ----
+  let _ = kernelslot_invalidate_target(target);
+  let _ = kernelupload_target_slot_set(target);
+  let _ = kernelupload_total_len_set(0 as u32);
+  let _ = kernelupload_chunk_base_block_offset_set(0 as u32);
+  let fresh_ctx: Sha256Ctx = sha256_init();
+  let _ = kernelupload_ctx_store(ref fresh_ctx);
+  let _ = kernelupload_active_set(1 as u32);
+  let _ = kernelupload_sd_write_worst_us_set(0 as u32);
+  let _ = kuprof_reset();
+  let t_start: u32 = mmio_read_u32(TIMER_CLO);
+  let net_us: u32 = 0 as u32;
+  let acc_us: u32 = 0 as u32;
+  let records: i64 = 0;
+  let received: i64 = 0;
+  if pos < n {
+    let first: i64 = n - pos;
+    if first > total {
+      let _ = kunet_reply(my_mac, "FAIL more data than the header length\n");
+      let _ = tlsd_close(my_mac);
+      return 0 - 1;
+    }
+    let _ = tlsd_copy(rec, 0, rec, pos, first);
+    if kernelupload_accumulate_bytes(rec, first) != 0 {
+      let _ = kunet_reply(my_mac, "FAIL SD write\n");
+      let _ = tlsd_close(my_mac);
+      return 0 - 1;
+    }
+    received = first;
+  }
+  let next_report: i64 = 262144;
+  let _ = kunet_pump_set(1 as u32);
+  while received < total {
+    let r0: u32 = mmio_read_u32(TIMER_CLO);
+    n = tlsd_app_read(my_mac, 30000000 as u32);
+    let r1: u32 = mmio_read_u32(TIMER_CLO);
+    net_us = wrapping_add(net_us, wrapping_sub(r1, r0));
+    if n <= 0 {
+      let _ = uart_puts("kernelupload net: connection ended after ");
+      let _ = uart_put_i64(received);
+      let _ = uart_puts(" bytes\n");
+      let _ = tlsd_close(my_mac);
+      return 0 - 1;
+    }
+    if (received + n) > total {
+      let _ = kunet_reply(my_mac, "FAIL more data than the header length\n");
+      let _ = tlsd_close(my_mac);
+      return 0 - 1;
+    }
+    if kernelupload_accumulate_bytes(rec, n) != 0 {
+      let _ = kunet_reply(my_mac, "FAIL SD write\n");
+      let _ = tlsd_close(my_mac);
+      return 0 - 1;
+    }
+    acc_us = wrapping_add(acc_us, wrapping_sub(mmio_read_u32(TIMER_CLO), r1));
+    received = received + n;
+    records = records + 1;
+    if received >= next_report {
+      let _ = uart_puts("kernelupload net: ");
+      let _ = uart_put_i64(received);
+      let _ = uart_puts(" / ");
+      let _ = uart_put_i64(total);
+      let _ = uart_puts("\n");
+      next_report = next_report + 262144;
+    }
+  }
+  let _ = kunet_pump_set(0 as u32);
+  let stream_us: u32 = wrapping_sub(mmio_read_u32(TIMER_CLO), t_start);
+  let _ = uart_puts("kernelupload net: received ");
+  let _ = uart_put_i64(received);
+  let _ = uart_puts(" bytes in ");
+  let _ = uart_put_i64(stream_us as i64);
+  let _ = uart_puts(" us (");
+  let _ = uart_put_i64(if stream_us > (0 as u32) { (received * 1000000) / (stream_us as i64) } else { 0 });
+  let _ = uart_puts(" B/s; network+TLS ");
+  let _ = uart_put_i64(net_us as i64);
+  let _ = uart_puts(" us, SD+SHA ");
+  let _ = uart_put_i64(acc_us as i64);
+  let _ = uart_puts(" us, ");
+  let _ = uart_put_i64(records);
+  let _ = uart_puts(" records, worst SD block write ");
+  let _ = uart_put_i64(kernelupload_sd_write_worst_us_get() as i64);
+  let _ = uart_puts(" us)\n");
+  let _ = uart_puts("kernelupload net profile:");
+  let pk: u32 = 0 as u32;
+  while pk < (16 as u32) {
+    let _ = uart_puts(kuprof_label(pk));
+    let _ = uart_put_i64(kuprof_get(pk) as i64);
+    pk = pk + (1 as u32);
+  }
+  let _ = uart_puts("\n");
+  // ---- signature (mandatory), then the unchanged commit handler ----
+  if kernelsig_authorize_staged(total) != 0 {
+    let _ = kunet_reply(my_mac, "FAIL signature not valid for the trusted key -- nothing committed\n");
+    let _ = kernelupload_active_set(0 as u32);
+    let _ = tlsd_close(my_mac);
+    return 0 - 1;
+  }
+  // commit consumes (clears) the pending authorization, digest included --
+  // keep our own copy to verify the committed record against.
+  let want_sha: [u8; 32] = zero32_bytes_heap();
+  k = 0;
+  while k < 32 { want_sha[k] = buf_read_byte(sigb, (KERNELSIG_AUTH_DIGEST_OFF + k) as u32) as u8; k = k + 1; }
+  let e: i64 = kunet_put_str(line_buf, 0, "kernelupload commit ");
+  e = kunet_put_dec(line_buf, e, total);
+  let _ = buf_write_byte(line_buf, e as u32, 32 as u32);
+  e = kunet_put_hex(line_buf, e + 1, sigb, KERNELSIG_AUTH_DIGEST_OFF, 32);
+  let _ = kernelupload_commit_cmd(line_buf, 19, e);
+  let after: KernelSlotRecord = kernelslot_lookup();
+  let ok: i64 = 0;
+  if (after.valid == 1) && (after.generation != before.generation) {
+    let rdy: u8 = if target == (0 as u32) { after.slot_a_ready } else { after.slot_b_ready };
+    let ln: u32 = if target == (0 as u32) { after.slot_a_len } else { after.slot_b_len };
+    if (rdy == (1 as u8)) && (ln == (total as u32)) {
+      ok = 1;
+      k = 0;
+      while k < 32 {
+        let want_b: u32 = want_sha[k] as u32;
+        let got_b: u32 = if target == (0 as u32) { after.slot_a_sha256[k] as u32 } else { after.slot_b_sha256[k] as u32 };
+        if want_b != got_b { ok = 0; }
+        k = k + 1;
+      }
+    }
+  }
+  if ok == 0 {
+    let _ = uart_puts("kernelupload net: post-commit check: valid=");
+    let _ = uart_put_i64(after.valid);
+    let _ = uart_puts(" gen ");
+    let _ = uart_put_i64(before.generation as i64);
+    let _ = uart_puts("->");
+    let _ = uart_put_i64(after.generation as i64);
+    let _ = uart_puts(" ready=");
+    let _ = uart_put_i64((if target == (0 as u32) { after.slot_a_ready } else { after.slot_b_ready }) as i64);
+    let _ = uart_puts(" len=");
+    let _ = uart_put_i64((if target == (0 as u32) { after.slot_a_len } else { after.slot_b_len }) as i64);
+    let _ = uart_puts(" sha0 want=");
+    let _ = uart_put_hex32(want_sha[0] as u32);
+    let _ = uart_puts(" got=");
+    let _ = uart_put_hex32((if target == (0 as u32) { after.slot_a_sha256[0] } else { after.slot_b_sha256[0] }) as u32);
+    let _ = uart_puts("\n");
+    let _ = kunet_reply(my_mac, "FAIL commit did not verify (see board UART) -- slot not marked ready\n");
+    let _ = tlsd_close(my_mac);
+    return 0 - 1;
+  }
+  let activated: i64 = 0;
+  if (flags & (1 as u32)) != (0 as u32) {
+    let e2: i64 = kunet_put_str(line_buf, 0, if target == (0 as u32) { "kernelslot activate a" } else { "kernelslot activate b" });
+    let _ = shell_dispatch_kernelslot(line_buf, 10, e2);
+    let a2: KernelSlotRecord = kernelslot_lookup();
+    if (a2.valid == 1) && ((a2.preferred_slot as u32) == target) { activated = 1; }
+  }
+  let _ = kunet_reply(my_mac, if target == (0 as u32) { if activated == 1 { "OK slot=a activated\n" } else { "OK slot=a\n" } } else { if activated == 1 { "OK slot=b activated\n" } else { "OK slot=b\n" } });
+  let _ = tlsd_close(my_mac);
+  return 0;
+}
+
+fn kernelupload_commit_cmd(line_buf: mut ref i64, sub_end: i64, line_len: i64) -> i64 {
+  if kernelupload_active_get() == (0 as u32) {
+    let _ = uart_puts("kernelupload: nothing to commit (no chunks uploaded yet)\n");
+    return 0;
+  }
+  if sub_end >= line_len {
+    let _ = uart_puts("usage: kernelupload commit <total_len_bytes> <sha256_hex>\n");
+    return 0;
+  }
+  let len_start: i64 = sub_end + 1;
+  let len_end: i64 = shell_find_space(line_buf, len_start, line_len);
+  if len_end >= line_len {
+    let _ = uart_puts("usage: kernelupload commit <total_len_bytes> <sha256_hex>\n");
+    return 0;
+  }
+  let claimed_len: i64 = shell_parse_decimal(line_buf, len_start, len_end);
+  let actual_len: i64 = kernelupload_total_len_get() as i64;
+  if (claimed_len <= 0) || (claimed_len != actual_len) {
+    let _ = uart_puts("kernelupload: total_len mismatch or invalid (claimed ");
+    let _ = uart_put_i64(claimed_len);
+    let _ = uart_puts(", received ");
+    let _ = uart_put_i64(actual_len);
+    let _ = uart_puts(") -- not committing\n");
+    return 0;
+  }
+  if claimed_len > kernelslot_size_bytes() {
+    let _ = uart_puts("kernelupload: total_len exceeds slot size, not committing\n");
+    let _ = kernelupload_active_set(0 as u32);
+    return 0;
+  }
+
+  let sha_start: i64 = len_end + 1;
+  let sha_end: i64 = shell_find_space(line_buf, sha_start, line_len);
+  if (sha_end - sha_start) != 64 {
+    let _ = uart_puts("kernelupload: expected a 64-char (32-byte) sha256 hex digest\n");
+    return 0;
+  }
+  let claimed_digest: mut ref i64 = kernelupload_chunk_decode_buf_get();
+  let hex_status: i64 = shell_parse_hex_bytes(line_buf, sha_start, sha_end, claimed_digest, 32);
+  if hex_status != 0 {
+    let _ = uart_puts("kernelupload: invalid sha256 hex\n");
+    return 0;
+  }
+
+  let target_slot: u32 = kernelupload_target_slot_get();
+  let base_block: i64 = if target_slot == (0 as u32) { kernelslot_a_base_block() } else { kernelslot_b_base_block() };
+  let block_buf: mut ref i64 = kernelupload_block_buf_get();
+  let ctx: Sha256Ctx = kernelupload_ctx_load();
+  let partial_bytes: i64 = actual_len % 512;
+
+  if partial_bytes != 0 {
+    let pad_i: i64 = partial_bytes;
+    while pad_i < 512 {
+      let _ = buf_write_byte(block_buf, pad_i as u32, 0 as u32);
+      pad_i = pad_i + 1;
+    }
+    let block_index: i64 = actual_len / 512;
+    let wstatus: i64 = sdhost_write_block(base_block + block_index, block_buf);
+    if wstatus != 0 {
+      let _ = uart_puts("kernelupload: final block SD write failed\n");
+      let _ = kernelupload_active_set(0 as u32);
+      return 0;
+    }
+    let pchunk1: [u8; 256] = zero256_bytes();
+    let pchunk2: [u8; 256] = zero256_bytes();
+    let pci: i64 = 0;
+    while pci < 256 {
+      pchunk1[pci] = buf_read_byte(block_buf, pci as u32) as u8;
+      pci = pci + 1;
+    }
+    let first_n: i64 = if partial_bytes < 256 { partial_bytes } else { 256 };
+    ctx = sha256_update(ref ctx, mut ref pchunk1, first_n);
+    if partial_bytes > 256 {
+      let pcj: i64 = 0;
+      while pcj < 256 {
+        pchunk2[pcj] = buf_read_byte(block_buf, (256 + pcj) as u32) as u8;
+        pcj = pcj + 1;
+      }
+      ctx = sha256_update(ref ctx, mut ref pchunk2, partial_bytes - 256);
+    }
+  }
+  let uploaded_digest: [u8; 32] = sha256_finalize(ref ctx);
+
+  let digest_cmp_buf: mut ref i64 = dharafs_sd_scratch_get();
+  let di: i64 = 0;
+  while di < 32 {
+    let _ = buf_write_byte(digest_cmp_buf, di as u32, uploaded_digest[di] as u32);
+    di = di + 1;
+  }
+  if sha256_bytes_equal(digest_cmp_buf, claimed_digest, 32) != 1 {
+    let _ = uart_puts("kernelupload: uploaded data does not match the claimed sha256 -- not committing\n");
+    let _ = kernelupload_active_set(0 as u32);
+    return 0;
+  }
+
+  // Readback verify: re-read every written block straight from SD
+  // and recompute SHA-256 over THAT, independent of the upload-time
+  // hash above -- catches a write-cycle fault the upload-time hash
+  // alone can't.
+  let readback_ctx: Sha256Ctx = sha256_init();
+  let nblocks: i64 = (actual_len + 511) / 512;
+  // 2026-11-29: read back 16 blocks per CMD18 into the batch buffer and
+  // hash in place (was one CMD17 plus two per-byte copies per block).
+  let rb: i64 = 0;
+  while rb < nblocks {
+    // BUG FOUND 2026-11-22: this loop re-reads every written block; with
+    // no watchdog_kick() a 15 s watchdog reset the board mid-commit.
+    if hardware_is_real_hw_get() == (1 as u32) {
+      let _ = watchdog_kick();
+    }
+    let nb: i64 = if (nblocks - rb) < 16 { nblocks - rb } else { 16 };
+    let rstatus: i64 = sdhost_read_batch(base_block + rb, nb);
+    if rstatus != 0 {
+      let _ = uart_puts("kernelupload: readback failed, not committing\n");
+      let _ = kernelupload_active_set(0 as u32);
+      return 0;
+    }
+    let bk: i64 = 0;
+    while bk < nb {
+      let is_last: i64 = if (rb + bk + 1) == nblocks { 1 } else { 0 };
+      let valid_in_block: i64 = if is_last == 1 { (if partial_bytes == 0 { 512 } else { partial_bytes }) } else { 512 };
+      let rfirst_n: i64 = if valid_in_block < 256 { valid_in_block } else { 256 };
+      readback_ctx = sha256_update(ref readback_ctx, sd_mb_half(bk as u32, 0 as u32), rfirst_n);
+      if valid_in_block > 256 {
+        readback_ctx = sha256_update(ref readback_ctx, sd_mb_half(bk as u32, 1 as u32), valid_in_block - 256);
+      }
+      bk = bk + 1;
+    }
+    rb = rb + nb;
+  }
+  let readback_digest: [u8; 32] = sha256_finalize(ref readback_ctx);
+  let readback_cmp_buf: mut ref i64 = dharafs_sd_scratch_get();
+  let rdi: i64 = 0;
+  while rdi < 32 {
+    let _ = buf_write_byte(readback_cmp_buf, rdi as u32, readback_digest[rdi] as u32);
+    rdi = rdi + 1;
+  }
+  if sha256_bytes_equal(readback_cmp_buf, claimed_digest, 32) != 1 {
+    let _ = uart_puts("kernelupload: readback sha256 mismatch (write-cycle fault?) -- not committing\n");
+    let _ = kernelupload_active_set(0 as u32);
+    return 0;
+  }
+  // 2026-11-26: signature gate -- after the readback re-hash, so what
+  // gets authorized is the digest actually on the card.
+  if kernelsig_check_commit(claimed_digest, actual_len) != 0 {
+    let _ = uart_puts("kernelupload: not committing (slot NOT marked ready)\n");
+    let _ = kernelupload_active_set(0 as u32);
+    return 0;
+  }
+
+  let lookup: KernelSlotRecord = kernelslot_lookup();
+  if lookup.valid != 1 {
+    let _ = uart_puts("kernelupload: slot-state record vanished mid-commit (unexpected)\n");
+    let _ = kernelupload_active_set(0 as u32);
+    return 0;
+  }
+  let digest_arr: [u8; 32] = [0 as u8; 32];
+  let dgi: i64 = 0;
+  while dgi < 32 {
+    digest_arr[dgi] = buf_read_byte(claimed_digest, dgi as u32) as u8;
+    dgi = dgi + 1;
+  }
+  let stale: i64 = kernelslot_stale_block(ref lookup);
+  let new_rec: KernelSlotRecord = if target_slot == (0 as u32) {
+    KernelSlotRecord {
+      valid: 1, chosen_block: lookup.chosen_block,
+      generation: lookup.generation + 1,
+      active_slot: lookup.active_slot,
+      preferred_slot: lookup.preferred_slot,
+      last_reset_reason: lookup.last_reset_reason,
+      attempt_count: lookup.attempt_count,
+      bootlimit: lookup.bootlimit,
+      slot_a_ready: 1 as u8,
+      slot_b_ready: lookup.slot_b_ready,
+      slot_a_len: actual_len as u32,
+      slot_b_len: lookup.slot_b_len,
+      slot_a_sha256: digest_arr,
+      slot_b_sha256: lookup.slot_b_sha256,
+    }
+  } else {
+    KernelSlotRecord {
+      valid: 1, chosen_block: lookup.chosen_block,
+      generation: lookup.generation + 1,
+      active_slot: lookup.active_slot,
+      preferred_slot: lookup.preferred_slot,
+      last_reset_reason: lookup.last_reset_reason,
+      attempt_count: lookup.attempt_count,
+      bootlimit: lookup.bootlimit,
+      slot_a_ready: lookup.slot_a_ready,
+      slot_b_ready: 1 as u8,
+      slot_a_len: lookup.slot_a_len,
+      slot_b_len: actual_len as u32,
+      slot_a_sha256: lookup.slot_a_sha256,
+      slot_b_sha256: digest_arr,
+    }
+  };
+  let wstatus2: i64 = kernelslot_write_record(ref new_rec, stale);
+  let _ = kernelupload_active_set(0 as u32);
+  if wstatus2 != 0 {
+    let _ = uart_puts("kernelupload: slot-state write-back failed\n");
+    return 0;
+  }
+  // 2026-10-23 (resumable chunked upload): this image is now fully
+  // committed and the slot marked ready -- any resumable-upload
+  // progress record for the SAME target slot has served its purpose
+  // and would otherwise linger as stale "in progress" state that a
+  // later, unrelated `resumebegin` might misread. Only clears when
+  // it actually matches this slot, so a commit for slot A never
+  // clobbers a genuinely-still-in-progress resumable upload for
+  // slot B (or vice versa).
+  let chunk_prog: KernelUploadChunkProgress = kernelupload_chunk_progress_lookup();
+  if (chunk_prog.valid == 1) && (chunk_prog.target_slot == target_slot) {
+    let _ = kernelupload_chunk_progress_clear();
+  }
+  let _ = uart_puts("ok, slot ");
+  let _ = uart_puts(if target_slot == (0 as u32) { "A" } else { "B" });
+  let _ = uart_puts(" verified and marked ready, ");
+  let _ = uart_put_i64(actual_len);
+  let _ = uart_puts(" bytes\n");
+  return 0;
+}
+
+fn devkey_burn_secret(secret: mut ref i64) -> i64 {
+  let otp: mut ref i64 = dhruva_scratch_slot(49, 32);
+  if devkey_otp_read(otp) != 0 { let _ = uart_puts("devkey burn: OTP unreadable -- refusing\n"); return 0 - 1; }
+  if devkey_otp_is_blank(otp) == 0 { let _ = uart_puts("devkey burn: already provisioned -- refusing (OTP can only be written once)\n"); return 0 - 1; }
+  if devkey_otp_is_blank(secret) == 1 { let _ = uart_puts("devkey burn: secret is all zero -- refusing\n"); return 0 - 1; }
+  if devkey_otp_write(secret) != 0 { let _ = uart_puts("devkey burn: OTP write FAILED (mailbox error) -- run devkey status before anything else\n"); return 0 - 1; }
+  let back: mut ref i64 = dhruva_scratch_slot(51, 32);
+  let _ = devkey_otp_read(back);
+  let same: i64 = 1;
+  let k: i64 = 0;
+  while k < 32 { if buf_read_byte(back, k as u32) != buf_read_byte(secret, k as u32) { same = 0; } k = k + 1; }
+  if same == 0 { let _ = uart_puts("devkey burn: READ-BACK MISMATCH -- OTP state unknown, do not migrate; run devkey status\n"); return 0 - 1; }
+  let _ = devkey_ready_set(0 as u32);
+  let _ = uart_puts("devkey burn: OK, root fingerprint ");
+  let _ = devkey_print_fingerprint(back);
+  let _ = uart_puts(if devkey_ensure() == 1 { " -- keys derived; now run: devkey migrate\n" } else { " -- key derivation FAILED\n" });
+  return 0;
+}
+
+fn devkey_print_fingerprint(otp: mut ref i64) -> i64 {
+  let h: mut ref i64 = dhruva_scratch_slot(48, 32);
+  let _ = sha256_hash(otp, 32, h);
+  let i: i64 = 0;
+  while i < 8 { let _ = uart_put_hex_byte(buf_read_byte(h, i as u32)); i = i + 1; }
+  return 0;
+}
+

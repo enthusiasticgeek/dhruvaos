@@ -1,0 +1,483 @@
+// kernel/bt/att.vani -- BLE host: Attribute Protocol PDUs
+// (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
+
+// Attribute Protocol (ATT, Bluetooth Core Spec Vol 3 Part F) -- the
+// generic read/write-by-handle protocol GATT (the next layer up,
+// still not started) builds services/characteristics semantics on top
+// of. Every PDU starts with a 1-byte Opcode; these are the core
+// operations a minimal "connect, negotiate MTU, read/write one known
+// attribute handle" interaction needs (§3.4.1-§3.4.3, §3.4.4.1-3,
+// §3.4.5.1-3) -- GATT's own discovery procedures (Find Information,
+// Read By Type/Group Type, needed to enumerate services/
+// characteristics rather than accessing a handle already known ahead
+// of time) are deliberately NOT included in this round, a genuinely
+// separate, larger increment (this project's own directory-hierarchy-
+// style "don't build past what's actually needed yet" discipline).
+fn att_opcode_error_response() -> u32 { return 0x01 as u32; }
+
+fn att_opcode_exchange_mtu_request() -> u32 { return 0x02 as u32; }
+
+fn att_opcode_exchange_mtu_response() -> u32 { return 0x03 as u32; }
+
+fn att_opcode_read_request() -> u32 { return 0x0A as u32; }
+
+fn att_opcode_read_response() -> u32 { return 0x0B as u32; }
+
+fn att_opcode_write_request() -> u32 { return 0x12 as u32; }
+
+fn att_opcode_write_response() -> u32 { return 0x13 as u32; }
+
+fn att_get_opcode(buf: mut ref i64) -> u32 {
+  return buf_read_byte(buf, 0 as u32);
+}
+
+// Error Response (§3.4.1.1): [Opcode=0x01][Request_Opcode_In_Error
+// (1)][Attribute_Handle_In_Error (2, LE)][Error_Code (1)] -- the
+// generic "that request failed" reply every other PDU type below can
+// draw instead of its own normal response.
+fn att_build_error_response(out_buf: mut ref i64, request_opcode: u32, handle: u32, error_code: u32) -> i64 {
+  let _ = buf_write_byte(out_buf, 0 as u32, att_opcode_error_response());
+  let _ = buf_write_byte(out_buf, 1 as u32, request_opcode);
+  let _ = buf_write_u16_le(out_buf, 2, handle);
+  let _ = buf_write_byte(out_buf, 4 as u32, error_code);
+  return 5;
+}
+
+fn att_error_request_opcode(buf: mut ref i64) -> u32 {
+  return buf_read_byte(buf, 1 as u32);
+}
+
+fn att_error_handle(buf: mut ref i64) -> u32 {
+  return buf_read_u16_le(buf, 2);
+}
+
+fn att_error_code(buf: mut ref i64) -> u32 {
+  return buf_read_byte(buf, 4 as u32);
+}
+
+// Exchange MTU Request/Response (§3.4.2.1-2): [Opcode][Client/Server_
+// Rx_MTU (2, LE)] -- the very first exchange over a fresh ATT bearer,
+// negotiating the larger of the two ends' own receive capability
+// (default LE ATT_MTU is 23 bytes absent this exchange).
+fn att_build_exchange_mtu_request(out_buf: mut ref i64, client_rx_mtu: u32) -> i64 {
+  let _ = buf_write_byte(out_buf, 0 as u32, att_opcode_exchange_mtu_request());
+  let _ = buf_write_u16_le(out_buf, 1, client_rx_mtu);
+  return 3;
+}
+
+fn att_exchange_mtu_request_get_mtu(buf: mut ref i64) -> u32 {
+  return buf_read_u16_le(buf, 1);
+}
+
+fn att_build_exchange_mtu_response(out_buf: mut ref i64, server_rx_mtu: u32) -> i64 {
+  let _ = buf_write_byte(out_buf, 0 as u32, att_opcode_exchange_mtu_response());
+  let _ = buf_write_u16_le(out_buf, 1, server_rx_mtu);
+  return 3;
+}
+
+fn att_exchange_mtu_response_get_mtu(buf: mut ref i64) -> u32 {
+  return buf_read_u16_le(buf, 1);
+}
+
+// Read Request/Response (§3.4.4.1-2): Request is [Opcode][Handle (2,
+// LE)]; Response is [Opcode][Value (variable, up to ATT_MTU-1 bytes)]
+// -- the value's own length is implicit (whatever the underlying L2CAP
+// PDU's own length said), not carried inside the ATT PDU itself.
+fn att_build_read_request(out_buf: mut ref i64, handle: u32) -> i64 {
+  let _ = buf_write_byte(out_buf, 0 as u32, att_opcode_read_request());
+  let _ = buf_write_u16_le(out_buf, 1, handle);
+  return 3;
+}
+
+fn att_read_request_get_handle(buf: mut ref i64) -> u32 {
+  return buf_read_u16_le(buf, 1);
+}
+
+fn att_build_read_response(out_buf: mut ref i64, value: mut ref i64, value_len: i64) -> i64 {
+  let _ = buf_write_byte(out_buf, 0 as u32, att_opcode_read_response());
+  let i: i64 = 0;
+  while i < value_len {
+    let b: u32 = buf_read_byte(value, i as u32);
+    let _ = buf_write_byte(out_buf, (1 + i) as u32, b);
+    i = i + 1;
+  }
+  return 1 + value_len;
+}
+
+// Copies a Read Response PDU's own value portion (everything after
+// the 1-byte opcode) into out_value -- pdu_len is the WHOLE PDU's
+// length (as delivered by L2CAP), matching this project's own "caller
+// states its real buffer capacity, callee never guesses" posture
+// (netif_recv_frame's own established convention) rather than
+// re-deriving a length from something implicit.
+fn att_read_response_get_value(buf: mut ref i64, pdu_len: i64, out_value: mut ref i64) -> i64 {
+  let value_len: i64 = pdu_len - 1;
+  if value_len < 0 {
+    return 0 - 1;
+  }
+  let i: i64 = 0;
+  while i < value_len {
+    let b: u32 = buf_read_byte(buf, (1 + i) as u32);
+    let _ = buf_write_byte(out_value, i as u32, b);
+    i = i + 1;
+  }
+  return value_len;
+}
+
+// Write Request/Response (§3.4.5.1, §3.4.5.3): Request is [Opcode]
+// [Handle (2, LE)][Value (variable)]; Response is just [Opcode] alone
+// -- confirmation, no return data (that's Read's own job).
+fn att_build_write_request(out_buf: mut ref i64, handle: u32, value: mut ref i64, value_len: i64) -> i64 {
+  let _ = buf_write_byte(out_buf, 0 as u32, att_opcode_write_request());
+  let _ = buf_write_u16_le(out_buf, 1, handle);
+  let i: i64 = 0;
+  while i < value_len {
+    let b: u32 = buf_read_byte(value, i as u32);
+    let _ = buf_write_byte(out_buf, (3 + i) as u32, b);
+    i = i + 1;
+  }
+  return 3 + value_len;
+}
+
+fn att_write_request_get_handle(buf: mut ref i64) -> u32 {
+  return buf_read_u16_le(buf, 1);
+}
+
+fn att_write_request_get_value(buf: mut ref i64, pdu_len: i64, out_value: mut ref i64) -> i64 {
+  let value_len: i64 = pdu_len - 3;
+  if value_len < 0 {
+    return 0 - 1;
+  }
+  let i: i64 = 0;
+  while i < value_len {
+    let b: u32 = buf_read_byte(buf, (3 + i) as u32);
+    let _ = buf_write_byte(out_value, i as u32, b);
+    i = i + 1;
+  }
+  return value_len;
+}
+
+fn att_build_write_response(out_buf: mut ref i64) -> i64 {
+  let _ = buf_write_byte(out_buf, 0 as u32, att_opcode_write_response());
+  return 1;
+}
+
+// Round 66 follow-up: Handle Value Notification/Indication/
+// Confirmation (§3.4.7.1-3) -- how a server pushes a characteristic's
+// own value to a subscribed client without waiting to be asked (a
+// Read Request round trip), the actual mechanism gatt_client_write_
+// cccd (below) subscribes TO. Notification and Indication share the
+// identical wire shape ([Opcode][Handle (2, LE)][Value]) -- only the
+// opcode and whether a Confirmation is required afterward (Indication
+// only, §3.4.7.3 -- the server won't send another Indication until
+// this arrives) differ, so both builders/the shared getter below
+// reuse att_write_request_get_handle-style accessors rather than
+// duplicating four near-identical functions.
+fn att_opcode_handle_value_notification() -> u32 { return 0x1B as u32; }
+
+fn att_opcode_handle_value_indication() -> u32 { return 0x1D as u32; }
+
+fn att_opcode_handle_value_confirmation() -> u32 { return 0x1E as u32; }
+
+fn att_build_handle_value_notification(out_buf: mut ref i64, handle: u32, value: mut ref i64, value_len: i64) -> i64 {
+  let _ = buf_write_byte(out_buf, 0 as u32, att_opcode_handle_value_notification());
+  let _ = buf_write_u16_le(out_buf, 1, handle);
+  let i: i64 = 0;
+  while i < value_len {
+    let b: u32 = buf_read_byte(value, i as u32);
+    let _ = buf_write_byte(out_buf, (3 + i) as u32, b);
+    i = i + 1;
+  }
+  return 3 + value_len;
+}
+
+fn att_build_handle_value_indication(out_buf: mut ref i64, handle: u32, value: mut ref i64, value_len: i64) -> i64 {
+  let _ = buf_write_byte(out_buf, 0 as u32, att_opcode_handle_value_indication());
+  let _ = buf_write_u16_le(out_buf, 1, handle);
+  let i: i64 = 0;
+  while i < value_len {
+    let b: u32 = buf_read_byte(value, i as u32);
+    let _ = buf_write_byte(out_buf, (3 + i) as u32, b);
+    i = i + 1;
+  }
+  return 3 + value_len;
+}
+
+// Shared getter for either PDU -- same offset in both.
+fn att_handle_value_get_handle(buf: mut ref i64) -> u32 {
+  return buf_read_u16_le(buf, 1);
+}
+
+fn att_handle_value_get_value(buf: mut ref i64, pdu_len: i64, out_value: mut ref i64) -> i64 {
+  let value_len: i64 = pdu_len - 3;
+  if value_len < 0 {
+    return 0 - 1;
+  }
+  let i: i64 = 0;
+  while i < value_len {
+    let b: u32 = buf_read_byte(buf, (3 + i) as u32);
+    let _ = buf_write_byte(out_value, i as u32, b);
+    i = i + 1;
+  }
+  return value_len;
+}
+
+fn att_build_handle_value_confirmation(out_buf: mut ref i64) -> i64 {
+  let _ = buf_write_byte(out_buf, 0 as u32, att_opcode_handle_value_confirmation());
+  return 1;
+}
+
+// Round 66 follow-up: ATT error codes (§3.4.1.1, Table 3.4) worth
+// naming -- Attribute_Not_Found (0x0A) specifically is how every
+// discovery procedure below recognizes "no more results" (a real
+// Error Response, not a distinct "done" signal of its own kind --
+// GATT discovery is defined entirely in terms of repeating an ATT
+// request with a narrowing handle range until this exact error comes
+// back, per §4.3.1/§4.6.1/§4.6.8's own procedure text).
+fn att_error_invalid_handle() -> u32 { return 0x01 as u32; }
+
+fn att_error_read_not_permitted() -> u32 { return 0x02 as u32; }
+
+fn att_error_write_not_permitted() -> u32 { return 0x03 as u32; }
+
+fn att_error_invalid_pdu() -> u32 { return 0x04 as u32; }
+
+fn att_error_insufficient_authentication() -> u32 { return 0x05 as u32; }
+
+fn att_error_request_not_supported() -> u32 { return 0x06 as u32; }
+
+fn att_error_invalid_offset() -> u32 { return 0x07 as u32; }
+
+fn att_error_insufficient_authorization() -> u32 { return 0x08 as u32; }
+
+fn att_error_prepare_queue_full() -> u32 { return 0x09 as u32; }
+
+fn att_error_attribute_not_found() -> u32 { return 0x0A as u32; }
+
+fn att_error_attribute_not_long() -> u32 { return 0x0B as u32; }
+
+fn att_error_insufficient_encryption_key_size() -> u32 { return 0x0C as u32; }
+
+fn att_error_invalid_attribute_value_length() -> u32 { return 0x0D as u32; }
+
+fn att_error_unlikely_error() -> u32 { return 0x0E as u32; }
+
+fn att_error_insufficient_encryption() -> u32 { return 0x0F as u32; }
+
+fn att_error_unsupported_group_type() -> u32 { return 0x10 as u32; }
+
+fn att_error_insufficient_resources() -> u32 { return 0x11 as u32; }
+
+// Find Information Request (§3.4.3.1): [Opcode][Starting_Handle (2,
+// LE)][Ending_Handle (2, LE)].
+fn att_build_find_information_request(out_buf: mut ref i64, starting_handle: u32, ending_handle: u32) -> i64 {
+  let _ = buf_write_byte(out_buf, 0 as u32, att_opcode_find_information_request());
+  let _ = buf_write_u16_le(out_buf, 1, starting_handle);
+  let _ = buf_write_u16_le(out_buf, 3, ending_handle);
+  return 5;
+}
+
+fn att_opcode_find_information_request() -> u32 { return 0x04 as u32; }
+
+fn att_opcode_find_information_response() -> u32 { return 0x05 as u32; }
+
+// Find Information Response (§3.4.3.2): [Opcode][Format (1, 0x01=16-
+// bit UUIDs/0x02=128-bit UUIDs)][Information Data: repeating (Handle
+// (2, LE), UUID (2 or 16 bytes)) pairs, as many as fit under ATT_MTU].
+fn att_find_information_response_get_format(buf: mut ref i64) -> u32 {
+  return buf_read_byte(buf, 1 as u32);
+}
+
+fn att_find_information_entry_size(format: u32) -> i64 {
+  if format == (1 as u32) { return 4; } // 2 (handle) + 2 (16-bit UUID)
+  return 18; // 2 (handle) + 16 (128-bit UUID)
+}
+
+fn att_find_information_response_count(buf: mut ref i64, pdu_len: i64) -> i64 {
+  let format: u32 = att_find_information_response_get_format(buf);
+  let entry_size: i64 = att_find_information_entry_size(format);
+  return (pdu_len - 2) / entry_size;
+}
+
+fn att_find_information_response_get_handle_at(buf: mut ref i64, index: i64) -> u32 {
+  let format: u32 = att_find_information_response_get_format(buf);
+  let entry_size: i64 = att_find_information_entry_size(format);
+  return buf_read_u16_le(buf, 2 + (index * entry_size));
+}
+
+// Only meaningful when the response's own format is 1 (16-bit UUIDs)
+// -- caller's own job to check att_find_information_response_get_
+// format first, same "don't guess, the caller already knows enough to
+// ask correctly" posture as every other accessor in this file.
+fn att_find_information_response_get_uuid16_at(buf: mut ref i64, index: i64) -> u32 {
+  return buf_read_u16_le(buf, 2 + (index * 4) + 2);
+}
+
+// Round 66 follow-up: the 128-bit-custom-UUID twin of the accessor
+// above -- only meaningful when the response's own format is 2
+// (caller's own job to check, same posture as the 16-bit case).
+// entry_size for format 2 is 18 (2 handle + 16 UUID), per att_find_
+// information_entry_size.
+fn att_find_information_response_get_uuid128_at(buf: mut ref i64, index: i64, out_uuid128: mut ref i64) -> i64 {
+  let base: i64 = 2 + (index * 18) + 2;
+  let i: i64 = 0;
+  while i < 16 {
+    let b: u32 = buf_read_byte(buf, (base + i) as u32);
+    let _ = buf_write_byte(out_uuid128, i as u32, b);
+    i = i + 1;
+  }
+  return 16;
+}
+
+// Read By Type Request (§3.4.4.1): [Opcode][Starting_Handle (2, LE)]
+// [Ending_Handle (2, LE)][Attribute_Type (2, LE, 16-bit UUID)].
+fn att_opcode_read_by_type_request() -> u32 { return 0x08 as u32; }
+
+fn att_opcode_read_by_type_response() -> u32 { return 0x09 as u32; }
+
+fn att_build_read_by_type_request_uuid16(out_buf: mut ref i64, starting_handle: u32, ending_handle: u32, attribute_type_uuid16: u32) -> i64 {
+  let _ = buf_write_byte(out_buf, 0 as u32, att_opcode_read_by_type_request());
+  let _ = buf_write_u16_le(out_buf, 1, starting_handle);
+  let _ = buf_write_u16_le(out_buf, 3, ending_handle);
+  let _ = buf_write_u16_le(out_buf, 5, attribute_type_uuid16);
+  return 7;
+}
+
+// Round 66 follow-up: 128-bit-custom-UUID twin -- same PDU shape,
+// Attribute_Type is 16 raw bytes instead of one LE u16 (§3.4.4.1 makes
+// this a real spec option, needed for "Read Using Characteristic
+// UUID"-style lookups against a vendor-specific characteristic type,
+// though this round's own gatt_discover_* never call it -- they only
+// ever search for the standard 16-bit Characteristic Declaration type
+// 0x2803, decoding a possibly-128-bit VALUE afterward instead; this is
+// a spec-complete primitive for a caller with a genuinely custom
+// TYPE to search for).
+fn att_build_read_by_type_request_uuid128(out_buf: mut ref i64, starting_handle: u32, ending_handle: u32, attribute_type_uuid128: mut ref i64) -> i64 {
+  let _ = buf_write_byte(out_buf, 0 as u32, att_opcode_read_by_type_request());
+  let _ = buf_write_u16_le(out_buf, 1, starting_handle);
+  let _ = buf_write_u16_le(out_buf, 3, ending_handle);
+  let i: i64 = 0;
+  while i < 16 {
+    let b: u32 = buf_read_byte(attribute_type_uuid128, i as u32);
+    let _ = buf_write_byte(out_buf, (5 + i) as u32, b);
+    i = i + 1;
+  }
+  return 21;
+}
+
+// Read By Type Response (§3.4.4.2): [Opcode][Length (1, size of each
+// handle-value pair, i.e. 2 + value size)][Attribute Data List:
+// repeating (Handle (2, LE), Value (Length-2 bytes)) pairs].
+fn att_read_by_type_response_get_entry_len(buf: mut ref i64) -> u32 {
+  return buf_read_byte(buf, 1 as u32);
+}
+
+fn att_read_by_type_response_count(buf: mut ref i64, pdu_len: i64) -> i64 {
+  let entry_len: i64 = att_read_by_type_response_get_entry_len(buf) as i64;
+  if entry_len <= 0 { return 0; }
+  return (pdu_len - 2) / entry_len;
+}
+
+fn att_read_by_type_response_get_handle_at(buf: mut ref i64, index: i64) -> u32 {
+  let entry_len: i64 = att_read_by_type_response_get_entry_len(buf) as i64;
+  return buf_read_u16_le(buf, 2 + (index * entry_len));
+}
+
+fn att_read_by_type_response_get_value_len(buf: mut ref i64) -> i64 {
+  return (att_read_by_type_response_get_entry_len(buf) as i64) - 2;
+}
+
+fn att_read_by_type_response_get_value_at(buf: mut ref i64, index: i64, out_value: mut ref i64) -> i64 {
+  let entry_len: i64 = att_read_by_type_response_get_entry_len(buf) as i64;
+  let value_len: i64 = entry_len - 2;
+  let base: i64 = 2 + (index * entry_len) + 2;
+  let i: i64 = 0;
+  while i < value_len {
+    let b: u32 = buf_read_byte(buf, (base + i) as u32);
+    let _ = buf_write_byte(out_value, i as u32, b);
+    i = i + 1;
+  }
+  return value_len;
+}
+
+// Read By Group Type Request (§3.4.4.9): identical shape to Read By
+// Type Request above (only the semantics of what's being searched for
+// differ -- grouping attribute TYPES, like Primary Service, rather
+// than any attribute type), so it reuses the same 16-bit-UUID-only
+// request encoding.
+fn att_opcode_read_by_group_type_request() -> u32 { return 0x10 as u32; }
+
+fn att_opcode_read_by_group_type_response() -> u32 { return 0x11 as u32; }
+
+fn att_build_read_by_group_type_request_uuid16(out_buf: mut ref i64, starting_handle: u32, ending_handle: u32, group_type_uuid16: u32) -> i64 {
+  let _ = buf_write_byte(out_buf, 0 as u32, att_opcode_read_by_group_type_request());
+  let _ = buf_write_u16_le(out_buf, 1, starting_handle);
+  let _ = buf_write_u16_le(out_buf, 3, ending_handle);
+  let _ = buf_write_u16_le(out_buf, 5, group_type_uuid16);
+  return 7;
+}
+
+// Round 66 follow-up: 128-bit-custom-UUID twin, same reasoning as
+// att_build_read_by_type_request_uuid128 above -- gatt_discover_
+// primary_services never calls this either (Primary Service, 0x2800,
+// is always a 16-bit standard type; it's the discovered service's own
+// VALUE that can be 128-bit), a spec-complete primitive for a caller
+// searching by a genuinely custom GROUPING type instead.
+fn att_build_read_by_group_type_request_uuid128(out_buf: mut ref i64, starting_handle: u32, ending_handle: u32, group_type_uuid128: mut ref i64) -> i64 {
+  let _ = buf_write_byte(out_buf, 0 as u32, att_opcode_read_by_group_type_request());
+  let _ = buf_write_u16_le(out_buf, 1, starting_handle);
+  let _ = buf_write_u16_le(out_buf, 3, ending_handle);
+  let i: i64 = 0;
+  while i < 16 {
+    let b: u32 = buf_read_byte(group_type_uuid128, i as u32);
+    let _ = buf_write_byte(out_buf, (5 + i) as u32, b);
+    i = i + 1;
+  }
+  return 21;
+}
+
+// Read By Group Type Response (§3.4.4.10): [Opcode][Length (1, size of
+// each group, i.e. 4 + value size)][Attribute Data List: repeating
+// (Attribute_Handle (2, LE), End_Group_Handle (2, LE), Value
+// (Length-4 bytes)) groups] -- e.g. one group per discovered service,
+// value = the service's own UUID, Attribute_Handle/End_Group_Handle =
+// the service's whole attribute-handle range (its declaration handle
+// through its last characteristic/descriptor before the next
+// service).
+fn att_read_by_group_type_response_get_entry_len(buf: mut ref i64) -> u32 {
+  return buf_read_byte(buf, 1 as u32);
+}
+
+fn att_read_by_group_type_response_count(buf: mut ref i64, pdu_len: i64) -> i64 {
+  let entry_len: i64 = att_read_by_group_type_response_get_entry_len(buf) as i64;
+  if entry_len <= 0 { return 0; }
+  return (pdu_len - 2) / entry_len;
+}
+
+fn att_read_by_group_type_response_get_start_handle_at(buf: mut ref i64, index: i64) -> u32 {
+  let entry_len: i64 = att_read_by_group_type_response_get_entry_len(buf) as i64;
+  return buf_read_u16_le(buf, 2 + (index * entry_len));
+}
+
+fn att_read_by_group_type_response_get_end_handle_at(buf: mut ref i64, index: i64) -> u32 {
+  let entry_len: i64 = att_read_by_group_type_response_get_entry_len(buf) as i64;
+  return buf_read_u16_le(buf, 2 + (index * entry_len) + 2);
+}
+
+fn att_read_by_group_type_response_get_value_len(buf: mut ref i64) -> i64 {
+  return (att_read_by_group_type_response_get_entry_len(buf) as i64) - 4;
+}
+
+fn att_read_by_group_type_response_get_value_at(buf: mut ref i64, index: i64, out_value: mut ref i64) -> i64 {
+  let entry_len: i64 = att_read_by_group_type_response_get_entry_len(buf) as i64;
+  let value_len: i64 = entry_len - 4;
+  let base: i64 = 2 + (index * entry_len) + 4;
+  let i: i64 = 0;
+  while i < value_len {
+    let b: u32 = buf_read_byte(buf, (base + i) as u32);
+    let _ = buf_write_byte(out_value, i as u32, b);
+    i = i + 1;
+  }
+  return value_len;
+}
+

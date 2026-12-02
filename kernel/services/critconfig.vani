@@ -1,0 +1,494 @@
+// kernel/services/critconfig.vani -- critical configuration store
+// (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
+
+// Critical Config Store (2026-11-07, real-HW "wifi join" investigation):
+// small boot-critical config/credentials (WiFi SSID/password, BLE target
+// name, and future additions), stored OUTSIDE DharaFS's append-only log
+// entirely -- so reading them never depends on DharaFS Tier 1/2/3
+// recovery state the way dharafs_find_latest_block_raw's own reads do
+// (see that function's own comment on why it deliberately returns "not
+// found" for everything the background scan hasn't reached yet, rather
+// than a slow unbounded scan). Same architectural move this project
+// already made once for kernel-slot state (kernelslot_record_buf,
+// blocks 9216/9217) and once, less formally, for WiFi firmware itself
+// (rtl8188cu_fw_raw_sd_base_block above, block 8192) -- this promotes
+// that pattern into a real, general, extensible key/value store.
+//
+// Layout: blocks 8224-8255 (32 blocks, comfortably past the firmware
+// raw region above and well clear of kernel-slot state at 9216+), two
+// full copies for ping-pong redundancy (same "higher generation wins"
+// convention as kernelslot's own A/B pair, which is itself "the same
+// redundancy convention U-Boot's own env storage uses"):
+//   blocks 8224-8239   copy A (16 blocks = 8192 bytes)
+//   blocks 8240-8255   copy B (same shape, ping-pong pair with A)
+// Each 8192-byte copy is 32 slots x 256 bytes. Slot 0 is reserved as
+// the copy's own header (magic + generation + header_crc32, 12 bytes,
+// rest zeroed) -- NOT a key/value record -- leaving 31 usable slots,
+// deliberately generous headroom over today's ~5 keys (wifi_ssid,
+// wifi_password, ble_target_name, config/mode, config/name). A new
+// config/credential type just claims the first unoccupied slot (same
+// first-fit shape as this codebase's own suspect-table find_slot) --
+// no layout/version migration needed, up to that 31-slot ceiling.
+//
+// Per-slot record (slots 1-31), 256 bytes:
+//   key[24]      null-padded ASCII path/name, e.g. "/wifi/ssid"
+//   flags(u32)   bit0=occupied, bit1=encrypted
+//   value_len(u32)  plaintext length, 0 if slot empty
+//   counter(u32)    AEAD nonce input when encrypted (mirrors dharafs_
+//                   crypto_encrypt_block's own "store a small counter,
+//                   not a full nonce" convention)
+//   tag[16]      AEAD authentication tag (encrypted slots only)
+//   crc32(u32)   covers key+flags+value_len+counter even for
+//                unencrypted slots, so corruption is always detectable
+//   value[200]   ciphertext (if encrypted) or plaintext
+//
+// Encryption deliberately reuses the SAME cipher call (chacha20_
+// poly1305_encrypt_heap/_decrypt_heap) and the same KDF (pbkdf2_hmac_
+// sha256) that DharaFS's own media encryption uses, but derives and
+// caches its OWN independent key (critical_config_crypto_key, boot/
+// critical_config_state.S) rather than sharing dharafs_crypto_key_ptr
+// -- dharafs_crypto_key_init() runs AFTER wifi_config_init()/ble_
+// config_init() in the boot sequence (kernel_main.vani's own task_main
+// call order), and this store's whole point is working correctly
+// regardless of DharaFS-related boot ordering, so it can't depend on
+// that key being ready yet.
+//
+// Torn-write safety: a flush to one copy writes its 31 data slots
+// FIRST, then its header (magic+generation) LAST -- a crash mid-flush
+// leaves that copy's header at its OLD generation (so a later load
+// correctly treats it as stale/untouched and falls back to the other,
+// still-fully-valid copy), never a torn mix of old header + new data
+// or vice versa.
+fn critical_config_base_block_copy_a() -> i64 { return 8224; }
+
+fn critical_config_base_block_copy_b() -> i64 { return 8240; }
+
+fn critical_config_blocks_per_copy() -> i64 { return 16; }
+
+fn critical_config_slot_count() -> i64 { return 32; } // includes header slot 0
+
+fn critical_config_slot_size() -> i64 { return 256; }
+
+fn critical_config_magic() -> u32 { return 0x43524346 as u32; } // "CRCF"
+
+// Reads one copy's header block (slot 0 only, 512 bytes) into a fresh
+// scratch buffer and returns its generation if magic+crc32 both check
+// out, or -1 if the copy is absent/corrupt/foreign. Cheap (one block
+// read) specifically so critical_config_table_load can compare both
+// copies' generations before committing to a full 16-block read of
+// the chosen one.
+fn critical_config_header_generation(base_block: i64) -> i64 {
+  let hdr_buf: mut ref i64 = dhruva_scratch_slot(2, 512)   ;  // persistent slot 2 (was a per-call leak)
+  let rd_status: i64 = sdhost_read_block(base_block, hdr_buf);
+  if rd_status != 0 {
+    return 0 - 1;
+  }
+  let magic: u32 = buf_read_u32_be(hdr_buf, 0);
+  if magic != critical_config_magic() {
+    return 0 - 1;
+  }
+  let generation: u32 = buf_read_u32_be(hdr_buf, 4);
+  let stored_crc: u32 = buf_read_u32_be(hdr_buf, 8);
+  let computed_crc: u32 = kernelslot_crc32(hdr_buf, 8);
+  if stored_crc != computed_crc {
+    return 0 - 1;
+  }
+  return generation as i64;
+}
+
+// Loads the table (both copies compared, higher valid generation
+// wins) into critical_config_table_scratch. Returns the generation
+// loaded, or -1 if neither copy is valid (fresh/foreign card -- every
+// slot in critical_config_table_scratch is then left zeroed by this
+// function, i.e. correctly reads back as "not found" for every key
+// rather than stale/undefined memory).
+// Returns the loaded generation, -1 if neither copy is valid (fresh store),
+// or -2 if the chosen copy (and the other, if valid) could not be read --
+// callers must never act on a partial table.
+// 2026-11-28: the table is cached after a clean load (was 18 SD reads on
+// EVERY critical_config_read); every write drops the cache.
+fn critical_config_table_load() -> i64 {
+  if critconfig_cache_valid_get() == (1 as u32) {
+    return critconfig_cache_gen_get();
+  }
+  let gen_a: i64 = critical_config_header_generation(critical_config_base_block_copy_a());
+  let gen_b: i64 = critical_config_header_generation(critical_config_base_block_copy_b());
+  let chosen_base: i64 = 0 - 1;
+  let chosen_gen: i64 = 0 - 1;
+  if (gen_a >= 0) && (gen_a >= gen_b) {
+    chosen_base = critical_config_base_block_copy_a();
+    chosen_gen = gen_a;
+  } else {
+    if gen_b >= 0 {
+      chosen_base = critical_config_base_block_copy_b();
+      chosen_gen = gen_b;
+    }
+  }
+  let table: mut ref i64 = critical_config_table_scratch_get();
+  if chosen_base < 0 {
+    let z: i64 = 0;
+    while z < 8192 {
+      let _ = buf_write_byte(table, z as u32, 0 as u32);
+      z = z + 1;
+    }
+    return 0 - 1;
+  }
+  // sdhost_read_block always fills a bare, offset-0 buffer -- read
+  // each block into a throwaway 512-byte scratch, then ssh_copy it
+  // into the right spot inside the full table (same (dst,dst_off,
+  // src,src_off,len) shape this codebase already uses everywhere
+  // else a sub-buffer-at-an-offset is needed, e.g. dharafs_read_raw's
+  // own multi-block assembly).
+  let block_scratch: mut ref i64 = dhruva_scratch_slot(3, 512)   ;  // persistent slot 3 (was a per-call leak)
+  let fallback_from: i64 = 0 - 1;
+  let blk: i64 = 0;
+  while blk < critical_config_blocks_per_copy() {
+    // 2026-11-08 (real-HW watchdog reset investigation): sdhost_write_
+    // block/sdhost_read_block's own per-ATTEMPT kick (see either one's
+    // header comment) only fires if a block actually needs a retry --
+    // on a healthy run it's silent, and this whole function's own
+    // caller (critical_config_write_raw) chains table_load (here, up
+    // to 18 raw block reads) directly into table_flush (32 more raw
+    // writes) with nothing else in between. Measured live on this
+    // exact card: a single critconfig write already costs ~10.2s of
+    // real SD time on its own (see docs/TODO.md), comfortably within
+    // the 15s real-HW watchdog window on a healthy run -- but with no
+    // margin left for the FIRST `--encrypted` write in a boot session,
+    // which also pays a one-time, uncached PBKDF2-10000-iteration key
+    // derivation (critical_config_crypto_key_ensure) on top: live-
+    // confirmed to tip the real total past 15s and trigger a genuine
+    // hardware watchdog reset (survived safely -- the two-copy ping-
+    // pong design means a torn write from exactly this reset still
+    // read back correctly on the next boot -- but real nonetheless).
+    // Not a missed-kick bug in the strict sense (the FIQ-driven timer-
+    // tick kick keeps firing throughout; this is a genuine real-time
+    // MARGIN problem, confirmed by direct measurement, not a masked-
+    // interrupt blind spot) -- an explicit kick here, matching every
+    // other multi-block SD loop in this codebase's own established
+    // self-attestation pattern, removes the margin problem directly
+    // rather than just hoping no future caller ever adds enough extra
+    // work (a slower card, a larger value, more AEAD overhead) to
+    // cross 15s again.
+    if hardware_is_real_hw_get() == (1 as u32) {
+      let _ = watchdog_kick();
+    }
+    // 2026-11-28: a failed read used to be ignored, copying the PREVIOUS
+    // block's bytes into this part of the table (and a later write would
+    // commit that to both copies). Fall back to the other copy once.
+    if sdhost_read_block(chosen_base + blk, block_scratch) != 0 {
+      let other_base: i64 = if chosen_base == critical_config_base_block_copy_a() { critical_config_base_block_copy_b() } else { critical_config_base_block_copy_a() };
+      let other_gen: i64 = if chosen_base == critical_config_base_block_copy_a() { gen_b } else { gen_a };
+      if (other_gen < 0) || (other_base == fallback_from) {
+        let _ = uart_puts("critconfig: table unreadable (both copies) -- not loaded\n");
+        return 0 - 2;
+      }
+      let _ = uart_puts("critconfig: read failure in the newer copy -- loading the other copy\n");
+      fallback_from = chosen_base;
+      chosen_base = other_base;
+      chosen_gen = other_gen;
+      blk = 0;
+    } else {
+      let _ = ssh_copy(table, blk * (512 as i64), block_scratch, 0, 512);
+      blk = blk + 1;
+    }
+  }
+  let _ = critconfig_cache_gen_set(chosen_gen);
+  let _ = critconfig_cache_valid_set(1 as u32);
+  return chosen_gen;
+}
+
+// Flushes critical_config_table_scratch's current in-RAM content to
+// ONE on-disk copy: data slots (1-31) first, header (slot 0, with
+// new_generation stamped in) LAST -- see this section's own "torn-
+// write safety" comment above for why that order matters.
+fn critical_config_table_flush_one_copy(base_block: i64, new_generation: u32) -> i64 {
+  let table: mut ref i64 = critical_config_table_scratch_get();
+  let block_scratch: mut ref i64 = dhruva_scratch_slot(4, 512)   ;  // persistent slot 4 (was a per-call leak)
+  let blk: i64 = 1;
+  while blk < critical_config_blocks_per_copy() {
+    // 2026-11-08: see critical_config_table_load's own matching kick
+    // for the full "why" (real-HW watchdog reset, confirmed root
+    // cause). This function's own 2 calls (copy A then copy B) chain
+    // directly after table_load's up to 18 reads with nothing else in
+    // between -- the single biggest contributor to this call's own
+    // ~10s+ real SD time.
+    if hardware_is_real_hw_get() == (1 as u32) {
+      let _ = watchdog_kick();
+    }
+    let _ = ssh_copy(block_scratch, 0, table, blk * (512 as i64), 512);
+    let wr_status: i64 = sdhost_write_block(base_block + blk, block_scratch);
+    if wr_status != 0 {
+      return wr_status;
+    }
+    blk = blk + 1;
+  }
+  if hardware_is_real_hw_get() == (1 as u32) {
+    let _ = watchdog_kick();
+  }
+  let _ = buf_write_u32_be(table, 0, critical_config_magic());
+  let _ = buf_write_u32_be(table, 4, new_generation);
+  let header_scratch: mut ref i64 = dhruva_scratch_slot(5, 512)   ;  // persistent slot 5 (was a per-call leak)
+  let _ = ssh_copy(header_scratch, 0, table, 0, 512);
+  let header_crc: u32 = kernelslot_crc32(header_scratch, 8);
+  let _ = buf_write_u32_be(header_scratch, 8, header_crc);
+  let _ = buf_write_u32_be(table, 8, header_crc); // keep in-RAM copy consistent too
+  return sdhost_write_block(base_block, header_scratch);
+}
+
+// Flushes to BOTH copies (same final content/generation once both
+// succeed) -- order between the two copies doesn't matter for
+// correctness, since each copy is independently made crash-safe by
+// critical_config_table_flush_one_copy's own data-then-header
+// ordering.
+fn critical_config_table_flush(new_generation: u32) -> i64 {
+  let status_a: i64 = critical_config_table_flush_one_copy(critical_config_base_block_copy_a(), new_generation);
+  if status_a != 0 {
+    return status_a;
+  }
+  return critical_config_table_flush_one_copy(critical_config_base_block_copy_b(), new_generation);
+}
+
+// Linear scan of the 31 usable slots (1-31) for a matching, occupied
+// key. Returns the slot index (1-31) or -1 if not found -- same
+// first-fit-lookup shape as this codebase's own suspect-table find_
+// slot. Assumes critical_config_table_scratch already holds the
+// loaded table (caller's job, via critical_config_table_load).
+fn critical_config_find_slot(key_buf: mut ref i64, key_len: i64) -> i64 {
+  if (key_len <= 0) || (key_len > 24) {
+    return 0 - 1;
+  }
+  let table: mut ref i64 = critical_config_table_scratch_get();
+  let slot: i64 = 1;
+  while slot < critical_config_slot_count() {
+    let slot_off: i64 = slot * critical_config_slot_size();
+    let flags: u32 = buf_read_u32_be(table, slot_off + 24);
+    if (flags & (1 as u32)) != (0 as u32) {
+      let matches_mut: i64 = 1;
+      let i: i64 = 0;
+      while i < 24 {
+        let stored_b: u32 = buf_read_byte(table, (slot_off + i) as u32);
+        let want_b: u32 = if i < key_len { buf_read_byte(key_buf, i as u32) } else { 0 as u32 };
+        if stored_b != want_b {
+          matches_mut = 0;
+        }
+        i = i + 1;
+      }
+      if matches_mut == 1 {
+        return slot;
+      }
+    }
+    slot = slot + 1;
+  }
+  return 0 - 1;
+}
+
+// Finds the first UNOCCUPIED usable slot (1-31), or -1 if the table
+// is full (31 distinct keys already in use -- raise critical_config_
+// slot_count if this is ever genuinely hit; today's ~5 real keys
+// leave wide headroom).
+fn critical_config_find_free_slot() -> i64 {
+  let table: mut ref i64 = critical_config_table_scratch_get();
+  let slot: i64 = 1;
+  while slot < critical_config_slot_count() {
+    let slot_off: i64 = slot * critical_config_slot_size();
+    let flags: u32 = buf_read_u32_be(table, slot_off + 24);
+    if (flags & (1 as u32)) == (0 as u32) {
+      return slot;
+    }
+    slot = slot + 1;
+  }
+  return 0 - 1;
+}
+
+// Lazily derives and caches this store's own independent AEAD key
+// (see this section's own header comment for why it's independent of
+// dharafs_crypto_key_ptr -- boot-ordering, not a security property).
+// 2026-11-28: per-device key root. The legacy critical-config and media
+// keys are PBKDF2 of passphrases that are constants in this source file,
+// so anyone with the SD card can decrypt the WiFi password and the TLS
+// identity seed. The device key is HKDF-SHA256 over 256 random bits fused
+// into the BCM2835 customer OTP once (`devkey provision`) plus the board
+// serial: the card alone no longer decrypts anything. (Code running on the
+// board can still read the OTP -- nothing on a Pi 1 can prevent that.)
+// Entries written with it carry CRITCFG_FLAG_DEVKEY (covered by the record
+// CRC); legacy entries stay readable until `devkey migrate` rewrites them.
+const CRITCFG_FLAG_DEVKEY: u32 = 0x10;
+
+fn critical_config_crypto_key_ensure() -> i64 {
+  if critical_config_crypto_key_ready_get() == (1 as u32) {
+    return 0;
+  }
+  let passphrase: mut ref i64 = critical_config_key_scratch_get();
+  let pass_len: i64 = str_len_bytes("dhruva-critical-config-key-v1");
+  let _ = str_copy_to_buf("dhruva-critical-config-key-v1", passphrase);
+  let salt: mut ref i64 = critical_config_plain_scratch_get(); // scratch; overwritten on first real use
+  let salt_len: i64 = str_len_bytes("dhruva-critical-config-salt");
+  let _ = str_copy_to_buf("dhruva-critical-config-salt", salt);
+  let key: mut ref i64 = critical_config_crypto_key_get();
+  let _ = pbkdf2_hmac_sha256(passphrase, pass_len, salt, salt_len, 10000, key);
+  let _ = critical_config_crypto_key_ready_set(1 as u32);
+  return 0;
+}
+
+// Reads key_buf/key_len's value into out_buf (caller-allocated,
+// >=200 bytes). Returns the plaintext length, -1 if the key isn't
+// present (including "the whole table is fresh/foreign," from
+// critical_config_table_load's own -1 case -- an all-zeroed table has
+// every slot's occupied bit clear, so find_slot correctly reports
+// "not found" either way, no special-casing needed here), or -2 if
+// the stored record is corrupt (crc32 mismatch) or, for an encrypted
+// slot, the AEAD tag fails to verify (tamper or corruption -- fails
+// closed, same posture as dharafs_crypto_decrypt_block's own).
+fn critical_config_read_raw(key_buf: mut ref i64, key_len: i64, out_buf: mut ref i64) -> i64 {
+  if critical_config_table_load() == (0 - 2) {
+    return 0 - 2;
+  }
+  let slot: i64 = critical_config_find_slot(key_buf, key_len);
+  if slot < 0 {
+    return 0 - 1;
+  }
+  let table: mut ref i64 = critical_config_table_scratch_get();
+  let slot_off: i64 = slot * critical_config_slot_size();
+  let stored_crc: u32 = buf_read_u32_be(table, slot_off + 52);
+  let crc_scratch: mut ref i64 = dhruva_scratch_slot(6, 52)   ;  // persistent slot 6 (was a per-call leak)
+  let _ = ssh_copy(crc_scratch, 0, table, slot_off, 52);
+  let computed_crc: u32 = kernelslot_crc32(crc_scratch, 52);
+  if stored_crc != computed_crc {
+    return 0 - 2;
+  }
+  let value_len: i64 = buf_read_u32_be(table, slot_off + 28) as i64;
+  let flags: u32 = buf_read_u32_be(table, slot_off + 24);
+  if (flags & (2 as u32)) == (0 as u32) {
+    let _ = ssh_copy(out_buf, 0, table, slot_off + 56, value_len);
+    return value_len;
+  }
+  let uses_devkey: i64 = if (flags & CRITCFG_FLAG_DEVKEY) != (0 as u32) { 1 } else { 0 };
+  if uses_devkey == 1 {
+    if devkey_ensure() != 1 { return 0 - 2; }   // device-key entry, but no device key on this board
+  } else {
+    let _ = critical_config_crypto_key_ensure();
+  }
+  let counter: u32 = buf_read_u32_be(table, slot_off + 32);
+  let nonce: mut ref i64 = critical_config_nonce_scratch_get();
+  let _ = buf_write_u32_be(nonce, 0, slot as u32);
+  let _ = buf_write_u32_be(nonce, 4, counter);
+  let _ = buf_write_u32_be(nonce, 8, 0 as u32);
+  let aad: mut ref i64 = critical_config_aad_scratch_get();
+  let _ = buf_write_u32_be(aad, 0, 0 as u32);
+  let _ = buf_write_u32_be(aad, 4, slot as u32);
+  let value_scratch: mut ref i64 = dhruva_scratch_slot(7, 200)   ;  // persistent slot 7 (was a per-call leak)
+  let _ = ssh_copy(value_scratch, 0, table, slot_off + 56, value_len);
+  let tag_scratch: mut ref i64 = dhruva_scratch_slot(8, 16)   ;  // persistent slot 8 (was a per-call leak)
+  let _ = ssh_copy(tag_scratch, 0, table, slot_off + 36, 16);
+  let key: mut ref i64 = if uses_devkey == 1 { devkey_cc_key_ptr() } else { critical_config_crypto_key_get() };
+  let dec_status: i64 = chacha20_poly1305_decrypt_heap(key, nonce, aad, 8, value_scratch, value_len, tag_scratch, out_buf);
+  if dec_status != 0 {
+    return 0 - 2;
+  }
+  return value_len;
+}
+
+// Writes key_buf/key_len = value_buf/value_len (<=200 bytes), either
+// updating an existing matching slot in place or claiming the first
+// free one. encrypted!=0 AEAD-protects the value with this store's
+// own key (see critical_config_crypto_key_ensure); encrypted==0
+// stores it in the clear (e.g. /config/mode, not a secret). Returns
+// 0 on success, -1 on a bad key/value length, -2 if the table is
+// full (no free slot for a genuinely new key), or a nonzero SD-write
+// status on a real I/O failure.
+fn critical_config_write_raw(key_buf: mut ref i64, key_len: i64, value_buf: mut ref i64, value_len: i64, encrypted: u32) -> i64 {
+  if (key_len <= 0) || (key_len > 24) || (value_len < 0) || (value_len > 200) {
+    return 0 - 1;
+  }
+  let loaded_gen: i64 = critical_config_table_load();
+  if loaded_gen == (0 - 2) {
+    let _ = uart_puts("critconfig: refusing to write -- the stored table could not be read (would overwrite it from a partial copy)\n");
+    return 0 - 2;
+  }
+  // Whatever happens below (in-RAM edit, flush success or failure), the
+  // cached table and any value derived from it are stale afterwards.
+  let _ = critconfig_cache_valid_set(0 as u32);
+  let _ = wifi_pw_loaded_set(0 as u32);
+  let slot: i64 = critical_config_find_slot(key_buf, key_len);
+  if slot < 0 {
+    slot = critical_config_find_free_slot();
+    if slot < 0 {
+      return 0 - 2;
+    }
+  }
+  let table: mut ref i64 = critical_config_table_scratch_get();
+  let slot_off: i64 = slot * critical_config_slot_size();
+  let i: i64 = 0;
+  while i < 24 {
+    let b: u32 = if i < key_len { buf_read_byte(key_buf, i as u32) } else { 0 as u32 };
+    let _ = buf_write_byte(table, (slot_off + i) as u32, b);
+    i = i + 1;
+  }
+  let prior_counter: u32 = buf_read_u32_be(table, slot_off + 32);
+  let new_counter: u32 = prior_counter + (1 as u32);
+  if encrypted == (0 as u32) {
+    let _ = ssh_copy(table, slot_off + 56, value_buf, 0, value_len);
+    let z: i64 = 0;
+    while z < 16 {
+      let _ = buf_write_byte(table, (slot_off + 36 + z) as u32, 0 as u32);
+      z = z + 1;
+    }
+  } else {
+    let wr_devkey: i64 = devkey_ensure();
+    if wr_devkey != 1 { let _ = critical_config_crypto_key_ensure(); }
+    let nonce: mut ref i64 = critical_config_nonce_scratch_get();
+    let _ = buf_write_u32_be(nonce, 0, slot as u32);
+    let _ = buf_write_u32_be(nonce, 4, new_counter);
+    let _ = buf_write_u32_be(nonce, 8, 0 as u32);
+    let aad: mut ref i64 = critical_config_aad_scratch_get();
+    let _ = buf_write_u32_be(aad, 0, 0 as u32);
+    let _ = buf_write_u32_be(aad, 4, slot as u32);
+    let cipher_scratch: mut ref i64 = dhruva_scratch_slot(9, 200)   ;  // persistent slot 9 (was a per-call leak)
+    let tag_scratch: mut ref i64 = dhruva_scratch_slot(10, 16)   ;  // persistent slot 10 (was a per-call leak)
+    let key: mut ref i64 = if wr_devkey == 1 { devkey_cc_key_ptr() } else { critical_config_crypto_key_get() };
+    let _ = chacha20_poly1305_encrypt_heap(key, nonce, aad, 8, value_buf, value_len, cipher_scratch, tag_scratch);
+    let _ = ssh_copy(table, slot_off + 56, cipher_scratch, 0, value_len);
+    let _ = ssh_copy(table, slot_off + 36, tag_scratch, 0, 16);
+  }
+  let _ = buf_write_u32_be(table, slot_off + 32, new_counter);
+  let flags: u32 = (1 as u32) | (if encrypted != (0 as u32) { (2 as u32) | (if devkey_ready_get() == (1 as u32) { CRITCFG_FLAG_DEVKEY } else { 0 as u32 }) } else { 0 as u32 });
+  let _ = buf_write_u32_be(table, slot_off + 24, flags);
+  let _ = buf_write_u32_be(table, slot_off + 28, value_len as u32);
+  let crc_scratch: mut ref i64 = dhruva_scratch_slot(11, 52)   ;  // persistent slot 11 (was a per-call leak)
+  let _ = ssh_copy(crc_scratch, 0, table, slot_off, 52);
+  let record_crc: u32 = kernelslot_crc32(crc_scratch, 52);
+  let _ = buf_write_u32_be(table, slot_off + 52, record_crc);
+  let next_gen: u32 = (if loaded_gen >= 0 { loaded_gen as u32 } else { 0 as u32 }) + (1 as u32);
+  return critical_config_table_flush(next_gen);
+}
+
+// Str-literal convenience wrappers -- same shape as dharafs_read's
+// own Str overload over dharafs_read_raw.
+fn critical_config_read(key: Str, out_buf: mut ref i64) -> i64 {
+  let key_len: i64 = str_len_bytes(key);
+  if (key_len <= 0) || (key_len > 24) {
+    return 0 - 1;
+  }
+  let key_buf: mut ref i64 = critical_config_key_scratch_get();
+  let i: i64 = 0;
+  while i < key_len {
+    let _ = buf_write_byte(key_buf, i as u32, str_byte_at(key, i) as u32);
+    i = i + 1;
+  }
+  return critical_config_read_raw(key_buf, key_len, out_buf);
+}
+
+fn critical_config_write(key: Str, value_buf: mut ref i64, value_len: i64, encrypted: u32) -> i64 {
+  let key_len: i64 = str_len_bytes(key);
+  if (key_len <= 0) || (key_len > 24) {
+    return 0 - 1;
+  }
+  let key_buf: mut ref i64 = dhruva_alloc_bytes(24);
+  let i: i64 = 0;
+  while i < key_len {
+    let _ = buf_write_byte(key_buf, i as u32, str_byte_at(key, i) as u32);
+    i = i + 1;
+  }
+  return critical_config_write_raw(key_buf, key_len, value_buf, value_len, encrypted);
+}
+

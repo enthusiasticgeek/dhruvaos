@@ -1,0 +1,743 @@
+// kernel/bt/hci.vani -- BLE host: HCI command/event/ACL encoding
+// (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
+
+// Round 66: HCI ACL Data packet framing (Bluetooth Core Spec Vol 4
+// Part E §5.4.2) -- the envelope every L2CAP packet travels in over
+// the bulk OUT/IN endpoints above, once a connection handle exists
+// (hci_le_conn_complete_handle). [Handle:12 bits][PB_Flag:2 bits]
+// [BC_Flag:2 bits] packed into 2 bytes LE, then [Data_Total_Length:2
+// bytes LE], then the L2CAP payload. PB_Flag 0b10 ("first non-
+// automatically-flushable packet, complete L2CAP PDU") and BC_Flag
+// 0b00 (point-to-point, not broadcast -- BLE has no broadcast ACL)
+// are the only combination this driver's own single-L2CAP-packet-per-
+// ACL-packet design ever needs; PB_Flag 0b01 (packet continuation) is
+// for reassembling an L2CAP PDU split across multiple ACL packets,
+// not implemented here (every ATT PDU this round builds comfortably
+// fits in one ACL packet under any realistic LE ATT_MTU).
+fn hci_acl_pb_flag_first() -> u32 {
+  return 0x02 as u32;
+}
+
+// 2026-12-01: what the HOST must put in PB when it sends on an LE link --
+// 00b, "first non-automatically-flushable" (Core 5.x Vol 4 Part E 5.4.2).
+// 10b (above) is what the controller sends us; a strict controller drops
+// host LE packets carrying it, so our ATT requests never left the radio.
+fn hci_acl_pb_flag_le_host_first() -> u32 {
+  return 0x00 as u32;
+}
+
+fn hci_acl_bc_flag_point_to_point() -> u32 {
+  return 0x00 as u32;
+}
+
+fn hci_acl_build_header(out_buf: mut ref i64, handle: u32, pb_flag: u32, bc_flag: u32, data_len: u32) -> i64 {
+  let handle_and_flags: u32 = (handle & (0x0FFF as u32)) | ((pb_flag & (0x03 as u32)) << (12 as u32)) | ((bc_flag & (0x03 as u32)) << (14 as u32));
+  let _ = buf_write_u16_le(out_buf, 0, handle_and_flags);
+  let _ = buf_write_u16_le(out_buf, 2, data_len);
+  return 4;
+}
+
+fn hci_acl_get_handle(buf: mut ref i64) -> u32 {
+  return buf_read_u16_le(buf, 0) & (0x0FFF as u32);
+}
+
+fn hci_acl_get_pb_flag(buf: mut ref i64) -> u32 {
+  return (buf_read_u16_le(buf, 0) >> (12 as u32)) & (0x03 as u32);
+}
+
+fn hci_acl_get_data_len(buf: mut ref i64) -> u32 {
+  return buf_read_u16_le(buf, 2);
+}
+
+// Round 57: HCI packet building/parsing, factored into pure functions
+// (no MMIO, no USB -- only buffer reads/writes and arithmetic) for the
+// SAME reason lan9512_build_tx_header/lan9512_rx_status_has_error/
+// frame_len were (see that comment): test/host_harness/ can exercise
+// these directly against hand-computed expected byte layouts from the
+// Bluetooth Core Specification, which is the part of this backend that
+// genuinely doesn't need real hardware to verify.
+//
+// HCI command packet (Bluetooth Core Spec, Vol 4 Part E §5.4.1):
+// [Opcode (2 bytes, little-endian)][Parameter_Total_Length (1
+// byte)][Parameters...]. Opcode = (OGF << 10) | OCF -- OGF (OpCode
+// Group Field) occupies the top 6 bits, OCF (OpCode Command Field) the
+// bottom 10.
+fn hci_build_opcode(ogf: u32, ocf: u32) -> u32 {
+  return (ogf << (10 as u32)) | ocf;
+}
+
+fn hci_build_command(out_buf: mut ref i64, opcode: u32, params_buf: mut ref i64, params_len: u32) -> i64 {
+  let _ = buf_write_byte(out_buf, 0 as u32, opcode & (0xFF as u32));
+  let _ = buf_write_byte(out_buf, 1 as u32, (opcode >> (8 as u32)) & (0xFF as u32));
+  let _ = buf_write_byte(out_buf, 2 as u32, params_len & (0xFF as u32));
+  let i: u32 = 0 as u32;
+  while i < params_len {
+    let b: u32 = buf_read_byte(params_buf, i);
+    let _ = buf_write_byte(out_buf, 3 as u32 + i, b);
+    i = i + (1 as u32);
+  }
+  return (3 as i64) + (params_len as i64);
+}
+
+// HCI_Reset (Bluetooth Core Spec Vol 4 Part E §7.3.2): OGF=0x03 (Host
+// Control & Baseband), OCF=0x0003, no parameters -- the standard first
+// command sent to any HCI controller. Writes the full 3-byte command
+// packet (no params to append) directly.
+fn hci_build_reset_command(out_buf: mut ref i64) -> i64 {
+  let opcode: u32 = hci_build_opcode(0x03 as u32, 0x0003 as u32);
+  let _ = buf_write_byte(out_buf, 0 as u32, opcode & (0xFF as u32));
+  let _ = buf_write_byte(out_buf, 1 as u32, (opcode >> (8 as u32)) & (0xFF as u32));
+  let _ = buf_write_byte(out_buf, 2 as u32, 0 as u32);
+  return 3;
+}
+
+// LE_Set_Scan_Parameters (Bluetooth Core Spec Vol 4 Part E §7.8.10):
+// OGF=0x08 (LE Controller), OCF=0x000B, 7 parameter bytes: LE_Scan_Type
+// (1, 0x00=passive/0x01=active), LE_Scan_Interval (2, LE),
+// LE_Scan_Window (2, LE), Own_Address_Type (1), Scanning_Filter_Policy
+// (1).
+fn hci_build_le_set_scan_parameters_command(out_buf: mut ref i64, scan_type: u32, scan_interval: u32, scan_window: u32, own_addr_type: u32, filter_policy: u32) -> i64 {
+  let opcode: u32 = hci_build_opcode(0x08 as u32, 0x000B as u32);
+  let _ = buf_write_byte(out_buf, 0 as u32, opcode & (0xFF as u32));
+  let _ = buf_write_byte(out_buf, 1 as u32, (opcode >> (8 as u32)) & (0xFF as u32));
+  let _ = buf_write_byte(out_buf, 2 as u32, 7 as u32);
+  let _ = buf_write_byte(out_buf, 3 as u32, scan_type & (0xFF as u32));
+  let _ = buf_write_byte(out_buf, 4 as u32, scan_interval & (0xFF as u32));
+  let _ = buf_write_byte(out_buf, 5 as u32, (scan_interval >> (8 as u32)) & (0xFF as u32));
+  let _ = buf_write_byte(out_buf, 6 as u32, scan_window & (0xFF as u32));
+  let _ = buf_write_byte(out_buf, 7 as u32, (scan_window >> (8 as u32)) & (0xFF as u32));
+  let _ = buf_write_byte(out_buf, 8 as u32, own_addr_type & (0xFF as u32));
+  let _ = buf_write_byte(out_buf, 9 as u32, filter_policy & (0xFF as u32));
+  return 10;
+}
+
+// LE_Set_Scan_Enable (Bluetooth Core Spec Vol 4 Part E §7.8.11):
+// OGF=0x08, OCF=0x000C, 2 parameter bytes: LE_Scan_Enable (1),
+// Filter_Duplicates (1).
+fn hci_build_le_set_scan_enable_command(out_buf: mut ref i64, scan_enable: u32, filter_duplicates: u32) -> i64 {
+  let opcode: u32 = hci_build_opcode(0x08 as u32, 0x000C as u32);
+  let _ = buf_write_byte(out_buf, 0 as u32, opcode & (0xFF as u32));
+  let _ = buf_write_byte(out_buf, 1 as u32, (opcode >> (8 as u32)) & (0xFF as u32));
+  let _ = buf_write_byte(out_buf, 2 as u32, 2 as u32);
+  let _ = buf_write_byte(out_buf, 3 as u32, scan_enable & (0xFF as u32));
+  let _ = buf_write_byte(out_buf, 4 as u32, filter_duplicates & (0xFF as u32));
+  return 5;
+}
+
+// HCI event packet (Bluetooth Core Spec Vol 4 Part E §5.4.4):
+// [Event_Code (1 byte)][Parameter_Total_Length (1 byte)][Parameters...].
+fn hci_event_code(event_buf: mut ref i64) -> u32 {
+  return buf_read_byte(event_buf, 0 as u32);
+}
+
+fn hci_event_param_len(event_buf: mut ref i64) -> u32 {
+  return buf_read_byte(event_buf, 1 as u32);
+}
+
+// Command Complete event (§7.7.14): Event_Code=0x0E, params =
+// [Num_HCI_Command_Packets (1)][Command_Opcode (2, LE)][Return_
+// Parameters...]. Every simple command this driver sends (HCI_Reset,
+// LE_Set_Scan_Parameters, LE_Set_Scan_Enable) returns a single-byte
+// Status as its first (and only) return parameter, at byte offset 5.
+fn hci_event_is_command_complete(event_buf: mut ref i64) -> u32 {
+  if hci_event_code(event_buf) == (0x0E as u32) {
+    return 1 as u32;
+  }
+  return 0 as u32;
+}
+
+fn hci_cmd_complete_opcode(event_buf: mut ref i64) -> u32 {
+  let lo: u32 = buf_read_byte(event_buf, 3 as u32);
+  let hi: u32 = buf_read_byte(event_buf, 4 as u32);
+  return lo | (hi << (8 as u32));
+}
+
+fn hci_cmd_complete_status(event_buf: mut ref i64) -> u32 {
+  return buf_read_byte(event_buf, 5 as u32);
+}
+
+// Round 66: connection establishment -- the prerequisite everything
+// above L2CAP (docs/TODO.md's own "not started" BLE item) actually
+// needs, and genuinely missing before this round despite the HCI
+// transport itself being done (round 57): scanning alone never yields
+// a connection handle, and L2CAP/ATT/GATT all run over an established
+// connection's ACL data channel. LE_Create_Connection (§7.8.12):
+// OGF=0x08, OCF=0x000D, 25 parameter bytes: LE_Scan_Interval (2, LE),
+// LE_Scan_Window (2, LE), Initiator_Filter_Policy (1), Peer_Address_
+// Type (1), Peer_Address (6), Own_Address_Type (1), Conn_Interval_Min
+// (2, LE), Conn_Interval_Max (2, LE), Conn_Latency (2, LE),
+// Supervision_Timeout (2, LE), Min/Max_CE_Length (2 each, LE).
+fn hci_build_le_create_connection_command(out_buf: mut ref i64, scan_interval: u32, scan_window: u32, filter_policy: u32, peer_addr_type: u32, peer_addr: mut ref i64, own_addr_type: u32, conn_interval_min: u32, conn_interval_max: u32, conn_latency: u32, supervision_timeout: u32) -> i64 {
+  let opcode: u32 = hci_build_opcode(0x08 as u32, 0x000D as u32);
+  let _ = buf_write_byte(out_buf, 0 as u32, opcode & (0xFF as u32));
+  let _ = buf_write_byte(out_buf, 1 as u32, (opcode >> (8 as u32)) & (0xFF as u32));
+  let _ = buf_write_byte(out_buf, 2 as u32, 25 as u32);
+  let _ = buf_write_u16_le(out_buf, 3, scan_interval);
+  let _ = buf_write_u16_le(out_buf, 5, scan_window);
+  let _ = buf_write_byte(out_buf, 7 as u32, filter_policy);
+  let _ = buf_write_byte(out_buf, 8 as u32, peer_addr_type);
+  let i: i64 = 0;
+  while i < 6 {
+    let b: u32 = buf_read_byte(peer_addr, i as u32);
+    let _ = buf_write_byte(out_buf, (9 + i) as u32, b);
+    i = i + 1;
+  }
+  let _ = buf_write_byte(out_buf, 15 as u32, own_addr_type);
+  let _ = buf_write_u16_le(out_buf, 16, conn_interval_min);
+  let _ = buf_write_u16_le(out_buf, 18, conn_interval_max);
+  let _ = buf_write_u16_le(out_buf, 20, conn_latency);
+  let _ = buf_write_u16_le(out_buf, 22, supervision_timeout);
+  let _ = buf_write_u16_le(out_buf, 24, 0 as u32); // Min_CE_Length -- no
+                                                     // preference
+  let _ = buf_write_u16_le(out_buf, 26, 0 as u32); // Max_CE_Length --
+                                                     // no preference
+  return 28;
+}
+
+// LE_Create_Connection_Cancel (Bluetooth Core Spec Vol 4 Part E
+// §7.8.18): OGF=0x08, OCF=0x000E, no parameters. Per spec, the host
+// must not issue a second LE_Create_Connection while one is still
+// pending -- confirmed against Linux's own hci_conn.c (le_conn_
+// timeout always calls hci_abort_conn -> hci_cancel_connect_sync on
+// a central-role timeout specifically to send this and return the
+// controller to idle). Without this, a real controller will answer
+// every subsequent LE_Create_Connection with Command Disallowed
+// until reboot once one attempt has already timed out.
+fn hci_build_le_create_connection_cancel_command(out_buf: mut ref i64) -> i64 {
+  let opcode: u32 = hci_build_opcode(0x08 as u32, 0x000E as u32);
+  let _ = buf_write_byte(out_buf, 0 as u32, opcode & (0xFF as u32));
+  let _ = buf_write_byte(out_buf, 1 as u32, (opcode >> (8 as u32)) & (0xFF as u32));
+  let _ = buf_write_byte(out_buf, 2 as u32, 0 as u32);
+  return 3;
+}
+
+// LE_Create_Connection is unusual among the commands this driver has
+// sent so far: the controller answers with Command Status (§7.7.15,
+// Event_Code=0x0F -- "accepted, working on it," NOT Command Complete)
+// immediately, then the REAL outcome arrives later, asynchronously, as
+// an LE Connection Complete event -- a genuine two-step protocol,
+// unlike HCI_Reset/LE_Set_Scan_*'s single synchronous round trip.
+fn hci_event_is_command_status(event_buf: mut ref i64) -> u32 {
+  if hci_event_code(event_buf) == (0x0F as u32) {
+    return 1 as u32;
+  }
+  return 0 as u32;
+}
+
+fn hci_cmd_status_status(event_buf: mut ref i64) -> u32 {
+  return buf_read_byte(event_buf, 2 as u32);
+}
+
+fn hci_cmd_status_opcode(event_buf: mut ref i64) -> u32 {
+  return buf_read_u16_le(event_buf, 4);
+}
+
+// LE Meta Event (§7.7.65): Event_Code=0x3E, params =
+// [Subevent_Code (1)][Subevent parameters...]. Every LE-specific
+// asynchronous event (connection complete, advertising reports, etc.)
+// is a subevent of this one wrapper event, not its own top-level
+// event code -- checked separately from hci_event_is_command_complete/
+// _status above since this is neither of those shapes.
+fn hci_event_is_le_meta(event_buf: mut ref i64) -> u32 {
+  if hci_event_code(event_buf) == (0x3E as u32) {
+    return 1 as u32;
+  }
+  return 0 as u32;
+}
+
+fn hci_le_meta_subevent_code(event_buf: mut ref i64) -> u32 {
+  return buf_read_byte(event_buf, 2 as u32);
+}
+
+// LE Connection Complete (§7.7.65.1): Subevent_Code=0x01, params =
+// [Status (1)][Connection_Handle (2, LE)][Role (1)][Peer_Address_Type
+// (1)][Peer_Address (6)][Conn_Interval (2, LE)][Conn_Latency (2, LE)]
+// [Supervision_Timeout (2, LE)][Master_Clock_Accuracy (1)], all offset
+// by the 3-byte [Event_Code][Param_Len][Subevent_Code] header above.
+fn hci_le_conn_complete_status(event_buf: mut ref i64) -> u32 {
+  return buf_read_byte(event_buf, 3 as u32);
+}
+
+fn hci_le_conn_complete_handle(event_buf: mut ref i64) -> u32 {
+  return buf_read_u16_le(event_buf, 4);
+}
+
+fn hci_le_conn_complete_role(event_buf: mut ref i64) -> u32 {
+  return buf_read_byte(event_buf, 6 as u32);
+}
+
+fn hci_le_conn_complete_peer_addr_type(event_buf: mut ref i64) -> u32 {
+  return buf_read_byte(event_buf, 7 as u32);
+}
+
+fn hci_le_conn_complete_peer_addr(event_buf: mut ref i64, out_addr: mut ref i64) -> i64 {
+  let i: i64 = 0;
+  while i < 6 {
+    let b: u32 = buf_read_byte(event_buf, (8 + i) as u32);
+    let _ = buf_write_byte(out_addr, i as u32, b);
+    i = i + 1;
+  }
+  return 0;
+}
+
+// Task #311 follow-up ("do same ble too", 2026-10-01): LE Advertising
+// Report (§7.7.65.2), Subevent_Code=0x02 -- the event that actually
+// lets this driver FIND a target peripheral before connecting to it,
+// genuinely missing until now despite scanning itself (hci_reset_and_
+// scan) already being wired at boot. Params = [Num_Reports (1)]
+// [Event_Type (1)][Address_Type (1)][Address (6)][Length_Data (1)]
+// [Data (Length_Data)][RSSI (1)], all offset by the 3-byte [Event_
+// Code][Param_Len][Subevent_Code] header. Deliberately handles only
+// Num_Reports=1 -- a real controller is free to pack several reports
+// into one event, but every controller this driver has any real
+// chance of meeting also happily sends one report per event when
+// scanning isn't especially congested, and this project's own
+// "smallest real increment" scoping (same reasoning wifi_scan_for_
+// ssid's own header comment gives for only scanning 3 fixed channels)
+// says don't build the multi-report-per-event unpacking loop until a
+// real capture actually needs it.
+// 2026-12-01: read a whole HCI event per poll (the interrupt-IN transfer
+// ends at the dongle's short packet), not one 16-byte packet: LE
+// advertising reports are 20-45 bytes and were cut off. Every event
+// buffer at the poll sites is 64 bytes.
+const HCI_EVENT_READ_MAX: i64 = 64;
+
+fn hci_le_adv_report_is_valid(event_buf: mut ref i64) -> u32 {
+  if hci_event_is_le_meta(event_buf) == (0 as u32) {
+    return 0 as u32;
+  }
+  if hci_le_meta_subevent_code(event_buf) != (0x02 as u32) {
+    return 0 as u32;
+  }
+  return 1 as u32;
+}
+
+fn hci_le_adv_report_addr_type(event_buf: mut ref i64) -> u32 {
+  return buf_read_byte(event_buf, 5 as u32);
+}
+
+fn hci_le_adv_report_addr(event_buf: mut ref i64, out_addr: mut ref i64) -> i64 {
+  let i: i64 = 0;
+  while i < 6 {
+    let b: u32 = buf_read_byte(event_buf, (6 + i) as u32);
+    let _ = buf_write_byte(out_addr, i as u32, b);
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn hci_le_adv_report_data_len(event_buf: mut ref i64) -> u32 {
+  return buf_read_byte(event_buf, 12 as u32);
+}
+
+fn hci_le_adv_report_data_byte(event_buf: mut ref i64, idx: u32) -> u32 {
+  return buf_read_byte(event_buf, (13 as u32) + idx);
+}
+
+// Advertising Data is a sequence of [Length (1)][Type (1)][Data
+// (Length-1)] AD structures (Bluetooth Core Spec Vol 3 Part C §11) --
+// this extracts the first Complete (0x09) or Shortened (0x08) Local
+// Name found, the practical BLE analogue of WiFi's human-readable
+// SSID (see boot/ble_config_state.S's own header comment for why
+// matching by name rather than a fixed address is the right default
+// here). Returns the name's length copied into `out_name` (capped at
+// 32, matching ble_config_target_name_buf's own size), or 0 if no
+// Local Name AD structure is present in this report at all -- an
+// ordinary outcome for plenty of real advertisers (a name-less
+// beacon, or one that only puts its name in a SCAN_RSP this driver
+// doesn't request), not a parse failure.
+fn hci_le_adv_report_extract_name(event_buf: mut ref i64, out_name: mut ref i64) -> i64 {
+  let data_len: i64 = hci_le_adv_report_data_len(event_buf) as i64;
+  let pos: i64 = 0;
+  while pos < data_len {
+    let ad_len: i64 = hci_le_adv_report_data_byte(event_buf, pos as u32) as i64;
+    if ad_len == 0 {
+      return 0;
+    }
+    if (pos + ad_len) > data_len {
+      return 0;
+    }
+    let ad_type: u32 = hci_le_adv_report_data_byte(event_buf, (pos + 1) as u32);
+    if (ad_type == (0x09 as u32)) || (ad_type == (0x08 as u32)) {
+      let name_len: i64 = ad_len - 1;
+      let cap: i64 = if name_len > 32 { 32 } else { name_len };
+      let ni: i64 = 0;
+      while ni < cap {
+        let b: u32 = hci_le_adv_report_data_byte(event_buf, (pos + 2 + ni) as u32);
+        let _ = buf_write_byte(out_name, ni as u32, b);
+        ni = ni + 1;
+      }
+      return cap;
+    }
+    pos = pos + ad_len + 1;
+  }
+  return 0;
+}
+
+// Round 57: sends one HCI command and polls the interrupt endpoint
+// (bounded, not `while true`, matching this project's own established
+// hardware-poll discipline) for its Command Complete event, matching it
+// against the command's own opcode -- a real HCI controller can
+// interleave OTHER events (e.g. an unrelated advertising report)
+// between a command and its own completion, so this checks the opcode
+// field rather than trusting "the very next event must be mine."
+// Returns the event's Status byte (0 = success, matching every HCI
+// return-parameter convention) on a matched Command Complete, or
+// 0xFFFFFFFF if no matching completion arrived within the poll bound
+// (expected and harmless under QEMU, where nothing ever answers --see
+// hci_reset_and_scan's own comment for why this whole function is
+// necessarily untested end-to-end today).
+// Round 64 (task #197 follow-up, 2026-10-10): HCI_Read_Local_Version_
+// Information (Bluetooth Core Spec Vol 4 Part E §7.4.1) -- OGF=0x04
+// (Informational Parameters), OCF=0x0001, no parameters. The one HCI
+// command every real Broadcom BT chip answers correctly even before
+// any firmware "patch RAM" is loaded (confirmed live: this project's
+// own real Broadcom dongle answered HCI_Reset with a genuine Command
+// Complete before this command even existed in this driver -- see
+// hci_reset_and_scan's own comment on that). Needed to identify which
+// EXACT chip revision is attached (LMP_Subversion) and, per Linux's
+// own btbcm.c `btbcm_initialize`, which .hcd patch file it needs --
+// that chip-to-filename mapping is itself hardcoded there
+// (`bcm_usb_subver_table[]`), not derivable from first principles, so
+// this driver reads and PRINTS the real value rather than guessing a
+// filename blind; the next round maps whatever this prints against
+// that same table.
+fn hci_build_read_local_version_command(out_buf: mut ref i64) -> i64 {
+  let opcode: u32 = hci_build_opcode(0x04 as u32, 0x0001 as u32);
+  let _ = buf_write_byte(out_buf, 0 as u32, opcode & (0xFF as u32));
+  let _ = buf_write_byte(out_buf, 1 as u32, (opcode >> (8 as u32)) & (0xFF as u32));
+  let _ = buf_write_byte(out_buf, 2 as u32, 0 as u32);
+  return 3;
+}
+
+// Return Parameters (after the shared Status byte at offset 5, same
+// Command Complete framing hci_cmd_complete_status's own comment
+// already documents): HCI_Version(1)@6, HCI_Revision(2,LE)@7,
+// LMP_Version(1)@9, Manufacturer_Name(2,LE)@10, LMP_Subversion(2,LE)@12.
+fn hci_local_version_hci_version(event_buf: mut ref i64) -> u32 {
+  return buf_read_byte(event_buf, 6 as u32);
+}
+
+fn hci_local_version_hci_revision(event_buf: mut ref i64) -> u32 {
+  return buf_read_u16_le(event_buf, 7);
+}
+
+fn hci_local_version_lmp_version(event_buf: mut ref i64) -> u32 {
+  return buf_read_byte(event_buf, 9 as u32);
+}
+
+fn hci_local_version_manufacturer(event_buf: mut ref i64) -> u32 {
+  return buf_read_u16_le(event_buf, 10);
+}
+
+fn hci_local_version_lmp_subversion(event_buf: mut ref i64) -> u32 {
+  return buf_read_u16_le(event_buf, 12);
+}
+
+// Same shape as hci_send_command_and_wait_complete below, except it
+// also copies the full matched Command Complete event into
+// out_event_buf (caller-allocated, at least 14 bytes) instead of only
+// returning the Status byte -- needed here because this command's
+// whole POINT is its multi-byte return parameters, not just success/
+// failure. A separate function rather than changing the existing
+// one's signature: hci_reset_and_scan's own HCI_Reset/LE_Set_Scan_*
+// calls never need more than the status byte, and every existing call
+// site already matches that simpler signature.
+fn hci_send_command_and_get_complete(devaddr: u32, mps: u32, intr_mps: u32, cmd_buf: mut ref i64, cmd_len: u32, expected_opcode: u32, out_event_buf: mut ref i64) -> u32 {
+  let send_status: i64 = dwc2_hci_send_command(devaddr, mps, cmd_buf, cmd_len);
+  if send_status != 0 {
+    return 0xFFFFFFFF as u32;
+  }
+  let event_buf: mut ref i64 = dhruva_alloc_bytes(64);
+  let tries: i64 = 0;
+  while tries < 20 {
+    // 2026-10-25 fix (defensive, boot-time path): same gap as
+    // wifi_real_join's own fix -- see wifi_scan_for_ssid's header
+    // comment for the full "why". Lower real-world risk here (one-
+    // shot boot bring-up, not a repeatable shell command), but the
+    // same 20-tries-of-a-fast-NAK shape can still add up, and the
+    // existing boot-time checkpoint kicks are not guaranteed to land
+    // inside this specific window.
+    if hardware_is_real_hw_get() == (1 as u32) {
+      let _ = watchdog_kick();
+    }
+    let event_len: i64 = dwc2_hci_interrupt_in(devaddr, intr_mps, event_buf, HCI_EVENT_READ_MAX);
+    if event_len > 0 {
+      if hci_event_is_command_complete(event_buf) == (1 as u32) {
+        if hci_cmd_complete_opcode(event_buf) == expected_opcode {
+          let i: i64 = 0;
+          while i < event_len {
+            let b: u32 = buf_read_byte(event_buf, i as u32);
+            let _ = buf_write_byte(out_event_buf, i as u32, b);
+            i = i + 1;
+          }
+          return hci_cmd_complete_status(event_buf);
+        }
+      }
+    }
+    tries = tries + 1;
+  }
+  return 0xFFFFFFFF as u32;
+}
+
+fn hci_send_command_and_wait_complete(devaddr: u32, mps: u32, intr_mps: u32, cmd_buf: mut ref i64, cmd_len: u32, expected_opcode: u32) -> u32 {
+  let send_status: i64 = dwc2_hci_send_command(devaddr, mps, cmd_buf, cmd_len);
+  if send_status != 0 {
+    return 0xFFFFFFFF as u32;
+  }
+  let event_buf: mut ref i64 = dhruva_alloc_bytes(64);
+  let tries: i64 = 0;
+  while tries < 20 {
+    // 2026-10-25 fix: same gap, same reason -- see this sibling
+    // function's own identical fix just above.
+    if hardware_is_real_hw_get() == (1 as u32) {
+      let _ = watchdog_kick();
+    }
+    let event_len: i64 = dwc2_hci_interrupt_in(devaddr, intr_mps, event_buf, HCI_EVENT_READ_MAX);
+    if event_len > 0 {
+      if hci_event_is_command_complete(event_buf) == (1 as u32) {
+        if hci_cmd_complete_opcode(event_buf) == expected_opcode {
+          return hci_cmd_complete_status(event_buf);
+        }
+      }
+    }
+    tries = tries + 1;
+  }
+  return 0xFFFFFFFF as u32;
+}
+
+// Round 57: HCI transport bring-up milestone -- HCI_Reset, then LE_Set_
+// Scan_Parameters, then LE_Set_Scan_Enable, matching this project's own
+// TODO.md scoping ("HCI transport + reset/scan/connect first, a real,
+// demonstrable milestone on its own"). Scan parameters: ACTIVE
+// scanning (type=0x01, changed from this round's original passive
+// default by task #311's follow-up, "do same ble too" -- a real
+// peripheral commonly puts its Local Name AD structure in the SCAN_
+// RSP rather than the primary ADV_IND to keep the advertisement
+// itself small, confirmed against the Bluetooth Core Spec's own
+// Advertising/Scanning Filter Policy section; passive scanning never
+// solicits that response at all, which would make ble_real_connect's
+// own name-matching scan silently blind to exactly those devices),
+// interval=window= 0x0010 (10ms, a conservative default well within
+// spec range), own address type=public (0x00), no filter policy
+// (0x00) -- reasonable defaults, not tuned for any specific use case
+// yet. Enable=1, filter_duplicates=0 (report every advertisement, not
+// just the first from each device) -- the more useful default for
+// initially proving scanning works at all.
+//
+// IMPORTANT, stated plainly like lan9512_reset_and_init's own comment:
+// this cannot be live-verified under QEMU. Unlike LAN9512 (where a
+// real chip similarly can't be QEMU-tested, but CDC-ECM sits alongside
+// it as a REAL, live-testable stand-in for the surrounding USB
+// enumeration/transport plumbing), Bluetooth has no such stand-in
+// available at all -- QEMU's own `usb-bt-dongle` device (which
+// implemented exactly this USB HCI transport) was deprecated in 2018
+// and removed from modern QEMU entirely (confirmed: not present in
+// this environment's `qemu-system-arm -device help`, and via the
+// upstream deprecation/removal history). This function is written
+// directly against the Bluetooth Core Specification's own USB
+// Transport Layer definition and cross-checked against Linux's
+// btusb.c reference driver, compiled and exercised for crashes/hangs
+// against a bounded poll loop, but has never received a real HCI
+// event in response to anything it sends. Pending real Pi 1B
+// hardware-in-loop testing (with an actual USB Bluetooth dongle
+// attached) before this can be called proven rather than "written to
+// spec" -- same honesty bar as the LAN9512 backend.
+fn hci_reset_and_scan(devaddr: u32, mps: u32) -> i64 {
+  let intr_mps: u32 = usb_bt_get_intr_in_mps();
+  let cmd_buf: mut ref i64 = dhruva_alloc_bytes(16);
+
+  let reset_len: i64 = hci_build_reset_command(cmd_buf);
+  let reset_opcode: u32 = hci_build_opcode(0x03 as u32, 0x0003 as u32);
+  // Resilience fix (2026-10-29): see usb_first_contact_retry_count's
+  // own header comment -- this was a single, no-retry attempt at the
+  // very first real command sent to a freshly-enumerated BT/BLE
+  // dongle, the same architectural gap found and fixed for the
+  // RTL8188CU's own first firmware chunk write. A transient failure
+  // here used to permanently abort BLE/BT bring-up for the rest of
+  // this boot.
+  let attempt: i64 = 0;
+  let reset_status: u32 = 0xFFFFFFFF as u32;
+  while (attempt < usb_first_contact_retry_count()) && (reset_status != (0 as u32)) {
+    if attempt > 0 {
+      let _ = delay(usb_first_contact_retry_backoff(attempt));
+    }
+    reset_status = hci_send_command_and_wait_complete(devaddr, mps, intr_mps, cmd_buf, reset_len as u32, reset_opcode);
+    attempt = attempt + 1;
+  }
+  let _ = uart_puts("USB: HCI_Reset status=");
+  let _ = uart_put_hex32(reset_status);
+  let _ = uart_puts(" (0=success, 0xFFFFFFFF=no response -- expected under QEMU, see this function's own comment) after ");
+  let _ = uart_put_i64(attempt);
+  let _ = uart_puts(" attempt(s)\n");
+  if reset_status != (0 as u32) {
+    return 0 - 1;
+  }
+
+  // Round 65 (real-HW finding, 2026-10-11): HCI_Reset's own Command
+  // Complete only means the chip ACKed the reset REQUEST -- Broadcom's
+  // module needs real wall-clock time afterward to actually finish
+  // resetting before it can process anything else. Confirmed against
+  // Linux's own reference driver: `btbcm_reset()` (drivers/bluetooth/
+  // btbcm.c) sends HCI_OP_RESET then does
+  // `msleep(100); /* 100 msec delay for module to complete reset
+  // process */` BEFORE its caller (`btbcm_initialize`) sends the next
+  // command, HCI_Read_Local_Version_Information itself. This function
+  // was missing that delay entirely -- sending the next command
+  // immediately after Reset's status=0 -- which is exactly why two
+  // real-HW boots both got a clean reset_status=0 followed by a dead
+  // interrupt-IN endpoint (0xFFFFFFFF, no response at all, not a
+  // false-rejection: `dwc2_wait_chan0_done`'s DATATGLERR fix earlier
+  // this same round already ruled that failure mode out) for EVERY
+  // command after Reset, including this one.
+  // Round 65 follow-up (2026-10-11, real-HW retest): delay(350000)
+  // (~108.5ms at task #276's calibrated 0.310044us/iteration) was NOT
+  // enough -- a fresh real-HW boot with this exact delay in place
+  // still got HCI_Read_Local_Version_Information status=FFFFFFFF.
+  // Real, likely explanation: task #276's calibration was a single
+  // measurement at whatever CPU clock happened to be active then,
+  // but this board's governor (governor_apply, Phase 5) scales the
+  // ARM clock across a 250-700MHz range (confirmed live during THIS
+  // same boot's own GOVERNOR self-test) -- delay(N) is a plain
+  // instruction-count busy loop, so its REAL wall-clock duration
+  // scales inversely with whatever clock rate is active when it
+  // runs, not a fixed figure. If HCI bring-up runs at the governor's
+  // high end while the calibration sample was taken at (or near) the
+  // low end, the same iteration count could complete in well under
+  // half the intended real time. Rather than re-deriving a precise
+  // number without another real-HW cycle to confirm it, scaled up by
+  // ~3.4x (to 1200000, ~372ms at the ORIGINAL calibration rate) --
+  // comfortably over 100ms even at the governor's fastest (700MHz)
+  // state relative to whatever rate the calibration sample ran at.
+  // Same reasoning as before on why generous costs nothing here: a
+  // one-time bring-up delay outside any ceiling-locked critical
+  // section, unlike task_c's own measured budget.
+  let _ = delay(1200000);
+
+  // Round 64: identify the real chip revision -- see this command's
+  // own builder/field-accessor comments for why (Broadcom's own
+  // firmware-patch filename depends on LMP_Subversion, which this
+  // print surfaces instead of guessing). Diagnostic only for now --
+  // not yet consulted by anything else -- so a failure here (no
+  // response, or a non-matching event) is reported but non-fatal,
+  // same tolerance this function already gives LE_Set_Scan_Enable's
+  // own status below.
+  let version_event: mut ref i64 = dhruva_alloc_bytes(16);
+  let version_len: i64 = hci_build_read_local_version_command(cmd_buf);
+  let version_opcode: u32 = hci_build_opcode(0x04 as u32, 0x0001 as u32);
+  let version_status: u32 = hci_send_command_and_get_complete(devaddr, mps, intr_mps, cmd_buf, version_len as u32, version_opcode, version_event);
+  let _ = uart_puts("USB: HCI_Read_Local_Version_Information status=");
+  let _ = uart_put_hex32(version_status);
+  if version_status == (0 as u32) {
+    let _ = uart_puts(" hci_version=");
+    let _ = uart_put_hex32(hci_local_version_hci_version(version_event));
+    let _ = uart_puts(" hci_revision=0x");
+    let _ = uart_put_hex32(hci_local_version_hci_revision(version_event));
+    let _ = uart_puts(" lmp_version=");
+    let _ = uart_put_hex32(hci_local_version_lmp_version(version_event));
+    let _ = uart_puts(" manufacturer=");
+    let _ = uart_put_hex32(hci_local_version_manufacturer(version_event));
+    let _ = uart_puts(" lmp_subversion=0x");
+    let _ = uart_put_hex32(hci_local_version_lmp_subversion(version_event));
+  }
+  let _ = uart_puts("\n");
+
+  let scan_params_len: i64 = hci_build_le_set_scan_parameters_command(cmd_buf, 0x01 as u32, 0x0010 as u32, 0x0010 as u32, 0x00 as u32, 0x00 as u32);
+  let scan_params_opcode: u32 = hci_build_opcode(0x08 as u32, 0x000B as u32);
+  let scan_params_status: u32 = hci_send_command_and_wait_complete(devaddr, mps, intr_mps, cmd_buf, scan_params_len as u32, scan_params_opcode);
+  let _ = uart_puts("USB: LE_Set_Scan_Parameters status=");
+  let _ = uart_put_hex32(scan_params_status);
+  let _ = uart_puts("\n");
+  if scan_params_status != (0 as u32) {
+    return 0 - 1;
+  }
+
+  // 2026-12-01: scanning is now ON DEMAND (`ble scan`, `ble connect`):
+  // left running from boot with duplicate filtering off, a BCM20702
+  // dropped off the bus and re-attached every ~7.5 s on real HW (12 times
+  // in 90 s) while nothing read its event endpoint. Boot sets the
+  // parameters and leaves the radio idle; this reports the disable.
+  let scan_enable_len: i64 = hci_build_le_set_scan_enable_command(cmd_buf, 0 as u32, 0 as u32);
+  let scan_enable_opcode: u32 = hci_build_opcode(0x08 as u32, 0x000C as u32);
+  let scan_enable_status: u32 = hci_send_command_and_wait_complete(devaddr, mps, intr_mps, cmd_buf, scan_enable_len as u32, scan_enable_opcode);
+  let _ = uart_puts("USB: LE scan configured, radio idle until 'ble scan' (LE_Set_Scan_Enable(0) status=");
+  let _ = uart_put_hex32(scan_enable_status);
+  let _ = uart_puts("\n");
+  return 0;
+}
+
+// Sends one HCI command over the radio-abstracted transport and polls
+// for its matching Command Status event (NOT Command Complete --
+// LE_Create_Connection is a two-step async command, see hci_event_is_
+// command_status's own header comment), returning the status byte
+// (0=accepted, controller is now attempting the connection) or
+// 0xFFFFFFFF if nothing matching arrived within the poll bound.
+fn hci_send_command_and_wait_status_via_radio(devaddr: u32, mps: u32, intr_mps: u32, cmd_buf: mut ref i64, cmd_len: u32, expected_opcode: u32) -> u32 {
+  let send_status: i64 = ble_radio_send_command(devaddr, mps, cmd_buf, cmd_len);
+  if send_status != 0 {
+    return 0xFFFFFFFF as u32;
+  }
+  let event_buf: mut ref i64 = dhruva_alloc_bytes(64);
+  let tries: i64 = 0;
+  while tries < 20 {
+    // 2026-10-25 fix (same audit/root-cause as wifi_real_join's own
+    // fix, see wifi_scan_for_ssid's header comment for the full "why"):
+    // this loop, every sibling BLE/HCI poll loop below, and the plain
+    // (non-"_via_radio") hci_send_command_and_wait_* pair used during
+    // boot bring-up all had zero dedicated kicks of their own, relying
+    // entirely on dwc2_wait_chan0_done's internal kick -- which only
+    // fires after 50,000 tries WITHIN one call, never reached by a
+    // normal interrupt-IN NAK. Same gap, same fix, every BLE call site
+    // that waits on a real peer's response.
+    if hardware_is_real_hw_get() == (1 as u32) {
+      let _ = watchdog_kick();
+    }
+    let event_len: i64 = ble_radio_poll_event(devaddr, intr_mps, event_buf, HCI_EVENT_READ_MAX);
+    if event_len > 0 {
+      if hci_event_is_command_status(event_buf) == (1 as u32) {
+        if hci_cmd_status_opcode(event_buf) == expected_opcode {
+          return hci_cmd_status_status(event_buf);
+        }
+      }
+    }
+    tries = tries + 1;
+  }
+  return 0xFFFFFFFF as u32;
+}
+
+// Same shape as hci_send_command_and_wait_status_via_radio, but for a
+// synchronous command whose own ack IS the real result (Command
+// Complete, not Command Status) -- used for LE_Create_Connection_
+// Cancel below. Needed as a distinct radio-abstracted variant because
+// the existing hci_send_command_and_wait_complete (non-"_via_radio")
+// calls dwc2_hci_send_command/dwc2_hci_interrupt_in directly, which
+// ble_real_connect's own header comment explicitly forbids itself
+// from doing ("everything below calls only ble_radio_*/hci_le_adv_
+// report_*, never dwc2_hci_*/usb_bt_* directly").
+fn hci_send_command_and_wait_complete_via_radio(devaddr: u32, mps: u32, intr_mps: u32, cmd_buf: mut ref i64, cmd_len: u32, expected_opcode: u32) -> u32 {
+  let send_status: i64 = ble_radio_send_command(devaddr, mps, cmd_buf, cmd_len);
+  if send_status != 0 {
+    return 0xFFFFFFFF as u32;
+  }
+  let event_buf: mut ref i64 = dhruva_alloc_bytes(64);
+  let tries: i64 = 0;
+  while tries < 20 {
+    // 2026-10-25 fix: same gap, same reason -- see
+    // hci_send_command_and_wait_status_via_radio's own identical fix
+    // above for the full "why".
+    if hardware_is_real_hw_get() == (1 as u32) {
+      let _ = watchdog_kick();
+    }
+    let event_len: i64 = ble_radio_poll_event(devaddr, intr_mps, event_buf, HCI_EVENT_READ_MAX);
+    if event_len > 0 {
+      if hci_event_is_command_complete(event_buf) == (1 as u32) {
+        if hci_cmd_complete_opcode(event_buf) == expected_opcode {
+          return hci_cmd_complete_status(event_buf);
+        }
+      }
+    }
+    tries = tries + 1;
+  }
+  return 0xFFFFFFFF as u32;
+}
+

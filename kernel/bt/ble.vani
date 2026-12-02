@@ -1,0 +1,398 @@
+// kernel/bt/ble.vani -- BLE host: GAP (scan, connect), radio bring-up glue
+// (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
+
+// BLE target device name config (task #311, 2026-10-01; migrated
+// 2026-11-08 to the Critical Config Store -- same dharafs-recovery-
+// race rationale as wifi_config_init above, just a single field (see
+// boot/ble_config_state.S's own header comment for why BLE has no
+// password-equivalent second field here).
+fn ble_config_init() -> i64 {
+  let name_heap: mut ref i64 = dhruva_alloc_bytes(200);
+  let name_read_len: i64 = critical_config_read("ble_target_name", name_heap);
+  if name_read_len > 0 {
+    let name_cap: i64 = if name_read_len > 32 { 32 } else { name_read_len };
+    let name_dst: mut ref i64 = ble_config_target_name_buf_ptr();
+    let i: i64 = 0;
+    while i < name_cap {
+      let b: u32 = buf_read_byte(name_heap, i as u32);
+      let _ = buf_write_byte(name_dst, i as u32, b);
+      i = i + 1;
+    }
+    let _ = ble_config_target_name_len_set(name_cap as u32);
+  }
+  return 0;
+}
+
+fn ble_describe() -> i64 {
+  let _ = uart_puts("ble: usb_bt_kind=");
+  let _ = uart_put_i64(usb_bt_get_kind() as i64);
+  let _ = uart_puts(" (0=none enumerated)\n");
+  return 0;
+}
+
+// Generic-HCI adapter for the vendor-agnostic BLE radio interface
+// (boot/ble_radio_state.S) -- the ONLY place in this whole connect
+// path that assumes "plain standard HCI, no vendor firmware-download
+// quirk needed first." Covers every real USB Bluetooth dongle this
+// project has any actual access to (cheap CSR8510-class adapters
+// speak HCI immediately); a future Broadcom/Intel-class chip needing
+// its own firmware patch first would get its own adapter here instead
+// (see boot/ble_radio_state.S's own header comment), and ble_real_
+// connect below would need zero changes to use it. Returns 1 if a
+// device was found and registered, 0 otherwise (no USB Bluetooth
+// device enumerated -- the expected, ordinary state on any boot with
+// no dongle attached, QEMU included, not a failure to report loudly).
+// mps_ctrl uses the fixed, spec-guaranteed-safe default of 8 (see
+// dwc2_control_in's own header comment on why every real call site in
+// this file already does this when a device's own bMaxPacketSize0
+// isn't separately persisted) -- this driver's HCI command packets
+// are always well under 32 bytes, so the handful of extra USB packets
+// a conservative mps costs is not a real concern.
+fn ble_radio_init_generic_hci() -> i64 {
+  if usb_bt_get_kind() == (0 as u32) {
+    return 0;
+  }
+  let _ = ble_radio_set_devaddr(usb_bt_get_devaddr());
+  // 2026-12-01: keep the ep0 packet size recorded at enumeration (64 on a
+  // BCM20702); 8 only as a fallback. With 8, any HCI command over 8 bytes
+  // ended its data stage early (an 8-byte packet is "short" to a 64-byte
+  // endpoint).
+  if ble_radio_get_mps_ctrl() == (0 as u32) {
+    let _ = ble_radio_set_mps_ctrl(8 as u32);
+  }
+  let _ = ble_radio_set_mps_intr_in(usb_bt_get_intr_in_mps());
+  let _ = ble_radio_set_send_cmd_fn(dwc2_hci_send_command);
+  let _ = ble_radio_set_poll_event_fn(dwc2_hci_interrupt_in);
+  let _ = ble_radio_set_present(1 as u32);
+  return 1;
+}
+
+const BLE_RX_POLL_CAP: i64 = 50;
+
+const BLE_RX_POLL_SLEEP_TICKS: i64 = 1;
+
+// Scans incoming LE Advertising Report events (boot's own hci_reset_
+// and_scan already issued LE_Set_Scan_Enable(1) -- see that function's
+// own comment on why this driver now scans actively -- so this just
+// drains whatever the controller has already queued, or arrives while
+// polling, exactly the same "reuse boot-time chip bring-up, don't
+// redo it" relationship wifi_real_join has with rtl8188cu_enable_rf)
+// for one whose advertised Local Name matches `target_name`. On a
+// match, writes the peer's 6-byte address into addr_out[0..5] and its
+// address type into addr_out[6] (a single 7-byte out-buffer, not two
+// separate out-params -- same "avoid unnecessary multi-out-param
+// complexity" reasoning boot/wifi_radio_state.S's own header comment
+// gives for its split single-argument setters) and returns 1.
+// Returns 0 if nothing matching was heard within the poll bound -- an
+// expected, non-alarming outcome if the target is out of range,
+// asleep, or simply didn't advertise during this window, not a parse
+// or protocol failure.
+fn ble_scan_for_target(devaddr: u32, mps_intr: u32, target_name: mut ref i64, target_name_len: i64, addr_out: mut ref i64) -> i64 {
+  let event_buf: mut ref i64 = dhruva_alloc_bytes(64);
+  let name_heap: mut ref i64 = dhruva_alloc_bytes(32);
+  let poll: i64 = 0;
+  while poll < BLE_RX_POLL_CAP {
+    // 2026-10-25 fix: same gap, same reason -- see
+    // hci_send_command_and_wait_status_via_radio's own identical fix
+    // for the full "why".
+    if hardware_is_real_hw_get() == (1 as u32) {
+      let _ = watchdog_kick();
+    }
+    let event_len: i64 = ble_radio_poll_event(devaddr, mps_intr, event_buf, HCI_EVENT_READ_MAX);
+    if event_len > 0 {
+      if hci_le_adv_report_is_valid(event_buf) == (1 as u32) {
+        let name_len: i64 = hci_le_adv_report_extract_name(event_buf, name_heap);
+        if name_len == target_name_len {
+          if sha256_bytes_equal(name_heap, target_name, target_name_len) == 1 {
+            let _ = hci_le_adv_report_addr(event_buf, addr_out);
+            let _ = buf_write_byte(addr_out, 6 as u32, hci_le_adv_report_addr_type(event_buf));
+            return 1;
+          }
+        }
+      }
+    }
+    // 2026-10-25 fix: same gap, same reason as wifi_scan_for_ssid's own
+    // identical fix (see its header comment) -- a real BLE advertising
+    // report arrives on a millisecond timescale, not the 500ms
+    // scheduler-tick sleep this used to inject on every miss.
+    poll = poll + 1;
+  }
+  return 0;
+}
+
+// REAL connect over whatever BLE transport is currently registered
+// via boot/ble_radio_state.S (task #311 follow-up, "do same ble too",
+// 2026-10-01) -- the BLE counterpart to wifi_real_join above, same
+// discipline: everything below calls only ble_radio_*/hci_le_adv_
+// report_*, never dwc2_hci_*/usb_bt_* directly. UNTESTED against a
+// real peripheral as of this commit, for the exact same reason hci_
+// reset_and_scan's own header comment already gives (no QEMU USB
+// Bluetooth device model exists at all) -- build-level correctness
+// and the early "not configured"/"no device" exit paths are all
+// that's verifiable right now. Deliberately stops at a confirmed ACL
+// link (LE Connection Complete, status=0) -- GATT service discovery
+// over that link (gatt_discover_all already exists) is a natural next
+// step but a separate piece of scope, matching how wifi_real_join
+// itself stops at "TK/GTK installed" rather than exercising the
+// resulting encrypted channel.
+// 2026-12-01: `ble scan [seconds]` -- list LE advertisers heard while the
+// boot-time scan (LE_Set_Scan_Enable at enumeration) runs: address, type,
+// RSSI, name. Distinct addresses tracked in BLE_SCAN_SEEN (free RAM,
+// docs/RAM_MAP.md), up to 32.
+const BLE_SCAN_SEEN: i64 = 0x006D1000;   // 32 x (lo u32, hi u32)
+
+const BLE_STALL_CLEARS: i64 = 0x006D1100; // event-endpoint halts cleared
+
+fn ble_put_hex2(b: u32) -> i64 {
+  let hi: u32 = (b >> (4 as u32)) & (0xF as u32);
+  let lo: u32 = b & (0xF as u32);
+  let _ = uart_putc((if hi < (10 as u32) { hi + (48 as u32) } else { hi + (55 as u32) }) as i64);
+  return uart_putc((if lo < (10 as u32) { lo + (48 as u32) } else { lo + (55 as u32) }) as i64);
+}
+
+// print the Local Name AD structure (types 0x08/0x09) of the advertising
+// report in ev (n bytes read), bounded by both the report and the read
+fn ble_put_adv_name(ev: mut ref i64, n: i64) -> i64 {
+  let dl: i64 = hci_le_adv_report_data_len(ev) as i64;
+  let end: i64 = if (13 + dl) < n { 13 + dl } else { n };
+  let pos: i64 = 13;
+  while (pos + 1) < end {
+    let ad_len: i64 = buf_read_byte(ev, pos as u32) as i64;
+    if ad_len == 0 { return 0; }
+    let ad_type: u32 = buf_read_byte(ev, (pos + 1) as u32);
+    if (ad_type == (0x09 as u32)) || (ad_type == (0x08 as u32)) {
+      let _ = uart_puts(" \"");
+      let c: i64 = pos + 2;
+      while (c < (pos + 1 + ad_len)) && (c < end) {
+        let ch: u32 = buf_read_byte(ev, c as u32);
+        let _ = uart_putc((if (ch >= (32 as u32)) && (ch < (127 as u32)) { ch } else { 63 as u32 }) as i64);
+        c = c + 1;
+      }
+      return uart_puts("\"");
+    }
+    pos = pos + ad_len + 1;
+  }
+  return 0;
+}
+
+// LE scan on/off through the radio abstraction. Adv reports queued ahead
+// of the Command Complete are skipped by the wait loop; a few attempts
+// cover a busy event queue. Persistent 8-byte command buffer (slot 82).
+fn ble_scan_set(enable: u32, filter_dup: u32) -> u32 {
+  let devaddr: u32 = ble_radio_get_devaddr();
+  let cmd: mut ref i64 = dhruva_scratch_slot(82, 8);
+  let n: i64 = hci_build_le_set_scan_enable_command(cmd, enable, filter_dup);
+  let op: u32 = hci_build_opcode(0x08 as u32, 0x000C as u32);
+  let st: u32 = 0xFFFFFFFF as u32;
+  let a: i64 = 0;
+  while (a < 3) && (st != (0 as u32)) {
+    st = hci_send_command_and_wait_complete_via_radio(devaddr, ble_radio_get_mps_ctrl(), ble_radio_get_mps_intr_in(), cmd, n as u32, op);
+    a = a + 1;
+  }
+  return st;
+}
+
+fn ble_scan_cmd(secs: i64) -> i64 {
+  if ble_radio_init_generic_hci() == 0 {
+    let _ = uart_puts("ble scan: no USB Bluetooth device enumerated\n");
+    return 0 - 1;
+  }
+  let devaddr: u32 = ble_radio_get_devaddr();
+  let mps_intr: u32 = ble_radio_get_mps_intr_in();
+  let ev: mut ref i64 = sd_mb_rbuf_get();        // 512-byte shell-only scratch (sdmb test)
+  let seen: i64 = 0;
+  let events: i64 = 0;
+  let reports: i64 = 0;
+  let polls_err: i64 = 0;
+  let polls_zero: i64 = 0;
+  let t0: u32 = mmio_read_u32(TIMER_CLO);
+  let _ = uart_puts("ble scan: dev ");
+  let _ = uart_put_i64(devaddr as i64);
+  let _ = uart_puts(" route 0x");
+  let _ = uart_put_hex32(usb_sx_route_get(devaddr));
+  let _ = uart_puts(" intr ep 0x");
+  let _ = uart_put_hex32(usb_bt_get_intr_in_epaddr());
+  let _ = uart_puts(" mps ");
+  let _ = uart_put_i64(mps_intr as i64);
+  let rt: u32 = usb_sx_route_get(devaddr);
+  let hub: u32 = (rt >> (8 as u32)) & (0x7F as u32);
+  let hport: u32 = (rt >> (16 as u32)) & (0x7F as u32);
+  if hub != (0 as u32) {
+    let ps: i64 = dwc2_hub_get_port_status(hub, 64 as u32, hport, ev);
+    let _ = uart_puts(", hub port status rc ");
+    let _ = uart_put_i64(ps);
+    let _ = uart_puts(" = 0x");
+    let _ = uart_put_hex32(buf_read_byte(ev, 0 as u32) | (buf_read_byte(ev, 1 as u32) << (8 as u32)) | (buf_read_byte(ev, 2 as u32) << (16 as u32)) | (buf_read_byte(ev, 3 as u32) << (24 as u32)));
+  }
+  let en: u32 = ble_scan_set(1 as u32, 1 as u32);
+  let _ = uart_puts(", scan enable status 0x");
+  let _ = uart_put_hex32(en);
+  let _ = uart_puts(", listening ");
+  let _ = uart_put_i64(secs);
+  let _ = uart_puts(" s\n");
+  while wrapping_sub(mmio_read_u32(TIMER_CLO), t0) < ((secs * 1000000) as u32) {
+    if hardware_is_real_hw_get() == (1 as u32) { let _ = watchdog_kick(); }
+    let n: i64 = ble_radio_poll_event(devaddr, mps_intr, ev, HCI_EVENT_READ_MAX);
+    if n < 0 { polls_err = polls_err + 1; }
+    if n == 0 { polls_zero = polls_zero + 1; }
+    if n > 0 {
+      events = events + 1;
+      if (n >= 13) && (hci_le_adv_report_is_valid(ev) == (1 as u32)) {
+        reports = reports + 1;
+        let lo: u32 = buf_read_byte(ev, 6 as u32) | (buf_read_byte(ev, 7 as u32) << (8 as u32)) | (buf_read_byte(ev, 8 as u32) << (16 as u32)) | (buf_read_byte(ev, 9 as u32) << (24 as u32));
+        let hi: u32 = buf_read_byte(ev, 10 as u32) | (buf_read_byte(ev, 11 as u32) << (8 as u32));
+        let known: i64 = 0;
+        let k: i64 = 0;
+        while k < seen {
+          if (mmio_read_u32(BLE_SCAN_SEEN + k * 8) == lo) && ((mmio_read_u32(BLE_SCAN_SEEN + k * 8 + 4) & (0xFFFF as u32)) == hi) { known = 1; }
+          k = k + 1;
+        }
+        if (known == 0) && (seen < 32) {
+          let _ = mmio_write_u32(BLE_SCAN_SEEN + seen * 8, lo);
+          // 2026-12-01: hi word also records the address type and whether
+          // the advertising is connectable (ADV_IND / ADV_DIRECT_IND), for
+          // `ble connect <addr>` (kernel/ble/central.vani)
+          let evt_type: u32 = buf_read_byte(ev, 4 as u32);
+          let conn_ok: bool = (evt_type == (0 as u32)) || (evt_type == (1 as u32));
+          let _ = mmio_write_u32(BLE_SCAN_SEEN + seen * 8 + 4, hi | (if hci_le_adv_report_addr_type(ev) != (0 as u32) { BLE_SCAN_TYPE_BIT } else { 0 as u32 }) | (if conn_ok { BLE_SCAN_CONN_BIT } else { 0 as u32 }));
+          seen = seen + 1;
+          let _ = uart_puts("  ");
+          let b: i64 = 11;
+          while b >= 6 {
+            let _ = ble_put_hex2(buf_read_byte(ev, b as u32));
+            if b > 6 { let _ = uart_puts(":"); }
+            b = b - 1;
+          }
+          let _ = uart_puts(if hci_le_adv_report_addr_type(ev) == (0 as u32) { " public" } else { " random" });
+          let _ = uart_puts(if conn_ok { " connectable" } else { "" });
+          let dl: u32 = hci_le_adv_report_data_len(ev);
+          if (13 + (dl as i64)) < n {
+            let r: u32 = buf_read_byte(ev, (13 as u32) + dl);
+            let _ = uart_puts(" rssi -");
+            let _ = uart_put_i64((256 - (r as i64)) & 0xFF);
+          }
+          let _ = ble_put_adv_name(ev, n);
+          let _ = uart_puts("\n");
+        }
+      }
+    }
+  }
+  let dis: u32 = ble_scan_set(0 as u32, 0 as u32);
+  let _ = uart_puts("ble scan: radio idle again (disable status 0x");
+  let _ = uart_put_hex32(dis);
+  let _ = uart_puts(")\nble scan: ");
+  let _ = uart_put_i64(seen);
+  let _ = uart_puts(" device(s), ");
+  let _ = uart_put_i64(reports);
+  let _ = uart_puts(" advertising reports, ");
+  let _ = uart_put_i64(events);
+  let _ = uart_puts(" HCI events (polls: ");
+  let _ = uart_put_i64(polls_err);
+  let _ = uart_puts(" empty/error, ");
+  let _ = uart_put_i64(polls_zero);
+  let _ = uart_puts(" zero-length; halts cleared ");
+  let _ = uart_put_i64(mmio_read_u32(BLE_STALL_CLEARS) as i64);
+  let _ = uart_puts("; xfer fail 0x");
+  let _ = uart_put_hex32(usb_sx_stat_get(10 as u32));
+  let _ = uart_puts(" last STALL 0x");
+  let _ = uart_put_hex32(usb_sx_stat_get(11 as u32));
+  let _ = uart_puts(" last HCINT 0x");
+  let _ = uart_put_hex32(usb_sx_stat_get(8 as u32));
+  let _ = uart_puts(")\n");
+  return 0;
+}
+
+fn ble_real_connect() -> i64 {
+  let name_len: i64 = ble_config_target_name_len_get() as i64;
+  if name_len == 0 {
+    let _ = uart_puts("ble connect: no target device name configured (critconfig set ble_target_name <name>, reboot, then retry)\n");
+    return 0 - 1;
+  }
+  if ble_radio_init_generic_hci() == 0 {
+    let _ = uart_puts("ble connect: no USB Bluetooth device enumerated\n");
+    return 0 - 1;
+  }
+
+  let devaddr: u32 = ble_radio_get_devaddr();
+  let mps_ctrl: u32 = ble_radio_get_mps_ctrl();
+  let mps_intr: u32 = ble_radio_get_mps_intr_in();
+
+  let target_name: mut ref i64 = dhruva_alloc_bytes(32);
+  let ni: i64 = 0;
+  while ni < name_len {
+    let _ = buf_write_byte(target_name, ni as u32, buf_read_byte(ble_config_target_name_buf_ptr(), ni as u32));
+    ni = ni + 1;
+  }
+
+  let _ = uart_puts("ble connect: scanning for configured target name...\n");
+  let addr_buf: mut ref i64 = dhruva_alloc_bytes(7);
+  let _ = ble_scan_set(1 as u32, 0 as u32);
+  let found: i64 = ble_scan_for_target(devaddr, mps_intr, target_name, name_len, addr_buf);
+  let _ = ble_scan_set(0 as u32, 0 as u32);    // scanning off before LE_Create_Connection
+  if found != 1 {
+    let _ = uart_puts("ble connect: never heard an advertisement matching the configured target name\n");
+    return 0 - 1;
+  }
+  let peer_addr_type: u32 = buf_read_byte(addr_buf, 6 as u32);
+  let _ = uart_puts("ble connect: found target, requesting connection\n");
+
+  let cmd_buf: mut ref i64 = dhruva_alloc_bytes(32);
+  let create_conn_len: i64 = hci_build_le_create_connection_command(cmd_buf, 0x0010 as u32, 0x0010 as u32, 0x00 as u32, peer_addr_type, addr_buf, 0x00 as u32, 0x0018 as u32, 0x0028 as u32, 0x0000 as u32, 0x01F4 as u32);
+  let create_conn_opcode: u32 = hci_build_opcode(0x08 as u32, 0x000D as u32);
+  let create_conn_status: u32 = hci_send_command_and_wait_status_via_radio(devaddr, mps_ctrl, mps_intr, cmd_buf, create_conn_len as u32, create_conn_opcode);
+  if create_conn_status != (0 as u32) {
+    let _ = uart_puts("ble connect: LE_Create_Connection refused by the controller\n");
+    return 0 - 1;
+  }
+
+  let event_buf: mut ref i64 = dhruva_alloc_bytes(64);
+  let conn_handle: u32 = 0 as u32;
+  let done: i64 = 0;
+  let iter: i64 = 0;
+  while (done == 0) && (iter < BLE_RX_POLL_CAP) {
+    // 2026-10-25 fix: same gap, same reason -- see
+    // hci_send_command_and_wait_status_via_radio's own identical fix
+    // for the full "why".
+    if hardware_is_real_hw_get() == (1 as u32) {
+      let _ = watchdog_kick();
+    }
+    let event_len: i64 = ble_radio_poll_event(devaddr, mps_intr, event_buf, HCI_EVENT_READ_MAX);
+    if event_len > 0 {
+      if hci_event_is_le_meta(event_buf) == (1 as u32) {
+        if hci_le_meta_subevent_code(event_buf) == (0x01 as u32) {
+          if hci_le_conn_complete_status(event_buf) != (0 as u32) {
+            let _ = uart_puts("ble connect: LE Connection Complete reported a failure status\n");
+            return 0 - 1;
+          }
+          conn_handle = hci_le_conn_complete_handle(event_buf);
+          done = 1;
+        }
+      }
+    }
+    // 2026-10-25 fix: same gap, same reason -- see
+    // wifi_scan_for_ssid's own identical fix's header comment.
+    iter = iter + 1;
+  }
+  if done == 0 {
+    // BUG (found via a fork's full Linux hci_conn.c trace, 2026-10-03):
+    // a timed-out LE_Create_Connection was left pending at the
+    // controller forever -- the Bluetooth Core Spec forbids issuing a
+    // second LE_Create_Connection while one is still outstanding, so
+    // every retry after the first timeout would get Command
+    // Disallowed until reboot. Cancel it before giving up, matching
+    // Linux's own le_conn_timeout -> hci_abort_conn -> hci_cancel_
+    // connect_sync behavior.
+    let cancel_buf: mut ref i64 = dhruva_alloc_bytes(8);
+    let cancel_len: i64 = hci_build_le_create_connection_cancel_command(cancel_buf);
+    let cancel_opcode: u32 = hci_build_opcode(0x08 as u32, 0x000E as u32);
+    let _ = hci_send_command_and_wait_complete_via_radio(devaddr, mps_ctrl, mps_intr, cancel_buf, cancel_len as u32, cancel_opcode);
+    let _ = uart_puts("ble connect: connection never completed (no response from the target) -- cancelled pending attempt\n");
+    return 0 - 1;
+  }
+
+  let _ = uart_puts("ble connect: CONNECTED (ACL link established, handle=0x");
+  let _ = uart_put_hex32(conn_handle);
+  let _ = uart_puts(")\n");
+  return 0;
+}
+
