@@ -1035,3 +1035,278 @@ fn tlsd_usage() -> i64 {
   return 0;
 }
 
+// Round 67: ChaCha20-Poly1305 AEAD (RFC 8439 section 2.8) and HKDF
+// (RFC 5869) -- the "crypto machinery" a TLS 1.3 handshake needs on
+// top of the ECDHE (X25519) and signature (Ed25519) primitives
+// already built this round. Deliberately does NOT include the
+// handshake state machine itself (ClientHello/ServerHello framing,
+// the full key-schedule sequence, record-layer parsing) -- same
+// "smallest real increment, not the whole surface" discipline this
+// round has applied throughout (PKI's own raw-key-trust scoping,
+// AES's own encrypt-only scoping). This is real, complete,
+// independently useful cryptographic machinery on its own, not
+// unusable partial plumbing -- an AEAD and a KDF are both needed for
+// things well beyond TLS specifically.
+//
+// Verified via a from-scratch Python port of both constructions,
+// checked against the real `cryptography` library before any vani
+// code was written: the AEAD (ciphertext AND tag) matches
+// ChaCha20Poly1305's own encrypt() output across 20 random trials
+// with varying AAD/plaintext lengths (exercising the RFC's own
+// pad16 boundary in both directions); HKDF (extract then expand)
+// matches the library's own HKDF across 15 random trials with varying
+// output lengths, including lengths past one SHA-256 block requiring
+// the T(1)||T(2) multi-block expansion path.
+
+
+// Scoped-down TLS 1.3 (RFC 8446) handshake + record layer:
+// TLS_CHACHA20_POLY1305_SHA256 cipher suite only, x25519 key exchange
+// only, ed25519 signatures only, RFC 7250 raw public keys
+// (server-authenticated only, no client cert, no session
+// resumption/PSK/0-RTT/renegotiation). Verified against a from-
+// scratch Python reference (tls13_ref.py) that itself checks byte-
+// exact against the `cryptography` library's own X25519/Ed25519/
+// ChaCha20Poly1305 primitives -- same discipline as every other
+// primitive this round. Message shapes here are all FIXED size given
+// this scope (single cipher suite/group/sigalg, no variable-length
+// extensions), so lengths below are literal constants derived by
+// hand from the wire format, not computed dynamically.
+
+// Round 174: the pure-logic layer above (wire-format helpers,
+// handshake message builders, HMAC/HKDF, transcript hashing, key
+// schedule, AEAD record layer) now lives in the shared vani-tls13
+// kosh package's own heap-pointer API (vendor/tls13/src/core.vani,
+// used above), matching this file's own mut-ref-i64/buf_read_byte/
+// buf_write_byte calling convention. Every _heap-suffixed function
+// below is that package's own; only the STATEFUL transport/session
+// orchestration below this point (self-test, transcript persistence,
+// service loop, connect/accept/send/recv) stays board-specific, per
+// the same mechanism/policy split every other DhruvaOS generification
+// round already established.
+
+
+// Wiring TLS 1.3's handshake/record layer (tls13_core.vani, above)
+// into the LIVE TCP transport (tcp_conn_* -- real loopback netif
+// frames, real 3-way handshake, real ACKs). tcp_conn_send_data caps
+// payload_len at 64 bytes (its own retransmit-buffer capacity,
+// tcp_conn_rtx_buf in tcp_state.S) -- a proven, already-shipped limit
+// this file works WITHIN rather than widens (touching that buffer's
+// capacity for this one new caller's convenience would be exactly the
+// kind of risk this project's own "don't touch working code without a
+// real forcing need" discipline warns against), so every TLS message
+// here is fragmented into <=64-byte TCP sends and reassembled on the
+// receiving side from a running byte accumulator -- genuinely
+// realistic, since TCP itself gives no message-boundary guarantees at
+// all; a version that assumed record-aligned delivery would break the
+// first time fragmentation actually happened.
+//
+// ClientHello/ServerHello are wrapped in a real (unencrypted)
+// TLSPlaintext record (RFC 8446 5.1: content type 0x16, legacy
+// version, 2-byte length) here -- tls13_core.vani's own buffer-to-
+// buffer self-test didn't need this framing (both sides already knew
+// each message's exact length), but the live transport does, since
+// the receiver has no other way to know when a complete message has
+// arrived out of an arbitrary stream of 64-byte fragments.
+
+
+// A genuinely reusable tls_connect/tls_accept API, callable more than
+// once (e.g. from an interactive shell command), unlike
+// tls_tcp_self_test's own one-shot inlined orchestration above. Same
+// scope as everywhere else in this file (TLS_CHACHA20_POLY1305_SHA256
+// / x25519 / ed25519 / RFC 7250 raw public keys, connection slots 0
+// (client) and 1 (server) only, one application-data message per
+// direction per connection).
+//
+// Concurrency model: this project's own task scheduler (task_create,
+// dhruva_mutex_lock/unlock) is real but not POSIX -- no dynamic
+// thread spawning, and its small fixed set of task slots is already
+// committed to existing boot-time system tasks. Rather than pull in
+// real task-based concurrency for what is fundamentally a same-
+// machine loopback connection either way, tls_connect and tls_accept
+// both drive the SAME shared step function (tls_service) -- whichever
+// side has pending work advances, inline, on every call -- exactly
+// the pattern tcp_conn_poll itself already uses for its own client/
+// server auto-echo (see that function's own comment). Because sends
+// on this loopback transport deliver synchronously (tls_send_over_tcp
+// doesn't return until the peer has received and ACKed), a single
+// tls_service() call typically advances BOTH sides to completion in
+// one shot; the bounded retry loop below exists for correctness (and
+// would matter on a less synchronous transport), not because it's
+// expected to spin here.
+//
+// Buffer-reuse note: several intermediate values below (the
+// transcript-through-certificate hash, the CertificateVerify signed
+// content) are computed once by whichever side gets there first and
+// read directly by the other side, rather than independently
+// recomputed -- legitimate here because client and server share one
+// process's memory (there is no "the client's own belief" distinct
+// from "the server's own belief" of the transcript to keep separate).
+// The actual cryptographic checks (ed25519_verify, the Finished MAC
+// comparison) still run for real against bytes extracted from the
+// wire, which is the property that matters.
+
+
+// --- Round 180: SSH-2.0 server kernel wiring. Reuses vani-ssh's own
+// pure protocol/crypto math (vendor/ssh/src/core.vani) for everything
+// wire-format-shaped; this section is transport glue only (TCP pump,
+// rx accumulator, sequence-number bookkeeping), the same split TLS
+// 1.3's own wiring above already established. `ssh_run_self_test`
+// drives BOTH roles over one real loopback TCP connection, mirroring
+// tls_connect/tls_accept/tlsecho's own precedent -- but as one linear
+// script rather than an incremental phase-polled service loop, since
+// (unlike TLS's asynchronous-feeling client/server split) there's no
+// need here to interleave two independently-reacting state machines:
+// every send synchronously delivers via ssh_send_over_tcp's own pump,
+// so the very next call can immediately process what arrived. The
+// per-message SERVER-side logic (ECDH_INIT processing, userauth
+// verification, channel handling) is the real, reusable code a future
+// TCP listener would call for genuine external client interop; the
+// "client" steps are a fixed-identity self-test driver only.
+
+
+// --- Real external SSH server (task #182): a genuine listener over
+// Pi 1's real DHCP-assigned IP/port 22, driving the SAME proven
+// protocol math against an actual external OpenSSH client's
+// unpredictable bytes (real ephemeral X25519 key, real client
+// identity key, real implementation quirks) instead of the self-
+// test's synthetic both-roles-in-one-process pattern above. Real
+// network round trips take real, unpredictable wall-clock time (task
+// scheduling, QEMU slirp NAT, the external ssh process's own timing)
+// -- every wait loop below polls up to 200 times with a real
+// task_sleep_ticks(1) yield (~1800 ticks at 2/sec if every attempt
+// misses, ~15 minutes of real headroom) between empty attempts,
+// nothing like the self-test's own tiny "iter<20, no sleep" loops
+// which only ever needed to observe a same-process, synchronous
+// delivery.
+//
+// Unlike the self-test, this real client's own MAC is NOT known in
+// advance -- QEMU's slirp NAT presents every hostfwd'd connection as
+// if from its own gateway (confirmed via the DHCP OFFER's own capture
+// in task #181: src_mac 52:55:0a:00:02:02), learned here the same way
+// dhcp_client_poll's own ACK-handling branch learns the DHCP server's
+// MAC for free from a real received frame, rather than a live ARP
+// round trip this scope doesn't need.
+//
+// Reuses ssh_scratch.S's own "server" fields (server_rx_buf/_len,
+// server_seq_out/_in) for this real connection's own state -- the
+// self-test and a real listener never run concurrently in this
+// single-threaded-per-shell-command model, so no new scratch is
+// needed.
+
+
+// ===================================================================
+// tlsd: a real, interoperable TLS 1.3 server (RFC 8446), 2026-11-26.
+//
+// The older tls_* code in this file is a loopback demo (hard-coded
+// private keys, fixed-offset ClientHello parsing, only ever spoke to its
+// own client). tlsd replaces it for real use, tested against OpenSSL 3.5
+// and Python's ssl module.
+//
+// Deliberately narrow profile -- every piece is checkable:
+//   version   TLS 1.3 only
+//   cipher    TLS_CHACHA20_POLY1305_SHA256 (0x1303)
+//   group     X25519MLKEM768 (0x11EC) ONLY -- hybrid post-quantum key
+//             exchange (draft-ietf-tls-ecdhe-mlkem): client share =
+//             ML-KEM-768 ek (1184) || X25519 (32); server share = ML-KEM
+//             ciphertext (1088) || X25519 (32); shared secret = ML-KEM ss
+//             || X25519 ss. A client without that key share is refused
+//             (no HelloRetryRequest, no classical fallback -- so no
+//             downgrade).
+//   auth      Ed25519 (0x0807) both ways. Server: X.509 certificate
+//             issued by the operator's CA (test/tls_pki.py), stored at
+//             /config/tlsd.crt; private key generated ON the board
+//             (`tlsd keygen`), kept encrypted in the critical config
+//             store. Client: mandatory certificate whose Ed25519 key must
+//             equal the provisioned `tlsd client` key (pinning; the
+//             CertificateVerify signature proves possession).
+// Not implemented: PSK/resumption, 0-RTT, HelloRetryRequest, KeyUpdate,
+// NewSessionTicket, fragmentation of server records beyond one per
+// message.
+// ===================================================================
+
+
+// 64-byte small slots
+const TS_SRAND: i64 = 0;
+
+const TS_XPRIV: i64 = 1;
+
+const TS_XPUB: i64 = 2;
+
+const TS_XPEER: i64 = 3;
+
+const TS_XSS: i64 = 4;
+
+const TS_KEM_M: i64 = 5;
+
+const TS_KEM_SS: i64 = 6;
+
+const TS_SHARED: i64 = 7;     // 64 bytes: kem_ss || x_ss
+
+const TS_ID_SEED: i64 = 8;
+
+const TS_ID_PUB: i64 = 9;
+
+const TS_CLIENT_AUTH: i64 = 10;
+
+const TS_C_HS_KEY: i64 = 11;
+
+const TS_C_HS_IV: i64 = 12;
+
+const TS_S_HS_KEY: i64 = 13;
+
+const TS_S_HS_IV: i64 = 14;
+
+const TS_C_AP_KEY: i64 = 15;
+
+const TS_C_AP_IV: i64 = 16;
+
+const TS_S_AP_KEY: i64 = 17;
+
+const TS_S_AP_IV: i64 = 18;
+
+const TS_NONCE: i64 = 19;
+
+const TS_AAD: i64 = 20;
+
+const TS_TAG: i64 = 21;
+
+const TS_SIG: i64 = 22;
+
+const TS_SESSID: i64 = 23;
+
+const TS_TMP: i64 = 24;
+
+const TS_PEER_PUB: i64 = 25;
+
+const TS_BASEPT: i64 = 26;
+
+const TS_DSTMAC: i64 = 30;
+
+const TS_STATE: i64 = 31;     // u32 fields below
+
+const TST_RX_START: i64 = 0;
+
+const TST_RX_END: i64 = 4;
+
+const TST_HS_START: i64 = 8;
+
+const TST_HS_END: i64 = 12;
+
+const TST_SEQ_IN: i64 = 16;
+
+const TST_SEQ_OUT: i64 = 20;
+
+const TST_PORT: i64 = 24;
+
+const TST_IN_KEY: i64 = 28;   // 0 plaintext, 1 handshake keys, 2 app keys
+
+const TST_OUT_KEY: i64 = 32;
+
+const TST_SESSID_LEN: i64 = 36;
+
+const TST_CLOSED: i64 = 40;
+
+const TST_CERT_LEN: i64 = 44;
+
+const TST_CERT_CUR: i64 = 48;
+

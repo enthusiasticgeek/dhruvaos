@@ -1,0 +1,253 @@
+// kernel/drivers/net/lan9512.vani -- LAN9512/LAN9514 USB Ethernet
+// (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
+
+// Round 56: the REAL SMSC LAN9512 backend -- the actual USB-to-
+// Ethernet bridge chip every Pi 1 Model B's onboard wired port uses
+// (BCM2835 has no native Ethernet MAC). Detected by idVendor:
+// idProduct (0x0424:0xec00 or 0x0424:0x9904 -- Microchip/SMSC's own
+// device table lists both as valid PIDs for this exact chip family
+// depending on EEPROM-strapped mode, confirmed against Linux's
+// smsc95xx.c `products[]` table), NOT by interface class/subclass like
+// CDC-ECM above -- this chip's Ethernet function is entirely vendor-
+// specific (no standard USB class exists for it), so dwc2_fetch_and_
+// set_configuration's descriptor walk captures ITS bulk endpoints
+// unconditionally (gated on is_lan9512, not any class check) rather
+// than needing its own functional-descriptor parsing the way CDC-ECM
+// did.
+//
+// IMPORTANT, stated plainly rather than left implicit: nothing below
+// this comment through the end of the LAN9512 backend has been (or
+// currently can be) LIVE-VERIFIED. QEMU's raspi1ap has no LAN9512
+// device model -- unlike CDC-ECM above (verified against QEMU's own
+// real `usb-net` device: real MAC fetch matching an independently-
+// specified value, real ping round trips, packet-capture-confirmed
+// real frames on the wire), this backend is written directly against
+// the public LAN9512/9514 datasheet and Linux's smsc95xx.c/.h
+// reference driver (register offsets, vendor request numbers, TX/RX
+// wire framing all cross-checked against that real, in-tree Linux
+// driver source before writing a single line here), but has only ever
+// been exercised via the vani-compiler's own type/borrow checker, not
+// against a real chip or its own protocol responses. Pending this
+// project's own planned Pi 1B hardware-in-loop testing (see project
+// TODO) before this can be called proven rather than "written to
+// spec." The TX_CMD_A/B and RX-status-word FRAMING MATH specifically
+// (the part that doesn't need real chip I/O to check) does get real
+// host-side test coverage -- see test/host_harness/'s own LAN9512
+// framing tests.
+//
+// USB_VENDOR_REQUEST_READ_REGISTER=0xA1 (device-to-host, vendor,
+// device), USB_VENDOR_REQUEST_WRITE_REGISTER=0xA0 (host-to-device,
+// vendor, device) -- both wValue=0, wIndex=register offset, wLength=4,
+// data=4-byte little-endian register value. Register offsets below
+// (ID_REV/HW_CFG/RX_CFG/TX_CFG/BURST_CAP/BULK_IN_DLY/INT_STS/
+// LED_GPIO_CFG/AFC_CFG/FLOW/VLAN1/INT_EP_CTL/MAC_CR/ADDRH/ADDRL) all
+// named exactly as smsc95xx.h names them, same reason this project's
+// other hardware-register code always keeps the vendor's own names.
+fn lan9512_reg_read(devaddr: u32, mps: u32, reg_offset: u32) -> u32 {
+  let dma: mut ref i64 = dwc2_dma_scratch_get();
+  // Round 37 (task #325, found via direct fetch+verification of Linux's
+  // real in-tree smsc95xx.c): bmRequestType must be 0xC0 (IN|VENDOR|
+  // RECIP_DEVICE), not 0xC1 (IN|VENDOR|RECIP_INTERFACE) -- confirmed
+  // against smsc95xx_read_reg's own usbnet_read_cmd call, which passes
+  // `USB_DIR_IN | USB_TYPE_VENDOR | USB_RECIP_DEVICE` explicitly, never
+  // RECIP_INTERFACE. This exact wrong-recipient bug is the most likely
+  // explanation for the real-HW "LAN9512 lite reset timed out" STALL
+  // (HCINT=0x0A) that appears immediately after standard enumeration
+  // (GET_DESCRIPTOR/SET_ADDRESS/SET_CONFIGURATION, all RECIP_DEVICE by
+  // spec, all working) succeeds cleanly but every vendor register
+  // access -- the only RECIP_INTERFACE request this driver ever issued
+  // -- STALLs 1000/1000 times: the device's own USB request dispatcher
+  // routes RECIP_DEVICE vendor commands to its top-level register-
+  // access handler, but has no reason to accept the same command
+  // addressed to "interface 0" instead.
+  let _ = buf_write_byte(dma, 0 as u32, 0xC0 as u32);
+  let _ = buf_write_byte(dma, 1 as u32, 0xA1 as u32);
+  let _ = buf_write_byte(dma, 2 as u32, 0 as u32);
+  let _ = buf_write_byte(dma, 3 as u32, 0 as u32);
+  let _ = buf_write_byte(dma, 4 as u32, reg_offset & (0xFF as u32));
+  let _ = buf_write_byte(dma, 5 as u32, (reg_offset >> (8 as u32)) & (0xFF as u32));
+  let _ = buf_write_byte(dma, 6 as u32, 4 as u32);
+  let _ = buf_write_byte(dma, 7 as u32, 0 as u32);
+  let out_buf: mut ref i64 = rtl_lan_reg_scratch_get();
+  let status: i64 = dwc2_control_in(devaddr, mps, 4 as u32, out_buf);
+  if status != 0 {
+    return 0xFFFFFFFF as u32; // sentinel: no real LAN9512 register
+                              // this driver reads is ever expected to
+                              // legitimately read back as all-ones
+  }
+  let b0: u32 = buf_read_byte(out_buf, 0 as u32);
+  let b1: u32 = buf_read_byte(out_buf, 1 as u32);
+  let b2: u32 = buf_read_byte(out_buf, 2 as u32);
+  let b3: u32 = buf_read_byte(out_buf, 3 as u32);
+  return b0 | (b1 << (8 as u32)) | (b2 << (16 as u32)) | (b3 << (24 as u32));
+}
+
+fn lan9512_reg_write(devaddr: u32, mps: u32, reg_offset: u32, value: u32) -> i64 {
+  let dma: mut ref i64 = dwc2_dma_scratch_get();
+  // Round 37 -- same fix as lan9512_reg_read's own header comment:
+  // 0x40 (OUT|VENDOR|RECIP_DEVICE), not 0x41 (RECIP_INTERFACE), matching
+  // smsc95xx_write_reg's own confirmed `USB_DIR_OUT | USB_TYPE_VENDOR |
+  // USB_RECIP_DEVICE`.
+  let _ = buf_write_byte(dma, 0 as u32, 0x40 as u32);
+  let _ = buf_write_byte(dma, 1 as u32, 0xA0 as u32);
+  let _ = buf_write_byte(dma, 2 as u32, 0 as u32);
+  let _ = buf_write_byte(dma, 3 as u32, 0 as u32);
+  let _ = buf_write_byte(dma, 4 as u32, reg_offset & (0xFF as u32));
+  let _ = buf_write_byte(dma, 5 as u32, (reg_offset >> (8 as u32)) & (0xFF as u32));
+  let _ = buf_write_byte(dma, 6 as u32, 4 as u32);
+  let _ = buf_write_byte(dma, 7 as u32, 0 as u32);
+  let val_buf: mut ref i64 = rtl_lan_reg_scratch_get();
+  let _ = buf_write_byte(val_buf, 0 as u32, value & (0xFF as u32));
+  let _ = buf_write_byte(val_buf, 1 as u32, (value >> (8 as u32)) & (0xFF as u32));
+  let _ = buf_write_byte(val_buf, 2 as u32, (value >> (16 as u32)) & (0xFF as u32));
+  let _ = buf_write_byte(val_buf, 3 as u32, (value >> (24 as u32)) & (0xFF as u32));
+  // Same "SETUP already written into dwc2_dma_scratch by the caller"
+  // convention as every other control-transfer call site in this file
+  // -- the SETUP bytes written into `dma` above are what dwc2_control_
+  // out's own SETUP stage sends; val_buf here is only the DATA stage's
+  // OUT payload (dwc2_control_out reuses dma for that too, internally,
+  // once the SETUP stage itself has completed).
+  return dwc2_control_out(devaddr, mps, val_buf, 4 as u32);
+}
+
+// Register offsets/bit values below all named and valued exactly as
+// smsc95xx.h (Linux's real, in-tree LAN9512/95xx driver header). A
+// deliberately SIMPLIFIED subset of the reference driver's own reset()
+// -- enough to bring TX and RX up correctly, not every register the
+// reference driver also touches for LED behavior, checksum-offload
+// capability advertisement, or burst/turbo-mode tuning this driver
+// doesn't use (turbo/multi-frame-per-USB-packet mode specifically is
+// never enabled here, matching netif_recv_frame's own single-frame-
+// per-transfer assumption -- see its LAN9512 branch below).
+fn lan9512_reset_and_init(devaddr: u32, mps: u32) -> i64 {
+  // HW_CFG Lite Reset, then poll until the chip clears the bit itself
+  // (bounded, not `while true`, matching this project's own
+  // established hardware-poll discipline).
+  //
+  // BUG FIX (2026-11-01, real-HW root cause of a 100+ real-second USB
+  // enumeration stall, found live via loglevel=16 diagnostics): this
+  // loop's own "1000, bounded" cap was sized assuming each `tries`
+  // iteration is a cheap, fast memory-mapped register poll -- but
+  // lan9512_reg_read() is a FULL USB control transfer (SETUP+DATA+
+  // STATUS, each stage its own dwc2_wait_chan0_done call) issued over
+  // the wire to the chip, not a local register read. Confirmed against
+  // Linux's real in-tree smsc95xx.c (`smsc95xx_reset`): its own
+  // equivalent wait is `for (timeout = 0; timeout < 500; timeout++) {
+  // ret = smsc95xx_read_reg(dev, HW_CFG, &val); if (!(val &
+  // HW_CFG_LRST_)) break; msleep(10); }` -- Linux explicitly PACES
+  // this wait with a 10ms sleep between read attempts (capping the
+  // real worst case at ~5s), never spins back-to-back USB transfers
+  // unthrottled. This driver had no such pacing at all, so a chip that
+  // needs even its ordinary, real (sub-millisecond-to-low-millisecond)
+  // internal reset time ends up polled hundreds of times over the
+  // wire with zero breathing room -- live-observed on real hardware as
+  // a continuous flood of control transfers for 100+ real seconds
+  // (and still running past 7+ minutes in a later capture) without the
+  // reset bit ever being observed clear. Fixed by adding the same
+  // 10ms pacing Linux uses and matching its own 500-iteration cap
+  // (same real ~5s worst-case budget, not an arbitrary new guess).
+  let _ = lan9512_reg_write(devaddr, mps, 0x14 as u32, 0x00000008 as u32);
+  let tries: i64 = 0;
+  let reset_done: i64 = 0;
+  while (tries < 500) && (reset_done == 0) {
+    let hw_cfg: u32 = lan9512_reg_read(devaddr, mps, 0x14 as u32);
+    // TEMP DIAG (2026-11-05, live root-cause capture): direct, per-
+    // iteration evidence of what this loop actually observes -- not
+    // yet known whether it's this exact loop producing the live-
+    // observed continuous control-transfer flood, or a different one.
+    // Printed every 20th iteration (not every one) to keep the trace
+    // readable instead of just as voluminous as the thing it's meant
+    // to diagnose.
+    if (boot_debug_enabled() == 1) && ((tries % 20) == 0) {
+      let _ = uart_puts("USB DIAG: LAN9512 reset poll tries=");
+      let _ = uart_put_hex32(tries as u32);
+      let _ = uart_puts(" hw_cfg=0x");
+      let _ = uart_put_hex32(hw_cfg);
+      let _ = uart_puts("\n");
+    }
+    if (hw_cfg & (0x00000008 as u32)) == (0 as u32) {
+      reset_done = 1;
+    } else {
+      let _ = delay(10000); // 10ms, matching Linux's own msleep(10)
+    }
+    tries = tries + 1;
+  }
+  if reset_done == 0 {
+    let _ = uart_puts("USB: LAN9512 lite reset timed out, final tries=");
+    let _ = uart_put_hex32(tries as u32);
+    let _ = uart_puts("\n");
+    return 0 - 1;
+  }
+
+  // Program the chip's MAC registers with this driver's own assigned
+  // address (ADDRL = bytes 0-3 little-endian, ADDRH = bytes 4-5 in the
+  // low 16 bits) -- no EEPROM read implemented, so this is always the
+  // SAME address netif_get_mac's own loopback fallback already uses,
+  // not the real hardware's burned-in one (see netif_get_mac's own
+  // comment for why that's a consistent choice, not a mismatch).
+  let mac_buf: mut ref i64 = dhruva_alloc_bytes(6);
+  let _ = netif_get_mac(mac_buf);
+  let m0: u32 = buf_read_byte(mac_buf, 0 as u32);
+  let m1: u32 = buf_read_byte(mac_buf, 1 as u32);
+  let m2: u32 = buf_read_byte(mac_buf, 2 as u32);
+  let m3: u32 = buf_read_byte(mac_buf, 3 as u32);
+  let m4: u32 = buf_read_byte(mac_buf, 4 as u32);
+  let m5: u32 = buf_read_byte(mac_buf, 5 as u32);
+  let addr_lo: u32 = m0 | (m1 << (8 as u32)) | (m2 << (16 as u32)) | (m3 << (24 as u32));
+  let addr_hi: u32 = m4 | (m5 << (8 as u32));
+  let _ = lan9512_reg_write(devaddr, mps, 0x108 as u32, addr_lo); // ADDRL
+  let _ = lan9512_reg_write(devaddr, mps, 0x104 as u32, addr_hi); // ADDRH
+
+  // RX data offset = 2 (NET_IP_ALIGN), so a received frame's IP header
+  // (14 bytes into the Ethernet payload) lands word-aligned -- HW_CFG
+  // bits [10:9], mask 0x00000600, matching smsc95xx.h's own HW_CFG_
+  // RXDOFF_ field exactly.
+  let hw_cfg2: u32 = lan9512_reg_read(devaddr, mps, 0x14 as u32);
+  let hw_cfg3: u32 = (hw_cfg2 & (0xFFFFF9FF as u32)) | ((2 as u32) << (9 as u32));
+  let _ = lan9512_reg_write(devaddr, mps, 0x14 as u32, hw_cfg3);
+
+  let _ = lan9512_reg_write(devaddr, mps, 0x08 as u32, 0xFFFFFFFF as u32); // INT_STS clear-all
+  let _ = lan9512_reg_write(devaddr, mps, 0x11C as u32, 0 as u32); // FLOW
+  let _ = lan9512_reg_write(devaddr, mps, 0x2C as u32, 0x00F830A1 as u32); // AFC_CFG default
+
+  // Enable TX: MAC_CR.TXEN_ then TX_CFG.TX_CFG_ON_.
+  let mac_cr: u32 = lan9512_reg_read(devaddr, mps, 0x100 as u32);
+  let mac_cr_tx: u32 = mac_cr | (0x00000008 as u32);
+  let _ = lan9512_reg_write(devaddr, mps, 0x100 as u32, mac_cr_tx);
+  let _ = lan9512_reg_write(devaddr, mps, 0x10 as u32, 0x00000004 as u32); // TX_CFG_ON_
+
+  // Enable RX: MAC_CR.RXEN_.
+  let mac_cr_rx: u32 = mac_cr_tx | (0x00000004 as u32);
+  let _ = lan9512_reg_write(devaddr, mps, 0x100 as u32, mac_cr_rx);
+
+  let _ = uart_puts("USB: LAN9512 reset+init complete (spec-only, not live-verified -- see its own comment)\n");
+  return 0;
+}
+
+// Round 56: the LAN9512 TX/RX wire-framing math, factored out into
+// pure functions (no MMIO, no USB, only buffer reads/writes and
+// arithmetic) specifically so test/host_harness/ can exercise them
+// directly against hand-computed expected byte layouts -- the part of
+// this backend that genuinely doesn't need real chip I/O to verify,
+// unlike lan9512_reset_and_init's own register sequence. netif_send_
+// frame/netif_recv_frame's LAN9512 branches call these rather than
+// duplicating this arithmetic inline.
+fn lan9512_build_tx_header(out_buf: mut ref i64, frame_len: u32) -> i64 {
+  let tx_cmd_a: u32 = frame_len | (0x00002000 as u32) | (0x00001000 as u32);
+  let tx_cmd_b: u32 = frame_len;
+  let _ = buf_write_u32_le(out_buf, 0, tx_cmd_a);
+  let _ = buf_write_u32_le(out_buf, 4, tx_cmd_b);
+  return 0;
+}
+
+fn lan9512_rx_status_has_error(rx_status: u32) -> u32 {
+  if (rx_status & (0x00008000 as u32)) != (0 as u32) {
+    return 1 as u32;
+  }
+  return 0 as u32;
+}
+
+fn lan9512_rx_status_frame_len(rx_status: u32) -> u32 {
+  return (rx_status >> (16 as u32)) & (0x3FFF as u32);
+}
+

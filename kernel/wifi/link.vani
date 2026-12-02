@@ -1,0 +1,2433 @@
+// kernel/wifi/link.vani -- WiFi link management: scan, join, keepalive, re-join, radio dispatch
+// (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
+
+// 2026-11-27: orderly WiFi chip power-down before a reboot/shutdown (see
+// rtl8188cu_power_off) -- no-op if no radio was brought up.
+fn wifi_radio_orderly_power_off() -> i64 {
+  // Gate on the probe's own success (usb_wifi kind 1 = RTL8188CU fully
+  // brought up), not wifi_radio_get_present(): that is only set by
+  // `wifi join`/`listen`, so every boot without a join skipped the
+  // power-off and the next boot found the chip still running (soak
+  // 2026-11-27). Register access is on EP0, whose max packet size is
+  // 64 for every high-speed device (USB 2.0 9.6.1) -- not the bulk mps.
+  if usb_wifi_get_kind() != (1 as u32) {
+    return 0;
+  }
+  let _ = uart_puts("wifi: orderly radio power-off...\n");
+  let _ = wifi_link_down(3);
+  let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+  let _ = rtl8188cu_power_off(usb_wifi_get_devaddr(), 64 as u32);
+  let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+  let _ = uart_puts("wifi: radio powered off\n");
+  return 0;
+}
+
+// Prints the runtime TX-pipeline trace captured by dwc2_wifi_bulk_out
+// (see that function's own comment, and boot/wifi_txtrace_state.S's
+// header comment, for the full "why"). Unconditional (not gated by
+// boot_debug_enabled()) -- called exactly once, after a join attempt
+// has already concluded, from wifi_real_join's own existing failure-
+// diagnostic path, so this never runs inside any timing-sensitive
+// loop. Dumps the full 32-byte TX descriptor and up to 64 bytes of
+// the real 802.11 frame body that followed it, plus the raw USB
+// completion registers from that exact transfer -- boundaries A/B/C
+// from the runtime-instrumentation request this round: frame
+// construction, descriptor preparation, and USB bulk-OUT submission/
+// completion, all from the SAME captured call, not reconstructed
+// after the fact.
+// Round 2026-11-23: prints either the DATA(ep2)-queue trace or the
+// MGNT(ep1)-queue trace, in the SAME structured layout, so a human
+// (or a diff) can directly compare the two endpoints' real register
+// values from the SAME join attempt -- see wifi_txtrace_mgnt_*'s own
+// header comment (boot/wifi_txtrace_state.S) for the full "why". The
+// `label`/`valid`/`*_get` function pointers are threaded through
+// rather than duplicating this whole body twice.
+fn wifi_txtrace_dump_one(is_mgnt: i64, valid: u32, devaddr: u32, epaddr: u32, mps: u32, out_len: u32, hctsiz_w: u32, hcchar_w: u32, hcint_r: u32, hctsiz_a: u32, hcchar_a: u32, trace_buf: mut ref i64) -> i64 {
+  if valid != (1 as u32) {
+    if is_mgnt == 1 { let _ = uart_puts("wifi join DIAG: TX trace (MGNT/ep1)"); } else { let _ = uart_puts("wifi join DIAG: TX trace (DATA/ep2)"); }
+    let _ = uart_puts(" -- no frame was ever handed to dwc2_wifi_bulk_out this attempt (nothing to trace)\n");
+    return 0;
+  }
+  if is_mgnt == 1 { let _ = uart_puts("wifi join DIAG: TX trace (MGNT/ep1)"); } else { let _ = uart_puts("wifi join DIAG: TX trace (DATA/ep2)"); }
+  let _ = uart_puts(" devaddr=0x");
+  let _ = uart_put_hex32(devaddr);
+  let _ = uart_puts(" epaddr=0x");
+  let _ = uart_put_hex32(epaddr);
+  let _ = uart_puts(" mps=0x");
+  let _ = uart_put_hex32(mps);
+  let _ = uart_puts(" out_len=0x");
+  let _ = uart_put_hex32(out_len);
+  let _ = uart_puts("\n");
+
+  if is_mgnt == 1 { let _ = uart_puts("wifi join DIAG: TX trace (MGNT/ep1)"); } else { let _ = uart_puts("wifi join DIAG: TX trace (DATA/ep2)"); }
+  let _ = uart_puts(" USB: HCTSIZ_written=0x");
+  let _ = uart_put_hex32(hctsiz_w);
+  let _ = uart_puts(" HCCHAR_written=0x");
+  let _ = uart_put_hex32(hcchar_w);
+  let _ = uart_puts(" HCINT_result=0x");
+  let _ = uart_put_hex32(hcint_r);
+  let _ = uart_puts(" (bit0 XFERCOMPL=");
+  let _ = uart_put_hex32(hcint_r & (1 as u32));
+  let _ = uart_puts(") HCTSIZ_after=0x");
+  let _ = uart_put_hex32(hctsiz_a);
+  let _ = uart_puts(" (xfersize_remaining=0x");
+  let _ = uart_put_hex32(hctsiz_a & (0x7FFFF as u32));
+  let _ = uart_puts(" pktcnt_remaining=0x");
+  let _ = uart_put_hex32((hctsiz_a >> (19 as u32)) & (0x3FF as u32));
+  let _ = uart_puts(") HCCHAR_after=0x");
+  let _ = uart_put_hex32(hcchar_a);
+  let _ = uart_puts(" (CHENA=");
+  let _ = uart_put_hex32((hcchar_a >> (31 as u32)) & (1 as u32));
+  let _ = uart_puts(")\n");
+
+  if is_mgnt == 1 { let _ = uart_puts("wifi join DIAG: TX trace (MGNT/ep1)"); } else { let _ = uart_puts("wifi join DIAG: TX trace (DATA/ep2)"); }
+  let _ = uart_puts(" descriptor (32 bytes): ");
+  let di: i64 = 0;
+  while di < 32 {
+    let _ = uart_put_hex_byte(buf_read_byte(trace_buf, di as u32));
+    let _ = uart_puts(" ");
+    di = di + 1;
+  }
+  let _ = uart_puts("\n");
+
+  let out_len_i: i64 = out_len as i64;
+  let cap: i64 = if out_len_i > (200 as i64) { 200 } else { out_len_i };
+  if is_mgnt == 1 { let _ = uart_puts("wifi join DIAG: TX trace (MGNT/ep1)"); } else { let _ = uart_puts("wifi join DIAG: TX trace (DATA/ep2)"); }
+  let _ = uart_puts(" frame body (");
+  let _ = uart_put_i64(cap - 32);
+  let _ = uart_puts(" bytes): ");
+  let fj: i64 = 32;
+  while fj < cap {
+    let _ = uart_put_hex_byte(buf_read_byte(trace_buf, fj as u32));
+    let _ = uart_puts(" ");
+    fj = fj + 1;
+  }
+  let _ = uart_puts("\n");
+  return 0;
+}
+
+fn wifi_txtrace_dump() -> i64 {
+  let _ = wifi_txtrace_dump_one(1, wifi_txtrace_mgnt_valid_get(), wifi_txtrace_mgnt_devaddr_get(), wifi_txtrace_mgnt_epaddr_get(), wifi_txtrace_mgnt_mps_get(), wifi_txtrace_mgnt_out_len_get(), wifi_txtrace_mgnt_hctsiz_written_get(), wifi_txtrace_mgnt_hcchar_written_get(), wifi_txtrace_mgnt_hcint_result_get(), wifi_txtrace_mgnt_hctsiz_after_get(), wifi_txtrace_mgnt_hcchar_after_get(), wifi_txtrace_mgnt_bytes_get());
+  let _ = wifi_txtrace_dump_one(0, wifi_txtrace_valid_get(), wifi_txtrace_devaddr_get(), wifi_txtrace_epaddr_get(), wifi_txtrace_mps_get(), wifi_txtrace_out_len_get(), wifi_txtrace_hctsiz_written_get(), wifi_txtrace_hcchar_written_get(), wifi_txtrace_hcint_result_get(), wifi_txtrace_hctsiz_after_get(), wifi_txtrace_hcchar_after_get(), wifi_txtrace_bytes_get());
+  return 0;
+}
+
+// BUG FOUND 2026-11-15 (real-HW investigation, user: "wow the scan
+// takes a very long time. not sure how linux does it quicker"): this
+// function's sibling, dwc2_net_bulk_in, was already fixed (2026-09-17,
+// "Gap F") to use dwc2_wait_chan0_done_bounded(NET_BULK_IN_POLL_CAP)
+// instead of the plain, unbounded dwc2_wait_chan0_done() -- see that
+// constant's own header comment for the full "why": a speculative "is
+// a frame ready right now" poll whose caller already has its own
+// retry-on-nothing-ready contract should NOT eat the full ~2-second/
+// 1,000,000-iteration worst-case wait on every single miss, since a
+// real in-flight transfer that's actually going to succeed completes
+// in microseconds -- the full worst-case budget only ever gets spent
+// on "genuinely nothing to receive," which is the COMMON case for a
+// speculative poll. This fix was never swept to this sibling function
+// (exactly the gap this project's own "sweep sibling functions after
+// a bugfix" policy exists to catch) -- every caller here (wifi_scan_
+// for_ssid's up to 150 polls across 3 channels, wifi_real_join's
+// EAPOL/mgmt poll, wifi_passive_listen) has the IDENTICAL speculative-
+// poll-with-its-own-retry-loop shape as dwc2_net_bulk_in's own callers,
+// so the same bound applies with the same justification. A WiFi AP's
+// probe-response timing is no different from an Ethernet peer's --
+// there was never a reason for this specific sibling to wait longer.
+const WIFI_BULK_IN_POLL_CAP: i64 = 20000; // same value/rationale as NET_BULK_IN_POLL_CAP, named separately since this is a different caller family
+
+// 2026-11-17 (remote diagnostic instrumentation, "wifi mgmtlog"/"wifi
+// rxstats"): records every management frame rtl8188cu_rx_frame itself
+// successfully decodes (FCS-good, not a chip report frame), into a
+// 16-slot ring buffer plus per-subtype running counters -- called
+// from rtl8188cu_rx_frame's own single RX choke point, BEFORE any
+// caller's BSSID/subtype filtering (wpa2_join_step_mgmt and friends)
+// gets a chance to discard it. The whole point is independence from
+// that filtering/state machine: if a real Authentication Response
+// ever arrives but gets filtered out downstream, `wifi mgmtlog` still
+// shows it arrived. 32 bytes/slot: tick(4) fc(2) subtype(1) pad(1)
+// addr1/2/3(18) seq_ctrl(2) rssi(2) frame_len(2) = 32.
+fn wifi_mgmtlog_record(frame_buf: mut ref i64, frame_len: i64, rssi_dbm: i64) -> i64 {
+  if frame_len < 24 {
+    return 0;
+  }
+  let fc_byte0: u32 = buf_read_byte(frame_buf, 0 as u32);
+  let fc_byte1: u32 = buf_read_byte(frame_buf, 1 as u32);
+  let frame_control: i64 = (fc_byte0 as i64) | ((fc_byte1 as i64) << 8);
+  // Type bits (2-3 of byte0, i.e. bits 2-3 of frame_control) must be 00
+  // (Management) -- data/control frames aren't what this log is for.
+  if (frame_control & 0x0c) != 0 {
+    return 0;
+  }
+  let subtype: i64 = frame_control & 0xfc;
+
+  if subtype == FC_STYPE_BEACON {
+    let _ = wifi_stat_beacon_count_set(wifi_stat_beacon_count_get() + (1 as u32));
+  } else {
+    if subtype == FC_STYPE_PROBE_REQ {
+      let _ = wifi_stat_probereq_count_set(wifi_stat_probereq_count_get() + (1 as u32));
+    } else {
+      if subtype == FC_STYPE_PROBE_RESP {
+        let _ = wifi_stat_proberesp_count_set(wifi_stat_proberesp_count_get() + (1 as u32));
+      } else {
+        if subtype == FC_STYPE_AUTH {
+          let _ = wifi_stat_auth_count_set(wifi_stat_auth_count_get() + (1 as u32));
+        } else {
+          if subtype == FC_STYPE_ASSOC_RESP {
+            let _ = wifi_stat_assocresp_count_set(wifi_stat_assocresp_count_get() + (1 as u32));
+          } else {
+            if subtype == FC_STYPE_DEAUTH {
+              let _ = wifi_stat_deauth_count_set(wifi_stat_deauth_count_get() + (1 as u32));
+            } else {
+              if subtype == (0x00a0 as i64) { // Disassociation -- no existing FC_STYPE_DISASSOC const
+                let _ = wifi_stat_disassoc_count_set(wifi_stat_disassoc_count_get() + (1 as u32));
+              } else {
+                let _ = wifi_stat_other_mgmt_count_set(wifi_stat_other_mgmt_count_get() + (1 as u32));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  let cursor: u32 = wifi_mgmtlog_cursor_get();
+  let slot_off: i64 = (cursor as i64) * 32;
+  let ring: mut ref i64 = wifi_mgmtlog_scratch_get();
+  let _ = buf_write_u32_le(ring, slot_off, scheduler_get_tick_count());
+  let _ = buf_write_u16_le(ring, slot_off + 4, frame_control as u32);
+  let _ = buf_write_byte(ring, (slot_off + 6) as u32, subtype as u32);
+  let _ = buf_write_byte(ring, (slot_off + 7) as u32, 0 as u32);
+  let i: i64 = 0;
+  while i < 18 {
+    let b: u32 = buf_read_byte(frame_buf, (4 + i) as u32);
+    let _ = buf_write_byte(ring, (slot_off + 8 + i) as u32, b);
+    i = i + 1;
+  }
+  let seq_lo: u32 = buf_read_byte(frame_buf, 22 as u32);
+  let seq_hi: u32 = buf_read_byte(frame_buf, 23 as u32);
+  let _ = buf_write_byte(ring, (slot_off + 26) as u32, seq_lo);
+  let _ = buf_write_byte(ring, (slot_off + 27) as u32, seq_hi);
+  let _ = buf_write_u16_le(ring, slot_off + 28, (rssi_dbm & 0xffff) as u32);
+  let _ = buf_write_u16_le(ring, slot_off + 30, frame_len as u32);
+
+  let next_cursor: u32 = (cursor + (1 as u32)) % (16 as u32);
+  let _ = wifi_mgmtlog_cursor_set(next_cursor);
+  let _ = wifi_mgmtlog_total_count_set(wifi_mgmtlog_total_count_get() + (1 as u32));
+  return 0;
+}
+
+const WIFI_RX_FRAME_MAX: i64 = 1600;
+
+// 2026-11-16: causality-test gate for the BB/AGC/RF phy table load -- see
+// rtl8188cu_mac_bringup's own call-site comment for the full "why". The
+// causality test itself turned out invalid (see wifi_rx_poll_diag's own
+// 2026-11-16 fix comment -- the "nak_count=0" symptom this test was
+// chasing was a diagnostic bug unrelated to this table, present
+// identically whether this flag was 0 or 1). Re-enabled.
+const WIFI_PHY_TABLE_LOAD_ENABLED: u32 = 1;
+
+// WiFi credentials config (task #197, 2026-10-01; migrated 2026-11-08
+// to the Critical Config Store -- see that store's own header comment
+// above rtl8188cu_fw_raw_sd_base_block's, and [[project_dhruva_sd_wedge_
+// sentinel_correlation_2026_10_18]]'s real-HW "wifi join" repro: this
+// used to read "/config/wifi_ssid"/"/config/wifi_password" via
+// dharafs_read, a ONE-SHOT call made early in boot that silently lost
+// the race against DharaFS's own Tier 3 background recovery scan --
+// a dirindex MISS during active recovery returns "not found"
+// immediately (by design, see dharafs_find_latest_block_raw's own
+// comment), and nothing here ever retried, so a boot that took Tier 3
+// had NO WiFi credentials for its entire session even though they
+// were genuinely on disk. critical_config_read has no DharaFS
+// dependency at all -- its own raw block range (8224-8255) sits
+// outside the recovery scan entirely, so this is correct on every
+// boot regardless of which DharaFS recovery tier it took.
+//
+// Deliberately NOT a dual-path (critical-config-first, dharafs-
+// fallback) shim -- this project's own standing preference against
+// backwards-compat hacks, and the Critical Config Store's own design
+// doc already calls for "no silent auto-migration": an operator with
+// credentials still only in the old DharaFS files needs to re-
+// provision them once via `critconfig set wifi_ssid <ssid>` /
+// `critconfig set wifi_password <password> --encrypted`, not have
+// them silently copied over. Missing/unreadable key leaves that
+// credential unset (buf stays zeroed, len stays 0) -- quiet-by-
+// default, matching every other config file in this project, not an
+// error. Truncates silently at the real buffer capacity (32/64 bytes)
+// rather than rejecting an oversized value outright -- the 802.11
+// SSID field and WPA2-PSK passphrase both have their own hard
+// protocol-level maximums anyway (32, 63 bytes), so anything longer
+// than this project's own buffers could never have been a valid
+// credential in the first place. critical_config_read's own out_buf
+// contract requires a >=200-byte scratch buffer (a slot's value field
+// is up to 200 bytes) -- allocated here and truncated into the real
+// 32/64-byte destination buffer afterward, same shape the old
+// dharafs_read call already used.
+fn wifi_config_init() -> i64 {
+  let ssid_heap: mut ref i64 = dhruva_alloc_bytes(200);
+  let ssid_read_len: i64 = critical_config_read("wifi_ssid", ssid_heap);
+  if ssid_read_len > 0 {
+    let ssid_cap: i64 = if ssid_read_len > 32 { 32 } else { ssid_read_len };
+    let ssid_dst: mut ref i64 = wifi_config_ssid_buf_ptr();
+    let i: i64 = 0;
+    while i < ssid_cap {
+      let b: u32 = buf_read_byte(ssid_heap, i as u32);
+      let _ = buf_write_byte(ssid_dst, i as u32, b);
+      i = i + 1;
+    }
+    let _ = wifi_config_ssid_len_set(ssid_cap as u32);
+  }
+
+  // 2026-11-28: the password is encrypted, and its first decryption runs
+  // the 10,000-iteration PBKDF2 key derivation (~2.4 s on the Pi 1B) --
+  // previously on EVERY boot, WiFi used or not. Now decrypted on first use
+  // (wifi_config_password_ensure, called by every reader).
+  let _ = wifi_pw_loaded_set(0 as u32);
+  return 0;
+}
+
+fn wifi_config_password_ensure() -> i64 {
+  if wifi_pw_loaded_get() == (1 as u32) {
+    return 0;
+  }
+  let _ = wifi_config_password_len_set(0 as u32);
+  let pwd_heap: mut ref i64 = dhruva_scratch_slot(34, 200);
+  let pwd_read_len: i64 = critical_config_read("wifi_password", pwd_heap);
+  if pwd_read_len > 0 {
+    let pwd_cap: i64 = if pwd_read_len > 64 { 64 } else { pwd_read_len };
+    let pwd_dst: mut ref i64 = wifi_config_password_buf_ptr();
+    let i: i64 = 0;
+    while i < pwd_cap {
+      let b: u32 = buf_read_byte(pwd_heap, i as u32);
+      let _ = buf_write_byte(pwd_dst, i as u32, b);
+      i = i + 1;
+    }
+    let _ = wifi_config_password_len_set(pwd_cap as u32);
+  }
+  // Only a definite answer (value, or -1 = not configured) is cached; a
+  // transient failure (-2: unreadable table / CRC / decrypt) retries on
+  // the next use instead of reporting "no password" until reboot.
+  if (pwd_read_len > 0) || (pwd_read_len == (0 - 1)) {
+    let _ = wifi_pw_loaded_set(1 as u32);
+  }
+  return 0;
+}
+
+fn wifi_describe() -> i64 {
+  let _ = uart_puts("wifi: usb_wifi_kind=");
+  let _ = uart_put_i64(usb_wifi_get_kind() as i64);
+  let _ = uart_puts(" (0=none enumerated) configured_ssid=\"");
+  // SSID only -- the password buffer has no describe exposure
+  // anywhere, by design (see boot/wifi_config_state.S's own header
+  // comment). An empty quoted string means no /config/wifi_ssid file
+  // was ever read successfully, not an error.
+  let ssid_len: u32 = wifi_config_ssid_len_get();
+  if ssid_len > (0 as u32) {
+    let _ = dharafs_print_data(wifi_config_ssid_buf_ptr(), ssid_len as i64);
+  }
+  let _ = uart_puts("\"\n");
+  return 0;
+}
+
+// Operator-facing front end for the Critical Config Store (see its
+// own design comment next to rtl8188cu_fw_raw_sd_base_block above).
+// `critconfig get <key>` / `critconfig set <key> <value> [--encrypted]`
+// are root-only (same posture as `wifikey`'s own credential-adjacent
+// commands) since this store exists specifically to hold things like
+// WiFi passwords; `critconfig list` only ever shows keys/metadata,
+// never values, so it stays unrestricted.
+// DIAGNOSTIC (2026-11-22, independent MIC verification showed the
+// board's own computed Message 2 MIC doesn't match what the REAL
+// password/SSID should produce, despite the user confirming the real
+// password is correct and connects fine on Linux): prints a SHA256
+// hash + length of the already-decrypted, in-memory SSID/password
+// buffers wifi_real_join itself actually uses for PBKDF2 -- NEVER the
+// raw bytes -- so a credential-store round-trip bug (critconfig's own
+// ChaCha20-Poly1305 encrypt/decrypt, or wifi_config_init's own
+// truncate-into-buffer copy) can be ruled in or out without ever
+// exposing the real password. Compare this hash against an
+// independently-computed one over the SAME real credential files.
+fn wificreds_hash_diag() -> i64 {
+  let _ = wifi_config_password_ensure();
+  let ssid_len: i64 = wifi_config_ssid_len_get() as i64;
+  let ssid_chunk: [u8; 256] = zero256_bytes();
+  let ssid_src: mut ref i64 = wifi_config_ssid_buf_ptr();
+  let sci: i64 = 0;
+  while sci < ssid_len {
+    ssid_chunk[sci] = buf_read_byte(ssid_src, sci as u32) as u8;
+    sci = sci + 1;
+  }
+  let ssid_ctx: Sha256Ctx = sha256_init();
+  let ssid_ctx2: Sha256Ctx = sha256_update(ref ssid_ctx, mut ref ssid_chunk, ssid_len);
+  let ssid_digest: [u8; 32] = sha256_finalize(ref ssid_ctx2);
+  let _ = uart_puts("wificreds: ssid_len=");
+  let _ = uart_put_i64(ssid_len);
+  let _ = uart_puts(" sha256=");
+  let si: i64 = 0;
+  while si < 32 {
+    let _ = uart_put_hex_byte(ssid_digest[si]);
+    si = si + 1;
+  }
+  let _ = uart_puts("\n");
+
+  let pwd_len: i64 = wifi_config_password_len_get() as i64;
+  let pwd_chunk: [u8; 256] = zero256_bytes();
+  let pwd_src: mut ref i64 = wifi_config_password_buf_ptr();
+  let pci: i64 = 0;
+  while pci < pwd_len {
+    pwd_chunk[pci] = buf_read_byte(pwd_src, pci as u32) as u8;
+    pci = pci + 1;
+  }
+  let pwd_ctx: Sha256Ctx = sha256_init();
+  let pwd_ctx2: Sha256Ctx = sha256_update(ref pwd_ctx, mut ref pwd_chunk, pwd_len);
+  let pwd_digest: [u8; 32] = sha256_finalize(ref pwd_ctx2);
+  let _ = uart_puts("wificreds: password_len=");
+  let _ = uart_put_i64(pwd_len);
+  let _ = uart_puts(" sha256=");
+  let pi: i64 = 0;
+  while pi < 32 {
+    let _ = uart_put_hex_byte(pwd_digest[pi]);
+    pi = pi + 1;
+  }
+  let _ = uart_puts("\n");
+  return 0;
+}
+
+// Detects a real RTL8188CU and registers it as the active radio.
+// Returns 1 if a device was found and registered, 0 otherwise (no
+// USB WiFi device enumerated -- the expected, ordinary state on any
+// boot with no dongle attached, QEMU included, not a failure to
+// report loudly). Call once, e.g. right before the first `wifi join`
+// attempt -- cheap enough (a handful of .bss reads/writes) that
+// there's no reason to cache "already registered" state across calls.
+fn wifi_radio_init_rtl8188cu() -> i64 {
+  if usb_wifi_get_kind() == (0 as u32) {
+    return 0;
+  }
+  let _ = wifi_radio_set_devaddr(usb_wifi_get_devaddr());
+  let _ = wifi_radio_set_mps_in(usb_wifi_get_bulk_in_mps());
+  let _ = wifi_radio_set_mps_out(usb_wifi_get_bulk_out_mps());
+  let _ = wifi_radio_set_tx_fn(rtl8188cu_tx_frame);
+  let _ = wifi_radio_set_rx_fn(rtl8188cu_rx_frame_adapter);
+  let _ = wifi_radio_set_channel_fn(rtl8188cu_set_channel);
+  let _ = wifi_radio_set_report_connect_fn(rtl8188cu_report_connect_adapter);
+  let _ = wifi_radio_set_present(1 as u32);
+  return 1;
+}
+
+// REAL join over whatever radio is currently registered via boot/
+// wifi_radio_state.S (task #197 follow-up, 2026-10-01) -- the piece
+// wpa2_join_orchestrator_self_test's own comment explicitly scoped out
+// ("Real RF/USB transmit-receive remains out of scope here"). Vendor-
+// agnostic by construction: everything below calls only wifi_radio_*,
+// never rtl8188cu_*/usb_wifi_* directly -- see boot/wifi_radio_
+// state.S's own header comment for the full design and what a future
+// second chip driver would need to do to plug in here unchanged.
+// UNTESTED against a real AP as of this commit: QEMU has no USB
+// device model for this driver at all (every other RTL8188CU function
+// in this file already documents the same limit), and no dongle was
+// attached when this was written -- build-level correctness and the
+// early "not configured"/"no device" exit paths are all that's
+// verifiable right now. Every failure path below reports a SPECIFIC,
+// distinct reason so a real run's own log output says exactly where
+// it stopped, without needing to re-read this function's source to
+// find out.
+//
+// Locally-administered (bit 1 of the first octet set, no vendor OUI
+// claimed), same convention this project's own software-defined MACs
+// already use elsewhere (netif_get_mac's own equivalent reasoning for
+// the wired interface) -- deliberately a different value than the
+// WPA2 self-test's own 0x02:...:02 example, so a real capture is
+// never ambiguous with test traffic if both ever end up in the same
+// log.
+//
+// EXPERIMENT (2026-11-16, cheap test after real-HW Auth Requests got
+// zero response -- not even a Deauth -- across every attempt, despite
+// an exhaustive TX-descriptor/queue-select/rate-mask comparison against
+// Linux's real driver finding no remaining software asymmetry between
+// the working broadcast TX path and the failing unicast one): the old
+// value (0x02:44:48:52:55:01) spells "DHRU" in its bytes -- locally-
+// administered per spec, but an obviously non-random, synthetic-looking
+// pattern. Some modern ISP gateways (this exact network, "Verizon_
+// V7C49F", is a Verizon-branded one) have anti-spoofing/MAC-
+// randomization heuristics that can silently drop an association
+// attempt from an address that looks synthetic rather than genuinely
+// random, with no rejection frame at all -- which would exactly match
+// the observed symptom. Low-confidence, but a one-line, free thing to
+// rule out before chasing anything deeper. Same locally-administered
+// bit, deliberately non-patterned remaining bytes.
+// EXPERIMENT 2 (2026-11-18, after the 2026-11-16 "non-patterned
+// locally-administered address" test above did NOT fix Auth getting
+// zero response): going one step further this time -- a real vendor
+// OUI, no locally-administered bit at all, removing all ambiguity
+// about whether this AP (or its anti-spoofing heuristics) specifically
+// distrusts ANY 0x02-prefixed address regardless of pattern.
+// 80:1f:02 is Edimax's real OUI (confirmed live on two actual EW-7811Un
+// units used elsewhere this same session) -- :AA:99:99 is a distinct
+// suffix from both of those real units' own addresses
+// (80:1f:02:aa:35:11 and 80:1f:02:aa:14:60) so this can't collide with
+// either while they're on the same network.
+//
+// EXPERIMENT 3 (2026-11-21, user: "should wifi mac on rpi be that from
+// dongle rather than some random mac?"): neither experiment above used
+// this dongle's own TRUE, individually-unique, factory-burned address
+// -- both used a synthetic suffix, just with an increasingly-real-
+// looking prefix. rtl8188cu_efuse_read_and_parse already reads and
+// correctly reconstructs this exact chip's own real MAC from its own
+// EFUSE (logical offset 0x16, confirmed during the round that first
+// wrote that parser) but, until now, nothing ever stored or used it.
+// The one client that's ever actually associated with this AP (the
+// real-HW usbmon "ground truth" capture this whole investigation keeps
+// cross-checking against) necessarily used exactly this address, not
+// an invented one -- if this AP has any MAC-based history/allow-list
+// behavior at all (consumer gateways increasingly do), this is the one
+// remaining address that's guaranteed to already be known-good to it.
+// Falls back to the prior synthetic address if EFUSE parsing never ran
+// or failed (wifi_efuse_get_parsed_ok()==0) -- same defensive pattern
+// already used for TX power/PA bias: never trust an unparsed EFUSE.
+fn wifi_real_own_mac() -> [u8; 6] {
+  if wifi_efuse_get_parsed_ok() != (0 as u32) {
+    let mac: mut ref i64 = wifi_efuse_mac_get();
+    return [buf_read_byte(mac, 0 as u32) as u8, buf_read_byte(mac, 1 as u32) as u8, buf_read_byte(mac, 2 as u32) as u8, buf_read_byte(mac, 3 as u32) as u8, buf_read_byte(mac, 4 as u32) as u8, buf_read_byte(mac, 5 as u32) as u8];
+  }
+  return [0x80 as u8, 0x1F as u8, 0x02 as u8, 0xAA as u8, 0x99 as u8, 0x99 as u8];
+}
+
+const WIFI_RX_POLL_CAP: i64 = 50;
+
+const WIFI_RX_POLL_SLEEP_TICKS: i64 = 1;
+
+// Bridges a real RX frame (rtl8188cu_rx_frame's own heap-backed
+// `frame_out`) into the fixed `[u8; 256]` shape every ieee80211
+// package parser expects (mac_header_parse/probe_response_parse/
+// auth_response_parse/assoc_response_parse/data_frame_parse_eapol) --
+// the same "caller bridges the two" contract rtl8188cu_tx_frame's own
+// header comment already documents for the opposite direction.
+fn wifi_heap_to_fixed256(src: mut ref i64, src_len: i64, out: mut ref [u8; 256]) -> i64 {
+  let cap: i64 = if src_len > 256 { 256 } else { src_len };
+  let i: i64 = 0;
+  while i < cap {
+    out[i] = buf_read_byte(src, i as u32) as u8;
+    i = i + 1;
+  }
+  return cap;
+}
+
+fn wifi_scan_channel_at(i: i64) -> u32 {
+  if i == 0 { return 1 as u32; }
+  if i == 1 { return 6 as u32; }
+  return 11 as u32;
+}
+
+// Actively scans the 3 non-overlapping 2.4GHz channels (1/6/11 -- the
+// overwhelming real-world default for a home AP, and this driver has
+// no HT/40MHz support to need the others for bandwidth reasons either)
+// for a Probe Response matching the configured SSID, extracting the
+// responding AP's own BSSID via mac_header_parse's Address2 (the
+// source MAC -- the AP itself, for an infrastructure Probe Response).
+// Returns 1 + `bssid_out` on success, 0 if nothing matching was heard
+// on any of the 3 channels -- an expected, non-alarming outcome if the
+// AP is on a different channel, out of range, or simply didn't
+// respond to this particular probe, not a parse or protocol failure.
+struct WifiScanResult { found: i64, cap_info: i64, rates_len: i64 }
+
+// Round 2026-11-22: previously returned a plain found/not-found i64,
+// with only bssid_out as an out-parameter. assoc_request_build now
+// needs the AP's own real Capability Information and Supported Rates
+// too (see its own header comment) -- rates_out2 is the same kind of
+// array out-parameter bssid_out/ssid_echo/rates_echo already are;
+// cap_info/rates_len are scalars, returned via WifiScanResult instead
+// of a mut-ref scalar out-parameter (this codebase has no established
+// pattern for the latter -- every existing `mut ref i64` parameter
+// elsewhere is a heap/buffer pointer, not a single written-through
+// scalar, so this avoids depending on something unverified).
+fn wifi_scan_for_ssid(devaddr: u32, mps_out: u32, mps_in: u32, own_mac: ref [u8; 6], ssid: ref [u8; 32], ssid_len: i64, bssid_out: mut ref [u8; 6], rates_out2: mut ref [u8; 16]) -> WifiScanResult {
+  let preq: [u8; 80] = [0 as u8; 80];
+  // seq_num=0: matches the literal `0` this function's own TX call for
+  // this exact frame already passes to the TX descriptor below -- see
+  // probe_request_build's own header comment (vendor/ieee80211/src/
+  // core.vani) for the full "why".
+  let preq_len: i64 = probe_request_build(own_mac, ssid, ssid_len, 0, mut ref preq);
+  // BUG FOUND 2026-11-16 (full heap-leak audit) -- see scratch_state.S's
+  // own comment on wifi_scan_tx_scratch_addr.
+  let tx_heap: mut ref i64 = wifi_scan_tx_scratch_get();
+  let pi: i64 = 0;
+  while pi < preq_len {
+    let _ = buf_write_byte(tx_heap, pi as u32, preq[pi] as u32);
+    pi = pi + 1;
+  }
+
+  let rx_heap: mut ref i64 = wifi_scan_rx_scratch_get();
+  let rx_fixed: [u8; 256] = [0 as u8; 256];
+  let ssid_echo: [u8; 32] = [0 as u8; 32];
+  let rates_echo: [u8; 16] = [0 as u8; 16];
+
+  // BUG FOUND 2026-11-18 (real-HW usbmon ground-truth capture of a
+  // genuinely working Linux client re-associating to this exact AP,
+  // taken directly off the chip's own USB bus): the real driver sent
+  // the same wildcard Probe Request ~24 times over ~2 seconds and
+  // NEVER received a single Probe Response, then proceeded straight to
+  // Authentication anyway using the AP's already-known BSSID -- and
+  // that join succeeded immediately. This AP, for whatever reason
+  // (rate-limiting unsolicited probe answers, a firmware quirk,
+  // deprioritizing probes from a device it's already seen), simply
+  // does not reliably answer Probe Requests at all, for ANY client, not
+  // just this one -- a real, working client treats a probe-response
+  // timeout as routine, not fatal, and falls back to whatever BSSID it
+  // already has (from a saved profile, or from the Beacons it's
+  // continuously receiving regardless). This function's own prior
+  // "never heard a Probe Response" return-0 never had that fallback --
+  // it required a genuine solicited round trip this AP apparently never
+  // guarantees, even though this driver's own RX path proves (100+
+  // beacons/scan, confirmed earlier this session) that Beacons
+  // containing this exact SSID arrive constantly and are trivially
+  // sufficient to learn the BSSID on their own. Tracking the best
+  // Beacon match seen across the whole scan and using it if no genuine
+  // Probe Response ever arrives closes this gap, matching the real
+  // client's own demonstrated-working behavior exactly.
+  let beacon_bssid_found: i64 = 0;
+  let beacon_bssid: [u8; 6] = [0 as u8; 6];
+  // BUG FOUND 2026-11-19 (real-HW join investigation, every single run
+  // this session has hit this exact path): the beacon-fallback match
+  // below ("never heard a genuine Probe Response, but a matching
+  // Beacon was seen") does NOT return immediately when it fires -- the
+  // outer `ci` loop keeps scanning the REMAINING channels regardless,
+  // so by the time this function returns, the radio is left on
+  // whatever channel the loop happened to END on (always channel 11,
+  // wifi_scan_channel_at(2)), not the channel the actual match was
+  // heard on. The genuine-Probe-Response path just above does `return
+  // 1` immediately from inside its own channel's poll loop, so it
+  // never has this problem -- only the fallback path does, and the
+  // fallback path is the ONLY one this AP has ever actually taken in
+  // every real-HW run this session (it never answers Probe Requests).
+  // wifi_real_join never calls wifi_radio_set_channel itself (grep
+  // confirms its only two call sites are here and in the unrelated
+  // wifi_passive_listen) -- it relies entirely on whatever channel
+  // this function leaves the radio on. Recording the channel at match
+  // time and explicitly restoring it before returning closes the gap:
+  // without this, every join attempt whose matching beacon came from
+  // channel 1 or 6 would transmit Auth/listen for Auth-Response on
+  // channel 11 instead -- a silent channel mismatch that would produce
+  // exactly the "Auth Request sent, AP never responds" symptom this
+  // whole investigation has been chasing, with no register or timing
+  // bug required to explain it.
+  let beacon_bssid_channel: u32 = 0 as u32;
+  let beacon_cap_info: i64 = 0;
+  let beacon_rates: [u8; 16] = [0 as u8; 16];
+  let beacon_rates_len: i64 = 0;
+
+  let ci: i64 = 0;
+  while ci < 3 {
+    let channel: u32 = wifi_scan_channel_at(ci);
+    let _ = wifi_radio_set_channel(devaddr, mps_out, channel);
+    // DIAGNOSTIC (2026-11-15): TX-side counterpart of wifi_passive_
+    // listen's own raw bulk-IN diagnostic -- isolates whether bulk-OUT
+    // (TX) gets a genuine HCINT XFERCOMPL from the hardware (same
+    // shared dwc2_reset_chan0_for_new_transfer/dwc2_build_hcchar/
+    // dwc2_wait_chan0_done path, just epdir=0 instead of 1) while
+    // bulk-IN (RX) never does. A TX success here (previously never
+    // checked -- the return value was silently discarded) would prove
+    // channel-0 arming itself works and point the RX-silence bug at
+    // something IN-direction-specific; a TX failure here instead points
+    // back at the shared primitive affecting both directions.
+    let tx_result: i64 = wifi_radio_tx_frame(devaddr, mps_out, tx_heap, preq_len, 1, 0);
+    // BUG FOUND 2026-11-19: sibling of wpa2_join_start's own matching
+    // fix (see that call site's header comment) -- same gap, right
+    // before this channel's own poll loop starts.
+    if boot_debug_enabled() == 1 {
+      let _ = uart_puts("wifi scan: TX probe request on channel ");
+      let _ = uart_put_i64(channel as i64);
+      let _ = uart_puts(" result=");
+      let _ = uart_put_i64(tx_result);
+      let _ = uart_puts(" (0=XFERCOMPL confirmed, -1=channel-0 never completed)\n");
+    }
+
+    let poll: i64 = 0;
+    while poll < WIFI_RX_POLL_CAP {
+      // 2026-10-25 fix (real-HW "wifi join" hang, confirmed root cause):
+      // this loop, and wifi_real_join's own EAPOL/mgmt loop below, had
+      // ZERO dedicated watchdog_kick() calls of their own -- every other
+      // slow operation in this file (pbkdf2_hmac_sha1, kernelupload's
+      // per-chunk loop, dharafs_init's per-iteration scan, USB
+      // enumeration's per-port/per-descriptor polls) already threads a
+      // periodic kick through its own loop; this one, the first WiFi
+      // join code ever run against real hardware (see wifi_real_join's
+      // own header comment), never did. The ONLY kick in this whole call
+      // chain lived inside dwc2_wait_chan0_done -- but that only fires
+      // after 50,000 tries WITHIN one single USB transfer call. A fast
+      // NAK (the common case) returns in far fewer tries, so that
+      // internal kick can go the ENTIRE scan without ever firing even
+      // once, while the CUMULATIVE wall-clock time across up to 150
+      // individually-quick polls (3 channels, real hub/AP latency each)
+      // can still exceed the watchdog's own ~10s window -- and every
+      // other task that might otherwise kick it is blocked the whole
+      // time by shell_dispatch's own ceiling-2 wrap around this entire
+      // command (see DWC2_MUTEX_ID's own header comment: "ceiling
+      // protocol blocks EVERY less-urgent task system-wide for as long
+      // as ANY ceiling section runs"). Kicking once per poll iteration
+      // here (cheap, and this call runs at a real decision point, not a
+      // hot inner byte-loop) closes the gap the same way every sibling
+      // slow-loop in this file already does.
+      if hardware_is_real_hw_get() == (1 as u32) {
+        let _ = watchdog_kick();
+      }
+      let rx_len: i64 = wifi_radio_rx_frame(devaddr, mps_in, rx_heap);
+      if rx_len >= 0 {
+        // BUG FOUND 2026-11-16 (live panic, "index out of bounds: 295,
+        // len 256", first real frame >256 bytes ever received this
+        // whole investigation -- RX was 0/300 right up until this same
+        // session's baseband-reset fix): wifi_heap_to_fixed256 copies
+        // at most 256 bytes into rx_fixed and returns that TRUNCATED
+        // length, but every call site discarded the return value and
+        // kept using the ORIGINAL untruncated rx_len for every
+        // subsequent parse -- telling probe_response_parse/ie_find the
+        // frame was still e.g. 295 bytes long when only the first 256
+        // actually exist in rx_fixed, so IE-walk logic indexed straight
+        // past the buffer's real end. Use the truncated length from here
+        // on, matching what's actually IN rx_fixed.
+        let fixed_len: i64 = wifi_heap_to_fixed256(rx_heap, rx_len, mut ref rx_fixed);
+        // BUG FOUND 2026-11-18 (live real-HW diagnostic, clean single-
+        // reader capture of `wifi join`): unlike its sibling wpa2_join_
+        // step_mgmt (which correctly gates on `stype != want_stype`,
+        // kernel_main.vani's own WAIT_AUTH_RESP/WAIT_ASSOC_RESP branches
+        // above), this scan loop never checked the received frame's own
+        // subtype before trusting probe_response_parse's verdict.
+        // probe_response_parse itself only checks frame_len>=36 and then
+        // walks IEs from offset 36 -- it never looks at frame_control at
+        // all. A Beacon's body (Timestamp+Interval+CapInfo+SSID/RSN IEs)
+        // is byte-for-byte identical in layout to a Probe Response's (by
+        // this package's own deliberate design, see its header comment),
+        // so the target AP's ordinary, UNSOLICITED, continuously-
+        // broadcast Beacon (every ~100ms, regardless of whether our own
+        // Probe Request ever left the antenna) was passing this exact
+        // check just as readily as a genuine solicited Probe Response --
+        // meaning "wifi join: found AP, starting join sequence" never
+        // actually proved the AP received anything we transmitted. Live
+        // data makes this very likely what was happening: on channel 11,
+        // only 2 RX frames arrived before "found AP" declared success --
+        // consistent with simply catching the AP's own beacon, not a
+        // real round trip. Gating on the real subtype here (matching
+        // wpa2_join_step_mgmt's own convention exactly) closes the gap:
+        // now a match only counts if the frame is REALLY a Probe
+        // Response, not any frame that happens to parse like one.
+        let scan_fc: i64 = (rx_fixed[0] as i64) | ((rx_fixed[1] as i64) << (8 as i64));
+        let scan_stype: i64 = scan_fc & (0xFC as i64);
+        let info: ProbeRespInfo = probe_response_parse(ref rx_fixed, fixed_len, mut ref ssid_echo, mut ref rates_echo);
+        if (info.ok == 1) && (scan_stype == FC_STYPE_PROBE_RESP) {
+          let matches: i64 = if info.ssid_len == ssid_len { 1 } else { 0 };
+          let si: i64 = 0;
+          while si < ssid_len {
+            if ssid_echo[si] != ssid[si] { matches = 0; }
+            si = si + 1;
+          }
+          if matches == 1 {
+            let a1: [u8; 6] = [0 as u8; 6];
+            let a2: [u8; 6] = [0 as u8; 6];
+            let a3: [u8; 6] = [0 as u8; 6];
+            let _ = mac_header_parse(ref rx_fixed, mut ref a1, mut ref a2, mut ref a3);
+            let bi: i64 = 0;
+            while bi < 6 {
+              bssid_out[bi] = a2[bi];
+              bi = bi + 1;
+            }
+            let roi: i64 = 0;
+            while roi < info.rates_len { rates_out2[roi] = rates_echo[roi]; roi = roi + 1; }
+            return WifiScanResult { found: 1, cap_info: info.cap_info, rates_len: info.rates_len };
+          }
+        } else if (info.ok == 1) && (scan_stype == FC_STYPE_BEACON) && (beacon_bssid_found == 0) {
+          // Fallback target (see this function's own header comment,
+          // 2026-11-18): a real Probe Response may never arrive from
+          // this AP at all. Remember the first Beacon that matches our
+          // target SSID so the scan still has something to act on if
+          // the whole 3-channel loop finishes without ever hearing a
+          // genuine solicited response -- only saved once (first match
+          // wins) since any later Beacon from the same AP would give an
+          // identical BSSID anyway.
+          let matches: i64 = if info.ssid_len == ssid_len { 1 } else { 0 };
+          let si: i64 = 0;
+          while si < ssid_len {
+            if ssid_echo[si] != ssid[si] { matches = 0; }
+            si = si + 1;
+          }
+          if matches == 1 {
+            let ba1: [u8; 6] = [0 as u8; 6];
+            let ba2: [u8; 6] = [0 as u8; 6];
+            let ba3: [u8; 6] = [0 as u8; 6];
+            let _ = mac_header_parse(ref rx_fixed, mut ref ba1, mut ref ba2, mut ref ba3);
+            let bi: i64 = 0;
+            while bi < 6 {
+              beacon_bssid[bi] = ba2[bi];
+              bi = bi + 1;
+            }
+            beacon_cap_info = info.cap_info;
+            beacon_rates_len = info.rates_len;
+            let bri: i64 = 0;
+            while bri < info.rates_len { beacon_rates[bri] = rates_echo[bri]; bri = bri + 1; }
+            beacon_bssid_found = 1;
+            beacon_bssid_channel = channel;
+          }
+        }
+      }
+      // 2026-10-25 fix (real-HW "wifi join feels impossibly slow"
+      // root cause, user-identified): this used to sleep a FULL
+      // scheduler tick (task_sleep_ticks(WIFI_RX_POLL_SLEEP_TICKS),
+      // 500ms -- see scheduler_tick_interval_us) on every single empty
+      // poll. A real 802.11 probe response normally arrives in single-
+      // digit milliseconds; across up to 150 polls (3 channels x
+      // WIFI_RX_POLL_CAP), that 500ms-per-miss added up to 75 SECONDS
+      // of pure, architecturally unjustified sleep for this loop alone
+      // (150+50+50 across all three WiFi poll loops: up to 125s total)
+      // -- the real reason "wifi join" felt broken, not a hang. The
+      // 500ms tick is the right granularity for fair round-robin
+      // scheduling among background tasks (its actual intended
+      // purpose); it was never the right granularity for "wait a
+      // little for a real hardware response," which dwc2_wait_chan0_
+      // done's own USB-transaction-level polling already paces
+      // correctly on its own, no extra scheduler-tick delay needed.
+      // Matches how Linux/Zephyr do this: RX completion is paced by
+      // the transport's own real timing (interrupt-driven there,
+      // transaction-polled here), never by a fixed OS scheduler tick
+      // that has nothing to do with the peer's actual response time.
+      // Retrying immediately, bounded only by the existing iteration
+      // cap and dwc2_wait_chan0_done's own ~500ms-worst-case internal
+      // bound (which self-kicks the watchdog), is both correct and
+      // dramatically faster -- ceiling=2 is already held regardless,
+      // so there was never a scheduling-fairness reason to also sleep
+      // here.
+      poll = poll + 1;
+    }
+    ci = ci + 1;
+  }
+  if beacon_bssid_found == 1 {
+    let _ = uart_puts("wifi scan: never heard a genuine Probe Response, but a matching Beacon was seen -- using its BSSID (matches real-HW-confirmed Linux client behavior against this AP)\n");
+    let _ = uart_puts("wifi scan: matched BSSID=");
+    let bpi: i64 = 0;
+    while bpi < 6 {
+      if bpi > 0 { let _ = uart_puts(":"); }
+      let _ = uart_put_hex_byte(beacon_bssid[bpi] as u32);
+      bpi = bpi + 1;
+    }
+    let _ = uart_puts(" on channel ");
+    let _ = uart_put_i64(beacon_bssid_channel as i64);
+    let _ = uart_puts(" -- this is the AP we are about to Auth/Assoc against\n");
+    let _ = uart_puts("wifi scan: restoring radio to channel ");
+    let _ = uart_put_i64(beacon_bssid_channel as i64);
+    let _ = uart_puts(" (where that Beacon was actually heard) before join proceeds\n");
+    let _ = wifi_radio_set_channel(devaddr, mps_out, beacon_bssid_channel);
+    let bi: i64 = 0;
+    while bi < 6 {
+      bssid_out[bi] = beacon_bssid[bi];
+      bi = bi + 1;
+    }
+    let bro: i64 = 0;
+    while bro < beacon_rates_len { rates_out2[bro] = beacon_rates[bro]; bro = bro + 1; }
+    return WifiScanResult { found: 1, cap_info: beacon_cap_info, rates_len: beacon_rates_len };
+  }
+  return WifiScanResult { found: 0, cap_info: 0, rates_len: 0 };
+}
+
+// Passive RX-only diagnostic (2026-11-10, "dig deeper" real-HW
+// investigation): never transmits anything -- no probe request, no
+// channel-hop TX -- so a result here isolates the RECEIVE path from
+// the SSID-matching and TX-path questions entirely. Deliberately
+// reports EVERY management frame it hears (any SSID, any BSSID, any
+// subtype: beacon/probe-response/probe-request/other), not just ones
+// matching the configured network -- a real AP's own beacons alone
+// should arrive roughly every 100ms, far more often than a solicited
+// probe response, so even a short listen should catch several if the
+// RX chain is actually receiving anything at all on this channel.
+// Reuses probe_response_parse's own fixed-field/IE walk to pull the
+// SSID back out even though most of what arrives here won't literally
+// be a Probe Response -- structurally valid for any management frame
+// whose first 12 bytes past the MAC header are Timestamp/Beacon-
+// Interval/Capability-Info (beacons share that exact layout), which is
+// the whole reason wifi_scan_for_ssid's own matching logic never
+// needed a frame-type check to begin with.
+// REMOVED (2026-11-17): wifi_rx_poll_diag used to live here -- a
+// TEMPORARY DIAGNOSTIC (2026-11-15) that armed its own raw bulk-IN
+// transfer on channel 0, bypassing dwc2_wifi_bulk_in entirely. It had
+// the same frame-stealing problem as wifi_passive_listen's own raw
+// bulk-IN diagnostic (see that function's matching 2026-11-17 fix
+// comment): both read from the SAME hardware RX FIFO that the real
+// RX path reads from, so whichever one ran first silently consumed a
+// frame the other then never saw. Its only caller (wifi_passive_
+// listen, for the first 3 polls only) was removed for that reason,
+// leaving this function unused -- deleted rather than left as dead
+// code.
+fn wifi_passive_listen(channel: u32, poll_cap: i64) -> i64 {
+  if wifi_radio_init_rtl8188cu() == 0 {
+    let _ = uart_puts("wifi listen: no USB WiFi device enumerated\n");
+    return 0 - 1;
+  }
+  let devaddr: u32 = wifi_radio_get_devaddr();
+  let mps_in: u32 = wifi_radio_get_mps_in();
+  let mps_out: u32 = wifi_radio_get_mps_out();
+  let _ = wifi_radio_set_channel(devaddr, mps_out, channel);
+
+  let _ = uart_puts("wifi listen: passive, RX-only, channel=");
+  let _ = uart_put_i64(channel as i64);
+  let _ = uart_puts(", no transmit -- listening for ");
+  let _ = uart_put_i64(poll_cap);
+  let _ = uart_puts(" polls...\n");
+
+  // BUG FOUND 2026-11-16 (full heap-leak audit) -- see scratch_state.S's
+  // own comment on wifi_listen_rx_scratch_addr.
+  let rx_heap: mut ref i64 = wifi_listen_rx_scratch_get();
+  let rx_fixed: [u8; 256] = [0 as u8; 256];
+  let ssid_echo: [u8; 32] = [0 as u8; 32];
+  let rates_echo: [u8; 16] = [0 as u8; 16];
+  let heard_count: i64 = 0;
+  // BUG FIX (2026-11-17): the two diagnostics that used to run here
+  // (wifi_rx_poll_diag for the first 3 polls, and a raw dwc2_wifi_
+  // bulk_in read on EVERY poll) each independently issued their own
+  // real USB bulk-IN transaction against the SAME hardware FIFO that
+  // wifi_radio_rx_frame below also reads from -- a FIFO is drained by
+  // whoever reads it first, so these diagnostics were silently
+  // STEALING frames before the real RX path ever saw them, on every
+  // single poll. Both were explicitly labeled TEMPORARY/DIAGNOSTIC,
+  // added while chasing an earlier "0/300, nothing ever received at
+  // all" bug that is long since fixed (this exact function routinely
+  // hears 90+ frames/300 polls now) -- they outlived their purpose and
+  // became actively harmful to the very measurement they were meant to
+  // help debug (a received-but-uncounted frame from a specific AP is
+  // indistinguishable, from this function's own output, from a frame
+  // that was never sent). Removed; wifi_radio_rx_frame below is now the
+  // only reader of this endpoint in this function.
+  let poll: i64 = 0;
+  while poll < poll_cap {
+    if hardware_is_real_hw_get() == (1 as u32) {
+      let _ = watchdog_kick();
+    }
+    let rx_len: i64 = wifi_radio_rx_frame(devaddr, mps_in, rx_heap);
+    if rx_len >= 0 {
+      // See wifi_scan_for_ssid's own identical 2026-11-16 fix comment:
+      // use the TRUNCATED length wifi_heap_to_fixed256 returns, not the
+      // original rx_len -- rx_fixed only ever has 256 real bytes in it.
+      let fixed_len: i64 = wifi_heap_to_fixed256(rx_heap, rx_len, mut ref rx_fixed);
+      let dummy_a1: [u8; 6] = [0 as u8; 6];
+      let dummy_a2: [u8; 6] = [0 as u8; 6];
+      let dummy_a3: [u8; 6] = [0 as u8; 6];
+      let hdr: Mac80211Hdr = mac_header_parse(ref rx_fixed, mut ref dummy_a1, mut ref dummy_a2, mut ref dummy_a3);
+      let stype: i64 = hdr.frame_control & (0xFC as i64);
+      let info: ProbeRespInfo = probe_response_parse(ref rx_fixed, fixed_len, mut ref ssid_echo, mut ref rates_echo);
+      heard_count = heard_count + 1;
+      let _ = uart_puts("wifi listen: heard frame #");
+      let _ = uart_put_i64(heard_count);
+      let _ = uart_puts(" len=");
+      let _ = uart_put_i64(rx_len);
+      let _ = uart_puts(" stype=0x");
+      let _ = uart_put_hex32(stype as u32);
+      if stype == FC_STYPE_BEACON { let _ = uart_puts(" (beacon)"); }
+      if stype == FC_STYPE_PROBE_RESP { let _ = uart_puts(" (probe-response)"); }
+      if stype == FC_STYPE_PROBE_REQ { let _ = uart_puts(" (probe-request)"); }
+      if info.ok == 1 {
+        let _ = uart_puts(" ssid=\"");
+        let si: i64 = 0;
+        while si < info.ssid_len {
+          let _ = uart_putc(ssid_echo[si] as i64);
+          si = si + 1;
+        }
+        let _ = uart_puts("\"");
+      }
+      let _ = uart_puts("\n");
+    }
+    poll = poll + 1;
+  }
+  let _ = uart_puts("wifi listen: done, heard ");
+  let _ = uart_put_i64(heard_count);
+  let _ = uart_puts(" management frame(s) total on channel ");
+  let _ = uart_put_i64(channel as i64);
+  let _ = uart_puts("\n");
+  return heard_count;
+}
+
+// ===================================================================
+// WiFi STA data path (2026-11-26): the netif backend that makes the
+// existing ARP/IPv4/UDP/DHCP stack run over a joined WPA2 link.
+//
+// netif_send_frame/netif_recv_frame/netif_get_mac route here whenever
+// wifi_link_is_up() -- an Ethernet frame [dst][src][ethertype][payload]
+// becomes an 802.11 Data MPDU and back:
+//
+//   TX (STA -> AP, ToDS=1):   A1=BSSID  A2=own MAC  A3=Ethernet dst
+//   RX (AP -> STA, FromDS=1): A1=Ethernet dst  A2=BSSID  A3=Ethernet src
+//   body = LLC/SNAP (AA AA 03 00 00 00) + ethertype + payload
+//
+// Confidentiality/integrity is CCMP done in software (aes_ccmp_* in
+// this file) with the TK for unicast and the GTK for group-addressed
+// RX -- the same arrangement Linux's rtl8xxxu uses with nohwcrypt=1.
+// The TX descriptor never sets a hardware SEC_TYPE and REG_SECCFG is
+// never enabled, so the chip transmits our already-encrypted MPDU
+// unchanged and hands received protected frames up still encrypted.
+//
+// CCMP construction per IEEE 802.11-2016 12.5.3.3 (verified against the
+// standard's own CCMP test vector, the same one wifi_ccmp_self_test
+// uses -- an independent Python model reproduced it byte for byte
+// before this was written):
+//   AAD   = FC (subtype b4-b6, Retry, PwrMgt, MoreData masked to 0,
+//           Protected set; Order masked for QoS) | A1 | A2 | A3 |
+//           SC (sequence number masked, fragment number kept) |
+//           [QC (TID only) for QoS data]
+//   Nonce = priority/TID | A2 | PN5..PN0
+//   CCMP header = PN0 PN1 0x00 (ExtIV | KeyID<<6) PN2 PN3 PN4 PN5
+//
+// Replay protection (12.5.3.4.4): a received MPDU whose PN is not
+// strictly greater than the last accepted PN for its key is dropped --
+// checked before decryption, recorded only after the MIC verifies.
+//
+// Known limits, deliberately out of scope for this increment: no group
+// rekey (EAPOL-Key group handshake frames are dropped, so the GTK goes
+// stale at the AP's rekey interval -- broadcast RX then stops, unicast
+// keeps working), no PMF (unprotected deauth/disassoc are honored, as
+// every non-PMF STA must), no A-MSDU, no fragmentation, no power save.
+// ===================================================================
+
+const WIFI_LINK_STATE_SIZE: i64 = 128;
+
+const WIFI_LINK_CONNECTED_OFF: i64 = 0;      // 1 byte
+
+const WIFI_LINK_BSSID_OFF: i64 = 1;          // 6
+
+const WIFI_LINK_OWN_MAC_OFF: i64 = 7;        // 6
+
+const WIFI_LINK_TX_PN_OFF: i64 = 13;         // 6, PN0 (LSB) first
+
+const WIFI_LINK_RX_UC_PN_OFF: i64 = 19;      // 6
+
+const WIFI_LINK_RX_UC_VALID_OFF: i64 = 25;   // 1
+
+const WIFI_LINK_RX_GRP_PN_OFF: i64 = 26;     // 6
+
+const WIFI_LINK_RX_GRP_VALID_OFF: i64 = 32;  // 1
+
+const WIFI_LINK_TX_SEQ_OFF: i64 = 33;        // 2, little-endian
+
+const WIFI_LINK_GTK_LEN_OFF: i64 = 35;       // 1
+
+const WIFI_LINK_TK_OFF: i64 = 40;            // 16
+
+const WIFI_LINK_GTK_OFF: i64 = 56;           // 32
+
+// u32 counters (little-endian), shown by `wifi link`.
+const WIFI_LINK_CNT_TX_OFF: i64 = 96;
+
+const WIFI_LINK_CNT_RX_OK_OFF: i64 = 100;
+
+const WIFI_LINK_CNT_REPLAY_OFF: i64 = 104;
+
+const WIFI_LINK_CNT_MIC_FAIL_OFF: i64 = 108;
+
+const WIFI_LINK_CNT_DEC_US_OFF: i64 = 112;   // total us spent in CCMP decrypt
+
+const WIFI_LINK_CNT_DEC_N_OFF: i64 = 116;    // decrypt attempts
+
+const WIFI_LINK_CNT_HWDEC_OFF: i64 = 120;    // frames decrypted by the RTL8188CU security engine
+
+fn wifi_link_count_inc(link: mut ref i64, off: i64) -> i64 {
+  let _ = buf_write_u32_le(link, off, buf_read_u32_le(link, off) + (1 as u32));
+  return 0;
+}
+
+// 802.11 Null Data frame to the AP (FC 0x48, ToDS): header only, never
+// encrypted. Caller holds the DWC2 mutex.
+// Runs a due automatic re-join (task_f, idle, same locks as `wifi join`).
+fn wifi_autojoin_run() -> i64 {
+  let _ = wifi_aj_due_set(0 as u32);
+  if (wifi_aj_want_get() != (1 as u32)) || (wifi_link_is_up() == 1) { let _ = wifi_aj_next_set(0 as u32); return 0; }
+  let _ = wifi_aj_count_bump();
+  let _ = uart_puts("wifi: link lost -- re-joining automatically (attempt ");
+  let _ = uart_put_i64(wifi_aj_count_get() as i64);
+  let _ = uart_puts(")\n");
+  let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+  let r: i64 = wifi_real_join();
+  let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+  if r == 0 {
+    let _ = wifi_aj_backoff_set(5000000 as u32);
+    let _ = wifi_aj_next_set(0 as u32);
+  } else {
+    let nb0: u32 = wifi_aj_backoff_get();
+    let nb: u32 = if nb0 >= (150000000 as u32) { 300000000 as u32 } else { nb0 * (2 as u32) };
+    let _ = wifi_aj_backoff_set(nb);
+    let _ = wifi_aj_next_set(wrapping_add(mmio_read_u32(TIMER_CLO), nb) | (1 as u32));
+  }
+  return r;
+}
+
+// Halt the RX queue (if running) and hand its data toggle back to the
+// polled channel-0 path.
+fn wifi_rxq_release() -> i64 {
+  if usb_rxq_on_get() == (1 as u32) {
+    let tg: i64 = usb_rxq_stop();
+    let _ = usb_wifi_set_in_toggle(if tg == 1 { 1 as u32 } else { 0 as u32 });
+  }
+  return 0;
+}
+
+fn wifi_send_null_keepalive() -> i64 {
+  let st: mut ref i64 = wifi_link_state_scratch_get();
+  let f: mut ref i64 = dhruva_scratch_slot(65, 32);
+  let i: i64 = 0;
+  while i < 24 { let _ = buf_write_byte(f, i as u32, 0 as u32); i = i + 1; }
+  let _ = buf_write_byte(f, 0 as u32, 0x48 as u32);   // type data, subtype null
+  let _ = buf_write_byte(f, 1 as u32, 0x01 as u32);   // ToDS
+  let j: i64 = 0;
+  while j < 6 {
+    let bss: u32 = buf_read_byte(st, (WIFI_LINK_BSSID_OFF + j) as u32);
+    let _ = buf_write_byte(f, (4 + j) as u32, bss);
+    let _ = buf_write_byte(f, (10 + j) as u32, buf_read_byte(st, (WIFI_LINK_OWN_MAC_OFF + j) as u32));
+    let _ = buf_write_byte(f, (16 + j) as u32, bss);
+    j = j + 1;
+  }
+  return wifi_radio_tx_frame(wifi_radio_get_devaddr(), wifi_radio_get_mps_out(), f, 24, 0, 0);
+}
+
+fn wifi_link_count_get(off: i64) -> u32 {
+  let st: mut ref i64 = wifi_link_state_scratch_get();
+  if ptr_to_u32(st) == (0 as u32) { return 0 as u32; }
+  return buf_read_u32_le(st, off);
+}
+
+// Largest MPDU either direction: 30 (QoS+HT header) + 8 (CCMP hdr) +
+// 8 (LLC/SNAP) + 1500 (MTU) + 8 (MIC) = 1554, rounded up. Must not
+// exceed WIFI_RX_FRAME_MAX (RX) or rtl8188cu_tx_frame's own 1600-byte
+// frame cap (TX).
+const WIFI_LINK_FRAME_MAX: i64 = 1600;
+
+const WIFI_CCMP_HDR_LEN: i64 = 8;
+
+const WIFI_CCMP_MIC_LEN: i64 = 8;
+
+fn wifi_link_is_up() -> i64 {
+  let st: mut ref i64 = wifi_link_state_scratch_get();
+  if ptr_to_u32(st) == (0 as u32) { return 0; }
+  if buf_read_byte(st, WIFI_LINK_CONNECTED_OFF as u32) == (1 as u32) { return 1; }
+  return 0;
+}
+
+fn wifi_link_get_mac(out_buf: mut ref i64) -> i64 {
+  let st: mut ref i64 = wifi_link_state_scratch_get();
+  let i: i64 = 0;
+  while i < 6 {
+    let _ = buf_write_byte(out_buf, i as u32, buf_read_byte(st, (WIFI_LINK_OWN_MAC_OFF + i) as u32));
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn wifi_link_down(reason: i64) -> i64 {
+  let _ = wifi_rxq_release();   // channel 0 owns bulk-IN again (join, re-sync)
+  let st: mut ref i64 = wifi_link_state_scratch_get();
+  if ptr_to_u32(st) == (0 as u32) { return 0; }
+  let was_up: u32 = buf_read_byte(st, WIFI_LINK_CONNECTED_OFF as u32);
+  let _ = buf_write_byte(st, WIFI_LINK_CONNECTED_OFF as u32, 0 as u32);
+  if was_up == (1 as u32) {
+    let _ = uart_puts("wifi link: DOWN (reason=");
+    let _ = uart_put_i64(reason);
+    let _ = uart_puts(") -- netif back on wired/loopback\n");
+  }
+  return 0;
+}
+
+// Installs the just-negotiated keys and addresses and marks the link
+// up. `link` is the state blob to fill (the live one, or a self-test's
+// own); `tk` is 16 bytes, `gtk` gtk_len (16 for CCMP) bytes. TX PN
+// restarts at 0 (first transmitted PN is 1) and RX replay windows
+// reset -- both correct for a freshly installed key (12.5.3.4.4).
+// 2026-11-27: RTL8188CU hardware CCMP for RX -- port of Linux rtl8xxxu
+// rtl8xxxu_cam_write / rtl8xxxu_set_key (core.c). Software CCMP cost
+// ~43 ms per frame even with stack caching -- THE WiFi throughput
+// ceiling; the chip's security engine decrypts and MIC-checks at line
+// rate. RX only on purpose: SECURITY_CFG enables RX security, never TX,
+// so outgoing frames stay software-encrypted (a hardware-TX mistake would
+// put plaintext on the air; an RX mistake falls back to software in
+// wifi_link_parse_mpdu). CAM entry = key index (default-key lookup):
+// PTK at entry 0 (WPA2 pairwise KeyID is always 0), GTK at its KeyID.
+fn wifi_rtl_cam_write_entry(devaddr: u32, entry: u32, keyidx: u32, is_group: u32, mac: mut ref i64, key: mut ref i64) -> i64 {
+  let ctrl: u32 = ((4 as u32) << (2 as u32)) | (keyidx & (3 as u32)) | ((1 as u32) << (15 as u32)) | (if is_group == (1 as u32) { (1 as u32) << (6 as u32) } else { 0 as u32 });
+  let j: i64 = 5;
+  while j >= 0 {
+    let val: u32 = if j == 0 {
+      ctrl | (buf_read_byte(mac, 0 as u32) << (16 as u32)) | (buf_read_byte(mac, 1 as u32) << (24 as u32))
+    } else {
+      if j == 1 {
+        buf_read_byte(mac, 2 as u32) | (buf_read_byte(mac, 3 as u32) << (8 as u32)) | (buf_read_byte(mac, 4 as u32) << (16 as u32)) | (buf_read_byte(mac, 5 as u32) << (24 as u32))
+      } else {
+        buf_read_u32_le(key, ((j - 2) * 4) as u32)
+      }
+    };
+    let _ = rtl_reg_write32(devaddr, 64 as u32, 0x0674 as u32, val);                                       // REG_CAM_WRITE
+    let cmd: u32 = ((1 as u32) << (31 as u32)) | ((1 as u32) << (16 as u32)) | ((entry << (3 as u32)) + (j as u32)); // POLLING|WRITE|addr
+    let _ = rtl_reg_write32(devaddr, 64 as u32, 0x0670 as u32, cmd);                                       // REG_CAM_CMD
+    let _ = delay_us_wallclock(100 as u32);
+    j = j - 1;
+  }
+  return 0;
+}
+
+// CALLER MUST HOLD DWC2_MUTEX_ID (wifi_real_join's only caller, `wifi
+// join`, holds it for the whole join). Taking it here self-deadlocked the
+// shell task on real HW (2026-11-27: non-recursive mutex, join stuck after
+// Message 2/4 forever, watchdog still kicked by the other tasks).
+fn wifi_rtl_cam_install(devaddr: u32, bssid: mut ref i64, tk: mut ref i64, gtk: mut ref i64, gtk_keyid: u32) -> i64 {
+  let _ = wifi_hwcrypt_on_set(0 as u32);
+  let _ = wifi_rtl_cam_write_entry(devaddr, 0 as u32, 0 as u32, 0 as u32, bssid, tk);
+  if (gtk_keyid >= (1 as u32)) && (gtk_keyid <= (3 as u32)) {
+    let _ = wifi_rtl_cam_write_entry(devaddr, gtk_keyid, gtk_keyid, 1 as u32, bssid, gtk);
+  }
+  let cr: u32 = rtl_reg_read16(devaddr, 64 as u32, 0x0100 as u32);
+  let _ = rtl_reg_write16(devaddr, 64 as u32, 0x0100 as u32, cr | ((1 as u32) << (9 as u32)));            // CR_SECURITY_ENABLE
+  // SEC_CFG: RX_USE_DEFKEY | RX_SEC_ENABLE | RXBC_USE_DEFKEY -- no TX bits
+  // TX CCMP offload (wifi txhw on): as Linux rtl8xxxu_set_key for this chip
+  // -- TX_SEC_ENABLE (bit 2) plus TX_USE_DEFKEY (bit 0) and
+  // TXBC_USE_DEFKEY (bit 6), so the engine encrypts with the default-key
+  // CAM entry (index 0 = the pairwise key) instead of a MAC search. The
+  // first attempt set bit 2 alone and the AP rejected every TX frame.
+  let txenc: u32 = if wifi_txhw_get() == (1 as u32) { (1 as u32) | ((1 as u32) << (2 as u32)) | ((1 as u32) << (6 as u32)) } else { 0 as u32 };
+  let _ = rtl_reg_write8(devaddr, 64 as u32, 0x0680 as u32, ((1 as u32) << (1 as u32)) | ((1 as u32) << (3 as u32)) | ((1 as u32) << (7 as u32)) | txenc);
+  let _ = wifi_hwcrypt_on_set(1 as u32);
+  let _ = uart_puts("wifi: RX CCMP offloaded to RTL8188CU security engine (CAM entry 0 = PTK, GTK keyid=");
+  let _ = uart_put_i64(gtk_keyid as i64);
+  let _ = uart_puts(")\n");
+  return 0;
+}
+
+fn wifi_link_install(link: mut ref i64, bssid: ref [u8; 6], own_mac: ref [u8; 6], tk: mut ref i64, gtk: mut ref i64, gtk_len: i64, next_seq: i64) -> i64 {
+  let i: i64 = 0;
+  while i < WIFI_LINK_STATE_SIZE { let _ = buf_write_byte(link, i as u32, 0 as u32); i = i + 1; }
+  let _ = wifi_rx_tid_reset();
+  i = 0;
+  while i < 6 {
+    let _ = buf_write_byte(link, (WIFI_LINK_BSSID_OFF + i) as u32, bssid[i] as u32);
+    let _ = buf_write_byte(link, (WIFI_LINK_OWN_MAC_OFF + i) as u32, own_mac[i] as u32);
+    i = i + 1;
+  }
+  i = 0;
+  while i < 16 { let _ = buf_write_byte(link, (WIFI_LINK_TK_OFF + i) as u32, buf_read_byte(tk, i as u32)); i = i + 1; }
+  let gl: i64 = if (gtk_len < 0) || (gtk_len > 32) { 0 } else { gtk_len };
+  i = 0;
+  while i < gl { let _ = buf_write_byte(link, (WIFI_LINK_GTK_OFF + i) as u32, buf_read_byte(gtk, i as u32)); i = i + 1; }
+  let _ = buf_write_byte(link, WIFI_LINK_GTK_LEN_OFF as u32, gl as u32);
+  let _ = buf_write_u16_le(link, WIFI_LINK_TX_SEQ_OFF, (next_seq & 0xfff) as u32);
+  let _ = buf_write_byte(link, WIFI_LINK_CONNECTED_OFF as u32, 1 as u32);
+  return 0;
+}
+
+// Builds the CCMP AAD and nonce for the MPDU in `frame`, whose 802.11
+// header occupies [0, hdr_len) and whose CCMP header (carrying the PN)
+// sits at [hdr_len, hdr_len + 8). Returns the AAD length (22, or 24
+// with a QoS Control field). Only 3-address frames reach here (both
+// callers reject ToDS+FromDS), so A4 never appears.
+fn wifi_ccmp_build_aad_nonce(frame: mut ref i64, hdr_len: i64, is_qos: i64, aad: mut ref i64, nonce: mut ref i64) -> i64 {
+  let fc0: u32 = buf_read_byte(frame, 0 as u32);
+  let fc1: u32 = buf_read_byte(frame, 1 as u32);
+  let _ = buf_write_byte(aad, 0 as u32, fc0 & (0x8f as u32));
+  let fc1m: u32 = (fc1 & (0xc7 as u32)) | (0x40 as u32);
+  let _ = buf_write_byte(aad, 1 as u32, if is_qos == 1 { fc1m & (0x7f as u32) } else { fc1m });
+  let i: i64 = 0;
+  while i < 18 { let _ = buf_write_byte(aad, (2 + i) as u32, buf_read_byte(frame, (4 + i) as u32)); i = i + 1; }
+  let _ = buf_write_byte(aad, 20 as u32, buf_read_byte(frame, 22 as u32) & (0x0f as u32));
+  let _ = buf_write_byte(aad, 21 as u32, 0 as u32);
+  let aad_len: i64 = 22;
+  let tid: u32 = 0 as u32;
+  if is_qos == 1 {
+    tid = buf_read_byte(frame, 24 as u32) & (0x0f as u32);
+    let _ = buf_write_byte(aad, 22 as u32, tid);
+    let _ = buf_write_byte(aad, 23 as u32, 0 as u32);
+    aad_len = 24;
+  }
+  let _ = buf_write_byte(nonce, 0 as u32, tid);
+  i = 0;
+  while i < 6 { let _ = buf_write_byte(nonce, (1 + i) as u32, buf_read_byte(frame, (10 + i) as u32)); i = i + 1; }
+  // PN5..PN0 (big-endian) from the CCMP header's PN0 PN1 _ _ PN2..PN5.
+  let _ = buf_write_byte(nonce, 7 as u32, buf_read_byte(frame, (hdr_len + 7) as u32));
+  let _ = buf_write_byte(nonce, 8 as u32, buf_read_byte(frame, (hdr_len + 6) as u32));
+  let _ = buf_write_byte(nonce, 9 as u32, buf_read_byte(frame, (hdr_len + 5) as u32));
+  let _ = buf_write_byte(nonce, 10 as u32, buf_read_byte(frame, (hdr_len + 4) as u32));
+  let _ = buf_write_byte(nonce, 11 as u32, buf_read_byte(frame, (hdr_len + 1) as u32));
+  let _ = buf_write_byte(nonce, 12 as u32, buf_read_byte(frame, hdr_len as u32));
+  return aad_len;
+}
+
+// Reads the 48-bit PN out of a CCMP header at frame[off..off+8) into
+// pn_out[0..6) as PN0..PN5.
+fn wifi_ccmp_read_pn(frame: mut ref i64, off: i64, pn_out: mut ref i64) -> i64 {
+  let _ = buf_write_byte(pn_out, 0 as u32, buf_read_byte(frame, off as u32));
+  let _ = buf_write_byte(pn_out, 1 as u32, buf_read_byte(frame, (off + 1) as u32));
+  let _ = buf_write_byte(pn_out, 2 as u32, buf_read_byte(frame, (off + 4) as u32));
+  let _ = buf_write_byte(pn_out, 3 as u32, buf_read_byte(frame, (off + 5) as u32));
+  let _ = buf_write_byte(pn_out, 4 as u32, buf_read_byte(frame, (off + 6) as u32));
+  let _ = buf_write_byte(pn_out, 5 as u32, buf_read_byte(frame, (off + 7) as u32));
+  return 0;
+}
+
+// 1 if the 48-bit PN in a[a_off..+6) is strictly greater than the one
+// in b[b_off..+6) (both PN0-first), else 0.
+fn wifi_pn_greater(a: mut ref i64, a_off: i64, b: mut ref i64, b_off: i64) -> i64 {
+  let i: i64 = 5;
+  while i >= 0 {
+    let x: u32 = buf_read_byte(a, (a_off + i) as u32);
+    let y: u32 = buf_read_byte(b, (b_off + i) as u32);
+    if x > y { return 1; }
+    if x < y { return 0; }
+    i = i - 1;
+  }
+  return 0;
+}
+
+// Copies the 16-byte key at link[key_off..) into the shared active-key
+// scratch (aes_ccmp_* read their key from offset 0 of a buffer); callers
+// then take wifi_link_key_scratch_get(). (2026-12-01: returned the scratch
+// itself, which vani -- correctly -- treats as a borrow of `link`.)
+fn wifi_link_load_key(link: mut ref i64, key_off: i64) -> i64 {
+  let key: mut ref i64 = wifi_link_key_scratch_get();
+  let i: i64 = 0;
+  while i < 16 { let _ = buf_write_byte(key, i as u32, buf_read_byte(link, (key_off + i) as u32)); i = i + 1; }
+  return 0;
+}
+
+// Pure (no radio access): builds the encrypted ToDS Data MPDU for an
+// Ethernet frame into `frame_out`, advancing link's TX PN and sequence
+// number. Returns the MPDU length, or 0 - 1 if the Ethernet frame is
+// malformed or too large. Non-QoS Data (24-byte header): this STA
+// never negotiates WMM (no WMM IE in assoc_request_build), so a QoS
+// subtype would be wrong here -- see data_frame_build_eapol's own
+// 2026-11-23 note for the same reasoning.
+fn wifi_link_build_mpdu(link: mut ref i64, eth: mut ref i64, eth_len: i64, frame_out: mut ref i64) -> i64 {
+  if eth_len < 14 { return 0 - 1; }
+  let payload_len: i64 = eth_len - 14;
+  let body_len: i64 = 8 + payload_len;
+  let hdr_len: i64 = 24;
+  if (hdr_len + WIFI_CCMP_HDR_LEN + body_len + WIFI_CCMP_MIC_LEN) > WIFI_LINK_FRAME_MAX { return 0 - 1; }
+
+  // Header: Data, ToDS=1, Protected=1.
+  let _ = buf_write_byte(frame_out, 0 as u32, 0x08 as u32);
+  let _ = buf_write_byte(frame_out, 1 as u32, 0x41 as u32);
+  let _ = buf_write_byte(frame_out, 2 as u32, 0 as u32);
+  let _ = buf_write_byte(frame_out, 3 as u32, 0 as u32);
+  let i: i64 = 0;
+  while i < 6 {
+    let _ = buf_write_byte(frame_out, (4 + i) as u32, buf_read_byte(link, (WIFI_LINK_BSSID_OFF + i) as u32));
+    let _ = buf_write_byte(frame_out, (10 + i) as u32, buf_read_byte(link, (WIFI_LINK_OWN_MAC_OFF + i) as u32));
+    let _ = buf_write_byte(frame_out, (16 + i) as u32, buf_read_byte(eth, i as u32));
+    i = i + 1;
+  }
+  let seq: i64 = buf_read_u16_le(link, WIFI_LINK_TX_SEQ_OFF) as i64;
+  let sc: i64 = (seq & 0xfff) << 4;
+  let _ = buf_write_byte(frame_out, 22 as u32, (sc & 255) as u32);
+  let _ = buf_write_byte(frame_out, 23 as u32, ((sc >> 8) & 255) as u32);
+  let _ = buf_write_u16_le(link, WIFI_LINK_TX_SEQ_OFF, ((seq + 1) & 0xfff) as u32);
+
+  // PN += 1 (48-bit, little-endian bytes). A PN must never repeat
+  // under one key; 2^48 frames cannot be reached in practice, and a
+  // wrap would require a rekey, not reuse.
+  let carry: u32 = 1 as u32;
+  i = 0;
+  while i < 6 {
+    let v: u32 = buf_read_byte(link, (WIFI_LINK_TX_PN_OFF + i) as u32) + carry;
+    let _ = buf_write_byte(link, (WIFI_LINK_TX_PN_OFF + i) as u32, v & (0xff as u32));
+    carry = if v > (0xff as u32) { 1 as u32 } else { 0 as u32 };
+    i = i + 1;
+  }
+  let pn0: u32 = buf_read_byte(link, (WIFI_LINK_TX_PN_OFF + 0) as u32);
+  let pn1: u32 = buf_read_byte(link, (WIFI_LINK_TX_PN_OFF + 1) as u32);
+  let _ = buf_write_byte(frame_out, 24 as u32, pn0);
+  let _ = buf_write_byte(frame_out, 25 as u32, pn1);
+  let _ = buf_write_byte(frame_out, 26 as u32, 0 as u32);
+  let _ = buf_write_byte(frame_out, 27 as u32, 0x20 as u32); // ExtIV, KeyID 0 (pairwise)
+  i = 2;
+  while i < 6 {
+    let _ = buf_write_byte(frame_out, (26 + i) as u32, buf_read_byte(link, (WIFI_LINK_TX_PN_OFF + i) as u32));
+    i = i + 1;
+  }
+
+  // Plaintext body: LLC/SNAP + ethertype + payload.
+  let body: mut ref i64 = wifi_link_tx_body_scratch_get();
+  let _ = buf_write_byte(body, 0 as u32, 0xaa as u32);
+  let _ = buf_write_byte(body, 1 as u32, 0xaa as u32);
+  let _ = buf_write_byte(body, 2 as u32, 0x03 as u32);
+  let _ = buf_write_byte(body, 3 as u32, 0 as u32);
+  let _ = buf_write_byte(body, 4 as u32, 0 as u32);
+  let _ = buf_write_byte(body, 5 as u32, 0 as u32);
+  let _ = buf_write_byte(body, 6 as u32, buf_read_byte(eth, 12 as u32));
+  let _ = buf_write_byte(body, 7 as u32, buf_read_byte(eth, 13 as u32));
+  i = 0;
+  while i < payload_len { let _ = buf_write_byte(body, (8 + i) as u32, buf_read_byte(eth, (14 + i) as u32)); i = i + 1; }
+
+  // Offload only when the keys are really in the chip's CAM
+  // (wifi_hwcrypt_on): otherwise the chip would send this body unencrypted.
+  if (wifi_txhw_get() == (1 as u32)) && (wifi_hwcrypt_on_get() == (1 as u32)) {
+    // 2026-11-28: TX CCMP offload. Header (Protected) + CCMP header with
+    // this frame's PN are ours; the chip encrypts the body and appends the
+    // 8-byte MIC on air, so the frame handed to it carries plaintext and
+    // NO MIC. (Software CCMP cost 6.4 ms per frame = 55 s of a WiFi kernel
+    // upload, almost all of it on 64-byte TCP ACKs.)
+    let ct_off_hw: i64 = hdr_len + WIFI_CCMP_HDR_LEN;
+    let hi: i64 = 0;
+    while hi < body_len { let _ = buf_write_byte(frame_out, (ct_off_hw + hi) as u32, buf_read_byte(body, hi as u32)); hi = hi + 1; }
+    let _ = wifi_link_count_inc(link, WIFI_LINK_CNT_TX_OFF);
+    let _ = wifi_tx_sectype_next_set(3 as u32);
+    return ct_off_hw + body_len;
+  }
+  let aad: mut ref i64 = wifi_link_aad_scratch_get();
+  let nonce: mut ref i64 = wifi_link_nonce_scratch_get();
+  let tag: mut ref i64 = wifi_link_tag_scratch_get();
+  let aad_len: i64 = wifi_ccmp_build_aad_nonce(frame_out, hdr_len, 0, aad, nonce);
+  let _ = wifi_link_load_key(link, WIFI_LINK_TK_OFF);
+  let key: mut ref i64 = wifi_link_key_scratch_get();
+  // In place: aes_ccmp_encrypt finishes the CBC-MAC over the plaintext
+  // before the CTR pass, and the CTR pass reads byte i before writing
+  // byte i.
+  if aes_ccmp_encrypt(key, nonce, aad, aad_len, body, body_len, body, tag) != 0 { return 0 - 1; }
+  let ct_off: i64 = hdr_len + WIFI_CCMP_HDR_LEN;
+  i = 0;
+  while i < body_len { let _ = buf_write_byte(frame_out, (ct_off + i) as u32, buf_read_byte(body, i as u32)); i = i + 1; }
+  i = 0;
+  while i < WIFI_CCMP_MIC_LEN { let _ = buf_write_byte(frame_out, (ct_off + body_len + i) as u32, buf_read_byte(tag, i as u32)); i = i + 1; }
+  let _ = wifi_link_count_inc(link, WIFI_LINK_CNT_TX_OFF);
+  return ct_off + body_len + WIFI_CCMP_MIC_LEN;
+}
+
+// Pure (no radio access): validates, replay-checks and decrypts one
+// received MPDU, writing the resulting Ethernet frame into eth_out.
+// Returns the Ethernet length; 0 - 1 for anything that isn't a valid
+// protected FromDS data frame for us from our BSSID (the normal outcome
+// for most received frames -- beacons, other BSSes' traffic, ...);
+// 0 - 2 for a deauth/disassoc from our AP addressed to us (the caller
+// takes the link down).
+fn wifi_link_parse_mpdu(link: mut ref i64, frame: mut ref i64, frame_len: i64, eth_out: mut ref i64, eth_max: i64) -> i64 {
+  if frame_len < 24 { return 0 - 1; }
+  let fc0: u32 = buf_read_byte(frame, 0 as u32);
+  let fc1: u32 = buf_read_byte(frame, 1 as u32);
+  let ftype: u32 = (fc0 >> (2 as u32)) & (3 as u32);
+  let i: i64 = 0;
+
+  let a1_is_us: i64 = 1;
+  let a2_is_bssid: i64 = 1;
+  let a3_is_us: i64 = 1;
+  while i < 6 {
+    let own_b: u32 = buf_read_byte(link, (WIFI_LINK_OWN_MAC_OFF + i) as u32);
+    if buf_read_byte(frame, (4 + i) as u32) != own_b { a1_is_us = 0; }
+    if buf_read_byte(frame, (10 + i) as u32) != buf_read_byte(link, (WIFI_LINK_BSSID_OFF + i) as u32) { a2_is_bssid = 0; }
+    if buf_read_byte(frame, (16 + i) as u32) != own_b { a3_is_us = 0; }
+    i = i + 1;
+  }
+
+  // Management: deauthentication (0xC0) / disassociation (0xA0) from
+  // our AP to us ends the association.
+  if ftype == (0 as u32) {
+    let st: u32 = fc0 & (0xf0 as u32);
+    if ((st == (0xc0 as u32)) || (st == (0xa0 as u32))) && (a1_is_us == 1) && (a2_is_bssid == 1) {
+      // 2026-11-28: log WHY the AP dropped us (802.11 reason code, the
+      // 2 bytes after the 24-byte header): 4 = inactivity, 15 = 4-way
+      // handshake timeout, 16 = group-key (GTK rekey) handshake timeout.
+      let _ = uart_puts(if st == (0xc0 as u32) { "wifi: AP sent DEAUTH, reason=" } else { "wifi: AP sent DISASSOC, reason=" });
+      let _ = uart_put_i64((if frame_len >= 26 { buf_read_u16_le(frame, 24 as u32) } else { 0 as u32 }) as i64);
+      let _ = uart_puts("\n");
+      return 0 - 2;
+    }
+    return 0 - 1;
+  }
+  if ftype != (2 as u32) { return 0 - 1; }
+  if (fc0 & (0x40 as u32)) != (0 as u32) { return 0 - 1; }          // no-data subtypes (Null etc.)
+  if (fc1 & (0x03 as u32)) != (0x02 as u32) { return 0 - 1; }       // FromDS only
+  if (fc1 & (0x04 as u32)) != (0 as u32) { return 0 - 1; }          // More Fragments: unsupported
+  if (buf_read_byte(frame, 22 as u32) & (0x0f as u32)) != (0 as u32) { return 0 - 1; } // fragment != 0
+  let a1_group: i64 = if (buf_read_byte(frame, 4 as u32) & (1 as u32)) != (0 as u32) { 1 } else { 0 };
+  if (a1_is_us == 0) && (a1_group == 0) { return 0 - 1; }
+  if a2_is_bssid == 0 { return 0 - 1; }
+  if a3_is_us == 1 { return 0 - 1; }                                 // our own broadcast, relayed back
+  if (fc1 & (0x40 as u32)) == (0 as u32) { return 0 - 1; }          // unprotected data: never accepted
+
+  let is_qos: i64 = if (fc0 & (0x80 as u32)) != (0 as u32) { 1 } else { 0 };
+  let hdr_len: i64 = 24;
+  if is_qos == 1 {
+    hdr_len = 26;
+    if (fc1 & (0x80 as u32)) != (0 as u32) { hdr_len = 30; }         // +HT Control
+    if (buf_read_byte(frame, 24 as u32) & (0x80 as u32)) != (0 as u32) { return 0 - 1; } // A-MSDU: unsupported
+  }
+  let ct_off: i64 = hdr_len + WIFI_CCMP_HDR_LEN;
+  let body_len: i64 = frame_len - ct_off - WIFI_CCMP_MIC_LEN;
+  if body_len < 8 { return 0 - 1; }
+  if (buf_read_byte(frame, (hdr_len + 3) as u32) & (0x20 as u32)) == (0 as u32) { return 0 - 1; } // ExtIV
+
+  let key_off: i64 = WIFI_LINK_TK_OFF;
+  let pn_off: i64 = WIFI_LINK_RX_UC_PN_OFF;
+  let valid_off: i64 = WIFI_LINK_RX_UC_VALID_OFF;
+  if a1_group == 1 {
+    if buf_read_byte(link, WIFI_LINK_GTK_LEN_OFF as u32) != (16 as u32) { return 0 - 1; }
+    key_off = WIFI_LINK_GTK_OFF;
+    pn_off = WIFI_LINK_RX_GRP_PN_OFF;
+    valid_off = WIFI_LINK_RX_GRP_VALID_OFF;
+  }
+  // Replay check before spending any AES work on the frame. pn_tmp is
+  // the nonce scratch -- wifi_ccmp_build_aad_nonce below overwrites
+  // it, which is why the PN is re-read after the MIC verifies.
+  // Replay state: group frames use the link's group counter; unicast
+  // frames use the per-TID counter (QoS TID, or slot 16 for non-QoS).
+  let tid: i64 = if is_qos == 1 { (buf_read_byte(frame, 24 as u32) & (0x0f as u32)) as i64 } else { 16 };
+  let rp_buf: mut ref i64 = if a1_group == 1 { link } else { wifi_rx_tid_pn_ptr(tid) };
+  let rp_off: i64 = if a1_group == 1 { pn_off } else { 0 };
+  let rp_valid: u32 = if a1_group == 1 { buf_read_byte(link, valid_off as u32) } else { wifi_rx_tid_valid_get(tid) };
+  let pn_tmp: mut ref i64 = wifi_link_nonce_scratch_get();
+  let _ = wifi_ccmp_read_pn(frame, hdr_len, pn_tmp);
+  if rp_valid == (1 as u32) {
+    if wifi_pn_greater(pn_tmp, 0, rp_buf, rp_off) == 0 {
+      let _ = wifi_link_count_inc(link, WIFI_LINK_CNT_REPLAY_OFF);
+      // 2026-11-28 diagnostic: first 24 replay drops per boot (which counter, PN vs stored).
+      if wifi_replay_log_bump() < (24 as u32) {
+        let _ = uart_puts(if a1_group == 1 { "wifi: replay drop GROUP" } else { "wifi: replay drop UNICAST tid=" });
+        if a1_group == 0 { let _ = uart_put_i64(tid); }
+        let _ = uart_puts(" pn=");
+        let pk: i64 = 5;
+        while pk >= 0 { let _ = uart_put_hex_byte(buf_read_byte(pn_tmp, pk as u32)); pk = pk - 1; }
+        let _ = uart_puts(" stored=");
+        pk = 5;
+        while pk >= 0 { let _ = uart_put_hex_byte(buf_read_byte(rp_buf, (rp_off + pk) as u32)); pk = pk - 1; }
+        let _ = uart_puts(" fc0=0x");
+        let _ = uart_put_hex_byte(fc0);
+        let _ = uart_puts(" retry=");
+        let _ = uart_put_i64(((fc1 >> (3 as u32)) & (1 as u32)) as i64);
+        let _ = uart_puts("\n");
+      }
+      return 0 - 1;
+    }
+  }
+
+  let body: mut ref i64 = wifi_link_rx_body_scratch_get();
+  i = 0;
+  let _ = dh_memcpy_off(body, 0 as u32, frame, ct_off as u32, body_len as u32);   // 2026-11-29: was a per-byte loop
+  let tag: mut ref i64 = wifi_link_tag_scratch_get();
+  i = 0;
+  while i < WIFI_CCMP_MIC_LEN { let _ = buf_write_byte(tag, i as u32, buf_read_byte(frame, (ct_off + body_len + i) as u32)); i = i + 1; }
+  let aad: mut ref i64 = wifi_link_aad_scratch_get();
+  let nonce: mut ref i64 = wifi_link_nonce_scratch_get();
+  let aad_len: i64 = wifi_ccmp_build_aad_nonce(frame, hdr_len, is_qos, aad, nonce);
+  // 2026-11-27: frames the RTL8188CU security engine already decrypted
+  // (CAM keys installed by wifi_rtl_cam_install; MIC verified by the chip,
+  // which drops MIC failures since RCR has no ACCEPT_ICV) arrive with the
+  // same layout -- CCMP header kept, plaintext body, 8-byte MIC appended
+  // -- exactly as Linux mac80211 receives them with RX_FLAG_DECRYPTED.
+  // PN replay protection above still applies. The plaintext must also
+  // pass an LLC/SNAP plausibility check; if it does not, fall back to
+  // software decryption of the untouched original frame, so a wrong or
+  // missing CAM entry can cost speed but never correctness.
+  let hw_ok: i64 = 0;
+  if (wifi_hwcrypt_on_get() == (1 as u32)) && (wifi_rx_hwdec_get() == (1 as u32)) {
+    if (buf_read_byte(body, 0 as u32) == (0xaa as u32)) && (buf_read_byte(body, 1 as u32) == (0xaa as u32)) && (buf_read_byte(body, 2 as u32) == (0x03 as u32)) {
+      hw_ok = 1;
+    }
+  }
+  let dec_st: i64 = 0;
+  if hw_ok == 1 {
+    let _ = wifi_link_count_inc(link, WIFI_LINK_CNT_HWDEC_OFF);
+  } else {
+    let _ = wifi_link_load_key(link, key_off);
+    let key: mut ref i64 = wifi_link_key_scratch_get();
+    // In place: CTR reads byte i before writing it, then the CBC-MAC runs
+    // over the recovered plaintext.
+    let dec_t0: u32 = mmio_read_u32(TIMER_CLO);
+    dec_st = aes_ccmp_decrypt(key, nonce, aad, aad_len, body, body_len, tag, body);
+    let _ = buf_write_u32_le(link, WIFI_LINK_CNT_DEC_US_OFF, wrapping_add(buf_read_u32_le(link, WIFI_LINK_CNT_DEC_US_OFF), wrapping_sub(mmio_read_u32(TIMER_CLO), dec_t0)));
+    let _ = wifi_link_count_inc(link, WIFI_LINK_CNT_DEC_N_OFF);
+  }
+  if dec_st != 0 {
+    let _ = wifi_link_count_inc(link, WIFI_LINK_CNT_MIC_FAIL_OFF);
+    return 0 - 1;
+  }
+  // MIC verified: only now may this PN advance the replay window.
+  let _ = wifi_ccmp_read_pn(frame, hdr_len, pn_tmp);
+  i = 0;
+  while i < 6 { let _ = buf_write_byte(rp_buf, (rp_off + i) as u32, buf_read_byte(pn_tmp, i as u32)); i = i + 1; }
+  if a1_group == 1 { let _ = buf_write_byte(link, valid_off as u32, 1 as u32); } else { let _ = wifi_rx_tid_valid_set(tid, 1 as u32); }
+
+  // LLC/SNAP: RFC 1042 (00-00-00) or 802.1H bridge-tunnel (00-00-F8).
+  if (buf_read_byte(body, 0 as u32) != (0xaa as u32)) || (buf_read_byte(body, 1 as u32) != (0xaa as u32)) || (buf_read_byte(body, 2 as u32) != (0x03 as u32)) { return 0 - 1; }
+  if (buf_read_byte(body, 3 as u32) != (0 as u32)) || (buf_read_byte(body, 4 as u32) != (0 as u32)) { return 0 - 1; }
+  let oui2: u32 = buf_read_byte(body, 5 as u32);
+  if (oui2 != (0 as u32)) && (oui2 != (0xf8 as u32)) { return 0 - 1; }
+  // EAPOL after the link is up means a group rekey (or a PTK rekey) --
+  // not supported yet (see this section's header); never hand it to
+  // the IP stack.
+  // EAPOL (0x888E) is now passed up: wifi_link_recv_eth intercepts it for
+  // the Group Key Handshake before it can reach the IP stack. (Dropping it
+  // here is why the AP's GTK rekey was never answered -> deauth reason 16.)
+
+  let payload_len: i64 = body_len - 8;
+  let eth_len: i64 = 14 + payload_len;
+  if eth_len > eth_max { return 0 - 1; }
+  let _ = wifi_link_count_inc(link, WIFI_LINK_CNT_RX_OK_OFF);
+  i = 0;
+  while i < 6 {
+    let _ = buf_write_byte(eth_out, i as u32, buf_read_byte(frame, (4 + i) as u32));
+    let _ = buf_write_byte(eth_out, (6 + i) as u32, buf_read_byte(frame, (16 + i) as u32));
+    i = i + 1;
+  }
+  let _ = buf_write_byte(eth_out, 12 as u32, buf_read_byte(body, 6 as u32));
+  let _ = buf_write_byte(eth_out, 13 as u32, buf_read_byte(body, 7 as u32));
+  i = 0;
+  let _ = dh_memcpy_off(eth_out, 14 as u32, body, 8 as u32, payload_len as u32);   // eth_len <= eth_max checked above
+  return eth_len;
+}
+
+// netif backend TX: Ethernet frame -> encrypted MPDU -> radio. Caller
+// (every netif_send_frame user) already holds DWC2_MUTEX_ID, exactly
+// as for the wired backends.
+fn wifi_link_send_eth(eth: mut ref i64, eth_len: i64) -> i64 {
+  let link: mut ref i64 = wifi_link_state_scratch_get();
+  let frame: mut ref i64 = wifi_link_tx_frame_scratch_get();
+  let seq: i64 = buf_read_u16_le(link, WIFI_LINK_TX_SEQ_OFF) as i64;
+  let pw0: u32 = mmio_read_u32(TIMER_CLO);
+  let mpdu_len: i64 = wifi_link_build_mpdu(link, eth, eth_len, frame);   // 802.11 header + software CCMP
+  let pw1: u32 = mmio_read_u32(TIMER_CLO);
+  let _ = kuprof_add(9 as u32, wrapping_sub(pw1, pw0));    // TX build + CCMP encrypt
+  if mpdu_len < 0 { return 0 - 1; }
+  // is_broadcast=0 even for a broadcast Ethernet destination: in an
+  // infrastructure BSS every STA->AP frame is unicast to the AP at the
+  // MAC layer (A1=BSSID), so it must be ACKed/retried like one.
+  let st: i64 = wifi_radio_tx_frame(wifi_radio_get_devaddr(), wifi_radio_get_mps_out(), frame, mpdu_len, 0, seq);
+  let _ = wifi_tx_sectype_next_set(0 as u32);   // one-shot: never leaks onto EAPOL/management TX
+  let _ = kuprof_add(10 as u32, wrapping_sub(mmio_read_u32(TIMER_CLO), pw1));   // TX descriptor + USB bulk OUT
+  let _ = kuprof_add(11 as u32, 1 as u32);                                       // TX frames
+  if st != 0 { return 0 - 1; }
+  return 0;
+}
+
+// netif backend RX: one radio poll; returns an Ethernet frame length,
+// or 0 - 1 if nothing for us arrived this poll.
+fn wifi_link_recv_eth(out_buf: mut ref i64, max_len: i64) -> i64 {
+  let link: mut ref i64 = wifi_link_state_scratch_get();
+  let frame: mut ref i64 = wifi_link_rx_frame_scratch_get();
+  let rx_len: i64 = wifi_radio_rx_frame(wifi_radio_get_devaddr(), wifi_radio_get_mps_in(), frame);
+  if rx_len < 0 { return 0 - 1; }
+  let eth_len: i64 = wifi_link_parse_mpdu(link, frame, rx_len, out_buf, max_len);
+  if eth_len == (0 - 2) {
+    let _ = wifi_link_down(2);
+    return 0 - 1;
+  }
+  // EAPOL-Key after association = Group Key Handshake (GTK rekey).
+  if (eth_len >= 14 + 95) && (buf_read_u16_be(out_buf, 12) == (0x888E as u32)) {
+    let _ = wifi_group_rekey_handle(link, out_buf, eth_len);
+    return 0 - 1;   // consumed
+  }
+  return eth_len;
+}
+
+fn wifi_group_rekey_handle(link: mut ref i64, eth: mut ref i64, eth_len: i64) -> i64 {
+  let eap: mut ref i64 = dhruva_scratch_slot(35, 512);
+  let n: i64 = if (eth_len - 14) > 512 { 512 } else { eth_len - 14 };
+  let _ = buf_copy_bytes(eap, 0 as u32, eth, 14 as u32, n as u32);
+  let reply: mut ref i64 = dhruva_scratch_slot(36, 128);
+  let gtk: mut ref i64 = dhruva_scratch_slot(37, 32);
+  let gl: i64 = wpa_hs_process_group_msg1(eap, n, reply, gtk);
+  if gl <= 0 {
+    let _ = uart_puts("wifi: group key message REJECTED (code ");
+    let _ = uart_put_i64(gl);
+    let _ = uart_puts(") -- not answered\n");
+    return 0 - 1;
+  }
+  let i: i64 = 0;
+  while i < gl { let _ = buf_write_byte(link, (WIFI_LINK_GTK_OFF + i) as u32, buf_read_byte(gtk, i as u32)); i = i + 1; }
+  let _ = buf_write_byte(link, WIFI_LINK_GTK_LEN_OFF as u32, gl as u32);
+  let _ = buf_write_byte(link, WIFI_LINK_RX_GRP_VALID_OFF as u32, 0 as u32);   // new key: group replay tracking restarts
+  let bss: mut ref i64 = dhruva_scratch_slot(38, 8);
+  i = 0;
+  while i < 6 { let _ = buf_write_byte(bss, i as u32, buf_read_byte(link, (WIFI_LINK_BSSID_OFF + i) as u32)); i = i + 1; }
+  if wifi_hwcrypt_on_get() == (1 as u32) {
+    let kid: u32 = wifi_gtk_keyid_get();
+    let _ = wifi_rtl_cam_write_entry(wifi_radio_get_devaddr(), kid, kid, 1 as u32, bss, gtk);
+  }
+  // Reply 2/2 as an Ethernet frame to the AP (sent CCMP-protected).
+  let fr: mut ref i64 = dhruva_scratch_slot(39, 128);
+  i = 0;
+  while i < 6 {
+    let _ = buf_write_byte(fr, i as u32, buf_read_byte(bss, i as u32));
+    let _ = buf_write_byte(fr, (6 + i) as u32, buf_read_byte(link, (WIFI_LINK_OWN_MAC_OFF + i) as u32));
+    i = i + 1;
+  }
+  let _ = buf_write_byte(fr, 12 as u32, 0x88 as u32);
+  let _ = buf_write_byte(fr, 13 as u32, 0x8E as u32);
+  let _ = buf_copy_bytes(fr, 14 as u32, reply, 0 as u32, 99 as u32);
+  let st: i64 = wifi_link_send_eth(fr, 14 + 99);
+  // 2026-11-29 diagnostics: the first real-HW rekey ended in DEAUTH reason
+  // 16 although both replies were sent -- log what came in and went out.
+  let _ = uart_puts("wifi: rekey DIAG msg1 key_info=0x");
+  let _ = uart_put_hex32(buf_read_u16_be(eap, 5 as u32));
+  let _ = uart_puts(" replay=");
+  let ri: i64 = 0;
+  while ri < 8 { let _ = uart_put_hex_byte(buf_read_byte(eap, (9 + ri) as u32)); ri = ri + 1; }
+  let _ = uart_puts(" eapol_ver=");
+  let _ = uart_put_i64(buf_read_byte(eap, 0 as u32) as i64);
+  let _ = uart_puts(" reply2/2=");
+  ri = 0;
+  while ri < 99 { let _ = uart_put_hex_byte(buf_read_byte(reply, ri as u32)); ri = ri + 1; }
+  let _ = uart_puts("\n");
+  let _ = uart_puts("wifi: group key rekey handled (keyid=");
+  let _ = uart_put_i64(wifi_gtk_keyid_get() as i64);
+  let _ = uart_puts(if st == 0 { ", reply 2/2 sent)\n" } else { ", reply 2/2 TX FAILED)\n" });
+  return 0;
+}
+
+// Known-answer + round-trip tests for the data path. Runs from
+// `wifi selftest` (and boot when boot_debug_enabled()). Uses its own
+// link-state blob, never the live one.
+//
+// Vector 1: IEEE 802.11 CCMP test vector (TK c97c1f67..., PN
+// 0xB5039776E70C, 24-byte header 08 48 c3 2c ...) -- expected CCMP
+// header, ciphertext and MIC exactly as published; an independent
+// Python model (cryptography.hazmat AESCCM + the AAD/nonce rules above)
+// reproduced them byte for byte first.
+// Vector 2: wifi_link_build_mpdu on a fixed Ethernet frame/TK/MACs vs
+// the same Python model's output (PN 1, seq 5).
+// Vector 3: wifi_link_parse_mpdu on a Python-built FromDS frame (PN 7)
+// -> exact Ethernet frame; then the identical frame again must be
+// rejected as a replay, and a one-bit-corrupted copy with a fresh PN
+// must fail the MIC.
+fn wifi_ccmp_self_test() -> i64 {
+  let ok: i64 = 1;
+
+  // --- Vector 1 ---
+  let tk1: [u8; 16] = [0xc9 as u8, 0x7c as u8, 0x1f as u8, 0x67 as u8, 0xce as u8, 0x37 as u8, 0x11 as u8, 0x85 as u8, 0x51 as u8, 0x4a as u8, 0x8a as u8, 0x19 as u8, 0xf2 as u8, 0xbd as u8, 0xd5 as u8, 0x2f as u8];
+  let hdr1: [u8; 24] = [0x08 as u8, 0x48 as u8, 0xc3 as u8, 0x2c as u8, 0x0f as u8, 0xd2 as u8, 0xe1 as u8, 0x28 as u8, 0xa5 as u8, 0x7c as u8, 0x50 as u8, 0x30 as u8, 0xf1 as u8, 0x84 as u8, 0x44 as u8, 0x08 as u8, 0xab as u8, 0xae as u8, 0xa5 as u8, 0xb8 as u8, 0xfc as u8, 0xba as u8, 0x80 as u8, 0x33 as u8];
+  let ccmph1: [u8; 8] = [0x0c as u8, 0xe7 as u8, 0x00 as u8, 0x20 as u8, 0x76 as u8, 0x97 as u8, 0x03 as u8, 0xb5 as u8];
+  let pt1: [u8; 20] = [0xf8 as u8, 0xba as u8, 0x1a as u8, 0x55 as u8, 0xd0 as u8, 0x2f as u8, 0x85 as u8, 0xae as u8, 0x96 as u8, 0x7b as u8, 0xb6 as u8, 0x2f as u8, 0xb6 as u8, 0xcd as u8, 0xa8 as u8, 0xeb as u8, 0x7e as u8, 0x78 as u8, 0xa0 as u8, 0x50 as u8];
+  let ct1: [u8; 28] = [0xf3 as u8, 0xd0 as u8, 0xa2 as u8, 0xfe as u8, 0x9a as u8, 0x3d as u8, 0xbf as u8, 0x23 as u8, 0x42 as u8, 0xa6 as u8, 0x43 as u8, 0xe4 as u8, 0x32 as u8, 0x46 as u8, 0xe8 as u8, 0x0c as u8, 0x3c as u8, 0x04 as u8, 0xd0 as u8, 0x19 as u8, 0x78 as u8, 0x45 as u8, 0xce as u8, 0x0b as u8, 0x16 as u8, 0xf9 as u8, 0x76 as u8, 0x23 as u8];
+  let f1: mut ref i64 = dhruva_alloc_bytes(64);
+  let key1: mut ref i64 = dhruva_alloc_bytes(16);
+  let body1: mut ref i64 = dhruva_alloc_bytes(32);
+  let aad1: mut ref i64 = dhruva_alloc_bytes(32);
+  let nonce1: mut ref i64 = dhruva_alloc_bytes(16);
+  let tag1: mut ref i64 = dhruva_alloc_bytes(16);
+  let i: i64 = 0;
+  while i < 16 { let _ = buf_write_byte(key1, i as u32, tk1[i] as u32); i = i + 1; }
+  i = 0;
+  while i < 24 { let _ = buf_write_byte(f1, i as u32, hdr1[i] as u32); i = i + 1; }
+  i = 0;
+  while i < 8 { let _ = buf_write_byte(f1, (24 + i) as u32, ccmph1[i] as u32); i = i + 1; }
+  i = 0;
+  while i < 20 { let _ = buf_write_byte(body1, i as u32, pt1[i] as u32); i = i + 1; }
+  let al1: i64 = wifi_ccmp_build_aad_nonce(f1, 24, 0, aad1, nonce1);
+  if al1 != 22 { ok = 0; }
+  if aes_ccmp_encrypt(key1, nonce1, aad1, al1, body1, 20, body1, tag1) != 0 { ok = 0; }
+  i = 0;
+  while i < 20 { if buf_read_byte(body1, i as u32) != (ct1[i] as u32) { ok = 0; } i = i + 1; }
+  i = 0;
+  while i < 8 { if buf_read_byte(tag1, i as u32) != (ct1[20 + i] as u32) { ok = 0; } i = i + 1; }
+  if aes_ccmp_decrypt(key1, nonce1, aad1, al1, body1, 20, tag1, body1) != 0 { ok = 0; }
+  i = 0;
+  while i < 20 { if buf_read_byte(body1, i as u32) != (pt1[i] as u32) { ok = 0; } i = i + 1; }
+
+  // --- Vector 2: build ---
+  let link: mut ref i64 = dhruva_alloc_bytes(WIFI_LINK_STATE_SIZE);
+  let bssid: [u8; 6] = [0x02 as u8, 0x11 as u8, 0x22 as u8, 0x33 as u8, 0x44 as u8, 0x55 as u8];
+  let own: [u8; 6] = [0x02 as u8, 0xaa as u8, 0xbb as u8, 0xcc as u8, 0xdd as u8, 0xee as u8];
+  let tk: mut ref i64 = dhruva_alloc_bytes(16);
+  let gtk: mut ref i64 = dhruva_alloc_bytes(16);
+  i = 0;
+  while i < 16 {
+    let _ = buf_write_byte(tk, i as u32, (0x10 + i) as u32);
+    let _ = buf_write_byte(gtk, i as u32, (0x30 + i) as u32);
+    i = i + 1;
+  }
+  let _ = wifi_link_install(link, ref bssid, ref own, tk, gtk, 16, 5);
+  // Ethernet: dst ff..ff, src own, IPv4, 10-byte payload 00..09.
+  let eth: mut ref i64 = dhruva_alloc_bytes(64);
+  i = 0;
+  while i < 6 {
+    let _ = buf_write_byte(eth, i as u32, 0xff as u32);
+    let _ = buf_write_byte(eth, (6 + i) as u32, own[i] as u32);
+    i = i + 1;
+  }
+  let _ = buf_write_byte(eth, 12 as u32, 0x08 as u32);
+  let _ = buf_write_byte(eth, 13 as u32, 0x00 as u32);
+  i = 0;
+  while i < 10 { let _ = buf_write_byte(eth, (14 + i) as u32, i as u32); i = i + 1; }
+  let mpdu: mut ref i64 = dhruva_alloc_bytes(128);
+  let mlen: i64 = wifi_link_build_mpdu(link, eth, 24, mpdu);
+  let exp2: [u8; 58] = [0x08 as u8, 0x41 as u8, 0x00 as u8, 0x00 as u8, 0x02 as u8, 0x11 as u8, 0x22 as u8, 0x33 as u8, 0x44 as u8, 0x55 as u8, 0x02 as u8, 0xaa as u8, 0xbb as u8, 0xcc as u8, 0xdd as u8, 0xee as u8, 0xff as u8, 0xff as u8, 0xff as u8, 0xff as u8, 0xff as u8, 0xff as u8, 0x50 as u8, 0x00 as u8, 0x01 as u8, 0x00 as u8, 0x00 as u8, 0x20 as u8, 0x00 as u8, 0x00 as u8, 0x00 as u8, 0x00 as u8, 0xb1 as u8, 0x59 as u8, 0xb7 as u8, 0x3d as u8, 0x17 as u8, 0x3b as u8, 0x7b as u8, 0x20 as u8, 0x2e as u8, 0x7a as u8, 0x0d as u8, 0xef as u8, 0x2a as u8, 0xaf as u8, 0x9b as u8, 0x43 as u8, 0x36 as u8, 0x38 as u8, 0xb9 as u8, 0xa2 as u8, 0x46 as u8, 0x32 as u8, 0xa6 as u8, 0x07 as u8, 0x57 as u8, 0x83 as u8];
+  if mlen != 58 { ok = 0; }
+  i = 0;
+  while i < 58 { if buf_read_byte(mpdu, i as u32) != (exp2[i] as u32) { ok = 0; } i = i + 1; }
+  if (buf_read_u16_le(link, WIFI_LINK_TX_SEQ_OFF) as i64) != 6 { ok = 0; }
+
+  // --- Vector 3: parse ---
+  let rx3: [u8; 58] = [0x08 as u8, 0x42 as u8, 0x00 as u8, 0x00 as u8, 0x02 as u8, 0xaa as u8, 0xbb as u8, 0xcc as u8, 0xdd as u8, 0xee as u8, 0x02 as u8, 0x11 as u8, 0x22 as u8, 0x33 as u8, 0x44 as u8, 0x55 as u8, 0x02 as u8, 0x99 as u8, 0x88 as u8, 0x77 as u8, 0x66 as u8, 0x55 as u8, 0x90 as u8, 0x00 as u8, 0x07 as u8, 0x00 as u8, 0x00 as u8, 0x20 as u8, 0x00 as u8, 0x00 as u8, 0x00 as u8, 0x00 as u8, 0xd8 as u8, 0x91 as u8, 0x1b as u8, 0x75 as u8, 0x7a as u8, 0x74 as u8, 0x32 as u8, 0x51 as u8, 0xac as u8, 0x98 as u8, 0x7b as u8, 0xf0 as u8, 0x84 as u8, 0x4b as u8, 0x38 as u8, 0x8f as u8, 0x68 as u8, 0xdf as u8, 0xd9 as u8, 0x3f as u8, 0x64 as u8, 0x1e as u8, 0x62 as u8, 0xaa as u8, 0x5a as u8, 0xd2 as u8];
+  let rxf: mut ref i64 = dhruva_alloc_bytes(128);
+  i = 0;
+  while i < 58 { let _ = buf_write_byte(rxf, i as u32, rx3[i] as u32); i = i + 1; }
+  let eth_out: mut ref i64 = dhruva_alloc_bytes(64);
+  let elen: i64 = wifi_link_parse_mpdu(link, rxf, 58, eth_out, 64);
+  let exp3: [u8; 24] = [0x02 as u8, 0xaa as u8, 0xbb as u8, 0xcc as u8, 0xdd as u8, 0xee as u8, 0x02 as u8, 0x99 as u8, 0x88 as u8, 0x77 as u8, 0x66 as u8, 0x55 as u8, 0x08 as u8, 0x00 as u8, 0xa0 as u8, 0xa1 as u8, 0xa2 as u8, 0xa3 as u8, 0xa4 as u8, 0xa5 as u8, 0xa6 as u8, 0xa7 as u8, 0xa8 as u8, 0xa9 as u8];
+  if elen != 24 { ok = 0; }
+  i = 0;
+  while i < 24 { if buf_read_byte(eth_out, i as u32) != (exp3[i] as u32) { ok = 0; } i = i + 1; }
+  // Same frame again: replay.
+  if wifi_link_parse_mpdu(link, rxf, 58, eth_out, 64) != (0 - 1) { ok = 0; }
+  // Fresh (higher) PN but a flipped ciphertext bit: MIC failure, and
+  // the replay window must NOT have advanced to that PN.
+  let _ = buf_write_byte(rxf, 24 as u32, 0x08 as u32); // PN0 7 -> 8
+  let _ = buf_write_byte(rxf, 40 as u32, buf_read_byte(rxf, 40 as u32) ^ (1 as u32));
+  if wifi_link_parse_mpdu(link, rxf, 58, eth_out, 64) != (0 - 1) { ok = 0; }
+  // non-QoS unicast replay state now lives in per-TID slot 16
+  if buf_read_byte(wifi_rx_tid_pn_ptr(16), 0 as u32) != (7 as u32) { ok = 0; }
+  // A deauth from our AP to us is reported as such.
+  let deauth: mut ref i64 = dhruva_alloc_bytes(32);
+  i = 0;
+  while i < 26 { let _ = buf_write_byte(deauth, i as u32, 0 as u32); i = i + 1; }
+  let _ = buf_write_byte(deauth, 0 as u32, 0xc0 as u32);
+  i = 0;
+  while i < 6 {
+    let _ = buf_write_byte(deauth, (4 + i) as u32, own[i] as u32);
+    let _ = buf_write_byte(deauth, (10 + i) as u32, bssid[i] as u32);
+    let _ = buf_write_byte(deauth, (16 + i) as u32, bssid[i] as u32);
+    i = i + 1;
+  }
+  if wifi_link_parse_mpdu(link, deauth, 26, eth_out, 64) != (0 - 2) { ok = 0; }
+
+  let _ = uart_puts("WIFI: CCMP data path (IEEE 802.11 CCMP vector, ToDS build, FromDS parse, replay + MIC-tamper rejection, deauth)");
+  if ok == 1 { let _ = uart_puts(" (PASS)\n"); } else { let _ = uart_puts(" (FAIL)\n"); }
+  return ok;
+}
+
+// 2026-11-29: leave properly before re-joining. The board used to drop its
+// own link state without telling the AP; the AP still held the old
+// association and ignored the new authentication (real HW: a second `wifi
+// join` failed with "no response from the AP" until reboot). Send an
+// unprotected Deauthentication, reason 3 (STA leaving) -- the board does
+// not negotiate management-frame protection.
+fn wifi_send_deauth_leaving() -> i64 {
+  let st: mut ref i64 = wifi_link_state_scratch_get();
+  if ptr_to_u32(st) == (0 as u32) { return 0; }
+  if buf_read_byte(st, WIFI_LINK_CONNECTED_OFF as u32) != (1 as u32) { return 0; }
+  let f: mut ref i64 = dhruva_scratch_slot(64, 32);
+  let _ = buf_write_byte(f, 0 as u32, 0xC0 as u32);   // FC: management / deauthentication
+  let _ = buf_write_byte(f, 1 as u32, 0 as u32);
+  let _ = buf_write_byte(f, 2 as u32, 0 as u32);      // duration
+  let _ = buf_write_byte(f, 3 as u32, 0 as u32);
+  let i: i64 = 0;
+  while i < 6 {
+    let b: u32 = buf_read_byte(st, (WIFI_LINK_BSSID_OFF + i) as u32);
+    let _ = buf_write_byte(f, (4 + i) as u32, b);                                   // A1 = AP
+    let _ = buf_write_byte(f, (10 + i) as u32, buf_read_byte(st, (WIFI_LINK_OWN_MAC_OFF + i) as u32)); // A2 = us
+    let _ = buf_write_byte(f, (16 + i) as u32, b);                                  // A3 = BSSID
+    i = i + 1;
+  }
+  let seq: i64 = buf_read_u16_le(st, WIFI_LINK_TX_SEQ_OFF) as i64;
+  let _ = buf_write_u16_le(f, 22, ((seq & 0xfff) << 4) as u32);
+  let _ = buf_write_u16_le(st, WIFI_LINK_TX_SEQ_OFF, ((seq + 1) & 0xfff) as u32);
+  let _ = buf_write_u16_le(f, 24, 3 as u32);          // reason 3: deauthenticated because STA is leaving
+  let txst: i64 = wifi_radio_tx_frame(wifi_radio_get_devaddr(), wifi_radio_get_mps_out(), f, 26, 0, seq);
+  let _ = uart_puts(if txst == 0 { "wifi: sent Deauthentication (leaving) to the AP before re-joining\n" } else { "wifi: Deauthentication TX failed (re-joining anyway)\n" });
+  return txst;
+}
+
+fn wifi_real_join() -> i64 {
+  let _ = wifi_rxq_release();   // 2026-11-30: the join polls bulk-IN on channel 0
+  let _ = wifi_send_deauth_leaving();
+  let _ = wifi_config_password_ensure();   // lazy: first use decrypts (PBKDF2 once)
+  // 2026-11-26: a (re)join tears down any existing data-path link
+  // first -- its keys/PNs belong to the old association.
+  let _ = wifi_link_down(1);
+  let ssid_len: i64 = wifi_config_ssid_len_get() as i64;
+  let password_len: i64 = wifi_config_password_len_get() as i64;
+  if ssid_len == 0 {
+    let _ = uart_puts("wifi join: no SSID configured (critconfig set wifi_ssid <name>, reboot, then retry)\n");
+    return 0 - 1;
+  }
+  if password_len == 0 {
+    let _ = uart_puts("wifi join: no password configured (critconfig set wifi_password <pw> --encrypted, then retry)\n");
+    return 0 - 1;
+  }
+  if wifi_radio_init_rtl8188cu() == 0 {
+    let _ = uart_puts("wifi join: no USB WiFi device enumerated\n");
+    return 0 - 1;
+  }
+
+  let ssid: [u8; 32] = [0 as u8; 32];
+  let si: i64 = 0;
+  while si < ssid_len {
+    ssid[si] = buf_read_byte(wifi_config_ssid_buf_ptr(), si as u32) as u8;
+    si = si + 1;
+  }
+
+  // BUG FOUND 2026-11-16 (full heap-leak audit): every dhruva_alloc_
+  // bytes call in this function leaked once per `wifi join` invocation
+  // (one-shot per call, not a per-poll leak, but `wifi join` was run
+  // many times tonight -- see scratch_state.S's own comment on
+  // wifi_join_password_scratch_addr).
+  let password_heap: mut ref i64 = wifi_join_password_scratch_get();
+  let pwi: i64 = 0;
+  while pwi < password_len {
+    let _ = buf_write_byte(password_heap, pwi as u32, buf_read_byte(wifi_config_password_buf_ptr(), pwi as u32));
+    pwi = pwi + 1;
+  }
+  let ssid_heap: mut ref i64 = wifi_join_ssid_scratch_get();
+  let shi: i64 = 0;
+  while shi < ssid_len {
+    let _ = buf_write_byte(ssid_heap, shi as u32, ssid[shi] as u32);
+    shi = shi + 1;
+  }
+  // Standard WPA2-PSK key derivation: PBKDF2-HMAC-SHA1, the SSID as
+  // salt, 4096 iterations, 256-bit output -- IEEE 802.11-2020 Annex
+  // J.4.1's own formula, the same one every real WPA2 client uses.
+  let pmk: mut ref i64 = wifi_join_pmk_scratch_get();
+  let _ = pbkdf2_hmac_sha1(password_heap, password_len, ssid_heap, ssid_len, 4096, pmk, 32);
+
+  let devaddr: u32 = wifi_radio_get_devaddr();
+  let mps_out: u32 = wifi_radio_get_mps_out();
+  let mps_in: u32 = wifi_radio_get_mps_in();
+  let own_mac: [u8; 6] = wifi_real_own_mac();
+
+  // DIAGNOSTIC/INSURANCE (2026-11-20): force the bulk-OUT endpoint's data
+  // toggle back to a spec-guaranteed DATA0 state on BOTH host and device
+  // before this join attempt's first bulk-OUT TX -- see dwc2_build_clear_
+  // feature_endpoint_halt_setup's own header comment for the full "why".
+  // No observable harm if the toggle was already in sync (CLEAR_FEATURE
+  // on an endpoint that isn't halted just resets toggle, a documented,
+  // idempotent no-op otherwise); if it wasn't, this is the one spec-
+  // defined fix that doesn't depend on figuring out how it drifted.
+  let wifi_out_epaddr: u32 = usb_wifi_get_bulk_out_epaddr();
+  let _ = dwc2_build_clear_feature_endpoint_halt_setup(wifi_out_epaddr);
+  let clear_halt_status: i64 = dwc2_control_no_data(devaddr, mps_out);
+  let _ = usb_wifi_set_out_toggle(0 as u32);
+  let _ = uart_puts("wifi join DIAG: pre-join CLEAR_FEATURE(ENDPOINT_HALT) on bulk-OUT ep, status=");
+  let _ = uart_put_hex32(clear_halt_status as u32);
+  let _ = uart_puts(" (0=ok, forces DATA0 toggle sync on both host+device)\n");
+  // 2026-11-28: the bulk-IN pipe too. Real HW: after a long WiFi upload,
+  // RX went permanently silent (beacon/rx_ok counters frozen, 0 frames on
+  // every channel, `wifi join` never heard a probe response) while control
+  // and TX still worked -- the signature of an IN data-toggle desync, where
+  // the host discards every packet as a retransmission. Re-sync both ends.
+  let wifi_in_epaddr: u32 = usb_wifi_get_bulk_in_epaddr();
+  let _ = dwc2_build_clear_feature_endpoint_halt_setup(wifi_in_epaddr | (0x80 as u32));
+  let clear_in_status: i64 = dwc2_control_no_data(devaddr, mps_out);
+  let _ = usb_wifi_set_in_toggle(0 as u32);
+  let _ = uart_puts("wifi join DIAG: pre-join CLEAR_FEATURE(ENDPOINT_HALT) on bulk-IN ep, status=");
+  let _ = uart_put_hex32(clear_in_status as u32);
+  let _ = uart_puts("\n");
+
+  let _ = uart_puts("wifi join: scanning for configured SSID on channels 1/6/11...\n");
+  let bssid: [u8; 6] = [0 as u8; 6];
+  let scan_rates: [u8; 16] = [0 as u8; 16];
+  let scan_result: WifiScanResult = wifi_scan_for_ssid(devaddr, mps_out, mps_in, ref own_mac, ref ssid, ssid_len, mut ref bssid, mut ref scan_rates);
+  if scan_result.found != 1 {
+    let _ = uart_puts("wifi join: never heard a Probe Response for the configured SSID\n");
+    return 0 - 1;
+  }
+  let _ = uart_puts("wifi join: found AP, starting join sequence\n");
+
+  // 2026-11-16: wifi_scan_for_ssid just above already got a real,
+  // RSN-confirmed Probe Response from this exact BSSID -- skip the
+  // redundant second probe request (see wpa2_join_start_skip_probe's
+  // own header comment for the live diagnostic that found this) and go
+  // straight to Authentication.
+  let ctx: mut ref i64 = wifi_join_ctx_scratch_get();
+  let preq: [u8; 80] = [0 as u8; 80];
+  let preq_len: i64 = wpa2_join_start_skip_probe(ctx, ref bssid, ref own_mac, ref ssid, ssid_len, scan_result.cap_info, ref scan_rates, scan_result.rates_len, mut ref preq);
+  let preq_heap: mut ref i64 = wifi_join_preq_scratch_get();
+  let p1i: i64 = 0;
+  while p1i < preq_len {
+    let _ = buf_write_byte(preq_heap, p1i as u32, preq[p1i] as u32);
+    p1i = p1i + 1;
+  }
+  // BUG FOUND 2026-11-20 (real usbmon capture, same capture that fixed
+  // the TX descriptor's MACID/RATE_ID fields): immediately before every
+  // single Auth Request bulk-OUT transfer, the real, working driver
+  // issues SIX single-byte vendor control writes to REG_BSSID (0x0618)
+  // and its following 5 bytes -- the captured values (19 21 e1 69 e1
+  // for bytes 1-5) are an exact byte-for-byte match for this exact
+  // join's target AP, B0:19:21:E1:69:E1. DhruvaOS only ever wrote
+  // REG_BSSID AFTER a successful association completed (see the
+  // "is bssid accounted?" fix a few hundred lines below this same
+  // function, 2026-11-16) -- which, since Auth never succeeds, means
+  // this register was NEVER written during the entire join attempt,
+  // every single time, for this whole investigation. Moved the write
+  // here, immediately before the Auth Request TX, matching the real
+  // driver's own proven ordering exactly rather than deferring it to
+  // "after the handshake, which never arrives."
+  let bssid_pre_auth_heap: mut ref i64 = wifi_join_bssid_scratch_get();
+  let bpa_i: i64 = 0;
+  while bpa_i < 6 {
+    let _ = rtl_reg_write8(devaddr, mps_out, (RTL_AP_REG_BSSID as i64 + bpa_i) as u32, bssid[bpa_i] as u32);
+    bpa_i = bpa_i + 1;
+  }
+
+  // DIAGNOSTIC (2026-11-20, live register snapshot): REG_TXPAUSE (0x522)
+  // is a per-queue "pause MAC TX queue" byte -- 0xFF pauses everything,
+  // 0x00 is fully unpaused (confirmed against the real rtl8192cu driver,
+  // hw.c/phy.c, which both toggle this same register during calibration
+  // and restore it afterward). If any bit covering the management queue
+  // stayed set after the LC-calibrate/IQK save-restore sequence, the Auth
+  // Request would sit in the chip's own TX buffer forever -- the USB
+  // bulk-OUT transfer completes fine (just moving bytes into chip
+  // memory), but the MAC's own queue-pause gate would silently prevent
+  // it from ever being serviced, exactly matching "USB OK, nothing on
+  // air." Reading this (and REG_CR's MACTXEN bit, BIT(6)) HERE, right
+  // before the TX call, is timing-safe -- it happens before transmission,
+  // not in the SIFS-critical gap between TX and the first RX poll (see
+  // this function's own next comment on why THAT gap must stay clean).
+  let pre_tx_txpause: u32 = rtl_reg_read8(devaddr, mps_out, 0x0522 as u32);
+  let pre_tx_cr: u32 = rtl_reg_read16(devaddr, mps_out, 0x0100 as u32);
+  let _ = uart_puts("wifi join DIAG: pre-Auth-TX REG_TXPAUSE(0x522)=0x");
+  let _ = uart_put_hex32(pre_tx_txpause);
+  let _ = uart_puts(" REG_CR(0x100)=0x");
+  let _ = uart_put_hex32(pre_tx_cr);
+  let _ = uart_puts(" (TXPAUSE expect 0x00=unpaused, CR bit6 expect 1=MACTXEN)\n");
+
+  // DIAGNOSTIC (2026-11-16): unlike wifi_scan_for_ssid's own probe-
+  // request TX (which explicitly captures and prints its result), this
+  // Auth Request TX's return value was silently discarded -- if THIS
+  // transfer itself never completes at the USB/chip level, we'd wait
+  // pointlessly for a response to a frame that was never really sent,
+  // indistinguishable from "sent fine, AP just never replied" in every
+  // diagnostic gathered so far.
+  let auth_tx_result: i64 = wifi_radio_tx_frame(devaddr, mps_out, preq_heap, preq_len, 0, 1);
+  // BUG FOUND 2026-11-19: see wpa2_join_step_mgmt's own matching fix
+  // for the full "why" -- this specific gap (between TX completing and
+  // the very first RX poll below) is the single most time-critical one
+  // in the whole join sequence: a real Auth Response is SIFS-timed,
+  // arriving within microseconds to low-single-digit milliseconds of
+  // the AP finishing reception of our frame. Printing here first, even
+  // once, pushes the first poll back by however long these ~3 uart_
+  // puts/put_i64 calls take -- gated the same way as the hot-path
+  // prints so this starts polling as fast as this driver can manage.
+  if boot_debug_enabled() == 1 {
+    let _ = uart_puts("wifi join DIAG: Auth Request TX result=");
+    let _ = uart_put_i64(auth_tx_result);
+    let _ = uart_puts(" (0=XFERCOMPL confirmed, -1=channel-0 never completed)\n");
+  }
+
+  let rx_heap: mut ref i64 = wifi_join_rx_scratch_get();
+  let rx_fixed: [u8; 256] = [0 as u8; 256];
+  let mgmt_out: [u8; 110] = [0 as u8; 110];
+  let mgmt_heap: mut ref i64 = wifi_join_mgmt_scratch_get();
+
+  let seq: i64 = 2;
+  // BUG FOUND 2026-11-23 (after the endpoint-routing fix proved, via a
+  // real monitor-mode capture, that Message 2 now reaches the AP
+  // byte-perfect with an independently-verified-correct MIC -- see
+  // this round's own capture analysis -- yet the AP STILL never sends
+  // Message 3): 802.11-2016 Sec 10.3.2.11 requires a QoS data frame to
+  // use its OWN per-TID sequence-number space, separate from the
+  // single counter non-QoS/management frames share. This driver's
+  // only QoS data frames (EAPOL Message 2/4, tagged AC_VO) were
+  // instead continuing the SAME `seq` counter already used for Probe/
+  // Auth/Assoc (confirmed live: "wrapped DATA frame header (seq
+  // param=3)" directly after Assoc's own seq=2) -- a brand-new
+  // station's first-ever QoS/TID=6 frame arriving with a sequence
+  // number that implies 3 PRIOR frames on that same TID is exactly
+  // the kind of anomaly real AP firmware's own per-TID duplicate/
+  // reorder tracking can use to silently discard a frame without any
+  // visible rejection -- consistent with "cleanly transmitted, never
+  // acknowledged by Message 3" with no other explanation left
+  // standing. Separate counter, starts at 0 like any STA's first use
+  // of a fresh TID.
+  let data_seq: i64 = 0;
+  let mgmt_iter: i64 = 0;
+  let in_eapol: i64 = 0;
+  // 2026-11-16: starting state is now WAIT_AUTH_RESP (wpa2_join_start_
+  // skip_probe), not WAIT_PROBE_RESP -- must match or the very first
+  // real transition's own budget-reset check below compares against
+  // the wrong baseline.
+  let mgmt_state_before: i64 = WPA2_JOIN_WAIT_AUTH_RESP;
+  // DIAGNOSTIC (2026-11-16): if this loop still gives up, report how
+  // many real bulk-IN frames were actually seen and which state it was
+  // stuck in -- distinguishes "genuinely nothing arrived" (rx_seen_
+  // count stays near 0, points at a TX/RF-level problem with our own
+  // auth/assoc request never reaching the AP or the AP never replying
+  // at all) from "frames arrived but kept getting filtered out" (high
+  // rx_seen_count, points at a remaining bug in the BSSID/subtype match
+  // itself, e.g. the stored BSSID or the frame's own addressing).
+  let rx_seen_count: i64 = 0;
+  let auth_tries: i64 = 1;
+  while (in_eapol == 0) && (mgmt_iter < WIFI_RX_POLL_CAP) {
+    // 2026-10-25 fix: same gap, same reason -- see wifi_scan_for_ssid's
+    // own identical fix's header comment above for the full "why".
+    if hardware_is_real_hw_get() == (1 as u32) {
+      let _ = watchdog_kick();
+    }
+    let rx_len: i64 = wifi_radio_rx_frame(devaddr, mps_in, rx_heap);
+    if rx_len >= 0 {
+      rx_seen_count = rx_seen_count + 1;
+      // See wifi_scan_for_ssid's own identical 2026-11-16 fix comment:
+      // use the TRUNCATED length, not the original rx_len -- this is
+      // the exact call site the live panic ("index out of bounds: 295,
+      // len 256") happened in, on the very first real Beacon/Probe-Resp
+      // over 256 bytes this driver ever actually received.
+      let fixed_len: i64 = wifi_heap_to_fixed256(rx_heap, rx_len, mut ref rx_fixed);
+      let r: Wpa2JoinResult = wpa2_join_step_mgmt(ctx, ref rx_fixed, fixed_len, seq, mut ref mgmt_out);
+      if r.failed == 1 {
+        let _ = uart_puts("wifi join: authentication/association refused by the AP\n");
+        return 0 - 1;
+      }
+      if r.tx_len > 0 {
+        let mi: i64 = 0;
+        while mi < r.tx_len {
+          let _ = buf_write_byte(mgmt_heap, mi as u32, mgmt_out[mi] as u32);
+          mi = mi + 1;
+        }
+        let _ = wifi_radio_tx_frame(devaddr, mps_out, mgmt_heap, r.tx_len, 0, seq);
+        seq = seq + 1;
+      }
+      if (r.state == WPA2_JOIN_WAIT_EAPOL_MSG1) && (in_eapol == 0) {
+        // Round 2026-11-22: fires exactly once, right on the WAIT_
+        // ASSOC_RESP -> WAIT_EAPOL_MSG1 transition -- same timing as
+        // the reference driver's own HW_VAR_ACK_PREAMBLE write inside
+        // update_capinfo (called from start_clnt_join right after a
+        // successful association, not per-frame). REG_RRSR+2 (0x442)
+        // is this chip's own ACK-preamble-format register
+        // (hal/rtl8192c/usb/usb_halinit.c's HW_VAR_ACK_PREAMBLE case,
+        // ground-truthed: `regTmp = (40MHz-primary-channel-offset)<<5;
+        // if(short) regTmp|=0x80; write8(REG_RRSR+2, regTmp)` -- this
+        // driver is 20MHz-only, so that offset term is always 0 here).
+        // usb_wifi_set_ap_short_preamble was just set inside the
+        // wpa2_join_step_mgmt call above, from the AP's own real
+        // advertised Capability Information.
+        let short_preamble_now: u32 = usb_wifi_get_ap_short_preamble();
+        let _ = rtl_reg_write8(devaddr, mps_out, 0x442 as u32, if short_preamble_now == (1 as u32) { 0x80 as u32 } else { 0 as u32 });
+        in_eapol = 1;
+      }
+      // BUG FOUND 2026-11-16 (live, immediately after the BSSID+subtype
+      // filters above): with the filters now correctly discarding
+      // every ambient frame that isn't the specific awaited response
+      // (lots of them, in a crowded 2.4GHz environment -- this exact
+      // antenna hears multiple frames per second), one shared WIFI_RX_
+      // POLL_CAP(50) budget split across THREE separate request/
+      // response round trips (Probe->Auth->Assoc) ran out before the
+      // real Assoc Response ever arrived ("association never completed
+      // (no response from the AP)", live, zero reject diagnostics --
+      // meaning every rejected poll was correctly-filtered noise, not
+      // a real AP refusal). Before the filters existed, this never
+      // showed up because the FIRST frame of any kind was wrongly
+      // accepted as whatever was awaited, burning only 1-3 iterations
+      // total for the whole exchange. Reset the counter on every real
+      // state transition so each round trip gets its own full budget,
+      // same fix shape as every other "shared timeout across multiple
+      // real round trips" bug this project has already found and fixed
+      // elsewhere (wifi_scan_for_ssid's own per-channel loop, etc.).
+      if r.state != mgmt_state_before {
+        mgmt_iter = 0 - 1;
+        mgmt_state_before = r.state;
+      }
+    }
+    // 2026-10-25 fix: same gap, same reason -- see
+    // wifi_scan_for_ssid's own identical fix's header comment above
+    // for the full "why" (removed a 500ms-per-miss scheduler-tick
+    // sleep that had nothing to do with the AP's real response time).
+    mgmt_iter = mgmt_iter + 1;
+    // 2026-11-29: retransmit the Authentication request when the AP stays
+    // silent, as Linux mac80211 does (IEEE80211_AUTH_MAX_TRIES = 3). Real
+    // HW: a join right after a reboot got no auth response once and the
+    // single-shot join failed.
+    if (in_eapol == 0) && (mgmt_iter >= WIFI_RX_POLL_CAP) && (mgmt_state_before == WPA2_JOIN_WAIT_AUTH_RESP) && (auth_tries < 3) {
+      auth_tries = auth_tries + 1;
+      let _ = uart_puts("wifi join: no authentication response, retrying (try ");
+      let _ = uart_put_i64(auth_tries);
+      let _ = uart_puts("/3)\n");
+      let _ = wifi_radio_tx_frame(devaddr, mps_out, preq_heap, preq_len, 0, seq);
+      seq = seq + 1;
+      mgmt_iter = 0;
+    }
+  }
+  if in_eapol == 0 {
+    let _ = uart_puts("wifi join DIAG: gave up in state=");
+    let _ = uart_put_i64(mgmt_state_before);
+    let _ = uart_puts(" (1=wait probe-resp 2=wait auth-resp 3=wait assoc-resp) rx_seen_count=");
+    let _ = uart_put_i64(rx_seen_count);
+    let _ = uart_puts(" over the last ");
+    let _ = uart_put_i64(mgmt_iter);
+    let _ = uart_puts(" polls\n");
+    let _ = uart_puts("wifi join: association never completed (no response from the AP)\n");
+    // DIAGNOSTIC (2026-11-20, live register snapshot, post-mortem): safe
+    // to read here regardless of timing -- the join attempt has already
+    // concluded, nothing further depends on SIFS-level timing. Compares
+    // directly against the pre-TX snapshot already printed above: if
+    // TXPAUSE or CR changed between the two reads, something altered the
+    // MAC's TX-enable state mid-attempt; if they match the pre-TX values
+    // and both already looked wrong there, the fault predates this join
+    // attempt entirely (inherited from MAC bring-up/calibration).
+    let post_txpause: u32 = rtl_reg_read8(devaddr, mps_out, 0x0522 as u32);
+    let post_cr: u32 = rtl_reg_read16(devaddr, mps_out, 0x0100 as u32);
+    let _ = uart_puts("wifi join DIAG: post-mortem REG_TXPAUSE(0x522)=0x");
+    let _ = uart_put_hex32(post_txpause);
+    let _ = uart_puts(" REG_CR(0x100)=0x");
+    let _ = uart_put_hex32(post_cr);
+    let _ = uart_puts("\n");
+    let _ = wifi_txtrace_dump();
+    return 0 - 1;
+  }
+  let _ = uart_puts("wifi join: associated, waiting for the 4-way handshake...\n");
+
+  let eapol_payload: [u8; 224] = [0 as u8; 224];
+  let eapol_rx_heap: mut ref i64 = wifi_join_eapol_rx_scratch_get();
+  let eapol_tx_heap: mut ref i64 = wifi_join_eapol_tx_scratch_get();
+  let eapol_tx_fixed: [u8; 224] = [0 as u8; 224];
+  let gtk_out: mut ref i64 = wifi_join_gtk_scratch_get();
+  let wrapped: [u8; 256] = [0 as u8; 256];
+  let wrapped_heap: mut ref i64 = wifi_join_wrapped_scratch_get();
+
+  let connected: i64 = 0;
+  let eapol_iter: i64 = 0;
+  let eapol_state_before: i64 = WPA2_JOIN_WAIT_EAPOL_MSG1;
+  // BUG FOUND 2026-11-22 (first-ever real association success, now
+  // stalled at "no EAPOL frames received"): unlike the Auth/Assoc wait
+  // loop just above (its own rx_seen_count, printed on failure), this
+  // loop had NO visibility into whether ANY frame arrives at all during
+  // this phase versus frames arriving but never parsing as EAPOL
+  // (data_frame_parse_eapol returning ok=0) -- the exact same "TX/RF
+  // problem" vs "frames arrived but got filtered" distinction that
+  // rx_seen_count already exists to make for Auth/Assoc. Added before
+  // guessing at a root cause blind.
+  let eapol_rx_seen_count: i64 = 0;
+  // BUG FOUND 2026-11-22 (first live eapol_rx_seen_count data: 42/50
+  // polls saw SOME frame, yet none parsed as EAPOL -- too coarse to
+  // tell "ambient Beacon/MGMT noise on a busy channel, correctly
+  // rejected by data_frame_parse_eapol's own ftype!=2 check" apart from
+  // "genuine DATA frames arrived but something else about them doesn't
+  // match". Classifies the FC type field directly (bits[3:2] of byte 0,
+  // same field data_frame_parse_eapol itself reads) before calling that
+  // parser, so the next real-HW run says which of these it actually is.
+  let eapol_data_type_count: i64 = 0;
+  // BUG CANDIDATE 2026-11-22 (eapol_state_before=5/wait-msg3 live data:
+  // MSG1 now processed and MSG2 sent, yet MSG3 never arrives within
+  // the full WIFI_RX_POLL_CAP(50) budget this phase gets reset to).
+  // dwc2_wait_chan0_done_bounded's own timeout is wall-clock (TIMER_
+  // CLO-based, max_tries*2us), but if the chip NAKs an empty bulk-IN
+  // fast, each of these 50 outer polls could complete in microseconds
+  // -- the WHOLE phase could finish in well under the real time any
+  // AP needs to process a Message 2 and reply, exactly the same "we
+  // didn't actually wait" shape as the already-reverted 2026-10-25
+  // "500ms-per-miss sleep... had nothing to do with the AP's real
+  // response time" fix elsewhere in this same function -- that fix
+  // removed a WRONG-SHAPED delay; it did not prove zero delay is
+  // enough. Measuring real elapsed time directly rather than guessing
+  // again.
+  let eapol_phase_t0: u32 = mmio_read_u32(TIMER_CLO);
+  while (connected == 0) && (eapol_iter < WIFI_RX_POLL_CAP) {
+    // 2026-10-25 fix: same gap, same reason -- see wifi_scan_for_ssid's
+    // own identical fix's header comment above for the full "why". This
+    // is the real 4-way-handshake exchange, the single most likely
+    // place for a slow-AP real-world round trip to add up across
+    // several polls.
+    if hardware_is_real_hw_get() == (1 as u32) {
+      let _ = watchdog_kick();
+    }
+    let rx2_len: i64 = wifi_radio_rx_frame(devaddr, mps_in, rx_heap);
+    if rx2_len >= 0 {
+      eapol_rx_seen_count = eapol_rx_seen_count + 1;
+      // See wifi_scan_for_ssid's own identical 2026-11-16 fix comment:
+      // use the TRUNCATED length, not the original rx2_len.
+      let fixed2_len: i64 = wifi_heap_to_fixed256(rx_heap, rx2_len, mut ref rx_fixed);
+      let eapol_fc: i64 = (rx_fixed[0] as i64) | ((rx_fixed[1] as i64) << 8);
+      let eapol_ftype: i64 = (eapol_fc >> 2) & (3 as i64);
+      if eapol_ftype == 2 {
+        eapol_data_type_count = eapol_data_type_count + 1;
+        // BUG FOUND 2026-11-22 (eapol_data_type_count=3/50, none parsed
+        // as EAPOL -- real DATA frames arrive but data_frame_parse_
+        // eapol rejects every one of them for a reason this coarse
+        // counter can't show). Dump raw bytes live, inline, rather than
+        // storing into a new persistent trace buffer -- RX polling here
+        // isn't timing-critical the way the TX bulk-OUT path was, so
+        // printing directly in the loop is safe and simpler. Enough
+        // bytes to see the full MAC header (up to 30 w/ HT-Control) +
+        // LLC/SNAP (8) + a few ethertype-adjacent bytes.
+        let _ = uart_puts("wifi join DIAG: EAPOL-wait saw a real DATA-type frame (len=");
+        let _ = uart_put_i64(fixed2_len);
+        let _ = uart_puts("), fc=0x");
+        let _ = uart_put_hex32(eapol_fc as u32);
+        let _ = uart_puts(" bytes[0..39]=");
+        let edi: i64 = 0;
+        while (edi < 40) && (edi < fixed2_len) {
+          let _ = uart_put_hex_byte(rx_fixed[edi]);
+          let _ = uart_puts(" ");
+          edi = edi + 1;
+        }
+        let _ = uart_puts("\n");
+      }
+      let dinfo: DataFrameEapolResult = data_frame_parse_eapol(ref rx_fixed, fixed2_len, mut ref eapol_payload);
+      if dinfo.ok == 1 {
+        // DIAGNOSTIC (2026-11-22): full raw EAPOL-Key payload (clean,
+        // already stripped of the 802.11/LLC-SNAP wrapper by
+        // data_frame_parse_eapol -- byte 0 is the real EAPOL version
+        // byte), so ANonce/replay-counter/MIC can be read directly at
+        // their documented offsets without re-deriving the 802.11
+        // header length by hand. Needed to independently recompute
+        // the expected PTK/MIC for this exact live exchange.
+        let _ = uart_puts("wifi join DIAG: EAPOL-Key payload (");
+        let _ = uart_put_i64(dinfo.payload_len);
+        let _ = uart_puts(" bytes)=");
+        let epi: i64 = 0;
+        while epi < dinfo.payload_len {
+          let _ = uart_put_hex_byte(eapol_payload[epi]);
+          let _ = uart_puts(" ");
+          epi = epi + 1;
+        }
+        let _ = uart_puts("\n");
+        let ei: i64 = 0;
+        while ei < dinfo.payload_len {
+          let _ = buf_write_byte(eapol_rx_heap, ei as u32, eapol_payload[ei] as u32);
+          ei = ei + 1;
+        }
+        let er: Wpa2JoinResult = wpa2_join_step_eapol(ctx, eapol_rx_heap, dinfo.payload_len, pmk, eapol_tx_heap, gtk_out);
+        if er.failed == 1 {
+          let _ = uart_puts("wifi join: 4-way handshake failed (wrong password, or a MIC/replay check failed)\n");
+          return 0 - 1;
+        }
+        if er.tx_len > 0 {
+          let eti: i64 = 0;
+          while eti < er.tx_len {
+            eapol_tx_fixed[eti] = buf_read_byte(eapol_tx_heap, eti as u32) as u8;
+            eti = eti + 1;
+          }
+          // DIAGNOSTIC (2026-11-22): our own built Message 2/4 (clean
+          // EAPOL-Key bytes, same as the RX dump above) right before
+          // wrapping+transmission, so its MIC (and the SNonce we
+          // actually sent) can be independently checked against the
+          // AP's own expectation for this exact exchange.
+          let _ = uart_puts("wifi join DIAG: our own EAPOL-Key TX payload (");
+          let _ = uart_put_i64(er.tx_len);
+          let _ = uart_puts(" bytes)=");
+          let eti2: i64 = 0;
+          while eti2 < er.tx_len {
+            let _ = uart_put_hex_byte(eapol_tx_fixed[eti2]);
+            let _ = uart_puts(" ");
+            eti2 = eti2 + 1;
+          }
+          let _ = uart_puts("\n");
+          // DIAGNOSTIC (2026-11-23, per-queue FIFO/pause state right
+          // before THIS specific TX -- user's own question: "is there
+          // a throttling or speed check?"): the one existing TXPAUSE
+          // read happens once, before Auth, at the start of the whole
+          // join -- never re-checked right before the data-queue
+          // (BK/BE) transmission that's actually corrupted. REG_RQPN
+          // (0x200) is also re-read live here to confirm the per-queue
+          // FIFO page allocation (Normal Queue=2 pages=256 bytes,
+          // confirmed >> this 133-byte frame body) is still what
+          // rtl8188cu_mac_queue_setup originally programmed, not
+          // reset/cleared by anything since boot.
+          let pretx_txpause: u32 = rtl_reg_read8(devaddr, mps_out, 0x0522 as u32);
+          let pretx_rqpn: u32 = rtl_reg_read32(devaddr, mps_out, 0x0200 as u32);
+          let _ = uart_puts("wifi join DIAG: pre-Msg2-TX REG_TXPAUSE(0x522)=0x");
+          let _ = uart_put_hex32(pretx_txpause);
+          let _ = uart_puts(" REG_RQPN(0x200)=0x");
+          let _ = uart_put_hex32(pretx_rqpn);
+          let _ = uart_puts(" (TXPAUSE expect 0x00=unpaused, RQPN expect 0x8[...]0CE9-shaped=hq0x0C|pubq0xE9 bits unchanged from boot)\n");
+          let wrapped_len: i64 = data_frame_build_eapol(ref bssid, ref own_mac, ref eapol_tx_fixed, er.tx_len, data_seq, mut ref wrapped);
+          // DIAGNOSTIC (2026-11-22): the actual wrapped 802.11 frame
+          // header bytes about to go over the air (not just the EAPOL
+          // payload the earlier diagnostic already shows) -- confirms
+          // directly whether seq_ctrl (bytes 22-23) and the descriptor's
+          // own seq parameter actually agree, rather than inferring it.
+          let _ = uart_puts("wifi join DIAG: wrapped DATA frame header (seq param=");
+          let _ = uart_put_i64(data_seq);
+          let _ = uart_puts(") bytes[0..24]=");
+          let whi: i64 = 0;
+          while whi < 24 {
+            let _ = uart_put_hex_byte(wrapped[whi]);
+            let _ = uart_puts(" ");
+            whi = whi + 1;
+          }
+          let _ = uart_puts("\n");
+          let wj: i64 = 0;
+          while wj < wrapped_len {
+            let _ = buf_write_byte(wrapped_heap, wj as u32, wrapped[wj] as u32);
+            wj = wj + 1;
+          }
+          let tx_status: i64 = wifi_radio_tx_frame(devaddr, mps_out, wrapped_heap, wrapped_len, 0, data_seq);
+          let _ = uart_puts("wifi join DIAG: Message 2/4 TX result=");
+          let _ = uart_put_i64(tx_status);
+          let _ = uart_puts(" (0=XFERCOMPL confirmed)\n");
+          data_seq = data_seq + 1;
+        }
+        if er.done == 1 { connected = 1; }
+        // 2026-11-16: same per-round-trip budget reset as mgmt_iter's
+        // own identical fix above -- the 4-way handshake is two
+        // separate round trips (MSG1 wait, MSG3 wait) sharing one
+        // WIFI_RX_POLL_CAP budget; give each its own full window on
+        // real progress rather than letting ambient non-EAPOL data
+        // traffic (already cheaply discarded by dinfo.ok above, but
+        // still consuming an iteration each) eat into it.
+        if er.state != eapol_state_before {
+          eapol_iter = 0 - 1;
+          eapol_state_before = er.state;
+          eapol_phase_t0 = mmio_read_u32(TIMER_CLO);
+        }
+      }
+    }
+    // 2026-10-25 fix: same gap, same reason -- see
+    // wifi_scan_for_ssid's own identical fix's header comment above.
+    eapol_iter = eapol_iter + 1;
+  }
+
+  if connected == 1 {
+    // BUG FOUND 2026-11-16 ("is bssid accounted?" audit): report the
+    // completed association to the chip/firmware -- REG_BSSID write +
+    // H2C_JOIN_BSS_REPORT/CONNECT, matching Linux's real rtl8xxxu_bss_
+    // info_changed(BSS_CHANGED_BSSID) + report_connect(..., true) on a
+    // successful STA association. Never done before this fix (see
+    // wifi_radio_set_report_connect_fn's own header comment) -- the
+    // handshake itself completes in software either way, but the
+    // hardware/firmware was never told the link was up.
+    let bssid_heap: mut ref i64 = wifi_join_bssid_scratch_get();
+    let bi2: i64 = 0;
+    while bi2 < 6 {
+      let _ = buf_write_byte(bssid_heap, bi2 as u32, bssid[bi2] as u32);
+      bi2 = bi2 + 1;
+    }
+    let _ = wifi_radio_report_connect(devaddr, mps_out, bssid_heap);
+    // 2026-11-26: bring up the data path (software CCMP with the TK/
+    // GTK just negotiated) and point the netif at it, then start DHCP
+    // on it -- task_e's periodic dhcp_client_poll/retry drive it from
+    // here exactly as on the wired backends. GTK length is 16: the
+    // RSNE this STA sent (rsn_ie_build_wpa2_psk_ccmp) only offers a
+    // CCMP group cipher, so an AP that associated us uses a CCMP GTK.
+    let _ = wifi_link_install(wifi_link_state_scratch_get(), ref bssid, ref own_mac, wpa_hs_tk_ptr(), gtk_out, 16, data_seq);
+    let _ = wifi_rtl_cam_install(devaddr, bssid_heap, wpa_hs_tk_ptr(), gtk_out, wifi_gtk_keyid_get());
+    let _ = uart_puts("wifi join: CONNECTED (4-way handshake complete, TK/GTK installed)\n");
+    let _ = uart_puts("wifi link: UP -- netif now routed over WiFi, starting DHCP\n");
+    let dhcp_mac: mut ref i64 = wpa2_eapol_own_mac_scratch_get();
+    let _ = wifi_link_get_mac(dhcp_mac);
+    let dhcp_st: i64 = dhcp_client_start(dhcp_mac, scheduler_get_tick_count());
+    let _ = uart_puts("DHCP (wifi): client_start status=");
+    let _ = uart_put_hex32(dhcp_st as u32);
+    let _ = uart_puts(" (0=DISCOVER sent)\n");
+    if dhcp_client_acquire_blocking(dhcp_mac, 20000000 as u32) == 1 {
+      let _ = uart_puts("DHCP (wifi): BOUND ip=");
+      let _ = uart_put_ip(dhcp_state_get_leased_ip());
+      let _ = uart_puts(" server=");
+      let _ = uart_put_ip(dhcp_state_get_server_ip());
+      let _ = uart_puts("\n");
+    } else {
+      let _ = uart_puts("DHCP (wifi): not bound after 20s (task_e keeps retrying in the background) -- see 'wifi link' counters\n");
+    }
+    return 0;
+  }
+  let eapol_phase_elapsed_us: u32 = wrapping_sub(mmio_read_u32(TIMER_CLO), eapol_phase_t0);
+  let _ = uart_puts("wifi join DIAG: EAPOL current-phase real elapsed time=");
+  let _ = uart_put_i64(eapol_phase_elapsed_us as i64);
+  let _ = uart_puts(" us over ");
+  let _ = uart_put_i64(eapol_iter);
+  let _ = uart_puts(" polls (near-zero means the loop spun through without giving the AP any real response time)\n");
+  let _ = uart_puts("wifi join: 4-way handshake never completed, eapol_state_before=");
+  let _ = uart_put_i64(eapol_state_before);
+  let _ = uart_puts(" (");
+  let _ = uart_put_i64(WPA2_JOIN_WAIT_EAPOL_MSG1);
+  let _ = uart_puts("=wait msg1 ");
+  let _ = uart_put_i64(WPA2_JOIN_WAIT_EAPOL_MSG3);
+  let _ = uart_puts("=wait msg3) eapol_rx_seen_count=");
+  let _ = uart_put_i64(eapol_rx_seen_count);
+  let _ = uart_puts(" eapol_data_type_count=");
+  let _ = uart_put_i64(eapol_data_type_count);
+  let _ = uart_puts(" over the last ");
+  let _ = uart_put_i64(eapol_iter);
+  let _ = uart_puts(" polls (data_type_count=0 -> every received frame was ambient MGMT/ctrl noise, not even a real 802.11 DATA frame; nonzero -> real DATA frames arrived but didn't parse as EAPOL)\n");
+  // Round 2026-11-22: wifi_txtrace_dump was only ever wired to the
+  // Auth/Assoc failure path above (a different, already-closed
+  // investigation) -- never to THIS failure path, even though this is
+  // the one a live monitor-mode capture just showed actually matters
+  // now: Message 2 leaves the antenna with one byte missing starting
+  // exactly at its own MIC field, and dwc2_wifi_bulk_out's own trace
+  // (just extended to 200 bytes to cover it) is the most direct way
+  // to see which copy step in the chain introduces that shift.
+  let _ = wifi_txtrace_dump();
+  return 0 - 1;
+}
+

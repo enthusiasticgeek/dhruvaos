@@ -49,10 +49,17 @@ def scan_items(lines):
         if head is None:
             i += 1
             continue
-        # leading comments / attributes
+        # leading block: everything since the previous item ended (comments,
+        # attributes, blank lines). vani attaches an attribute to the NEXT
+        # item even across comments/blank lines, so a `#[stack_cost]` that
+        # is separated from its extern by a comment must travel with it.
         s = i
-        while s > 0 and (lines[s - 1].startswith('//') or lines[s - 1].startswith('#[')):
+        prev_end = items[-1][1] if items else 0
+        while s > prev_end and (lines[s - 1].startswith('//') or lines[s - 1].startswith('#[')
+                                or lines[s - 1].strip() == ''):
             s -= 1
+        while s < i and lines[s].strip() == '':   # no leading blank lines
+            s += 1
         # end of item
         if head[0] in ('fn', 'struct'):
             depth = 0

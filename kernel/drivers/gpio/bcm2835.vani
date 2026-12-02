@@ -1,0 +1,439 @@
+// kernel/drivers/gpio/bcm2835.vani -- BCM2835 GPIO
+// (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
+
+// BCM2835 (Pi 1 Model B / QEMU raspi1ap) MMIO register map. Every
+// address below used to be a `let name: i64 = 0x...;` re-declared
+// locally in each function that touched it (up to 3x for the busiest
+// registers) -- ordinary copy-pasted literals with no cross-check
+// that two different peripherals hadn't been given overlapping
+// addresses. Ported to vani-compiler's DHDL v0.1 `#[mmio(size=N)]`
+// MVP (see ~/dhruvaos-device-tree.md / the "DHDL v0.1" design
+// artifact): each register is its own tagged const, and `vanic
+// check` now verifies at compile time that none of these 32
+// addresses overlap another's `[base, base+size)` range -- a real
+// check that didn't exist before, not just a style cleanup. Every
+// call site below still declares its own local `let` (unchanged
+// variable names, unchanged function bodies) but now assigns it
+// from the checked const instead of a bare hex literal.
+//
+// GPIO (base 0x20200000)
+// Round 76 follow-up, 2026-09-06: gpio_fsel_reg_for/gpio_write/
+// gpio_read/gpio_set_pull (below) computed their addresses via raw
+// arithmetic/inline literals instead of these consts, a real gap in
+// the port above -- found while using this exact GPIO code as the
+// Pi 4/5 GPIO port's own template. Closed by adding every register
+// those 4 functions touch (GPFSEL0/2/3, GPSET0/1, GPCLR0/1, GPLEV0/1,
+// GPPUDCLK1) and rewriting them to reference named consts, matching
+// gpio_uart_alt_init's own (already-correct) style.
+#[mmio(size=4)]
+const GPFSEL0: i64 = 0x20200000;
+
+#[mmio(size=4)]
+const GPFSEL1: i64 = 0x20200004;
+
+#[mmio(size=4)]
+const GPFSEL2: i64 = 0x20200008;
+
+#[mmio(size=4)]
+const GPFSEL3: i64 = 0x2020000C;
+
+#[mmio(size=4)]
+const GPFSEL4: i64 = 0x20200010;
+
+#[mmio(size=4)]
+const GPFSEL5: i64 = 0x20200014;
+
+#[mmio(size=4)]
+const GPSET0: i64 = 0x2020001C;
+
+#[mmio(size=4)]
+const GPSET1: i64 = 0x20200020;
+
+#[mmio(size=4)]
+const GPCLR0: i64 = 0x20200028;
+
+#[mmio(size=4)]
+const GPCLR1: i64 = 0x2020002C;
+
+#[mmio(size=4)]
+const GPLEV0: i64 = 0x20200034;
+
+#[mmio(size=4)]
+const GPLEV1: i64 = 0x20200038;
+
+#[mmio(size=4)]
+const GPPUD: i64 = 0x20200094;
+
+#[mmio(size=4)]
+const GPPUDCLK0: i64 = 0x20200098;
+
+#[mmio(size=4)]
+const GPPUDCLK1: i64 = 0x2020009C;
+
+// GPIO alt-function setup for UART0 TXD/RXD on pins 14/15 (BCM2835).
+// Real hardware needs this before the PL011 UART will actually drive
+// the pins; QEMU's emulated PL011 likely doesn't care, but doing it
+// right from the start means this same code works unmodified when this
+// boots on the real Model B, not just under QEMU.
+fn gpio_uart_alt_init() -> i64 {
+  let gpfsel1: i64 = GPFSEL1;
+  let gppud: i64 = GPPUD;
+  let gppudclk0: i64 = GPPUDCLK0;
+
+  let ra: u32 = mmio_read_u32(gpfsel1);
+  // Clear bits 12-17 (pin14 + pin15 function-select fields), then set
+  // both to ALT0 (0b100) -- UART0 TXD/RXD.
+  let clear_mask: u32 = 0xFFFC0FFF as u32;
+  let alt0_bits: u32 = 0x00024000 as u32;
+  let ra2: u32 = (ra & clear_mask) | alt0_bits;
+  let _ = mmio_write_u32(gpfsel1, ra2);
+
+  let _ = mmio_write_u32(gppud, 0 as u32);
+  let _ = delay(150);
+  let _ = mmio_write_u32(gppudclk0, 0x0000C000 as u32);
+  let _ = delay(150);
+  let _ = mmio_write_u32(gppudclk0, 0 as u32);
+  return 0;
+}
+
+// Round 71: general-purpose GPIO -- direct BCM2835 register access,
+// the same "no dedicated state file, just mmio_read/write_u32 with a
+// literal peripheral address" pattern gpio_uart_alt_init above already
+// established for pin muxing. This is the first PUBLIC-facing use of
+// this peripheral (a `gpio` shell command, not just internal setup for
+// another peripheral), covering pins 0-53 (the SoC's full real
+// register width -- which of those a specific Pi board's header
+// actually exposes is a wiring question, not this code's concern).
+//
+// Real-hardware safety note, not enforced in code: pins 14/15 are the
+// console UART (gpio_uart_alt_init above) and 48-53 are the SD card
+// (see the SDHOST/DWC2 pin-mux code elsewhere) -- reconfiguring those
+// through this same general API would break the running console or
+// storage. Not blocked here (an incomplete blocklist would be a false
+// sense of safety, and low-level GPIO control being "dangerous if
+// misused" is inherent to the feature), but worth knowing before
+// wiring real hardware to arbitrary pins.
+//
+// Confirmed against QEMU 10.0.0's own hw/gpio/bcm2835_gpio.c: GPFSELn/
+// GPSET/GPCLR/GPLEV are genuinely modeled (GPFSELn readback returns
+// what was actually written; GPSET/GPCLR both update the GPLEV-visible
+// level unconditionally, regardless of the pin's function-select
+// state -- a real hardware simplification, but sufficient to verify
+// this driver's own register-address/bit-mask arithmetic is correct).
+// GPPUD/GPPUDCLK0/1 (pull-up/down control) are explicitly marked
+// "Not implemented" in that same source -- gpio_set_pull below is
+// real, spec-correct code, but its actual effect is unverifiable
+// under QEMU, same honest limitation class as EDID in docs/TODO.md.
+
+// Function-select encoding is 3 bits per pin packed 10-per-register,
+// architectural (BCM2835 datasheet section 6.1), not a simple binary
+// progression: 0b000=input, 0b001=output, 0b100=ALT0, 0b101=ALT1,
+// 0b110=ALT2, 0b111=ALT3, 0b011=ALT4, 0b010=ALT5.
+// Round 76 follow-up: was `return 0x20200000 + (pin / 10) * 4;` --
+// one elegant line, but a raw literal the mmio overlap checker never
+// saw. A 6-way branch over the named consts instead, so every
+// address this function can ever return is checked.
+fn gpio_fsel_reg_for(pin: i64) -> i64 {
+  if pin < 10 {
+    return GPFSEL0;
+  }
+  if pin < 20 {
+    return GPFSEL1;
+  }
+  if pin < 30 {
+    return GPFSEL2;
+  }
+  if pin < 40 {
+    return GPFSEL3;
+  }
+  if pin < 50 {
+    return GPFSEL4;
+  }
+  return GPFSEL5;
+}
+
+fn gpio_fsel_shift_for(pin: i64) -> i64 {
+  return (pin % 10) * 3;
+}
+
+// Sets pin's 3-bit function-select field, leaving the other 9 pins
+// packed into the same register untouched (read-modify-write, not a
+// blind overwrite).
+fn gpio_set_function(pin: i64, func: u32) -> i64 {
+  let reg: i64 = gpio_fsel_reg_for(pin);
+  let shift: u32 = gpio_fsel_shift_for(pin) as u32;
+  let mask: u32 = ((7 as u32) << shift) ^ (0xFFFFFFFF as u32);
+  let bits: u32 = (func & (7 as u32)) << shift;
+  let cur: u32 = mmio_read_u32(reg);
+  let _ = mmio_write_u32(reg, (cur & mask) | bits);
+  return 0;
+}
+
+// Reads pin's current 3-bit function-select field back.
+fn gpio_get_function(pin: i64) -> u32 {
+  let reg: i64 = gpio_fsel_reg_for(pin);
+  let shift: u32 = gpio_fsel_shift_for(pin) as u32;
+  let cur: u32 = mmio_read_u32(reg);
+  return (cur >> shift) & (7 as u32);
+}
+
+// Drives pin high (value != 0) via GPSET, or low via GPCLR -- these
+// are one-shot "set exactly these bits" registers (writing a 0 bit is
+// a no-op, not "clear"), never read-modify-write, matching the
+// hardware's own design.
+fn gpio_write(pin: i64, value: u32) -> i64 {
+  let bit: u32 = (pin % 32) as u32;
+  let set_reg: i64 = if pin < 32 { GPSET0 } else { GPSET1 };
+  let clr_reg: i64 = if pin < 32 { GPCLR0 } else { GPCLR1 };
+  let reg: i64 = if value != (0 as u32) { set_reg } else { clr_reg };
+  let _ = mmio_write_u32(reg, (1 as u32) << bit);
+  return 0;
+}
+
+// Reads pin's current level (0 or 1) via GPLEV.
+fn gpio_read(pin: i64) -> u32 {
+  let reg: i64 = if pin < 32 { GPLEV0 } else { GPLEV1 };
+  let bit: u32 = (pin % 32) as u32;
+  let val: u32 = mmio_read_u32(reg);
+  return (val >> bit) & (1 as u32);
+}
+
+fn gpio_set_pull(pin: i64, pull: u32) -> i64 {
+  let gppud: i64 = GPPUD;
+  let clk_reg: i64 = if pin < 32 { GPPUDCLK0 } else { GPPUDCLK1 };
+  let bit: u32 = (pin % 32) as u32;
+  let _ = mmio_write_u32(gppud, pull);
+  let _ = delay(150);
+  let _ = mmio_write_u32(clk_reg, (1 as u32) << bit);
+  let _ = delay(150);
+  let _ = mmio_write_u32(clk_reg, 0 as u32);
+  let _ = mmio_write_u32(gppud, 0 as u32);
+  return 0;
+}
+
+// Self-test, run once at boot: verifies the register-address/bit-mask
+// arithmetic above against QEMU's real, genuinely-modeled GPFSEL/
+// GPSET/GPCLR/GPLEV registers (confirmed via QEMU's own source, see
+// this section's header comment) -- not GPPUD/GPPUDCLK, which that
+// same source confirms QEMU does not implement at all.
+// Function-select read/write round trip for one pin, saving and
+// restoring its original function so the self-test leaves no lasting
+// side effect on boot state. Returns 1 if the round trip was correct,
+// 0 otherwise. Factored out of gpio_self_check so the same check can
+// run against 3 pins spanning 3 different GPFSELn registers without
+// needing an array (this codebase has no established array-type
+// usage anywhere else -- straight-line/helper-function repetition
+// matches its own consistent style instead).
+fn gpio_self_check_one_pin(pin: i64) -> i64 {
+  let orig: u32 = gpio_get_function(pin);
+  let ok: i64 = 1;
+  let _ = gpio_set_function(pin, 1 as u32);
+  if gpio_get_function(pin) != (1 as u32) {
+    ok = 0;
+  }
+  let _ = gpio_set_function(pin, 0 as u32);
+  if gpio_get_function(pin) != (0 as u32) {
+    ok = 0;
+  }
+  let _ = gpio_set_function(pin, orig);
+  return ok;
+}
+
+fn gpio_self_check() -> i64 {
+  let ok: i64 = 1;
+
+  // Pins 0 and 10 span 2 different GPFSELn registers.
+  if gpio_self_check_one_pin(0) == 0 {
+    ok = 0;
+    let _ = uart_puts("GPIO DIAG: pin 0 round trip FAILED\n");
+  }
+  if gpio_self_check_one_pin(10) == 0 {
+    ok = 0;
+    let _ = uart_puts("GPIO DIAG: pin 10 round trip FAILED\n");
+  }
+  // FIX (2026-09-15, real Pi 1B hardware): this used to also run the
+  // SAME full write-1/write-0/restore round trip against pin 53 --
+  // GPFSEL5's own top pin, a genuine register-field boundary worth
+  // covering, BUT ALSO one of the 4 SDHOST DATA lines (pins 48-53,
+  // muxed by gpio_sdhost_alt_init/sdhost_init earlier in boot and
+  // actively in use by a REAL, physically-attached SD card by the
+  // time this check runs). QEMU's own GPIO model has no electrical
+  // concept of a real card driving that same line, so a write-then-
+  // read-back round trip against it is safe there regardless -- but
+  // this project's own real-hardware investigation has already found
+  // multiple bug classes invisible under QEMU for exactly this reason
+  // (missing barriers between cross-peripheral register accesses,
+  // FIFO backpressure), and briefly reconfiguring a live SD DATA pin
+  // away from ALT0 and back is a real, plausible source of electrical
+  // disturbance on an actual bus a QEMU-only investigation would never
+  // catch. Pin 39 (GPFSEL3's own top pin) substitutes for the same
+  // kind of register-field-boundary coverage using a pin nothing else
+  // in this project ever claims. Pin 53 itself is still checked, but
+  // READ-ONLY -- confirming the earlier real SDHOST mux write is
+  // still intact, without ever touching its function-select field
+  // again once SD is live.
+  if gpio_self_check_one_pin(39) == 0 {
+    ok = 0;
+    let _ = uart_puts("GPIO DIAG: pin 39 round trip FAILED\n");
+  }
+  let pin53_fn: u32 = gpio_get_function(53);
+  if pin53_fn != (4 as u32) {
+    ok = 0;
+    let _ = uart_puts("GPIO DIAG: pin 53 (SDHOST DAT3) function-select read back as 0x");
+    let _ = uart_put_hex32(pin53_fn);
+    let _ = uart_puts(", expected 0x4 (ALT0) -- either sdhost_init's own mux write didn't stick, or something since has changed it\n");
+  }
+
+  // Setting one pin's function must NOT disturb its neighbor packed
+  // into the same register (the read-modify-write mask's own
+  // correctness) -- pins 5 and 6 share GPFSEL0.
+  let orig5: u32 = gpio_get_function(5);
+  let orig6: u32 = gpio_get_function(6);
+  let _ = gpio_set_function(5, 1 as u32);
+  let _ = gpio_set_function(6, 0 as u32);
+  if gpio_get_function(5) != (1 as u32) {
+    ok = 0;
+    let _ = uart_puts("GPIO DIAG: setting pin 6 disturbed pin 5's own field (before)\n");
+  }
+  let _ = gpio_set_function(6, 1 as u32);
+  if gpio_get_function(5) != (1 as u32) {
+    // Setting pin 6 must not have clobbered pin 5's own field.
+    ok = 0;
+    let _ = uart_puts("GPIO DIAG: setting pin 6 disturbed pin 5's own field (after)\n");
+  }
+  let _ = gpio_set_function(5, orig5);
+  let _ = gpio_set_function(6, orig6);
+
+  // GPSET/GPCLR/GPLEV round trip across the GPSET0/GPSET1 (pin
+  // 31/32) boundary.
+  //
+  // FIX (2026-09-28, real Pi 1B hardware): this round trip used to
+  // skip any function-select change, on the theory (stated in this
+  // comment's own prior wording) that GPSET/GPCLR/GPLEV work
+  // "regardless of the pin's function-select state". That's true only
+  // of QEMU's own simplified GPIO model (see this section's header
+  // comment: "GPSET/GPCLR update the GPLEV-visible level
+  // unconditionally regardless of function-select state -- a real
+  // hardware simplification"). Real BCM2835 silicon only drives a pin
+  // from GPSET/GPCLR when that pin's function-select is genuinely set
+  // to OUTPUT (func=1); in any other mode (including the power-on/
+  // firmware-default INPUT state, func=0) the output latch write is
+  // silently ignored and GPLEV reads back whatever the pin's actual
+  // electrical state is instead -- exactly the "PASS under QEMU, FAIL
+  // on real HW" signature this test showed. Confirmed via the real
+  // upstream `bcm2835-rpi-b-rev2.dts` (raspberrypi/linux): GPIO31 sits
+  // in an unused I2S ALT2 pinctrl group (never activated -- DhruvaOS
+  // has no I2S driver) and GPIO32 has no assigned default at all, so
+  // neither is "reserved" the way pin 53 genuinely is (a real, live
+  // SDHOST DATA line this whole boot) -- both are ordinary free pins,
+  // just never explicitly switched to OUTPUT before this round trip.
+  // Fixed the same way pins 0/10/39 already are above: save/restore
+  // the original function-select, forcing OUTPUT only for the
+  // duration of this check.
+  let orig31: u32 = gpio_get_function(31);
+  let _ = gpio_set_function(31, 1 as u32);
+  let _ = gpio_write(31, 1 as u32);
+  if gpio_read(31) != (1 as u32) {
+    ok = 0;
+    let _ = uart_puts("GPIO DIAG: pin 31 GPSET/GPLEV (set high) FAILED\n");
+  }
+  let _ = gpio_write(31, 0 as u32);
+  if gpio_read(31) != (0 as u32) {
+    ok = 0;
+    let _ = uart_puts("GPIO DIAG: pin 31 GPCLR/GPLEV (set low) FAILED\n");
+  }
+  let _ = gpio_set_function(31, orig31);
+
+  let orig32: u32 = gpio_get_function(32);
+  let _ = gpio_set_function(32, 1 as u32);
+  let _ = gpio_write(32, 1 as u32);
+  if gpio_read(32) != (1 as u32) {
+    ok = 0;
+    let _ = uart_puts("GPIO DIAG: pin 32 GPSET1/GPLEV1 (set high) FAILED\n");
+  }
+  let _ = gpio_write(32, 0 as u32);
+  if gpio_read(32) != (0 as u32) {
+    ok = 0;
+    let _ = uart_puts("GPIO DIAG: pin 32 GPCLR1/GPLEV1 (set low) FAILED\n");
+  }
+  let _ = gpio_set_function(32, orig32);
+
+  let _ = uart_puts("GPIO: function-select read/write + GPSET/GPCLR/GPLEV round trip (BCM2835 registers, QEMU-modeled + real-hardware pin53 read-only)");
+  if ok == 1 {
+    let _ = uart_puts(" (PASS)\n");
+  } else {
+    let _ = uart_puts(" (FAIL)\n");
+  }
+  return 0;
+}
+
+// BCM2835 GPIO 48-53 (the "SD_*_R" pins) are shared, muxed pins: on
+// THESE SPECIFIC pins, hardware alt-function encoding 0b100 (ALT0)
+// routes the card to SDHOST, while function-select 0b000 (plain GPIO
+// input, the post-reset default) routes it to SDHCI/EMMC instead --
+// the same real-hardware pin-muxing GPU firmware configures via
+// config.txt before jumping to the ARM kernel on real boards. Nothing
+// in this project's boot path plays that firmware role, so the mux
+// stays at its SDHCI-routed default until this runs.
+//
+// Found by reading QEMU's own hw/gpio/bcm2835_gpio.c source after
+// sdhost_init's CMD8/ACMD41 sequence kept timing out for no reason
+// visible from the SDHOST registers alone: SDCMD/SDHSTS both looked
+// completely correct mechanically (real bit values, real semantics,
+// confirmed against QEMU's own hw/sd/bcm2835_sdhost.c source too),
+// because the actual bug was one level up the emulated hardware
+// stack -- the drive attached via `-drive if=sd` was reparented onto
+// SDHCI by default, so SDHOST was issuing every command to a bus with
+// no card on it at all. First attempt at this fix used bit pattern
+// 0b011 (going by the generic "ALT4" naming convention used
+// elsewhere, e.g. UART's ALT0=0b100 on GPIO14/15) and still failed --
+// QEMU's own gpfsel_set() checks the raw fsel value against a literal
+// 4 (0b100) for these pins specifically, which Broadcom's datasheet
+// calls "ALT0" here, not "ALT4"; alt-function-number-to-bit-pattern
+// mapping is per-pin-group, not a single global convention, and
+// re-reading the emulator source directly (not guessing from another
+// peripheral's pin group) is what caught the mismatch.
+fn gpio_sdhost_alt_init() -> i64 {
+  let gpfsel4: i64 = GPFSEL4;
+  let gpfsel5: i64 = GPFSEL5;
+
+  // Pins 48 (bits 24-26) and 49 (bits 27-29) live in GPFSEL4.
+  let r4: u32 = mmio_read_u32(gpfsel4);
+  let clear_mask4: u32 = 0xC0FFFFFF as u32;
+  let sd_alt_bits4: u32 = 0x24000000 as u32; // 0b100 on both pins
+  let _ = mmio_write_u32(gpfsel4, (r4 & clear_mask4) | sd_alt_bits4);
+
+  // Pins 50-53 (bits 0-11, 3 bits each) live in GPFSEL5.
+  let r5: u32 = mmio_read_u32(gpfsel5);
+  let clear_mask5: u32 = 0xFFFFF000 as u32;
+  let sd_alt_bits5: u32 = 0x00000924 as u32; // 0b100 on all four pins
+  let _ = mmio_write_u32(gpfsel5, (r5 & clear_mask5) | sd_alt_bits5);
+  return 0;
+}
+
+fn gpio_describe_one_pin(pin: i64, label: Str) -> i64 {
+  let _ = uart_puts("  pin ");
+  let _ = uart_put_i64(pin);
+  let _ = uart_puts(" (");
+  let _ = uart_puts(label);
+  let _ = uart_puts("): fn=");
+  let _ = uart_put_i64(gpio_get_function(pin) as i64);
+  let _ = uart_puts(" lvl=");
+  let _ = uart_put_i64(gpio_read(pin) as i64);
+  let _ = uart_puts("\n");
+  return 0;
+}
+
+fn gpio_describe() -> i64 {
+  let _ = uart_puts("gpio:\n");
+  let _ = gpio_describe_one_pin(14, "UART0 TXD");
+  let _ = gpio_describe_one_pin(15, "UART0 RXD");
+  let _ = gpio_describe_one_pin(48, "SDHOST CLK");
+  let _ = gpio_describe_one_pin(49, "SDHOST CMD");
+  let _ = gpio_describe_one_pin(50, "SDHOST DAT0");
+  let _ = gpio_describe_one_pin(51, "SDHOST DAT1");
+  let _ = gpio_describe_one_pin(52, "SDHOST DAT2");
+  let _ = gpio_describe_one_pin(53, "SDHOST DAT3");
+  return 0;
+}
+

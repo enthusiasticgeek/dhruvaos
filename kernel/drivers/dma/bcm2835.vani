@@ -1,0 +1,113 @@
+// kernel/drivers/dma/bcm2835.vani -- BCM2835 DMA glue
+// (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
+
+// Phase 5 step 2's actual milestone (DHRUVA_ARCHITECTURE.md §7 Phase 5:
+// "measured scheduling/idle-time improvement over step-1 alone, on a
+// fixed best-effort workload replay under QEMU") -- replays the EXACT
+// same 30-sample synthetic workload power/train_governor.py trained
+// against (kept in sync by hand; there's no way to literally share an
+// array between a host Python script and a vani program, which is
+// itself the whole point of "offline training, on-device only ever
+// runs the fixed result") through both v1 (instantaneous) and v2
+// (smoothed) governors, counting DVFS transitions and total MHz-time
+// for each, live, under QEMU, at boot.
+// 2026-09-27, per the user's own direct instruction ("dma be used to
+// save cpu cycles ... use arm reference if needed apart from bcm for
+// mmu/cache or dma"): first real-HW proof-of-concept for DMA-driven
+// UART TX (boot/dma_uart_state.S has the full register-level
+// justification). Sends a short, fixed message via DMA channel 5,
+// polls for completion (bounded, matching this project's own
+// established loop-cap convention), then prints a normal blocking
+// confirmation -- if "DMA UART TX OK" appears in the real-HW/QEMU log
+// BEFORE this confirmation line, the DMA transfer genuinely reached
+// the UART hardware, in order, with correct content. Deliberately
+// diagnostic-only at this stage (not yet replacing the production
+// uart_puts path) -- a new, previously-completely-unused peripheral
+// on this project's own real hardware, proven correct on its own
+// before anything depends on it, matching how every other new
+// peripheral this project has added was introduced.
+// Diagnostic-only, run BEFORE dma_uart_tx_self_test -- see boot/
+// dma_uart_state.S's own header comment on dma_ram_copy_test for why:
+// a plain RAM-to-RAM copy through the exact same CB/CS mechanics as
+// the UART TX path, but without any peripheral/DREQ involvement, to
+// prove this driver's own register setup is correct independent of
+// whether QEMU's own DMA model can reach MMIO peripherals at all.
+fn dma_ram_copy_self_test() -> i64 {
+  // TASK #357 real-HW follow-up (2026-10-17): dma_uart_init() now picks
+  // a real channel via the VideoCore firmware's own mailbox query
+  // before any DMA register access is safe (see its own header
+  // comment) -- this self-test used to run BEFORE dma_uart_tx_self_
+  // test's own dma_uart_init() call, relying on the old hardcoded
+  // channel 5 needing no init at all. Now needs its own call, same as
+  // dma_uart_tx_self_test already has, or dma_uart_channel_val would
+  // still be its unselected sentinel here.
+  let init_status: i64 = dma_uart_init();
+  if init_status != 0 {
+    let _ = uart_puts("DMA RAM-COPY DIAG: dma_uart_init found no VideoCore-firmware-safe channel, skipping\n");
+    return 0;
+  }
+  let copy_len: i64 = 16;
+  let src_buf: mut ref i64 = dhruva_alloc_bytes(copy_len);
+  let dst_buf: mut ref i64 = dhruva_alloc_bytes(copy_len);
+  let _ = test_fill_pattern(src_buf, copy_len);
+  let _ = test_fill_pattern(dst_buf, copy_len); // pre-fill differently
+  let _ = buf_write_byte(dst_buf, 0 as u32, 0xFF as u32); // ensure it differs from src before the copy
+  let _ = dma_ram_copy_test(src_buf, dst_buf, copy_len as u32);
+  let busy_iter: i64 = 0;
+  while (dma_uart_tx_busy() == (1 as u32)) && (busy_iter < 1000000) {
+    busy_iter = busy_iter + 1;
+  }
+  let mismatch: i64 = test_compare_buffers(src_buf, dst_buf, copy_len);
+  let _ = uart_puts("DMA RAM-COPY DIAG: busy-poll iterations=");
+  let _ = uart_put_i64(busy_iter);
+  let _ = uart_puts(" mismatch_at=");
+  let _ = uart_put_i64(mismatch);
+  let _ = uart_puts(if mismatch == 0 { " (PASS -- DMA channel 5's own CB/CS mechanics are genuinely correct)\n" } else { " (FAIL -- real driver bug, independent of any peripheral/QEMU question)\n" });
+  return 0;
+}
+
+fn dma_uart_tx_self_test() -> i64 {
+  let init_status: i64 = dma_uart_init();
+  if init_status != 0 {
+    let _ = uart_puts("DMA UART DIAG: dma_uart_init found no VideoCore-firmware-safe channel, skipping\n");
+    return 0;
+  }
+  let msg_len: i64 = 16;
+  let msg_buf: mut ref i64 = dhruva_alloc_bytes(msg_len);
+  let _ = buf_write_byte(msg_buf, 0 as u32, 68 as u32);  // D
+  let _ = buf_write_byte(msg_buf, 1 as u32, 77 as u32);  // M
+  let _ = buf_write_byte(msg_buf, 2 as u32, 65 as u32);  // A
+  let _ = buf_write_byte(msg_buf, 3 as u32, 32 as u32);  // ' '
+  let _ = buf_write_byte(msg_buf, 4 as u32, 85 as u32);  // U
+  let _ = buf_write_byte(msg_buf, 5 as u32, 65 as u32);  // A
+  let _ = buf_write_byte(msg_buf, 6 as u32, 82 as u32);  // R
+  let _ = buf_write_byte(msg_buf, 7 as u32, 84 as u32);  // T
+  let _ = buf_write_byte(msg_buf, 8 as u32, 32 as u32);  // ' '
+  let _ = buf_write_byte(msg_buf, 9 as u32, 84 as u32);  // T
+  let _ = buf_write_byte(msg_buf, 10 as u32, 88 as u32); // X
+  let _ = buf_write_byte(msg_buf, 11 as u32, 32 as u32); // ' '
+  let _ = buf_write_byte(msg_buf, 12 as u32, 79 as u32); // O
+  let _ = buf_write_byte(msg_buf, 13 as u32, 75 as u32); // K
+  let _ = buf_write_byte(msg_buf, 14 as u32, 13 as u32); // \r
+  let _ = buf_write_byte(msg_buf, 15 as u32, 10 as u32); // \n
+
+  let start_status: u32 = dma_uart_tx_start(msg_buf, msg_len as u32);
+  let busy_iter: i64 = 0;
+  while (dma_uart_tx_busy() == (1 as u32)) && (busy_iter < 1000000) {
+    busy_iter = busy_iter + 1;
+  }
+  let _ = uart_puts("DMA UART DIAG: tx_start status=");
+  let _ = uart_put_i64(start_status as i64);
+  let _ = uart_puts(" busy-poll iterations=");
+  let _ = uart_put_i64(busy_iter);
+  let _ = uart_puts(" (real DMA success == \"DMA UART TX OK\" appears ABOVE this line, in order)\n");
+  return 0;
+}
+
+fn dma_describe() -> i64 {
+  let _ = uart_puts("dma: channel5_busy=");
+  let _ = uart_puts(if dma_uart_tx_busy() == (1 as u32) { "yes" } else { "no" });
+  let _ = uart_puts("\n");
+  return 0;
+}
+

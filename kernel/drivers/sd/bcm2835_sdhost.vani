@@ -1,0 +1,3564 @@
+// kernel/drivers/sd/bcm2835_sdhost.vani -- BCM2835 SDHOST SD-card driver
+// (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
+
+// SD host controller (base 0x20202000)
+#[mmio(size=4)]
+const SDCMD: i64 = 0x20202000;
+
+#[mmio(size=4)]
+const SDARG: i64 = 0x20202004;
+
+#[mmio(size=4)]
+const SDTOUT: i64 = 0x20202008;
+
+#[mmio(size=4)]
+const SDCDIV: i64 = 0x2020200C;
+
+#[mmio(size=4)]
+const SDHSTS: i64 = 0x20202020;
+
+#[mmio(size=4)]
+const SDVDD: i64 = 0x20202030;
+
+#[mmio(size=4)]
+const SDEDM: i64 = 0x20202034;
+
+#[mmio(size=4)]
+const SDHCFG: i64 = 0x20202038;
+
+#[mmio(size=4)]
+const SDHBCT: i64 = 0x2020203C;
+
+#[mmio(size=4)]
+const SDHBLC: i64 = 0x20202050;
+
+// 30th SD round -- see sdhost_init_at_speed's own FIFO-drain-to-empty
+// comment for the full "why".
+const SDDATA: i64 = 0x20202040;
+
+// Round 60 (boot/fw_state.S): packet filtering rule table. proto: 0=any/
+// 1=ICMP/6=TCP/17=UDP (real IPv4 protocol numbers, matching ipv4_get_
+// protocol's own return value directly). fw_add_rule is the only write
+// path for a rule's 6 fields together (see its own comment); individual
+// getters read them back for filter_check_frame's matching loop and the
+// `fw list` shell command.
+
+// Phase 3 (boot/sdcard_state.S): sd_state_set/get persist the RCA and
+// addressing mode sdhost_init() discovers, across the vani-call-
+// boundary gap kernel_main.vani's own header explains -- no top-level
+// vani global exists to hold them instead. sdhost_drain_fifo_to_buffer/
+// sdhost_fill_fifo_from_buffer move raw 32-bit words between the
+// SDDATA FIFO register and a `mut ref i64` buffer -- vani has no
+// operation that turns a reference into the plain address
+// mmio_read_u32/mmio_write_u32 need, so this one small transfer loop
+// lives in hand-written assembly like every other raw-pointer gap
+// this project has hit.
+#[stack_cost(bytes=1)]
+extern "C" fn sd_state_set(rca: i64, is_sdhc: i64) -> i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn sd_state_get_rca() -> i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn sd_state_get_is_sdhc() -> i64;
+
+// 30th SD round -- see boot/sdcard_state.S's own header comment.
+#[stack_cost(bytes=4)]
+extern "C" fn sd_state_set_is_4bit(is_4bit: i64) -> i64;
+
+#[stack_cost(bytes=4)]
+extern "C" fn sd_state_get_is_4bit() -> i64;
+
+// 42nd SD round, 4th follow-up (2026-09-27) -- see boot/sdcard_state.S's
+// own sd_drain_forced_fallback_count comment for the full "why" this is
+// a separate accessor rather than threaded through the drain function's
+// own i64 return value.
+#[stack_cost(bytes=1)]
+extern "C" fn sd_state_get_drain_forced_fallback_count() -> i64;
+
+// 30th SD round -- see boot/sdcard_state.S's own header comment.
+#[stack_cost(bytes=16)]
+extern "C" fn sd_scr_dump_and_check_4bit(buf: mut ref i64) -> i64;
+
+// 30th SD round follow-up -- see boot/sdcard_state.S's own header
+// comment on sd_scr_drain_diag. bytes=28: real push is
+// {r4,r5,r6,r7,r8,r9,lr} (7 regs), caught by test/asm_safety_audit.py
+// after an earlier bytes=20 undercounted it.
+#[stack_cost(bytes=28)]
+extern "C" fn sd_scr_drain_diag(buf: mut ref i64) -> i64;
+
+// 42nd SD round (2026-09-27): signature changed from (buf, word_count)
+// to (buf, cmd_and_flags, arg) -- this function now issues CMD17/CMD24
+// itself, immediately before masking and draining, closing a real
+// unmasked window between "command completes" and "interrupts actually
+// masked" that a disassembly-level audit found (see boot/sdcard_
+// state.S's own header comment on sdhost_drain_fifo_to_buffer_impl for
+// the full "why"). word_count is gone from the signature entirely --
+// every real call site always passed 128 (one block), so it's now
+// hardcoded inside the asm rather than threaded through as a parameter
+// no caller ever varied. No i64 parameters at all in the new signature
+// (buf is a pointer, cmd_and_flags/arg are both u32), deliberately
+// avoiding the AAPCS 64-bit register-pairing pitfall this project has
+// already hit twice this session (sd_state_set, netif_set_slot_len).
+#[stack_cost(bytes=12)]
+extern "C" fn sdhost_drain_fifo_to_buffer(buf: mut ref i64, cmd_and_flags: u32, arg: u32) -> i64;
+
+// Write-side counterpart -- see sdhost_drain_fifo_to_buffer's own
+// comment immediately above for the full rationale.
+#[stack_cost(bytes=12)]
+extern "C" fn sdhost_fill_fifo_from_buffer(buf: mut ref i64, cmd_and_flags: u32, arg: u32) -> i64;
+
+// Task #215 -- see boot/sdcard_state.S's own header comment for this
+// function. Returns the SD core clock rate in Hz via the VideoCore
+// mailbox, or 0 if the query failed (never a real answer for CORE on
+// this SoC, so 0 unambiguously means "fall back to a conservative
+// assumption").
+#[stack_cost(bytes=24)]
+extern "C" fn sdhost_get_core_clock_hz() -> i64;
+
+// Task #284 follow-up (2026-09-25, 22nd SD round): the 21st round's own
+// new syscall #5 (sdhost_fill_fifo_from_buffer, boot/swi_entry.S ->
+// boot/sdcard_state.S's own _impl) masks IRQ+FIQ for its ENTIRE fill
+// loop, not just the atomic word-transfer instant -- necessarily so,
+// matching Linux's own bcm2835_sdhost_write_block_pio, which does the
+// same. That loop's own per-word poll-for-room retry is bounded at
+// 100000 iterations before falling through regardless (never an actual
+// infinite spin) -- but nothing in this project had ever computed what
+// that bound actually COSTS in real masked time across a full 128-word
+// transfer, the exact worst case a genuinely wedged/slow FIFO would
+// hit. With IRQ+FIQ masked for that whole duration, this is now the
+// ONE window in this entire codebase where task #271's WCET-enforcement
+// eviction and task #269's stuck-task watchdog literally CANNOT fire --
+// both depend on the very timer tick this window masks. A real,
+// measured number belongs in the schedulability model (test/
+// schedulability_analysis.py) as GC (task_e)'s own new/updated blocking
+// term, the same "measured, not invented" bar every other blocking
+// figure in that tool already meets (see gc_dharafs_critical_section_ms/
+// gc_dhcp_poll_worst_case_ms's own header there).
+//
+// Measures the real per-iteration cost of the EXACT poll body
+// (sdhost_fill_fifo_from_buffer_impl's own `ldr;lsr;and;cmp` sequence,
+// boot/sdcard_state.S) via the same real SDEDM MMIO register the actual
+// driver polls -- not a synthetic ALU loop -- so this shares the "MMIO-
+// read-dominated loops are comparably bus-bound under QEMU and real
+// hardware" property already established for sdhost_cmd's own NEW_FLAG
+// poll and sdhost_wait_transfer_complete (unlike delay()'s own pure
+// ALU busy-loop, independently measured ~18.6x off between QEMU and
+// real Pi 1B silicon, task #275) -- the one property that makes this
+// QEMU-only measurement usable as a real bound at all.
+// 32nd SD round (2026-09-25) update: the real asm poll body
+// (sdhost_fill_fifo_from_buffer_impl, boot/sdcard_state.S) now issues
+// a DMB after every SDEDM read -- this self-test's own approximation
+// updated to match (sd_mmio_read_u32 instead of a bare mmio_read_u32)
+// so the instruction sequence being measured is honest. Caveat that
+// matters more here than usual: QEMU does not model real DMB latency
+// on real ARMv6 silicon (it retires cp15 barrier instructions near-
+// instantly in the emulated core), so this number can show the
+// correct ORDER of magnitude for the surrounding loop overhead but
+// cannot validate the real-hardware cost the barrier itself adds --
+// that can only be confirmed by a real-HW timing capture, not QEMU.
+fn sd_fill_poll_body_wcet_measure_self_test() -> i64 {
+  let sdedm: i64 = SDEDM;
+  let iters: i64 = 100000;
+  let acc: u32 = 0;
+  let t0: u32 = mmio_read_u32(TIMER_CLO);
+  for i from 0 to 100000 {
+    let edm: u32 = sd_mmio_read_u32(sdedm);
+    let fifo_words: u32 = (edm >> (4 as u32)) & (0x1F as u32);
+    if fifo_words < (16 as u32) {
+      acc = acc + (1 as u32);
+    }
+  }
+  let t1: u32 = mmio_read_u32(TIMER_CLO);
+  let us: u32 = t1 - t0;
+  let _ = uart_puts("WCET DIAG: sd_fill_poll_body real cost = ");
+  let _ = uart_put_i64(us as i64);
+  let _ = uart_puts("us / ");
+  let _ = uart_put_i64(iters);
+  let _ = uart_puts(" iterations (ready-count=");
+  let _ = uart_put_i64(acc as i64);
+  let _ = uart_puts(") -- real per-iteration cost of the exact SDEDM-poll body syscall #5 now runs with IRQ+FIQ masked\n");
+
+  // Worst case: every one of 128 words in a transfer exhausts the
+  // per-word retry cap before falling through and writing anyway
+  // (sdhost_fill_fifo_from_buffer_impl's own bounded-not-infinite
+  // contract) -- the genuinely-wedged-FIFO case this whole 21-round
+  // saga has been about. retry_cap MUST track sdhost_fill_fifo_from_
+  // buffer_impl's own real `ldr r5,=N` constant (boot/sdcard_state.S)
+  // by hand -- this measurement caught that exact constant at 100000
+  // once (worst case ~4.19s, IRQ+FIQ masked the whole time -- fixed,
+  // task #285, reduced to 1000) and there is no automatic link between
+  // the two; if that assembly constant ever changes again, this number
+  // must be updated to match or it will silently misreport. `us` above
+  // is the measured cost of exactly `iters` (100000) iterations, so
+  // one word's own worst case is `us * retry_cap / iters` -- computed
+  // as a single division, not a loop, so vani's own known division-
+  // cost soundness gap (this file's own i64_div_wcet_measure_self_test
+  // above) doesn't apply to this one-shot computation.
+  // 32nd SD round (2026-09-25): reduced 1000 -> 400 here to match
+  // boot/sdcard_state.S's own real `ldr r5,=N` constant -- adding a DMB
+  // after every SDEDM poll (matching real U-Boot's readl()) raised the
+  // measured per-iteration cost enough that 1000 would have pushed the
+  // worst case past this project's own 49.906ms ceiling-0 schedulability
+  // budget. See sdhost_drain_fifo_to_buffer_impl's own comment for the
+  // full math.
+  let retry_cap: i64 = 400;
+  let words: i64 = 128;
+  let per_word_worst_us: i64 = ((us as i64) * retry_cap) / iters;
+  let worst_case_us: i64 = words * per_word_worst_us;
+  let _ = uart_puts("WCET DIAG: sd_fill_fifo worst-case masked duration (");
+  let _ = uart_put_i64(retry_cap);
+  let _ = uart_puts(" retries/word x 128 words, wedged-FIFO case) = ");
+  let _ = uart_put_i64(worst_case_us);
+  let _ = uart_puts("us -- IRQ+FIQ masked the ENTIRE window (syscall #5), so task #271 WCET eviction and task #269 stuck-task watchdog cannot fire until it returns\n");
+  return 0;
+}
+
+// Applies pmccntr_self_test's own validated cycle counter to the
+// SPECIFIC gap RTOS_GAP_ANALYSIS.md names: sdhost_cmd's 1,000,000-
+// iteration poll cap has only ever been documented as an iteration
+// count, never a real absolute time bound. Measures the exact same
+// poll-body shape sdhost_cmd itself uses (a barriered SDCMD read +
+// NEW_FLAG mask/compare) via the real MMIO address, not a synthetic
+// stand-in -- valid whether or not real hardware/a card is actually
+// present, since the cost being measured is the read+compare
+// instruction sequence itself, not the card's own response.
+fn sdhost_cmd_poll_body_pmccntr_self_test() -> i64 {
+  let implied_clock_mhz: i64 = pmccntr_self_test();
+  if implied_clock_mhz <= 0 {
+    let _ = uart_puts("PMCCNTR DIAG: skipping sdhost_cmd poll-body cycle measurement (PMCCNTR unavailable on this build)\n");
+    return 0 - 1;
+  }
+
+  let sdcmd: i64 = SDCMD;
+  let sdcmd_new_flag: u32 = 0x8000 as u32;
+  let iters: i64 = 100000;
+  let acc: u32 = 0;
+  let c0: u32 = pmccntr_read();
+  let i: i64 = 0;
+  while i < iters {
+    let v: u32 = sd_mmio_read_u32(sdcmd);
+    if (v & sdcmd_new_flag) == (0 as u32) {
+      acc = acc + (1 as u32);
+    }
+    i = i + 1;
+  }
+  let c1: u32 = pmccntr_read();
+  let total_cycles: u32 = c1 - c0;
+  let cycles_per_iter: i64 = (total_cycles as i64) / iters;
+
+  let _ = uart_puts("PMCCNTR DIAG: sdhost_cmd poll body real cost = ");
+  let _ = uart_put_i64(cycles_per_iter);
+  let _ = uart_puts(" cycles/iteration (");
+  let _ = uart_put_i64(iters);
+  let _ = uart_puts(" iterations, ready-count=");
+  let _ = uart_put_i64(acc as i64);
+  let _ = uart_puts(") at implied ");
+  let _ = uart_put_i64(implied_clock_mhz);
+  let _ = uart_puts("MHz\n");
+
+  let poll_cap: i64 = 1000000;
+  let worst_case_cycles: i64 = cycles_per_iter * poll_cap;
+  let worst_case_us: i64 = worst_case_cycles / implied_clock_mhz;
+  let _ = uart_puts("PMCCNTR DIAG: sdhost_cmd worst-case poll duration (");
+  let _ = uart_put_i64(poll_cap);
+  let _ = uart_puts(" iterations x ");
+  let _ = uart_put_i64(cycles_per_iter);
+  let _ = uart_puts(" cycles) = ");
+  let _ = uart_put_i64(worst_case_us);
+  let _ = uart_puts("us -- the real, PMCCNTR-measured absolute-time bound for a single stuck sdhost_cmd call (closes RTOS_GAP_ANALYSIS.md's own documented gap)\n");
+  return 0;
+}
+
+// Gates watchdog_disable's own call site below -- same convention and
+// same reasoning as hardware_is_real_hw_get() above: QEMU resets the
+// whole emulated machine immediately on ANY PM_RSTC write, including
+// this "disable" one, so leaving this on unconditionally would make
+// every QEMU-driven regression test "reset" the instant it reached its
+// own PASS checkpoint -- the ONE place every single one of them
+// currently succeeds.
+//
+// REVISED 2026-11-21: was its own separate compile-time const; now
+// just reads the same runtime-detected flag hardware_is_real_hw_get()
+// sets once, early in kernel_main -- see that call site's own comment
+// for the full "why" of the switch. stage0_main.c's own matching
+// STAGE0_PREJUMP_WATCHDOG_FOR_REAL_HARDWARE went through the identical
+// change (its own stage0_detect_real_hardware(), same mailbox probe,
+// same fail-safe-to-0 default) -- both now self-configure from the
+// same single binary, nothing to flip or rebuild separately anymore.
+
+// Phase 3 -- BCM2835 SDHOST controller (base 0x20202000), the real SD
+// interface Pi 1 (and every earlier/simpler Pi) uses -- not the newer
+// EMMC/SDHCI interface later boards have. Register semantics are the
+// real, documented bcm2835-sdhost hardware protocol (same one Linux's
+// own bcm2835-sdhost.c targets), confirmed empirically against QEMU
+// before writing any of this: SDEDM/SDHSTS/SDCMD all read back sane,
+// documented reset-state values at this exact base before any driver
+// code touches them. Unlike the PM watchdog (Phase 2), this peripheral
+// is genuinely modeled under QEMU's raspi1ap, not just accepted and
+// simplified -- confirmed via the emulator binary itself carrying full
+// bcm2835-sdhost read/write/IRQ trace events, not just a stub.
+//
+// Bring-up only so far: CMD0 (GO_IDLE_STATE), polled rather than
+// interrupt-driven, no timeout error path yet. Deliberately not
+// wcet-annotated -- sdhost_cmd's poll loop has a real iteration cap
+// (unlike Phase 2's uart_putc, which had none and got caught by
+// exactly this class of check) but the full init/read/write state
+// machine isn't done enough yet to annotate meaningfully; that lands
+// once the driver is complete, not incrementally per bring-up step.
+// 32nd SD round (2026-09-25): SD-driver-scoped register-access
+// wrappers, mirroring real U-Boot's own readl()/writel() macros
+// (arch/arm/include/asm/io.h) exactly: writel = DMB BEFORE the store,
+// readl = DMB AFTER the load, on EVERY single register access, no
+// exceptions. Confirmed via disassembly comparison that DhruvaOS's
+// own mmio_read_u32/mmio_write_u32 compile to bare ldr/str with ZERO
+// barriers anywhere in the SD driver (objdump -d --disassemble=
+// fn_sdhost_cmd), while U-Boot's compiled bcm2835_send_cmd carries an
+// `mcr p15,0,r3,cr7,cr10,{5}` (DMB) around every SDEDM/SDHSTS access.
+// This project's own MMU maps the 0x20000000-0x20FFFFFF peripheral
+// block (boot/mmu_init.S) as Shareable Device (TEX=000/C=0/B=1), NOT
+// Strongly Ordered -- on Device memory, writes can be posted with
+// real, non-zero latency before reaching the peripheral, so two
+// back-to-back writes to DIFFERENT registers in the same peripheral
+// (e.g. SDARG then SDCMD, where SDCMD's NEW_FLAG tells the controller
+// to go read SDARG right now) are not architecturally guaranteed to
+// land in that order without something enforcing it. This project
+// already hit exactly this class of bug once before, for a DIFFERENT
+// reason (gpio_sdhost_alt_init's own cross-peripheral mem_barrier(),
+// added when switching from GPIO to SDHOST) -- mem_barrier() (a real
+// `mcr p15,0,Rd,c7,c10,5`, boot/context_switch.S) already exists and
+// is reused here unchanged, not reinvented.
+//
+// Deliberately scoped to the SD driver only (every mmio_read_u32/
+// mmio_write_u32 call site inside sdhost_cmd, sdhost_cmd_report_
+// failure, sd_read_scr, sdhost_init_at_speed, sdhost_force_data_mode_
+// settle, sdhost_wait_transfer_complete, sdhost_read_block_once,
+// sdhost_write_block_once was mechanically retargeted to these
+// wrappers) -- not a global mmio_read_u32/mmio_write_u32 change.
+// Other peripherals (UART, GPIO, network, framebuffer) have no
+// comparable real-HW evidence of needing this, and adding barrier
+// overhead there is unjustified without it.
+fn sd_mmio_read_u32(addr: i64) -> u32 {
+  let v: u32 = mmio_read_u32(addr);
+  let _ = mem_barrier();
+  return v;
+}
+
+fn sd_mmio_write_u32(addr: i64, val: u32) -> i64 {
+  let _ = mem_barrier();
+  return mmio_write_u32(addr, val);
+}
+
+// 2026-12-01: drain one 512-byte block from the SDDATA FIFO, waiting in
+// TASK mode. The wait for each burst (the card's read access latency,
+// 2.6-3.1 ms per block on real HW) used to run inside SWI #6, where IRQ
+// and FIQ are masked for the whole call -- every SD read stalled the
+// 1 kHz tick and all interrupts for that long. Here the poll is plain
+// preemptible task code; SWI #6 only copies a burst whose words are
+// already counted in the FIFO (masked, at most 16 words, no waiting).
+// Safe to be interrupted between bursts: the controller holds a read
+// (FSM READWAIT, SD clock stopped) while the FIFO is full -- the CMD18
+// path has relied on that between blocks since 2026-11-29. Gate and
+// error checks as U-Boot's bcm2835_transfer_block_pio: wait for
+// min(8, remaining) words, bail on an SDHSTS error once the FSM leaves
+// READDATA/READWAIT/READCRC, 500 ms without progress = stuck card.
+// Returns 0, or 1 (error / timeout / bad burst; block left partial).
+fn sdhost_drain_block(buf: mut ref i64) -> i64 {
+  let done: u32 = 0 as u32;
+  let t0: u32 = mmio_read_u32(TIMER_CLO);
+  while done < (128 as u32) {
+    let edm: u32 = sd_mmio_read_u32(SDEDM);
+    let fill: u32 = (edm >> (4 as u32)) & (0x1F as u32);
+    let remaining: u32 = (128 as u32) - done;
+    let gate: u32 = if remaining < (8 as u32) { remaining } else { 8 as u32 };
+    if fill >= gate {
+      let n0: u32 = if fill < remaining { fill } else { remaining };
+      let n: u32 = if n0 > (16 as u32) { 16 as u32 } else { n0 };
+      let r: i64 = sdhost_drain_fifo_to_buffer(buf, 0x80000000 as u32, done | (n << (16 as u32)));
+      if r != 0 { return 1; }
+      done = done + n;
+      t0 = mmio_read_u32(TIMER_CLO);
+    } else {
+      let fsm: u32 = edm & (0xF as u32);
+      if (fsm != (2 as u32)) && (fsm != (4 as u32)) && (fsm != (5 as u32)) {
+        if (sd_mmio_read_u32(SDHSTS) & (0xF8 as u32)) != (0 as u32) { return 1; }
+      }
+      if wrapping_sub(mmio_read_u32(TIMER_CLO), t0) > (500000 as u32) { return 1; }
+    }
+  }
+  return 0;
+}
+
+// Read-side PIO transfer of one block: issue the command (SWI #6,
+// cmd_and_flags bit 31 clear; returns 2..6 on a command-phase error),
+// then drain from task mode. With bit 31 set (CMD18 continuation) only
+// the drain runs. Same return codes as the old all-in-SWI version.
+fn sdhost_read_pio(buf: mut ref i64, cmd_and_flags: u32, arg: u32) -> i64 {
+  if (cmd_and_flags & (0x80000000 as u32)) == (0 as u32) {
+    let c: i64 = sdhost_drain_fifo_to_buffer(buf, cmd_and_flags, arg);
+    if c != 0 { return c; }
+  }
+  return sdhost_drain_block(buf);
+}
+
+fn sdhost_cmd(cmd_and_flags: u32, arg: u32) -> u32 {
+  let sdarg: i64 = SDARG;
+  let sdcmd: i64 = SDCMD;
+  let sdcmd_new_flag: u32 = 0x8000 as u32;
+  // 34th SD round (2026-09-26) -- 32nd round's own systematic U-Boot-
+  // vs-DhruvaOS comparison found this divergence but deprioritized it
+  // behind the DMB fix (which didn't resolve the issue). Real U-Boot's
+  // top-level `bcm2835_send_cmd` reads SDEDM and refuses to issue ANY
+  // command (data or not) unless the controller's FSM is already
+  // IDENTMODE(0) or DATAMODE(1) -- `sdhost_cmd`, the single function
+  // EVERY command in this driver goes through, has never checked this
+  // at all. Mechanistically plausible direct cause of the real CRC7/
+  // CRC16/FIFO_ERROR/REW_TIMEOUT/CMD_TIMEOUT errors this same round's
+  // sdhost_read_block_once/write_block_once instrumentation just
+  // exposed for the first time: issuing a new command while the
+  // controller's data-path state machine hasn't settled from the
+  // PRIOR operation could plausibly interleave residual/stray bits
+  // from that prior operation with the new command's own response or
+  // data phase. Diagnostic-only for now, deliberately NOT a hard gate
+  // like U-Boot's real one -- this project has never measured this
+  // condition's own real-HW baseline frequency, and unconditionally
+  // refusing commands here (matching U-Boot exactly) risks breaking
+  // the entire driver if it turns out to fire even in healthy
+  // operation. STOP_TRANSMISSION (CMD12, U-Boot's own documented
+  // exception) is never issued anywhere in this codebase (single-
+  // block transfers only), so the check doesn't need that exclusion
+  // to be meaningful here, but it's included anyway for exact fidelity
+  // to the real reference condition.
+  let cmd_idx_for_fsm_check: u32 = cmd_and_flags & (0x3F as u32);
+  let edm_pre_cmd: u32 = sd_mmio_read_u32(SDEDM);
+  let fsm_pre_cmd: u32 = edm_pre_cmd & (0xF as u32);
+  if (fsm_pre_cmd != (0 as u32)) && (fsm_pre_cmd != (1 as u32)) && (cmd_idx_for_fsm_check != (12 as u32)) {
+    let _ = uart_puts("SD DIAG: sdhost_cmd issuing cmd_and_flags=0x");
+    let _ = uart_put_hex32(cmd_and_flags);
+    let _ = uart_puts(" while FSM NOT idle (matches real U-Boot's own bcm2835_send_cmd precondition -- diagnostic only, not yet gating) SDEDM=0x");
+    let _ = uart_put_hex32(edm_pre_cmd);
+    let _ = uart_puts("\n");
+  }
+  // ROUND 2026-09-16 (real-hardware investigation, speculative -- see
+  // sdhost_read_block_once's own header comment for the full context):
+  // real Linux's bcm2835_send_command() always clears any pending
+  // SDHSTS error bits BEFORE writing SDCMD for the NEXT command, not
+  // just after the PREVIOUS one finishes -- this driver only ever did
+  // the latter (in sdhost_read_block_once/write_block_once, after
+  // their own transfer completes). A stale error bit surviving from
+  // whatever the last command was (control or data) could otherwise
+  // still be sitting in SDHSTS when the NEXT command's own data phase
+  // starts checking it. Matches real Linux exactly: read, and only
+  // write back if any of the documented error bits (0xF8 -- REW_
+  // TIMEOUT|CMD_TIMEOUT|CRC16|CRC7|FIFO_ERROR) are actually set.
+  let sdhsts_pre: u32 = sd_mmio_read_u32(SDHSTS);
+  if (sdhsts_pre & (0xF8 as u32)) != (0 as u32) {
+    let _ = sd_mmio_write_u32(SDHSTS, sdhsts_pre);
+  }
+  let _ = sd_mmio_write_u32(sdarg, arg);
+  let _ = sd_mmio_write_u32(sdcmd, sdcmd_new_flag | cmd_and_flags);
+
+  // Poll until the controller clears NEW_FLAG (command, and its
+  // response if any, complete) or the timeout is hit.
+  //
+  // 2026-11-06 ROOT-CAUSE FIX (real-HW silent post-reboot hang, first
+  // boot with real /config/wifi_ssid+wifi_password+/wifi/fw.bin
+  // content): this loop used to be bounded by a bare 1,000,000-
+  // iteration count, not real elapsed time -- EXACTLY the bug class
+  // this file's own sdhost_wait_transfer_complete already found and
+  // fixed on 2026-09-19/20 (see that function's header comment: a U-
+  // Boot forum thread documents an iteration count "calibrated to
+  // APPEAR like ~1 second" that actually only covered ~12ms on real
+  // silicon, and this project independently measured a ~18.6x rate
+  // difference between QEMU and real Pi 1B silicon for the same tight
+  // loop shape in tasks #274/#275). sdhost_cmd is the ONE function
+  // every single SD command in this driver funnels through, so this
+  // was the single most consequential place to still have the
+  // unfixed version of that same bug: on a severely degraded card
+  // (confirmed via this card's own ECC-uncorrectable history), each
+  // iteration's real MMIO-read cost under a genuinely wedged
+  // controller is unmeasured and apparently far larger than assumed
+  // -- a prior incident already measured this exact loop taking
+  // ~18 real seconds before a 15s watchdog cut it off mid-poll, nowhere
+  // near what 1,000,000 fast register reads "should" cost. With the
+  // watchdog disabled (WATCHDOG_ENABLE_FOR_REAL_HARDWARE=0, the real-
+  // HW default), nothing bounded this loop's real wall-clock duration
+  // at all, producing a silent multi-minute-plus hang with zero
+  // intervening output -- exactly what was observed live. Fixed the
+  // same way sdhost_wait_transfer_complete already was: TIMER_CLO (the
+  // BCM2835 free-running 1MHz timer, correctly emulated at 1MHz under
+  // QEMU too) bounds real elapsed time directly, giving the SAME
+  // worst-case duration in both environments regardless of per-
+  // iteration register-read cost. 1 second (1000000us), matching
+  // sdhost_wait_transfer_complete's own already-validated choice.
+  let cmd_poll_t0: u32 = sd_mmio_read_u32(TIMER_CLO);
+  let cmd_poll_timeout_us: u32 = 1000000 as u32;
+  let iter: i64 = 0;
+  while wrapping_sub(sd_mmio_read_u32(TIMER_CLO), cmd_poll_t0) < cmd_poll_timeout_us {
+    if (hardware_is_real_hw_get() == (1 as u32)) && ((iter & 4095) == 0) {
+      let _ = watchdog_kick();
+    }
+    let v: u32 = sd_mmio_read_u32(sdcmd);
+    if (v & sdcmd_new_flag) == (0 as u32) {
+      break;
+    }
+    iter = iter + 1;
+  }
+  // 42nd SD round (2026-09-27): sdhost_cmd is the single function EVERY
+  // command in this entire driver funnels through, and its own NEW_FLAG
+  // poll timeout path has never once printed anything -- every "NEW_FLAG
+  // stuck" wedge this project has ever logged (via sdhost_read_block's/
+  // sdhost_write_block's own generic wrapper-level message) has been a
+  // black box: which command, what argument, what SDEDM/SDHSTS actually
+  // showed at the exact moment the command-issue poll itself gave up.
+  // Real U-Boot's own bcm2835_read_wait_sdcmd has an equally terse
+  // timeout message (just "%s: timeout (%d us)\n", no register dump) --
+  // this is intentionally MORE detailed than the reference, since this
+  // is precisely the failure mode the 41st round's real-HW retest newly
+  // exposed (14x NEW_FLAG stuck, 7x FAIL_FLAG set, on ordinary DharaFS
+  // blocks in 4-bit mode, after the targeted PIO-burst bug was already
+  // fixed) and this driver has never had any visibility into it at all.
+  // Only printed on the actual timeout path -- this function runs for
+  // every single command issued by this driver, so an unconditional
+  // print here would be the same UART-timing-confound mistake already
+  // documented and avoided elsewhere in this file.
+  //
+  // 2026-11-06: checks NEW_FLAG directly rather than the loop's own
+  // exit reason (iter count vs. elapsed time) -- correct regardless of
+  // which bound the loop above exits on.
+  if (sd_mmio_read_u32(sdcmd) & sdcmd_new_flag) != (0 as u32) {
+    let _ = uart_puts("SD DIAG: sdhost_cmd NEW_FLAG poll timed out cmd_and_flags=0x");
+    let _ = uart_put_hex32(cmd_and_flags);
+    let _ = uart_puts(" arg=0x");
+    let _ = uart_put_hex32(arg);
+    let _ = uart_puts(" SDEDM=0x");
+    let _ = uart_put_hex32(sd_mmio_read_u32(SDEDM));
+    let _ = uart_puts(" SDHSTS=0x");
+    let _ = uart_put_hex32(sd_mmio_read_u32(SDHSTS));
+    let _ = uart_puts("\n");
+  }
+  return sd_mmio_read_u32(sdcmd);
+}
+
+// BUG (round 15 audit, 2026-08-28): sdhost_init's own command sequence
+// below used to discard every sdhost_cmd return value outright (`let
+// _ = sdhost_cmd(...)`), self-documented at the time as "no timeout
+// error path yet" -- an acknowledged gap, but still a real one. Round
+// 5's audit fixed exactly this class of bug one layer up
+// (sdhost_read_block/write_block silently treating a software-level
+// poll timeout as success, because SDHSTS's own error bits can't
+// distinguish "the card genuinely errored" from "sdhost_cmd's own
+// 1,000,000-iteration poll gave up before the command ever completed,
+// well before the hardware's own much-longer SDTOUT-based timeout
+// would have fired"). That exact same gap was still open here, in the
+// one-shot commands that bring the card up in the first place --
+// arguably higher-stakes than the read/write path, since a wedged
+// controller during INIT means every later read/write is operating on
+// top of a card that was never actually brought up correctly at all,
+// with nothing anywhere in the boot log to say so. This helper is
+// sdhost_init's own version of the same check.
+fn sdhost_cmd_timed_out(status: u32) -> i64 {
+  if (status & (0x8000 as u32)) != (0 as u32) {
+    return 1;
+  }
+  return 0;
+}
+
+// BUG found 2026-09-19 (real-hardware SD wedge investigation, per the
+// user's own structured debugging pass, cross-checked against the real
+// upstream driver source -- downloaded directly, not recalled from
+// memory, per this project's own established discipline
+// [[feedback_use_proven_reference_after_repeated_failures]]):
+// sdhost_cmd_timed_out (above) only ever checks bit 15 (NEW_FLAG,
+// 0x8000 -- "did the controller's own command-issue cycle complete").
+// Confirmed directly against Linux's own drivers/mmc/host/bcm2835-
+// sdhost.c (#define SDCMD_FAIL_FLAG 0x4000, bit 14): a command can
+// complete (NEW_FLAG clears) while still genuinely FAILING (FAIL_FLAG
+// sets) -- e.g. a CRC7 response error or a card-level command timeout
+// distinct from this driver's own software poll-cap timeout. Real
+// Linux's own bcm2835_sdhost_finish_command explicitly checks BOTH,
+// as two SEPARATE failure branches, never conflating them. This
+// driver's own sdhost_init sequence (CMD2/CMD3/CMD9/CMD7/CMD16 below)
+// only ever checked sdhost_cmd_timed_out -- a command that silently
+// FAILED (FAIL_FLAG set, NEW_FLAG clear) would be treated as a
+// complete success, no error path, no log line, nothing.
+//
+// This directly explains why the existing SDHSTS=0x00000000 "clean"
+// reading at the "SD/MMC: init done" print was NEVER actually
+// exculpatory evidence, despite looking like it at the time: sdhost_
+// cmd's OWN pre-clear step (this file's own comment on sdhost_cmd,
+// "clears any pending SDHSTS error bits BEFORE writing SDCMD for the
+// NEXT command") silently erases whatever error bits an EARLIER failed
+// command (say, CMD7) may have set, the INSTANT the very next command
+// (CMD16) is issued -- by the time "init done" ever reads SDHSTS, any
+// such evidence is already gone. A card that never actually reached
+// TRANSFER state (CMD7/SELECT_CARD silently failing) would explain
+// every symptom on file: CMD0/CMD8/ACMD41 succeed (no card addressing
+// needed), CMD2/CMD3/CMD9/CMD7/CMD16 all report "success" under the
+// OLD (NEW_FLAG-only) check even if one of them genuinely failed, and
+// the FIRST DATA command (CMD17/CMD24) wedges identically regardless
+// of clock speed (a card stuck in STANDBY, never SELECTed, simply
+// won't answer a data command the same way a TRANSFER-state card
+// would, at ANY clock speed -- matching the real observed evidence
+// that ruled out clock frequency as sole cause).
+fn sdhost_cmd_failed(status: u32) -> i64 {
+  if (status & (0x4000 as u32)) != (0 as u32) {
+    return 1;
+  }
+  return 0;
+}
+
+// Real, immediate-read diagnostic for a FAIL_FLAG hit -- SDHSTS must be
+// read HERE, before the caller's own next sdhost_cmd() call pre-clears
+// it (see sdhost_cmd_failed's own comment above for why that erasure
+// is exactly what has been hiding this class of failure from every
+// prior real-hardware log this project has captured).
+fn sdhost_cmd_report_failure(cmd_name: Str, status: u32) -> i64 {
+  let sdhsts: u32 = sd_mmio_read_u32(SDHSTS);
+  let sdedm: u32 = sd_mmio_read_u32(SDEDM);
+  let _ = uart_puts("SD/MMC: ");
+  let _ = uart_puts(cmd_name);
+  let _ = uart_puts(" FAILED (SDCMD_FAIL_FLAG set) -- SDCMD=0x");
+  let _ = uart_put_hex32(status);
+  let _ = uart_puts(" SDHSTS=0x");
+  let _ = uart_put_hex32(sdhsts);
+  let _ = uart_puts(" SDEDM=0x");
+  let _ = uart_put_hex32(sdedm);
+  let _ = uart_puts("\n");
+  return 0;
+}
+
+// Boot-time self-test for the pure detection logic itself. Actually
+// triggering a genuine sdhost_cmd timeout under QEMU would mean making
+// the emulated card wedge, which isn't something this project has a
+// way to simulate (unlike, say, a corrupted network packet, which is
+// just bytes this driver builds itself) -- but sdhost_cmd_timed_out is
+// a pure function of the raw SDCMD value, directly testable with
+// synthetic inputs exactly like governor_desired_freq_mhz or
+// eval_apply already are, regardless of whether a real timeout can be
+// staged live.
+fn sdhost_cmd_timed_out_self_test() -> i64 {
+  let ok: i64 = 1;
+  if sdhost_cmd_timed_out(0x8000 as u32) != 1 { ok = 0; } // NEW_FLAG still set -> timed out
+  if sdhost_cmd_timed_out(0 as u32) != 0 { ok = 0; }      // NEW_FLAG clear -> completed
+  if sdhost_cmd_timed_out(0x8001 as u32) != 1 { ok = 0; } // NEW_FLAG set + other bits -> still timed out
+  if sdhost_cmd_timed_out(1 as u32) != 0 { ok = 0; }      // other bits set, NEW_FLAG clear -> completed
+  let _ = uart_puts("SD: sdhost_cmd_timed_out detects NEW_FLAG correctly");
+  if ok == 1 {
+    let _ = uart_puts(" (PASS)\n");
+  } else {
+    let _ = uart_puts(" (FAIL)\n");
+  }
+  return 0;
+}
+
+// 30th SD round (2026-09-25): ACMD51 (SEND_SCR) -- reads the card's
+// own 8-byte SCR register, matching real U-Boot's sd_get_capabilities
+// (drivers/mmc/mmc.c) exactly: CMD55(rca) then CMD51(read, arg=0),
+// SDHBCT=8/SDHBLC=1, drain 2 words via the SAME sdhost_drain_fifo_
+// to_buffer already proven correct by every real-HW read this project
+// has ever done (task #217). Two purposes: (1) gate ACMD6 on the
+// card's own reported 4-bit capability instead of assuming every card
+// supports it, matching U-Boot's own real gating; (2) diagnostic --
+// ACMD51 requires the SAME 'tran' card state ACMD6 does, so if THIS
+// also fails/times out identically, that's real evidence the actual
+// problem is upstream of either specific app command (e.g. CMD7 never
+// really selecting the card, the "NOT tran" warning this file has
+// printed -- and dismissed as benign -- on every single real-HW log
+// this entire investigation). If ACMD51 succeeds where ACMD6 alone
+// previously failed, that narrows the problem to ACMD6 specifically.
+fn sd_read_scr(rca: u32) -> i64 {
+  let sdhbct: i64 = SDHBCT;
+  let sdhblc: i64 = SDHBLC;
+  let sdhsts: i64 = SDHSTS;
+  let sdcmd_read: u32 = 0x40 as u32;
+  let fsm_readwait: u32 = 4 as u32;
+
+  // 2026-11-28: 0x40A = WIDE_INT_BUS|SLOW_CARD|BUSY_IRPT_EN -- exactly the
+  // real-HW-proven 1-bit value sdhost_read_block_once and stage0 already use
+  // (stage0's "FIXED vs. the original port" note; this path never got it).
+  // WIDE_INT_BUS (0x2) is what Linux bcm2835 always sets. With
+  // it clear (0x418) the FIFO took ONE WORD PER BYTE, so the 8-byte SCR
+  // filled 8 words, the drain took 2, and 6 stale words stayed in the
+  // FIFO: the kernel's first block read of every boot then returned SCR
+  // bytes with success (real HW: ECC marker "missing", table wiped every
+  // boot). The 4-bit parser reads bytes 0..3 in arrival order, which is
+  // only right with 4 bytes per word.
+  let _ = sd_mmio_write_u32(SDHCFG, 0x40A as u32);
+  let _ = sd_mmio_write_u32(sdhbct, 8 as u32);
+  let _ = sd_mmio_write_u32(sdhblc, 1 as u32);
+
+  let cmd55_status: u32 = sdhost_cmd(55 as u32, rca);
+  let cmd55_timed_out: i64 = sdhost_cmd_timed_out(cmd55_status);
+  let cmd55_failed: i64 = sdhost_cmd_failed(cmd55_status);
+  if boot_debug_enabled() == 1 {
+    let _ = uart_puts("SD DIAG: SCR-read CMD55 status=0x");
+    let _ = uart_put_hex32(cmd55_status);
+    let _ = uart_puts(" timed_out=");
+    let _ = uart_put_i64(cmd55_timed_out);
+    let _ = uart_puts(" failed=");
+    let _ = uart_put_i64(cmd55_failed);
+    let _ = uart_puts(" SDHSTS=0x");
+    let _ = uart_put_hex32(sd_mmio_read_u32(sdhsts));
+    let _ = uart_puts("\n");
+  }
+  if (cmd55_timed_out == 1) || (cmd55_failed == 1) {
+    return 0 - 1;
+  }
+
+  let cmd51_status: u32 = sdhost_cmd(sdcmd_read | (51 as u32), 0 as u32);
+  let cmd51_timed_out: i64 = sdhost_cmd_timed_out(cmd51_status);
+  let cmd51_failed: i64 = sdhost_cmd_failed(cmd51_status);
+  if boot_debug_enabled() == 1 {
+    let _ = uart_puts("SD DIAG: ACMD51 (SEND_SCR) status=0x");
+    let _ = uart_put_hex32(cmd51_status);
+    let _ = uart_puts(" timed_out=");
+    let _ = uart_put_i64(cmd51_timed_out);
+    let _ = uart_puts(" failed=");
+    let _ = uart_put_i64(cmd51_failed);
+    let _ = uart_puts(" SDHSTS=0x");
+    let _ = uart_put_hex32(sd_mmio_read_u32(sdhsts));
+    let _ = uart_puts("\n");
+  }
+  if (cmd51_timed_out == 1) || (cmd51_failed == 1) {
+    let _ = sdhost_cmd_report_failure("ACMD51 (SEND_SCR)", cmd51_status);
+    return 0 - 1;
+  }
+
+  let scr_buf: mut ref i64 = dhruva_alloc_bytes(8);
+  // 31st SD round (2026-09-25): the prior round's own sd_scr_drain_diag
+  // showed fifo_fill=0x8 at its poll GATE for an 8-byte/2-word transfer
+  // -- 4x too much. But that gate value is captured AFTER a (possibly
+  // many-iteration) busy-spin poll loop, so it can't distinguish "the
+  // FIFO already held 8 the instant CMD51's response finished" (real
+  // hardware/protocol anomaly) from "fill grew from 0 to 8 while this
+  // software was still spinning before its first read" (software-side
+  // polling too slow relative to how fast real hardware fills, or the
+  // card sending far more than block-length promised). This print reads
+  // SDEDM immediately, zero polling, zero loop iterations, the instant
+  // cmd51_status itself confirmed non-timeout/non-fail -- the earliest
+  // possible software observation of the true post-command fill.
+  let scr_edm_immediate: u32 = sd_mmio_read_u32(SDEDM);
+  let scr_fill_immediate: u32 = (scr_edm_immediate >> (4 as u32)) & (0x1F as u32);
+  if boot_debug_enabled() == 1 {
+    let _ = uart_puts("SD DIAG: SCR immediate (pre-poll) fifo_fill=0x");
+    let _ = uart_put_hex32(scr_fill_immediate);
+    let _ = uart_puts(" SDEDM=0x");
+    let _ = uart_put_hex32(scr_edm_immediate);
+    let _ = uart_puts("\n");
+  }
+  // 30th SD round follow-up: SCR came back with a "shift register"
+  // corruption pattern identical in shape to the original CMD24
+  // write corruption -- first time this project's drain loop has
+  // run with a short (2-word) count instead of a full 128-word block
+  // (task #217). sd_scr_drain_diag prints FIFO fill + the raw SDDATA
+  // word at the moment of each read, showing whether the wrong bytes
+  // are already in the FIFO (real hardware/timing) or only wrong
+  // after storage (a findable software bug). See boot/sdcard_state.S
+  // for the full comment.
+  let _ = sd_scr_drain_diag(scr_buf);
+  let edm_after_pio: u32 = sd_mmio_read_u32(SDEDM);
+  let wait_status: i64 = sdhost_wait_transfer_complete(fsm_readwait);
+  let scr_stale: i64 = sdhost_fifo_discard_stale();
+  if scr_stale != 0 {
+    let _ = uart_puts("SD: SCR read left ");
+    let _ = uart_put_i64(scr_stale);
+    let _ = uart_puts(" extra FIFO word(s) -- discarded\n");
+  }
+  let errs: u32 = sd_mmio_read_u32(sdhsts) & (0xF8 as u32);
+  let _ = sd_mmio_write_u32(sdhsts, errs);
+  if wait_status != 0 {
+    let _ = uart_puts("SD DIAG: ACMD51 (SEND_SCR) data-phase wedge SDEDM=0x");
+    let _ = uart_put_hex32(edm_after_pio);
+    let _ = uart_puts("\n");
+    return 0 - 1;
+  }
+  if errs != (0 as u32) {
+    let _ = uart_puts("SD DIAG: ACMD51 (SEND_SCR) SDHSTS error=0x");
+    let _ = uart_put_hex32(errs);
+    let _ = uart_puts("\n");
+    return 0 - 1;
+  }
+
+  let is_4bit_capable: i64 = sd_scr_dump_and_check_4bit(scr_buf);
+  if boot_debug_enabled() == 1 {
+    let _ = uart_puts("SD DIAG: SCR reports 4-bit support=");
+    let _ = uart_put_i64(is_4bit_capable);
+    let _ = uart_puts("\n");
+  }
+  return is_4bit_capable;
+}
+
+// TEMPORARY DIAGNOSTIC (2026-09-15): real Pi 1B hardware observed a
+// multi-minute real-world delay between GPU firmware handoff and
+// DharaFS's own first test output -- exactly the window this function
+// runs in. TIMER_CLO (the BCM2835 system timer's own free-running
+// 1MHz/1us counter, already used elsewhere in this project for real
+// scheduling decisions, not a cycle-count guess) is read at entry and
+// after each major milestone below to get a genuine hardware-
+// timestamped answer for where the real time is going, rather than
+// guessing from iteration counts alone. Remove once the real
+// bottleneck is identified and fixed.
+// ROUND 2026-09-18 (SD wedge investigation, user question: "should we
+// try adaptive clock after a few tries"): split out from the original
+// parameterless sdhost_init so the wedge-retry loops below can step
+// the data-transfer clock DOWN across attempts, matching how mature
+// MMC drivers (Linux's own mmc core error-recovery path) treat
+// repeated bus errors as a signal-integrity problem worth retrying at
+// a slower, more tolerant clock, not just re-running the identical
+// command against the identical speed and hoping. `target_hz <= 0` is
+// a deliberate sentinel meaning "skip the data-speed switch entirely,
+// stay at the already-proven-reliable identification-speed divisor
+// (0x148) for data commands too" -- the last, most conservative rung
+// this driver can offer, reusing the SAME fallback path already used
+// when the core-clock mailbox query itself fails (see below).
+// sdhost_init() itself (unchanged signature, every existing call site
+// untouched) is now a one-line wrapper defaulting to the original
+// 25MHz SD "default speed" target.
+fn sdhost_init_at_speed(target_hz: i64) -> i64 {
+  let _ = sd_cur_hz_set(target_hz);
+  let diag_t0: u32 = sd_mmio_read_u32(TIMER_CLO);
+  if boot_debug_enabled() == 1 {
+    let _ = uart_puts("SD DIAG: sdhost_init entry, TIMER_CLO=0x");
+    let _ = uart_put_hex32(diag_t0);
+    let _ = uart_puts("\n");
+  }
+
+  let _ = gpio_sdhost_alt_init();
+
+  // BUG (round 18 audit, 2026-08-28): same real gap uart_init's own
+  // comment explains in full -- gpio_sdhost_alt_init() just wrote
+  // GPIO peripheral registers (GPFSEL4/GPFSEL5, base 0x20200000) to
+  // mux pins 48-53 onto SDHOST, and the writes immediately below are
+  // the first access to a genuinely different peripheral (SDHOST,
+  // base 0x20202000). This is a real cross-peripheral switch, not the
+  // same-peripheral case round 17 already confirmed is safe without a
+  // barrier -- higher-stakes here than UART, since this project has
+  // already hit a real bug from this exact mux (see
+  // gpio_sdhost_alt_init's own header comment: SDHOST issuing
+  // commands to a bus with no card on it because the mux was wrong)
+  // -- a timing gap on top of a correct mux value would fail the same
+  // way, just intermittently instead of always, on real hardware.
+  let _ = mem_barrier();
+
+  let sdvdd: i64 = SDVDD;
+  let sdcdiv: i64 = SDCDIV;
+  let sdtout: i64 = SDTOUT;
+  let sdhcfg: i64 = SDHCFG;
+  let sdhbct: i64 = SDHBCT;
+  let sdhblc: i64 = SDHBLC;
+  let sdhsts: i64 = SDHSTS;
+  let sdedm: i64 = SDEDM;
+
+  // ROUND 2026-09-18 (real-hardware investigation): real Linux's
+  // bcm2835_sdhost_reset_internal (drivers/mmc/host/bcm2835-sdhost.c,
+  // user-provided source, rpi-6.1.y) does this unconditionally on
+  // every reset, with its own comment: "Limit fifo usage due to
+  // silicon bug". This driver never touched these bits at all before
+  // today. SDEDM bits [18:14] = read threshold, [13:9] = write
+  // threshold (5-bit fields each); real driver sets both to 4
+  // (FIFO_READ_THRESHOLD/FIFO_WRITE_THRESHOLD). A documented silicon
+  // errata workaround, not a guess. CONFIRMED, 2026-09-20 (task
+  // #273-followup, real-hardware log picocom_20260920_133428.log):
+  // this register write alone is NOT sufficient -- the write wedge
+  // (FSM stuck at WRITEDATA=3, SDEDM=0x10803, confirmed via the new
+  // CMD13 SEND_STATUS diagnostic that the controller's own COMMAND
+  // path is completely unresponsive at that point, not just the data
+  // path) still reproduces with this fix active. See the two new
+  // settle delays immediately below for the real, still-missing piece
+  // this finding led to.
+  let edm_pre: u32 = sd_mmio_read_u32(sdedm);
+  let edm_threshold_mask: u32 = ((0x1F << 14) | (0x1F << 9)) as u32;
+  let edm_threshold_val: u32 = ((4 << 14) | (4 << 9)) as u32;
+  let edm_fixed: u32 = (edm_pre & (edm_threshold_mask ^ (0xFFFFFFFF as u32))) | edm_threshold_val;
+  let _ = sd_mmio_write_u32(sdedm, edm_fixed);
+
+  // ROUND 2026-09-20 (task #273-followup): U-Boot's own bcm2835_
+  // sdhost.c (drivers/mmc/bcm2835_sdhost.c, fetched fresh) does NOT
+  // proceed straight from this exact SDEDM threshold write to the
+  // SDVDD power cycle the way this function always has -- it inserts
+  // `msleep(20)` immediately after, with its own explicit comment:
+  // "Wait for FIFO threshold to populate". This driver had NO delay
+  // at all here before now -- a real, reference-documented settle
+  // requirement this codebase was silently skipping.
+  //
+  // BUG found the SAME DAY this landed (task #274-followup, real-HW
+  // retest picocom_20260920_161425.log): the first version of this
+  // fix sized delay(N) off `delay(3000000)=49906us`, a number this
+  // project's own docs/schedulability_analysis.py and memory already
+  // cited as "measured." That number is QEMU-only -- TWO real-hardware
+  // picocom logs from 2026-09-18 (picocom_20260918_074005.log,
+  // picocom_20260918_163633.log) already had the real answer sitting
+  // in them the whole time, un-cross-checked until now:
+  // `delay(3000000)=930168us`/`930098us` (~930ms), a ~18.6x
+  // discrepancy. QEMU's TCG JIT runs a tight register-only busy loop
+  // at a completely different effective rate than real ARM1176
+  // silicon while still emulating TIMER_CLO's own 1MHz tick correctly
+  // -- so a delay() calibration taken under QEMU silently measures
+  // "how fast does the host machine execute this loop," not real Pi
+  // 1B timing, for any *non*-MMIO-bound busy loop (TIMER_CLO reads
+  // themselves are real/correct under QEMU; the CPU-bound loop between
+  // them is not). Confirmed directly: the first version of this fix's
+  // own delay(1200000) measured to ~372ms real elapsed time per call
+  // (sdhost_init's own "total elapsed" diagnostic: 1103260us extra
+  // across 3 calls / 3 = ~367753us each) instead of the intended
+  // ~20ms -- the wedge still reproduced identically even with settle
+  // delays ~18x more generous than U-Boot's own real, working values,
+  // which is itself strong NEW negative evidence against "insufficient
+  // settle time" as the write wedge's actual root cause (see this
+  // function's own investigation log in docs/TODO.md for the fuller
+  // writeup; this comment only documents the real-vs-QEMU timing bug
+  // itself). Real per-iteration cost: 930168/3000000 ~= 0.31006us:
+  // 20ms is delay(64500), not delay(1200000).
+  let _ = delay(64500);
+
+  // Power off, then back on -- a clean, known starting FSM state
+  // rather than trusting whatever QEMU's reset default happens to be.
+  // ROUND 2026-09-20 (task #273-followup, corrected task #274-
+  // followup): U-Boot's own reference sequence settles for a full
+  // `msleep(20)` -- "Wait for all components to go through power on
+  // cycle" -- after asserting SDVDD_POWER_ON; this codebase's own
+  // pre-existing delay(10000) here measures to only ~3.1ms at the
+  // REAL (not QEMU-derived) per-iteration cost above, still ~6.5x
+  // shorter than the reference driver's own real, presumably
+  // electrically-motivated (voltage-rail/card-side power-on-reset
+  // settling, not a software artifact QEMU's own idealized SD model
+  // would ever need or expose) value. Bumped to delay(64500) (~20ms
+  // real, matching delay(3000000)=930168us's own real measured rate)
+  // on both sides of the power cycle to match U-Boot's own real,
+  // working sequence exactly.
+  let _ = sd_mmio_write_u32(sdvdd, 0 as u32);
+  let _ = delay(64500);
+  let _ = sd_mmio_write_u32(sdvdd, 1 as u32);
+  let _ = delay(64500);
+
+  // 30th SD round (2026-09-25): explicit FIFO drain-to-empty, right
+  // after the reset/power-cycle, before any command is ever issued on
+  // a fresh init. Found via this same round's own new SCR-read
+  // diagnostic (ACMD51): sd_scr_drain_diag showed fifo_fill=0x8 at the
+  // moment of BOTH SCR word reads -- objectively wrong for a genuine
+  // 2-word (8-byte) SCR transfer, since the card can only ever
+  // physically send 8 real bytes for this command. The raw SDDATA
+  // values read (0x00000002, 0x00000235) were independently confirmed
+  // correct AT THE MOMENT OF THE MMIO READ -- this was never a
+  // software bug in the drain/store/print code. Neither Linux's own
+  // real bcm2835-sdhost.c, U-Boot's port, nor this driver's own
+  // register-level reset (SDCMD/SDARG/SDHCFG/SDCDIV/SDHBCT/SDHBLC=0,
+  // SDVDD power toggle) ever explicitly reads-and-discards whatever
+  // words are ALREADY sitting in the physical FIFO SRAM -- none of
+  // those writes touch SDDATA at all, and nothing suggests the SDVDD
+  // power toggle (a logical/protocol-level signal to the CARD, not
+  // necessarily a hard reset of the CONTROLLER's own internal FIFO
+  // memory) clears it either. The exact same corrupted bytes have
+  // appeared byte-for-byte identical across every test condition this
+  // whole session (25MHz/50MHz, with/without ACMD6, before/after the
+  // burst-gate fix, before/after IRQ masking) -- consistent with
+  // stale data left in the FIFO's own hardware buffer since early in
+  // this session, silently surviving every "logical" reset attempted
+  // so far, rather than fresh corruption on each new transfer. Drains
+  // by reading (and discarding) SDDATA while SDEDM's own fill count
+  // is nonzero, bounded (not `while true`) matching this file's own
+  // established "a wedged card can never hang the caller forever"
+  // convention -- 16 iterations covers the full FIFO depth
+  // (SDDATA_FIFO_WORDS) with room to spare, but capped much higher in
+  // case the fill count itself is momentarily stale/settling.
+  let fifo_preclear_iter: i64 = 0;
+  while fifo_preclear_iter < 1000 {
+    let preclear_fill: u32 = (sd_mmio_read_u32(sdedm) >> (4 as u32)) & (0x1F as u32);
+    if preclear_fill == (0 as u32) {
+      break;
+    }
+    let _ = sd_mmio_read_u32(SDDATA);
+    fifo_preclear_iter = fifo_preclear_iter + 1;
+  }
+  if fifo_preclear_iter > 0 {
+    let _ = uart_puts("SD DIAG: FIFO pre-clear drained ");
+    let _ = uart_put_i64(fifo_preclear_iter);
+    let _ = uart_puts(" stale word(s) before init\n");
+  }
+
+  // Identification-speed clock divisor and a generous command
+  // timeout -- real-hardware bcm2835-sdhost values, not QEMU-specific
+  // tuning.
+  let _ = sd_mmio_write_u32(sdcdiv, 0x148 as u32);
+  let _ = sd_mmio_write_u32(sdtout, 0xF00000 as u32);
+  let _ = sd_mmio_write_u32(sdhbct, 0 as u32);
+  let _ = sd_mmio_write_u32(sdhblc, 0 as u32);
+  // Interrupts stay disabled -- this driver polls SDCMD/SDHSTS
+  // directly, the same way Phase 0-2's own peripherals were brought
+  // up before anything needed a real IRQ line.
+  let _ = sd_mmio_write_u32(sdhcfg, 0 as u32);
+
+  let sdcmd_no_response: u32 = 0x400 as u32;
+  let sdcmd_long_response: u32 = 0x200 as u32;
+  let sdcmd_busywait: u32 = 0x800 as u32;
+  let sdrsp0: i64 = SDRSP0;
+
+  // CMD0: GO_IDLE_STATE. No response expected.
+  let cmd0_status: u32 = sdhost_cmd(sdcmd_no_response, 0 as u32);
+  if sdhost_cmd_timed_out(cmd0_status) == 1 {
+    let _ = uart_puts("SD: CMD0 (GO_IDLE_STATE) timed out\n");
+    return 0 - 1;
+  }
+  // 2026-10-24 fix (real-HW panic, "integer overflow in u32 sub"):
+  // TIMER_CLO is a free-running 32-bit microsecond counter that wraps
+  // every ~71.58 minutes -- a board that stays up longer than that and
+  // then hits any of this function's own diagnostic deltas computes a
+  // negative-looking plain `-` and traps. wrapping_sub is the
+  // established fix for exactly this pattern elsewhere in this file
+  // (see its own call site's header comment: "plain u32 `-` traps on
+  // [overflow]") -- live-reproduced here for the first time only
+  // because tonight's SD-wedge investigation kept a board running
+  // continuously past that threshold, something no earlier round's
+  // own real-HW session happened to do.
+  let diag_t_cmd0: u32 = wrapping_sub(sd_mmio_read_u32(TIMER_CLO), diag_t0);
+  if boot_debug_enabled() == 1 {
+    let _ = uart_puts("SD DIAG: CMD0 done, t=");
+    let _ = uart_put_i64(diag_t_cmd0 as i64);
+    let _ = uart_puts("us\n");
+  }
+
+  // CMD8: SEND_IF_COND -- 0x1AA = 2.7-3.6V range + the 0xAA check
+  // pattern. Every real SD 2.0+ card implements this and echoes the
+  // pattern back; a card that doesn't respond at all is either an old
+  // SDSC card (SD 1.x, not supported by this driver) or -- task #186,
+  // Compute Module/Pi Zero support -- a genuine MMC/eMMC card, which
+  // never implements this SD-specific command at all. Round 186
+  // (2026-09-12) changed this from an immediate hard failure to a
+  // fork: CMD8 timing out is exactly the standard, real-world way a
+  // host tells "not SD" apart from "SD, just not ready yet" (matching
+  // U-Boot's own drivers/mmc/mmc.c overall attach strategy -- try the
+  // SD sequence, fall back to the MMC one). is_mmc gates every command
+  // below that genuinely differs between the two protocols; command
+  // INDICES 2/9/7/16 and their argument/response shapes are identical
+  // between SD and MMC at this level (both descend from the same MMC
+  // command class) and stay completely unbranched.
+  //
+  // UNTESTABLE UNDER THIS PROJECT'S QEMU HARNESS: `qemu-system-arm
+  // -device help` on this build only exposes `sd-card`/`sd-card-spi`
+  // (confirmed by inspecting the actual device list) -- there is no
+  // MMC/eMMC card model to attach via `-drive if=sd`, so
+  // phase4_milestone.py and every other test here can only ever
+  // exercise the is_mmc==0 branch. The is_mmc==1 path is implemented
+  // directly against U-Boot's mmc_send_op_cond/mmc_send_op_cond_iter
+  // (proven, widely-deployed reference for real eMMC bring-up) rather
+  // than reasoned from protocol docs alone, per this project's own
+  // "escalate to a proven reference" convention -- but it genuinely
+  // cannot be regression-tested until real Compute Module/eMMC
+  // hardware exists, same category of gap as the Pi 1B real-boot
+  // vector-table bug (docs/TODO.md, project memory
+  // project_dhruva_pi1b_real_boot_investigation_2026_09_12).
+  let cmd8_status: u32 = sdhost_cmd(8 as u32, 0x1AA as u32);
+  let diag_t_cmd8: u32 = wrapping_sub(sd_mmio_read_u32(TIMER_CLO), diag_t0);
+  if boot_debug_enabled() == 1 {
+    let _ = uart_puts("SD DIAG: CMD8 done, t=");
+    let _ = uart_put_i64(diag_t_cmd8 as i64);
+    let _ = uart_puts("us\n");
+  }
+  let is_mmc: i64 = if sdhost_cmd_timed_out(cmd8_status) == 1 { 1 } else { 0 };
+  let ocr_busy: u32 = 0x80000000 as u32;
+  let hcs: u32 = 0x40000000 as u32;
+  let voltage_window: u32 = 0x00FF8000 as u32;
+  let ocr: u32 = 0 as u32;
+
+  if is_mmc == 0 {
+    let _ = uart_puts("SD: CMD8 RSP0=0x");
+    let _ = uart_put_hex32(sd_mmio_read_u32(sdrsp0));
+    let _ = uart_puts("\n");
+
+    // ACMD41 loop: CMD55 (APP_CMD) then CMD41 (SD_SEND_OP_COND) with
+    // the HCS bit set (this driver only supports SDHC/SDXC-style
+    // block-addressed cards) until the card's busy bit (bit 31 of the
+    // OCR response) sets, meaning it finished its own internal
+    // power-up sequence. Capped iteration count, not `while true` --
+    // same reasoning as sdhost_cmd's own poll loop. Only reached once
+    // CMD8 has already confirmed this is genuinely an SD card, so an
+    // ACMD41 timeout here stays a hard failure (unlike CMD8 above) --
+    // there is no third protocol to fall back to.
+    let acmd_iter: i64 = 0;
+    let acmd41_wedged: i64 = 0;
+    while (acmd_iter < 1000) && (acmd41_wedged == 0) {
+      // 2026-11-09 (sibling sweep, same round as the RNG/DMA/dwc2
+      // wait-loop fixes): this is a real sdhost_cmd round trip, not a
+      // bare register read like sdhost_force_data_mode_settle's own
+      // 1000-iteration loop just below in this file -- a card that's
+      // genuinely slow to power up (not wedged/timed-out, just legitimately
+      // not ready yet, which real SD cards can be) could cost real time
+      // here with zero watchdog kicks otherwise. This is boot-time-only
+      // (unlike uart_puts/dwc2_wait_chan0_done/bcm2835_rng_read_word,
+      // never reached during a live kernelupload stream), but still a
+      // real watchdog-reset risk during boot's own SD bring-up.
+      if hardware_is_real_hw_get() == (1 as u32) {
+        let _ = watchdog_kick();
+      }
+      let cmd55_status: u32 = sdhost_cmd(55 as u32, 0 as u32);
+      let cmd41_status: u32 = sdhost_cmd(41 as u32, hcs | voltage_window);
+      // A software-level timeout on either command here is a
+      // different, more severe condition than the ordinary "OCR busy
+      // bit not set yet" retry this loop already exists to tolerate --
+      // that's the card correctly reporting it isn't ready; a timeout
+      // means the controller itself never even completed the command,
+      // and retrying against a wedged controller for the remaining
+      // iterations would just be a long wait for something that was
+      // never going to succeed. Distinguished from the ordinary retry
+      // path so it fails fast instead.
+      if (sdhost_cmd_timed_out(cmd55_status) == 1) || (sdhost_cmd_timed_out(cmd41_status) == 1) {
+        acmd41_wedged = 1;
+      } else {
+        ocr = sd_mmio_read_u32(sdrsp0);
+        if (ocr & ocr_busy) != (0 as u32) {
+          break;
+        }
+        acmd_iter = acmd_iter + 1;
+      }
+    }
+    let diag_t_acmd41: u32 = wrapping_sub(sd_mmio_read_u32(TIMER_CLO), diag_t0);
+    if boot_debug_enabled() == 1 {
+      let _ = uart_puts("SD DIAG: ACMD41 loop exited, t=");
+      let _ = uart_put_i64(diag_t_acmd41 as i64);
+      let _ = uart_puts("us, acmd_iter=");
+      let _ = uart_put_i64(acmd_iter);
+      let _ = uart_puts(", wedged=");
+      let _ = uart_put_i64(acmd41_wedged);
+      let _ = uart_puts(", ocr_busy_seen=");
+      let _ = uart_put_i64(if (ocr & ocr_busy) != (0 as u32) { 1 } else { 0 });
+      let _ = uart_puts("\n");
+    }
+    if acmd41_wedged == 1 {
+      let _ = uart_puts("SD: ACMD41 (CMD55/CMD41) timed out\n");
+      return 0 - 1;
+    }
+    // CONFIRMED REAL BUG (2026-10-24, live real-HW capture): this
+    // function's own prior comment flagged "proceeding anyway" here as
+    // a suspected bug but left it unconfirmed. Live evidence now
+    // exists: a boot captured the ACMD41 loop exhausting its full 1000-
+    // iteration cap with the OCR busy bit never set (logged "ACMD41
+    // done, OCR=0x00FF8000" -- note: no 0x80000000 bit, i.e. the SAME
+    // stale voltage_window value fed into CMD41, never actually
+    // updated by a real ready response), immediately followed by CMD2/
+    // CMD17/CMD24 ALL failing with SDCMD_FAIL_FLAG on every single
+    // subsequent command for the rest of that boot -- exactly what
+    // issuing card-identification/read/write commands against a card
+    // that never finished its own power-up sequence produces. Every
+    // real reference driver treats this the same way the sibling
+    // acmd41_wedged branch above already does: Linux's own
+    // mmc_send_app_op_cond (drivers/mmc/core/mmc_ops.c) returns
+    // -ETIMEDOUT if the busy bit never sets within its own retry
+    // budget, and mmc_attach_sd aborts the whole attach on that error
+    // -- it never proceeds to CMD2 with a stale OCR. U-Boot's
+    // sd_send_op_cond (mmc/mmc.c) does the same. Fixed to match: a
+    // hard failure, same shape and same return value as acmd41_wedged,
+    // instead of silently treating a not-ready card as initialized.
+    if (ocr & ocr_busy) == (0 as u32) {
+      let _ = uart_puts("SD: ACMD41 exhausted its iteration cap without the card ever reporting ready (OCR busy bit never set) -- treating as a hard failure, not proceeding\n");
+      return 0 - 1;
+    }
+    let _ = uart_puts("SD: ACMD41 done, OCR=0x");
+    let _ = uart_put_hex32(ocr);
+    let _ = uart_puts("\n");
+  } else {
+    let _ = uart_puts("MMC: CMD8 got no response -- retrying as MMC/eMMC (task #186)\n");
+
+    // "Some cards seem to need this" -- U-Boot's own comment in
+    // mmc_send_op_cond before its CMD1 loop; re-idling before
+    // switching protocols is standard practice, not cargo-culted.
+    let cmd0_retry_status: u32 = sdhost_cmd(sdcmd_no_response, 0 as u32);
+    if sdhost_cmd_timed_out(cmd0_retry_status) == 1 {
+      let _ = uart_puts("MMC: CMD0 retry (GO_IDLE_STATE) timed out\n");
+      return 0 - 1;
+    }
+
+    // CMD1 (SEND_OP_COND): MMC's own OCR-negotiation command, entirely
+    // separate from SD's CMD55/CMD41 pair -- no APP_CMD prefix, MMC
+    // doesn't have the concept. Matching U-Boot's mmc_send_op_cond_iter:
+    // the very first attempt is a bare probe (argument 0, just reading
+    // back the card's own capabilities), every attempt after that
+    // proposes HCS + the same voltage window SD's ACMD41 already uses
+    // above -- OCR_HCS (0x40000000) and the busy bit (0x80000000) are
+    // the identical bit positions in both protocols' OCR word,
+    // confirmed against U-Boot's own include/mmc.h, not assumed from
+    // the SD spec alone.
+    let mmc_iter: i64 = 0;
+    let mmc_wedged: i64 = 0;
+    while (mmc_iter < 1000) && (mmc_wedged == 0) {
+      // 2026-11-09: same sibling fix as the ACMD41 loop just above --
+      // see that loop's own comment for the full "why".
+      if hardware_is_real_hw_get() == (1 as u32) {
+        let _ = watchdog_kick();
+      }
+      let cmd1_arg: u32 = if mmc_iter == 0 { 0 as u32 } else { hcs | voltage_window };
+      let cmd1_status: u32 = sdhost_cmd(1 as u32, cmd1_arg);
+      if sdhost_cmd_timed_out(cmd1_status) == 1 {
+        mmc_wedged = 1;
+      } else {
+        ocr = sd_mmio_read_u32(sdrsp0);
+        if (ocr & ocr_busy) != (0 as u32) {
+          break;
+        }
+        mmc_iter = mmc_iter + 1;
+      }
+    }
+    if mmc_wedged == 1 {
+      let _ = uart_puts("MMC: CMD1 (SEND_OP_COND) timed out -- no supported card found\n");
+      return 0 - 1;
+    }
+    let _ = uart_puts("MMC: CMD1 done, OCR=0x");
+    let _ = uart_put_hex32(ocr);
+    let _ = uart_puts("\n");
+  }
+
+  // CMD2: ALL_SEND_CID -- long (136-bit) response. No addressing yet
+  // (this is the one open-drain-style "every card on the bus
+  // responds" command) -- fine here since exactly one card exists.
+  let cmd2_status: u32 = sdhost_cmd(sdcmd_long_response | (2 as u32), 0 as u32);
+  if sdhost_cmd_timed_out(cmd2_status) == 1 {
+    let _ = uart_puts("SD/MMC: CMD2 (ALL_SEND_CID) timed out\n");
+    return 0 - 1;
+  }
+  if sdhost_cmd_failed(cmd2_status) == 1 {
+    let _ = sdhost_cmd_report_failure("CMD2 (ALL_SEND_CID)", cmd2_status);
+    return 0 - 1;
+  }
+
+  // CMD3: SD names this SEND_RELATIVE_ADDR (card publishes its own
+  // RCA, argument ignored) -- MMC names the SAME command index
+  // SET_RELATIVE_ADDR (HOST assigns the RCA via the argument, card
+  // just echoes it back), per U-Boot's own mmc_set_relative_addr /
+  // include/mmc.h (MMC_CMD_SET_RELATIVE_ADDR == 3, same index).
+  // Assigning a fixed RCA of 1 (matching U-Boot's own hardcoded
+  // `mmc->rca = 1`, not derived from anything card-specific) works for
+  // this driver's single-card-per-bus assumption exactly like SD's own
+  // "exactly one card exists" note on CMD2 above. Positioned in bits
+  // 31:16 either way, so every later addressed command (CMD9/CMD7)
+  // stays completely unbranched below.
+  let cmd3_arg: u32 = if is_mmc == 1 { 0x00010000 as u32 } else { 0 as u32 };
+  let cmd3_status: u32 = sdhost_cmd(3 as u32, cmd3_arg);
+  if sdhost_cmd_timed_out(cmd3_status) == 1 {
+    let _ = uart_puts("SD: CMD3 (SEND_RELATIVE_ADDR) timed out\n");
+    return 0 - 1;
+  }
+  if sdhost_cmd_failed(cmd3_status) == 1 {
+    let _ = sdhost_cmd_report_failure("CMD3 (SEND_RELATIVE_ADDR)", cmd3_status);
+    return 0 - 1;
+  }
+  // For MMC, trust the value just assigned rather than re-parsing the
+  // response -- matching U-Boot's own approach (it never reads the
+  // RCA back out of CMD3's response either). For SD, unchanged: the
+  // card's own published RCA.
+  let rca: u32 = if is_mmc == 1 { cmd3_arg } else { sd_mmio_read_u32(sdrsp0) & (0xFFFF0000 as u32) };
+
+  // CMD9: SEND_CSD -- long response, addressed by the RCA just
+  // published. Not parsed yet (card capacity/speed class live here on
+  // real hardware) -- deferred until the driver actually needs it.
+  let cmd9_status: u32 = sdhost_cmd(sdcmd_long_response | (9 as u32), rca);
+  if sdhost_cmd_timed_out(cmd9_status) == 1 {
+    let _ = uart_puts("SD/MMC: CMD9 (SEND_CSD) timed out\n");
+    return 0 - 1;
+  }
+  if sdhost_cmd_failed(cmd9_status) == 1 {
+    let _ = sdhost_cmd_report_failure("CMD9 (SEND_CSD)", cmd9_status);
+    return 0 - 1;
+  }
+
+  // CMD7: SELECT_CARD -- moves the card from stand-by to transfer
+  // state; every data command (CMD17/CMD24 etc., task #3) requires
+  // this first.
+  let cmd7_status: u32 = sdhost_cmd(sdcmd_busywait | (7 as u32), rca);
+  if sdhost_cmd_timed_out(cmd7_status) == 1 {
+    let _ = uart_puts("SD/MMC: CMD7 (SELECT_CARD) timed out\n");
+    return 0 - 1;
+  }
+  if sdhost_cmd_failed(cmd7_status) == 1 {
+    let _ = sdhost_cmd_report_failure("CMD7 (SELECT_CARD)", cmd7_status);
+    return 0 - 1;
+  }
+
+  // 36th SD round: a CMD13 (SEND_STATUS) readiness poll was tried here
+  // (real U-Boot's own CMD16 always reports CURRENT_STATE=4 while
+  // DhruvaOS's own CMD16 had always reported 13) -- REAL-HW RESULT:
+  // FALSIFIED, decisively. All 1000 poll iterations hit FAIL_FLAG/
+  // CRC7_ERROR, every single one, consuming ~1.2 real extra seconds of
+  // boot time with zero convergence -- far more time than any genuine
+  // settling delay could need, and zero "FSM NOT idle" warnings fired
+  // during any of it (sdhost_cmd's own round-34 diagnostic), ruling out
+  // a controller data-path confusion too. Real U-Boot's own log proves
+  // the argument wasn't the issue either -- it uses CMD13 with BOTH
+  // arg=0 and arg=rca<<16 at different points and always gets a clean
+  // CURRENT_STATE=4. The real, evidenced difference: U-Boot's actual
+  // intervening commands between CMD7 and its own CMD16 are CMD55+
+  // ACMD51 (SCR) and CMD55+ACMD6 (bus width) -- not a repeated CMD13.
+  // This project's OWN ACMD51/ACMD6 block (originally positioned AFTER
+  // CMD16 below, on the now-disproven assumption that CMD16 already
+  // established 'tran' state) has run with ZERO errors in every single
+  // real-HW log this whole saga has captured. Moved here, matching
+  // real U-Boot's own actual command ORDER exactly, using only
+  // commands already proven to work rather than inventing a new one.
+  // If CMD16's own CURRENT_STATE reads 4 now, order was the real fix.
+  // If ACMD51 itself starts failing here instead, that's equally
+  // decisive: it proves the "first addressed command right after CMD7"
+  // is what's fragile regardless of which command it is, pointing at
+  // CMD7's own busy-completion signal itself rather than at CMD16 or
+  // CMD13 specifically.
+
+  // 30th SD round (2026-09-25): ACMD6 (SET_BUS_WIDTH, arg=2 -> 4-bit)
+  // -- this exact board's own device tree declares `bus-width = <4>`
+  // for the sdhost node, and the Pi 1B's SD slot really does have all
+  // four DAT lines wired (bcm2835-rpi-b.dts's own gpio-line-names:
+  // SD_DATA0_R..SD_DATA3_R). Real U-Boot's MMC core auto-negotiates
+  // 4-bit mode whenever the platform declares that capability -- this
+  // driver never has, staying 1-bit-only since Phase 3. Found while
+  // chasing a real-HW write-success-but-corrupted-data symptom: after
+  // SDHCFG_WIDE_INT_BUS (27th/28th round) finally got a write past the
+  // FSM wedge, the read-back showed a deterministic, clock-speed-
+  // independent corruption pattern with BOTH the CMD24 address and
+  // the source buffer content independently confirmed correct at
+  // write time -- consistent with the controller's internal datapath
+  // now configured wide (WIDE_INT_BUS) while the card itself has never
+  // been told to actually use more than 1 DAT line, a genuine
+  // width mismatch the controller's own FSM/FIFO bookkeeping has no
+  // way to detect as an error.
+  //
+  // 36th SD round: moved to run directly after CMD7 (previously ran
+  // after CMD16, on the assumption CMD16 already put the card in
+  // 'tran' -- see this function's own header comment above for why
+  // that assumption is now known to be false, and why this exact
+  // block, unchanged, is the replacement experiment).
+  if is_mmc == 0 {
+    // 30th SD round follow-up: read SCR (ACMD51) BEFORE attempting
+    // ACMD6 -- matches real U-Boot's own gating (sd_get_capabilities
+    // before sd_select_bus_width) and, since ACMD51 requires the SAME
+    // 'tran' card state ACMD6 does, doubles as a direct test of
+    // whether the problem is ACMD6-specific or upstream of any app
+    // command issued at this point (the "NOT tran" warning this file
+    // has printed on every real-HW log so far). Its own return value
+    // is no longer used to gate the ACMD6 success decision below (see
+    // the 40th round's own comment there) -- kept here purely for its
+    // diagnostic side effects (the SCR dump print, and exercising the
+    // 'tran'-state comparison this comment already describes).
+    let _ = sd_read_scr(rca);
+    let acmd6_cmd55_status: u32 = sdhost_cmd(55 as u32, rca);
+    let acmd6_cmd55_timed_out: i64 = sdhost_cmd_timed_out(acmd6_cmd55_status);
+    let acmd6_cmd55_failed: i64 = sdhost_cmd_failed(acmd6_cmd55_status);
+    if boot_debug_enabled() == 1 {
+      let _ = uart_puts("SD DIAG: ACMD6-prefix CMD55 status=0x");
+      let _ = uart_put_hex32(acmd6_cmd55_status);
+      let _ = uart_puts(" timed_out=");
+      let _ = uart_put_i64(acmd6_cmd55_timed_out);
+      let _ = uart_puts(" failed=");
+      let _ = uart_put_i64(acmd6_cmd55_failed);
+      let _ = uart_puts(" SDHSTS=0x");
+      let _ = uart_put_hex32(sd_mmio_read_u32(SDHSTS));
+      let _ = uart_puts("\n");
+    }
+    let acmd6_status: u32 = sdhost_cmd(6 as u32, 2 as u32);
+    let acmd6_timed_out: i64 = sdhost_cmd_timed_out(acmd6_status);
+    let acmd6_failed: i64 = sdhost_cmd_failed(acmd6_status);
+    if boot_debug_enabled() == 1 {
+      let _ = uart_puts("SD DIAG: ACMD6 status=0x");
+      let _ = uart_put_hex32(acmd6_status);
+      let _ = uart_puts(" timed_out=");
+      let _ = uart_put_i64(acmd6_timed_out);
+      let _ = uart_puts(" failed=");
+      let _ = uart_put_i64(acmd6_failed);
+      let _ = uart_puts(" R1=0x");
+      let _ = uart_put_hex32(sd_mmio_read_u32(sdrsp0));
+      let _ = uart_puts(" SDHSTS=0x");
+      let _ = uart_put_hex32(sd_mmio_read_u32(SDHSTS));
+      let _ = uart_puts("\n");
+    }
+    // 40th SD round (2026-09-27): dropped the `|| (scr_result != 1)`
+    // clause that used to be here. Real-HW evidence
+    // (picocom_20260927_142303.log vs picocom_20260927_142746.log,
+    // same card): real U-Boot's own ACMD6 (SET_BUS_WIDTH=4-bit)
+    // succeeds cleanly on this card (resp0=0x00000920, no error).
+    // DhruvaOS's OWN ACMD6 gets the IDENTICAL response
+    // (R1=0x00000920, timed_out=0, failed=0) -- ACMD6 itself has never
+    // been the problem. What overruled it was scr_result: sd_read_scr
+    // (ACMD51, above) captures a corrupted SCR on this driver (byte[1]
+    // reads 0x00, which no real card's SCR can ever report -- bit 0 of
+    // that byte, "1-bit support", is mandatory-always-1 by spec; the
+    // 0x35 that belongs there is found shifted three bytes later in
+    // the captured buffer instead) -- a pre-existing, still-open PIO/
+    // FIFO corruption this project's own 30th round already flagged as
+    // "identical in shape to the original CMD24 write corruption", and
+    // a fix attempted then (matching U-Boot's own burst-read gate) did
+    // not resolve it. Real U-Boot's own sd_get_capabilities/
+    // sd_select_bus_width (drivers/mmc/mmc.c) uses the SCR to decide
+    // WHETHER to attempt ACMD6 at all -- it does not re-check the SCR
+    // AFTER a successful ACMD6 to decide whether to trust it. This
+    // driver's own SCR read already runs first (sd_read_scr, above),
+    // matching that same gating intent -- folding scr_result into the
+    // POST-ACMD6 success decision as well was the actual bug: it let
+    // known-corrupted diagnostic data override a genuinely successful
+    // command result. Trusting ACMD6's own success/failure signals
+    // directly now matches real U-Boot's actual behavior exactly.
+    if (acmd6_cmd55_timed_out == 1) || (acmd6_timed_out == 1) || (acmd6_cmd55_failed == 1) || (acmd6_failed == 1) {
+      let _ = uart_puts("SD DIAG: ACMD6 (SET_BUS_WIDTH) failed/timed out -- staying 1-bit\n");
+      let _ = sd_state_set_is_4bit(0);
+    } else {
+      if boot_debug_enabled() == 1 { let _ = uart_puts("SD DIAG: ACMD6 (SET_BUS_WIDTH=4-bit) accepted -- switching to 4-bit\n"); }
+      let _ = sd_state_set_is_4bit(1);
+    }
+  } else {
+    let _ = sd_state_set_is_4bit(0);
+  }
+
+  // CMD16: SET_BLOCKLEN -- this driver only ever uses 512-byte
+  // blocks, set once here rather than before every single read/write.
+  let cmd16_status: u32 = sdhost_cmd(16 as u32, 512 as u32);
+  if sdhost_cmd_timed_out(cmd16_status) == 1 {
+    let _ = uart_puts("SD/MMC: CMD16 (SET_BLOCKLEN) timed out\n");
+    return 0 - 1;
+  }
+  if sdhost_cmd_failed(cmd16_status) == 1 {
+    let _ = sdhost_cmd_report_failure("CMD16 (SET_BLOCKLEN)", cmd16_status);
+    return 0 - 1;
+  }
+  // Real, direct verification (not just "the command didn't fault") --
+  // per the R1 response format, bits[12:9] of the CARD STATUS word are
+  // CURRENT_STATE; 4 == "tran" (TRANSFER state, the ONLY state CMD17/
+  // CMD24 are legal in). Deliberately read from CMD16's own response,
+  // NOT CMD7's -- an R1 response's CURRENT_STATE field documents the
+  // state the card was in WHEN IT RECEIVED that command, not the state
+  // it transitions into as a result of processing it (confirmed
+  // against real Linux drivers/mmc/core/mmc_ops.c's own _mmc_select_
+  // card: it doesn't check CURRENT_STATE after CMD7 either, for
+  // exactly this reason -- the only way to observe whether selection
+  // actually took effect is a LATER command's own response, and CMD16
+  // is the next one this driver already issues). A card that silently
+  // stayed in "stby" (3) or anywhere else here, despite every command
+  // so far reporting neither a timeout nor FAIL_FLAG, would have been
+  // invisible to every check this driver had before today -- print it
+  // unconditionally so the next real-hardware log shows the true
+  // post-selection card state directly, not inferred from CMD17/
+  // CMD24's own eventual wedge.
+  let cmd16_r1: u32 = sd_mmio_read_u32(sdrsp0);
+  let cmd16_current_state: u32 = (cmd16_r1 >> (9 as u32)) & (0xF as u32);
+  if boot_debug_enabled() == 1 {
+    let _ = uart_puts("SD DIAG: post-CMD16 R1=0x");
+    let _ = uart_put_hex32(cmd16_r1);
+    let _ = uart_puts(" CURRENT_STATE=");
+    let _ = uart_put_i64(cmd16_current_state as i64);
+    let _ = uart_puts(if cmd16_current_state == (4 as u32) { " (tran -- card genuinely selected)\n" } else { " (NOT tran -- CMD7 did NOT actually select the card!)\n" });
+  }
+  // Deliberately diagnostic-only, NOT a hard failure (no `return 0-1`
+  // here) -- this exact QEMU regression run's own log already shows
+  // CURRENT_STATE=3 here too, despite QEMU's own SD model completing
+  // every later read/write in this same boot perfectly fine (matches
+  // the pre-existing, unrelated 4-FAIL baseline exactly). That means
+  // QEMU's own card model doesn't populate this response field the way
+  // real hardware does -- turning this into a hard failure now would
+  // break the ENTIRE QEMU-based regression suite's own SD-backed tests
+  // (DharaFS, crypto-on-SD, etc.), not just add a real-hardware check.
+  // Print-only until a fresh real-hardware capture confirms what value
+  // genuinely appears there on the actual card.
+
+  // ROUND 2026-09-17 (real-hardware investigation, task #215):
+  // identification-speed SDCDIV (0x148, set once above) has been left
+  // in place for EVERY command this driver ever issues, including
+  // CMD17/CMD24's own data phase -- unlike real Linux, which negotiates
+  // a distinct (much higher) clock for data transfer via
+  // bcm2835_set_ios/bcm2835_set_clock once the MMC core moves past
+  // identification. This is the leading remaining candidate for the
+  // real-hardware SD data-phase wedge documented on sdhost_wait_
+  // transfer_complete above -- the poll-cap bump alone did NOT fix it
+  // (2026-09-16 real-hardware log: identical SDEDM=0x0000C601 every
+  // time, at the exact same t=34104us mark after every reset, immune
+  // to a 50x larger poll window -- consistent with a genuinely stuck
+  // FSM, not a slow-settling one). Sustained multi-word FIFO PIO
+  // transfer timing that depends on the SD clock actually ticking at a
+  // sane rate could plausibly wedge the controller's data-phase FSM
+  // when run at an identification-speed clock never designed to carry
+  // real data throughput.
+  //
+  // Confirmed against BOTH real Linux (drivers/mmc/host/bcm2835.c
+  // bcm2835_set_clock) and U-Boot's own bcm2835_sdhost.c -- same
+  // formula in both: div = max_clk/target; if div<2 div=2; if
+  // (max_clk/div)>target div+=1; div-=2; clamp to SDCDIV_MAX_CDIV
+  // (0x7ff). max_clk comes from a VideoCore mailbox GET_CLOCK_RATE
+  // query (clock id 4 = CORE) in BOTH references -- not a hardcoded
+  // constant -- so this queries it live via sdhost_get_core_clock_hz()
+  // (boot/sdcard_state.S) rather than guessing a base-clock value.
+  // Target is 25,000,000 Hz: the mandatory SD "default speed" ceiling
+  // every SD card must support with no CMD6 high-speed negotiation
+  // (which this driver doesn't implement), matching what real Linux
+  // settles on for a card it hasn't/can't switch into high-speed mode.
+  // Falls back to leaving SDCDIV at the already-proven-working
+  // identification-speed divisor if the mailbox query fails (returns
+  // 0) -- never speeds the controller up on an unconfirmed base clock.
+  // Not yet confirmed by a real-hardware log with this fix in place.
+  let core_clock_hz: i64 = sdhost_get_core_clock_hz();
+  if (core_clock_hz > 0) && (target_hz > 0) {
+    let max_div: i64 = 0x7FF;
+    let div0: i64 = core_clock_hz / target_hz;
+    let div1: i64 = if div0 < 2 { 2 } else { div0 };
+    let div2: i64 = if (core_clock_hz / div1) > target_hz { div1 + 1 } else { div1 };
+    let div3: i64 = div2 - 2;
+    let div4: i64 = if div3 > max_div { max_div } else { div3 };
+    let _ = sd_mmio_write_u32(sdcdiv, div4 as u32);
+    // 28th SD round follow-up (2026-09-25): U-Boot's own bcm2835_
+    // set_clock does NOT stop at writing SDCDIV -- it also rewrites
+    // SDTOUT to the ACHIEVED clock (core_clock_hz/(div+2), not the
+    // originally requested target_hz) divided by 2: "Set the timeout
+    // to 500ms". This driver's own SDTOUT write (0xF00000, matching
+    // U-Boot's own reset_internal value) happens exactly ONCE, during
+    // reset, and is never revisited once the data-transfer clock is
+    // set -- found by porting this function's full sequence literally
+    // (see boot/rpi1/uboot_sdhost_write.c's own header comment for
+    // the same-round write-path port this mirrors), not by guessing.
+    // U-Boot's own low-speed branch (clock < 100000) deliberately
+    // does NOT touch SDTOUT at all -- matched here by only computing
+    // this when the data-transfer clock switch itself is happening
+    // (inside this same `if`, not the `else` fallback branch below).
+    let achieved_clock_hz: i64 = core_clock_hz / (div4 + 2);
+    let _ = clk_sd_rec_set(core_clock_hz as u32, div4 as u32, target_hz as u32);   // for clock_watch_core / DHDL
+    let _ = sd_mmio_write_u32(sdtout, (achieved_clock_hz / 2) as u32);
+    // ROUND 2026-09-18 (SD wedge investigation, fresh real-HW log
+    // picocom_20260918_163633.log): a real, new, narrowing finding --
+    // the write wedge now reproduces on the VERY FIRST write command
+    // issued after sdhost_init completes, every single time, at ALL
+    // THREE backoff speeds including 0x148 (the untouched
+    // identification-speed divisor that has never itself been the
+    // problem) -- ruling out clock frequency, the already-applied
+    // SDHCFG_SLOW_CARD fix, and FIFO pacing (already correct, verified
+    // by reading sdcard_state.S directly, polls SDEDM's own FIFO
+    // word-count field per word like Linux's own reference) as the
+    // SOLE cause. The one thing genuinely different about "the very
+    // first data command" vs every later one: it's the closest in
+    // time to this exact SDCDIV write, which changes the controller's
+    // real output clock frequency -- a real clock generator take some
+    // finite time to settle after a divisor change, and issuing a
+    // command before it has could plausibly explain an FSM wedge that
+    // depends on timing, not just the target rate. A small, cheap,
+    // safe delay here (can only add negligible latency, never break
+    // correctness) is the well-precedented defensive response real
+    // host-controller drivers commonly use after any clock-generator
+    // reconfiguration. Explicitly NOT presented as a confirmed fix --
+    // this project has already shipped three prior SD fixes that
+    // looked well-reasoned and were each falsified by the next real
+    // log (SDHCFG/SDHSTS pre-clear, poll-cap bump, SDCDIV+SLOW_CARD+
+    // FIFO-threshold) -- needs a fourth real-hardware capture to know
+    // whether this one actually helps.
+    let _ = delay(10000);
+    if boot_debug_enabled() == 1 {
+      let _ = uart_puts("SD DIAG: data-transfer SDCDIV set, core_clock_hz=");
+      let _ = uart_put_i64(core_clock_hz);
+      let _ = uart_puts(" target_hz=");
+      let _ = uart_put_i64(target_hz);
+      let _ = uart_puts(" div=");
+      let _ = uart_put_i64(div4);
+      let _ = uart_puts("\n");
+    }
+  } else {
+    if boot_debug_enabled() == 1 {
+      let _ = uart_puts("SD DIAG: staying at identification-speed SDCDIV (");
+      if target_hz <= 0 {
+        let _ = uart_puts("adaptive backoff: last-resort attempt");
+      } else {
+        let _ = uart_puts("core-clock mailbox query failed");
+      }
+      let _ = uart_puts(")\n");
+    }
+  }
+
+  // OCR bit 30 is SD's CCS (Card Capacity Status) and MMC's own
+  // access-mode/high-capacity bit -- the SAME bit position in both
+  // protocols' OCR word (confirmed against U-Boot's OCR_HCS,
+  // include/mmc.h, used identically for both card types there), only
+  // meaningful once the OCR-negotiation loop above (ACMD41 or CMD1)
+  // reported busy=0 (ready). 1 means block-addressed (SDHC/SDXC, or
+  // MMC's own sector-addressing mode), 0 means byte-addressed
+  // (SDSC, block_num*512) -- sdhost_card_addr below already branches
+  // on exactly this distinction and needs no MMC-specific change,
+  // since the addressing math itself is identical either way. QEMU's
+  // generic SD card model derives this from the attached image's
+  // size, not anything this driver controls -- the is_mmc==1 path
+  // can't be exercised there at all (see this function's own CMD8
+  // comment above).
+  let ccs_bit: u32 = 0x40000000 as u32;
+  let is_sdhc: i64 = if (ocr & ccs_bit) != (0 as u32) { 1 } else { 0 };
+  let _ = sd_state_set(rca as i64, is_sdhc);
+
+  let _ = uart_puts("SD/MMC: init done, RCA=0x");
+  let _ = uart_put_hex32(rca);
+  let _ = uart_puts(" is_sdhc=");
+  let _ = uart_put_hex32(is_sdhc as u32);
+  let _ = uart_puts(" SDHSTS=0x");
+  let _ = uart_put_hex32(sd_mmio_read_u32(sdhsts));
+  let _ = uart_puts(" SDEDM=0x");
+  let _ = uart_put_hex32(sd_mmio_read_u32(sdedm));
+  let _ = uart_puts("\n");
+  let diag_t_end: u32 = wrapping_sub(sd_mmio_read_u32(TIMER_CLO), diag_t0);
+  let _ = uart_puts("SD DIAG: sdhost_init total elapsed t=");
+  let _ = uart_put_i64(diag_t_end as i64);
+  let _ = uart_puts("us\n");
+  return rca as i64;
+}
+
+// Plain wrapper preserving the original parameterless call -- every
+// existing call site (boot sequence, the "giving up, reset for
+// whatever comes next" branch in the wedge-retry loops below) keeps
+// working unchanged, always at the standard 25MHz SD default speed.
+// 30th SD round follow-up (2026-09-25): the C write-path port
+// (boot/rpi1/uboot_sdhost_write.c, 28th round) just cleared the FSM
+// wedge for the first time in this entire saga (SDHCFG_WIDE_INT_BUS,
+// this same round) -- write now completes and reads back, but with
+// corrupted data: a real-HW dump showed word W's bytes as
+// [W,W-1,W-2,W-3] (zero-padded), the exact signature of a FIFO-
+// drain/shift-register timing artifact, not an addressing bug (both
+// the read loop's and this port's own fill loop use correct 4-byte-
+// stride word accesses, confirmed by direct re-read of both). The
+// 24th round's own real, independently-verified-correct U-Boot write
+// on this exact board+card ran at 50MHz, not this driver's own
+// "default speed" 25MHz -- never actually empirically justified on
+// real hardware, chosen only because it's the SD spec's own
+// mandatory ceiling without CMD6 high-speed negotiation. Testing
+// U-Boot's own real, proven-correct clock rate directly: 25000000 ->
+// 50000000. Global (not diagnostic-sweep-scoped) since the retry
+// ladder's own re-init calls always use this same default -- a
+// diagnostic-only override would get silently reverted by the very
+// next retry. Reads already succeed at 25MHz (task #217) -- if 50MHz
+// breaks them, that's real, informative evidence too.
+//
+// 34th SD round (2026-09-26) update: the newest real-HW log (with the
+// 34th round's own new SDHSTS-error-bit print) showed something no
+// prior round had directly confirmed: CMD17 itself failing with
+// SDCMD_FAIL_FLAG / SDHSTS=CMD_TIMEOUT on the FIRST attempt at 50MHz
+// (the card not even responding to the read command within the
+// timeout window), on nearly every block, forcing the existing
+// backoff-to-12.5MHz retry -- which then itself hit genuine, real
+// SDHSTS error bits (write: CRC16=0x20, read: FIFO_ERROR=0x08), never
+// silent/undetected corruption. All three symptoms -- command
+// timeout, data CRC failure, FIFO error -- are exactly what marginal
+// real-world signal integrity on THIS specific wiring looks like at
+// speed, not what a software sequencing/logic bug produces (round 28
+// already ruled out the PIO loop logic itself via a literal working-
+// reference C port). Dropping the default to a deliberately
+// conservative 1MHz -- clearly below both 50MHz and the existing
+// 12.5MHz backoff step, a single clean variable change to test this
+// directly. If this resolves it, the real fix is a permanent, much
+// lower operating speed for this specific hardware (and SD_SPEED_
+// BACKOFF_HZ below needs to become a genuine backoff again, not a
+// step UP from the new default -- updated to match). If it does NOT
+// resolve it, that's equally real evidence: signal integrity at
+// even 1MHz would point somewhere else entirely (a genuinely marginal
+// physical connection, or a real logic bug this round's other fixes
+// haven't reached yet).
+// 2026-11-29: 25 MHz ("default speed", the SD spec's base rate) -- back
+// from the 1 MHz the 34th SD round set as an experiment (the wedge was
+// later root-caused elsewhere; real U-Boot ran this card+board at 50 MHz).
+// Real HW at 25 MHz: test-region write/readback PASS single and
+// multi-block, a 4 MB kernel upload + readback verified. Boot also
+// self-checks the speed before DharaFS mounts (sd_speed_selfcheck_boot)
+// and drops to SD_SAFE_HZ on any mismatch.
+const SD_DEFAULT_HZ: i64 = 25000000;
+
+const SD_SAFE_HZ: i64 = 1000000;
+
+fn sdhost_init() -> i64 {
+  return sdhost_init_at_speed(SD_DEFAULT_HZ);
+}
+
+// Re-initialize at the speed the card was last brought up at (error
+// recovery must not silently drop the rest of a transfer to another speed).
+fn sdhost_reinit_current() -> i64 {
+  let hz: i64 = sd_cur_hz_get();
+  return sdhost_init_at_speed(if hz > 0 { hz } else { SD_DEFAULT_HZ });
+}
+
+// CMD17 (READ_SINGLE_BLOCK) / CMD24 (WRITE_BLOCK). block_num is a
+// logical 512-byte block index regardless of the card's own
+// addressing mode -- SDSC cards want a byte address (block_num*512)
+// on the wire, SDHC/SDXC cards want the block number directly; the
+// distinction is handled here, once, so nothing above this layer
+// (the Phase 3 filesystem, task #4) ever needs to care which kind of
+// card it's talking to.
+fn sdhost_card_addr(block_num: i64) -> u32 {
+  let is_sdhc: i64 = sd_state_get_is_sdhc();
+  if is_sdhc != 0 {
+    return block_num as u32;
+  }
+  return (block_num * 512) as u32;
+}
+
+// BUG (round 5 audit, 2026-08-27): both functions below computed
+// `status`, sdhost_cmd's own return value, then explicitly discarded
+// it (`let _ = status;`) and relied purely on SDHSTS's error bits
+// (0xF8: REW_TIME_OUT/CMD_TIME_OUT/CRC16/CRC7/FIFO_ERROR) to detect a
+// failed transfer. That mask genuinely does cover the hardware's own
+// SDTOUT-driven CMD_TIME_OUT condition -- but SDTOUT is configured to
+// 0xF00000 (sdhost_init), a real-hardware-timescale value (tens of
+// seconds' worth of card-clock cycles at identification speed), while
+// sdhost_cmd's own SOFTWARE poll loop gives up after a fixed 1,000,000
+// MMIO-read iterations -- far fewer wall-clock seconds under QEMU's
+// own MMIO emulation. A card that genuinely never responds would hit
+// that software cap and return with NEW_FLAG (bit 0x8000) still SET,
+// well before the hardware's own CMD_TIME_OUT bit ever fires --
+// meaning `errs` would read 0 (no hardware error yet) and the caller
+// would treat a read/write that never actually happened as a success,
+// handing the FS layer either a stale/garbage buffer (read) or silent
+// data loss with no error reported at all (write). Fixed by checking
+// NEW_FLAG in `status` too: still set means sdhost_cmd's own poll gave
+// up before the command ever completed, a failure regardless of what
+// SDHSTS shows.
+// TASK #163 FOLLOW-UP (2026-09-14): after the real Pi 1B's own SD/
+// DharaFS write self-tests kept reproducibly failing even after fixing
+// the FIFO-polling gap (SDEDM's word-count field, see sdhost_drain_
+// fifo_to_buffer/sdhost_fill_fifo_from_buffer's own comment), checked
+// Linux's own driver for this exact controller (drivers/mmc/host/
+// bcm2835.c) one level deeper and found TWO more real gaps, both
+// invisible under QEMU for the same reason every other real-hardware-
+// only bug this investigation has found is: QEMU's own SD model
+// completes transfers instantaneously with no real controller FSM to
+// desynchronize.
+//
+// Gap A (fixed by reordering below): Linux's bcm2835_prepare_data
+// writes SDHBCT/SDHBLC (the transfer's own block-length/count) BEFORE
+// bcm2835_send_command ever writes SDCMD -- this file's own read/write
+// used to do it the other way around, issuing the command (via
+// sdhost_cmd, which blocks until NEW_FLAG clears) BEFORE the
+// controller had any idea how much data to expect for the data phase
+// that command triggers.
+//
+// Gap B (fixed by sdhost_wait_transfer_complete below): Linux does NOT
+// consider a transfer complete just because the FIFO loop finished and
+// HSTS shows no error bits -- it polls SDEDM's own FSM field (bits
+// [3:0]) until the controller's internal state machine actually
+// returns to IDENTMODE(0) or DATAMODE(1), matching
+// bcm2835_wait_transfer_complete exactly (including its own "stuck in
+// the expected in-between state" escape hatch: WRITESTART1(0xA) for a
+// write / READWAIT(4) for a read, forced out via SDEDM_FORCE_DATA_MODE,
+// bit 19). Real SD cards take genuine additional time to actually
+// finish committing a transfer at the controller level; a card genuinely
+// still be mid-transfer while this file's own code had already moved on
+// to the next command is exactly the kind of silent corruption this
+// project's own repeated real-hardware SD/DharaFS write failures
+// describe.
+//
+// ROUND 2026-09-16 (real-hardware investigation): originally bounded
+// at 100000 iterations to match Linux's own bcm2835_wait_transfer_
+// complete constant exactly -- but a real-hardware log showed this
+// timing out (fsm never seen as 0/1/alternate_idle across all 100000
+// iterations) on EVERY single data command, then the very NEXT read of
+// SDEDM (in the caller's own failure-diagnostic print, moments later)
+// already showing fsm=1 (DATAMODE -- one of the states this function
+// itself treats as success). That's consistent with the transfer
+// genuinely completing shortly after this poll gives up, not a truly
+// wedged controller -- Linux's own 100000-iteration constant is
+// calibrated for ITS OWN compiled loop body polling a bare readl();
+// this driver's own per-iteration real wall-clock cost, compiled via
+// vani rather than gcc, is not guaranteed to match that, and this
+// exact investigation already found today (BLINK_N's own busy-wait,
+// same class of bare polling loop) that real per-iteration cost on
+// this hardware can diverge sharply from a naive assumption either
+// direction. Bumped 50x (to 5000000, still bounded, same "never hang
+// forever" convention as sdhost_cmd's own 1000000-iteration cap,
+// which itself is already larger than this one WAS despite covering
+// less real work -- a command/response handshake, not a full 512-byte
+// FIFO transfer plus card busy-time). Speculative -- not yet confirmed
+// by a real-hardware log with this specific change in place.
+// BUG found 2026-09-19 (real-hardware SD wedge investigation, per a
+// fresh real-HW log captured with the newly-added CMD17/CMD24
+// FAIL_FLAG check and write-path SDEDM instrumentation both active for
+// the first time): confirmed READS now genuinely succeed (task #217's
+// own READDATA fix), but the very NEXT write command issued right
+// after a successful read -- with NO intervening controller reinit --
+// sometimes fails outright with SDCMD_FAIL_FLAG + SDHSTS_CMD_TIME_OUT
+// on CMD24 itself (the card never responds at all), captured directly:
+// "CMD24 (WRITE_BLOCK) FAILED (SDCMD_FAIL_FLAG set) -- SDCMD=0x4098
+// SDHSTS=0x41". This sequence (successful read immediately followed by
+// a write, no reinit in between) never happened before the READDATA
+// fix -- reads never used to succeed at all, so this exact interaction
+// is new territory this investigation has never been able to exercise
+// until now.
+//
+// Checked both real references (Linux/U-Boot bcm2835-sdhost.c) for
+// whether SDEDM_FORCE_DATA_MODE (bit19, the bit this function sets to
+// force the FSM out of READWAIT/WRITESTART1/READDATA) is ever
+// explicitly cleared afterward -- it is NOT, in either reference,
+// anywhere. That's consistent with it being a self-clearing "pulse"
+// trigger on real silicon (write 1, hardware handles the actual
+// transition and the bit reads back 0 once settled) -- but neither
+// reference's own driver ever exercises the specific "force a read
+// out, then immediately issue a write with no reset in between"
+// sequence this project's own polling-only, no-DMA design does
+// (Linux/U-Boot are both interrupt-driven and structure requests
+// differently). If this bit is NOT fully self-clearing on THIS
+// specific silicon/timing, leaving it set would be exactly the kind
+// of stale state that could plausibly disrupt the next command's own
+// dispatch. Explicitly confirming the forced transition actually
+// completed (FSM reaches DATAMODE/IDENTMODE) and then explicitly
+// clearing the bit ourselves cannot make this worse (a no-op if the
+// bit was already self-clearing) and directly closes this gap if it
+// wasn't -- see this function's own two call sites below.
+// ROUND 2026-09-19 (regression fix): originally bounded at 100000 to
+// mirror this file's other real-hardware-calibrated poll loops, but
+// this function's own caller discards its return value on both call
+// sites (`let _ = sdhost_force_data_mode_settle(...); return 0;`) --
+// nothing downstream ever distinguishes "settled" from "timed out
+// here." Its only real job is to give the hardware a brief window to
+// finish the forced transition before the FORCE_DATA_MODE bit is
+// cleared; it is not a primary wait (sdhost_wait_transfer_complete's
+// own outer loop, bounded at 5000000, already owns "genuinely stuck").
+// Under QEMU, phase4_milestone.py caught this directly: adding this
+// settle step newly failed tlsecho (previously always PASS), and the
+// SD 8-block diagnostic sweep's own elapsed time (9141us) showed no
+// obvious blowup there -- pointing instead at cumulative cost from
+// this function running to its full bound on ordinary reads, not just
+// real-hardware wedge cases (FSM briefly reading 2/READDATA on a
+// normal, otherwise-fast QEMU read is exactly what the fsm==2 branch
+// above now also routes through this function). Bounded at 1000
+// instead: still a real settle window on genuine hardware, two orders
+// of magnitude cheaper in the worst case where QEMU's SD model never
+// visibly moves FSM to 0/1 in response to the forced write at all.
+fn sdhost_force_data_mode_settle(sdedm: i64) -> i64 {
+  let iter: i64 = 0;
+  while iter < 1000 {
+    let edm: u32 = sd_mmio_read_u32(sdedm);
+    let fsm: u32 = edm & (0xF as u32);
+    if (fsm == (0 as u32)) || (fsm == (1 as u32)) {
+      let _ = sd_mmio_write_u32(sdedm, edm & (0xFFF7FFFF as u32));
+      return 0;
+    }
+    iter = iter + 1;
+  }
+  // The forced transition didn't visibly complete within this bound --
+  // still clear the bit rather than leaving it stuck set indefinitely
+  // (this path is diagnostic-worthy but this function's own caller
+  // already treats the outer wait as a success either way, matching
+  // this function's own pre-existing behavior before this round).
+  let edm_final: u32 = sd_mmio_read_u32(sdedm);
+  let _ = sd_mmio_write_u32(sdedm, edm_final & (0xFFF7FFFF as u32));
+  return 1;
+}
+
+// ROUND 2026-09-20 (18th SD round): this function's own primary
+// timeout was a raw busy-loop iteration count (`iter < 5000000`), not
+// a real elapsed-time bound -- the EXACT bug class a U-Boot forum
+// thread (bcm2835_sdhost.c's own bcm2835_wait_transfer_complete,
+// https://forums.raspberrypi.com/viewtopic.php?t=242510) documents
+// fixing on this SAME controller/driver family: their own iteration
+// counter, calibrated to APPEAR like ~1 second, actually only covered
+// ~12ms on real silicon -- some cards legitimately need up to 56ms for
+// a CMD25 write to complete, so the timeout fired before the card was
+// ever actually stuck. This project has ALREADY independently proven
+// the exact mechanism that makes a bare iteration count untrustworthy
+// as a real-time bound: tasks #274/#275 measured the SAME class of
+// tight busy loop executing at a ~18.6x different effective rate under
+// QEMU vs real Pi 1B silicon -- a count calibrated (deliberately or
+// not) against one environment's own execution speed says nothing
+// reliable about the other's. Fixed the same way this file's own
+// sdhost_init/8-block-sweep diagnostics already measure real elapsed
+// time: TIMER_CLO, the BCM2835 system timer's free-running 1MHz
+// counter, correctly emulated at 1MHz under QEMU too (see this file's
+// own "TIMER_CLO... while still correctly emulating TIMER_CLO's own
+// 1MHz tick" comments elsewhere), so a microsecond-based bound here
+// means the SAME real-world timeout duration in both environments --
+// structurally immune to the QEMU-vs-real rate-mismatch class of bug
+// by construction, not by re-tuning a magic constant again. 1 second
+// (1000000us), matching the U-Boot fix's own real-world-validated
+// choice (1000ms) rather than inventing a new number -- this
+// function's own two exit-state checks below are unchanged, only the
+// timeout MECHANISM changed.
+fn sdhost_wait_transfer_complete(alternate_idle: u32) -> i64 {
+  let sdedm: i64 = SDEDM;
+  let wtc_timeout_us: u32 = 1000000 as u32;
+  let wtc_t0: u32 = sd_mmio_read_u32(TIMER_CLO);
+  while wrapping_sub(sd_mmio_read_u32(TIMER_CLO), wtc_t0) < wtc_timeout_us {
+    let edm: u32 = sd_mmio_read_u32(sdedm);
+    let fsm: u32 = edm & (0xF as u32);
+    if (fsm == (0 as u32)) || (fsm == (1 as u32)) {
+      return 0;
+    }
+    if fsm == alternate_idle {
+      let _ = sd_mmio_write_u32(sdedm, edm | (0x80000 as u32));
+      let _ = sdhost_force_data_mode_settle(sdedm);
+      return 0;
+    }
+    // BUG found 2026-09-19 (real-hardware SD wedge investigation, 8th
+    // fix attempt, against U-Boot's own bcm2835_sdhost.c fetched fresh
+    // -- a bare-metal/polling driver architecturally closer to this
+    // one than Linux's IRQ-driven design, per the user's own structured
+    // debugging prompt). U-Boot's own bcm2835_wait_transfer_complete is
+    // UNPARAMETERIZED -- one function, used for both reads and writes,
+    // that treats THREE FSM states as safe to force out of via
+    // SDEDM_FORCE_DATA_MODE: READWAIT(4), WRITESTART1(0xA), AND
+    // READDATA(2) -- checked unconditionally, not gated by transfer
+    // direction. This function only ever checked the single
+    // `alternate_idle` its caller passed (READWAIT for reads,
+    // WRITESTART1 for writes) -- READDATA was never recognized as an
+    // exit state at all. Every real-hardware READ wedge this
+    // investigation has ever captured decodes to FSM=READDATA
+    // (SDEDM=0x10902/0x108F2/etc, confirmed via the authoritative
+    // SDEDM_FSM_* bit definitions both Linux and U-Boot agree on) --
+    // exactly the state this function had no escape hatch for. Add the
+    // same unconditional check U-Boot uses, matching its own real,
+    // proven-working sequence exactly rather than re-deriving a
+    // read/write-conditional version of it.
+    if fsm == (2 as u32) {
+      let _ = sd_mmio_write_u32(sdedm, edm | (0x80000 as u32));
+      let _ = sdhost_force_data_mode_settle(sdedm);
+      return 0;
+    }
+  }
+  // ROUND 2026-09-18 (SD wedge investigation, fresh real-HW log
+  // picocom_20260918_074005.log): 238 wedge events even WITH the
+  // SDCDIV clock-speed fix in place -- that fix did NOT resolve the
+  // underlying issue. The existing caller-side diagnostic ("SD DIAG:
+  // block N FAILED ... SDEDM=0x...") does NOT capture the real
+  // wedged FSM value -- by the time it runs, sdhost_write/read_block's
+  // own retry loop has already called sdhost_init() at least once
+  // (on the "giving up" branch), which resets SDEDM back to a normal
+  // idle value. Every SDEDM this project has captured on a real wedge
+  // so far (0xC603, FSM=WRITEDATA, round 2026-09-15) came from a
+  // narrower diagnostic window that happened to catch it mid-failure,
+  // not from this function's own timeout path, which has never once
+  // printed anything -- this is the actual missing evidence needed
+  // before attempting a fourth fix blind. Printed here, INSIDE this
+  // function, is the only place guaranteed to see the true wedged
+  // state before anything else touches these registers.
+  let _ = uart_puts("SD DIAG: wait_transfer_complete timeout, alternate_idle=0x");
+  let _ = uart_put_hex32(alternate_idle);
+  let _ = uart_puts(" SDEDM=0x");
+  let _ = uart_put_hex32(sd_mmio_read_u32(sdedm));
+  let _ = uart_puts(" SDHSTS=0x");
+  let _ = uart_put_hex32(sd_mmio_read_u32(SDHSTS));
+  let _ = uart_puts(" SDCDIV=0x");
+  let _ = uart_put_hex32(sd_mmio_read_u32(SDCDIV));
+  let _ = uart_puts("\n");
+  return 1;
+}
+
+// TEMPORARY DIAGNOSTIC (2026-09-15): return code now distinguishes
+// WHICH internal check failed (1=sdhost_cmd's own NEW_FLAG never
+// cleared, 2=controller FSM never returned to idle, 3=a real SDHSTS
+// error bit was set) instead of a flat 1 -- every existing caller only
+// ever checked `!= 0`, so this is backward compatible, but it lets the
+// 8-block sweep's own new per-block diagnostic (kernel_main's own
+// boot sequence) report a precise cause on the next real-hardware run
+// rather than just "failed". See this file's own SD-driver header
+// comments for the two real bugs already found this same way.
+//
+// ROUND 2026-09-15 FOLLOW-UP: the resulting real-hardware log (8-block
+// sweep at blocks 2100-2107) showed block 2100 failing with
+// SDEDM=0x0000C603 -- FSM field (bits[3:0]) = 0x3 = WRITEDATA, per
+// Linux's own drivers/mmc/host/bcm2835.c SDEDM_FSM_* enum. That is NOT
+// one of the two "expected in-between" states sdhost_wait_transfer_
+// complete already knows how to force out of (READWAIT=4 for a read,
+// WRITESTART1=0xA for a write) -- it's a genuinely stuck controller
+// with no escape hatch, and every block AFTER 2100 in that same sweep
+// (2101-2107) shows the IDENTICAL wedged SDEDM value, proving the
+// controller never recovered on its own and every subsequent command
+// failed immediately for the same reason. DharaFS's own mount/self-
+// test code runs immediately after this sweep in the boot sequence, on
+// the SAME wedged controller -- explaining why the same 5 DharaFS
+// tests (multi-block round trip, crash-consistency, compact-resume,
+// permissions, directory hierarchy) fail identically on every real-
+// hardware boot: this was never an independent DharaFS bug, it was
+// fallout from an unrecovered SD-layer wedge.
+//
+// Real Linux calls bcm2835_reset() (a full controller register reset)
+// on exactly this class of failure. This driver has no DMA channel to
+// terminate (PIO/polling only), so rather than guess at a partial/
+// minimal recovery sequence with no proven reference for it, this
+// re-runs sdhost_init() in full on the two failure paths that matched
+// what real hardware actually showed (1=NEW_FLAG never cleared,
+// 2=FSM never reached idle) -- the exact same power-cycle + card-
+// identification sequence already proven (every boot) to bring the
+// controller and card up clean from scratch, including re-persisting
+// RCA via sd_state_set.
+//
+// Deliberately NOT reset on path 3 (a real SDHSTS error bit set):
+// tried it, verified under QEMU first per this project's own "verify
+// before real hardware" convention, and found a genuine regression --
+// QEMU's own SD card model leaves SDHSTS=0x41 (CMD_TIME_OUT + DATA_
+// FLAG) set persistently from very early in the sweep, in a way this
+// project's own W1C clear write never manages to actually clear under
+// that model, and every later block's read/write hits the same stuck
+// bit again. Resetting on that path doesn't clear it either (QEMU's
+// model, not a real register state, doesn't respond to it), so it
+// just turned an existing, harmless-to-boot-completion QEMU-only test
+// failure into a repeating reset loop that never reached idle within
+// 30 real seconds. The real-hardware log this fix is based on never
+// hit path 3 at all (its SDHSTS values were 0x1, entirely outside the
+// 0xF8 error mask) -- only paths 1 and 2 -- so this stays scoped to
+// exactly the failure modes actual hardware evidence showed needed it.
+// ROUND 2026-09-16 FOLLOW-UP (speculative -- see this function's own
+// caller for why): the reset-on-wedge fix above stops one failed
+// transfer from wedging every command AFTER it, but still hands the
+// caller (DharaFS, the 8-block sweep) a failure for the block that
+// actually wedged -- the controller comes back clean for the NEXT
+// command, not the current one. Real Linux's MMC core wraps every
+// request in its own bounded retry (mmc_blk_issue_rw_rq's default
+// retry count), re-attempting the SAME operation a few times after a
+// reset rather than surfacing one failure immediately. This driver
+// had no equivalent. Added one: sdhost_read_block_once/
+// sdhost_write_block_once below hold the exact single-attempt logic
+// this file already had (unchanged); sdhost_read_block/
+// sdhost_write_block now retry up to SD_MAX_ATTEMPTS times on the two
+// failure modes real hardware actually showed (1/2), resetting
+// between attempts exactly as before. NOT yet confirmed necessary by
+// a real-hardware log showing a block still failing after a reset --
+// added proactively, matching Linux's own long-standing defensive
+// posture, not a fix for a specific observed symptom. If a future
+// real-hardware log shows every retry attempt failing identically for
+// several consecutive blocks, that would point at a genuinely bad
+// block/card region instead of a transient wedge, and this retry
+// count should be revisited rather than silently masking that.
+const SD_MAX_ATTEMPTS: i64 = 3;
+
+// ROUND 2026-09-18 (real-hardware wedge, adaptive clock backoff):
+// mature MMC drivers (Linux's mmc_core / bcm2835-sdhost) step the bus
+// clock DOWN on repeated data-phase errors before giving up, as a
+// signal-integrity resilience measure -- not a guess at a specific
+// root cause, just a well-precedented defensive layer this driver
+// lacked. Real Pi 1B logs (2026-09-18) show the wedge is specific to
+// the data-transfer phase at the standard 25MHz speed (see
+// project_dhruva_sdcdiv_fix_insufficient_2026_09_18 memory); the real
+// root cause is still unconfirmed pending a fresh capture with the
+// new sdhost_wait_transfer_complete diagnostic, so this backoff is a
+// resilience net, not a fix for a specific identified defect.
+// SD_SPEED_BACKOFF_HZ: first retry step, half the default speed.
+// A second retry (the last one before giving up) drops all the way to
+// 0 -- sdhost_init_at_speed's own sentinel for "skip the data-speed
+// switch entirely, stay at the identification-phase 400kHz-class
+// speed for data commands too" -- the slowest, most conservative
+// setting this controller supports.
+//
+// 34th SD round (2026-09-26): the default this backs off FROM dropped
+// 50000000 -> 1000000 (see sdhost_init's own comment) -- 12500000 was
+// a genuine half-speed backoff from the OLD 25/50MHz default, but
+// would have been 12.5x FASTER than the new 1MHz default, backwards.
+// Halved to match the new default instead (500000, half of 1000000).
+const SD_SPEED_BACKOFF_HZ: i64 = 500000;
+
+// ROUND 2026-09-16 (real-hardware investigation, speculative): real
+// Linux's bcm2835_prepare_data() calls bcm2835_set_transfer_irqs()
+// before EVERY data command, writing SDHCFG_DATA_IRPT_EN(bit4) |
+// SDHCFG_BLOCK_IRPT_EN(bit8) | SDHCFG_BUSY_IRPT_EN(bit10) = 0x510 for
+// a PIO transfer (the DMA case, irrelevant here, only sets the busy
+// bit). This driver has left SDHCFG at 0 (all bits clear) permanently
+// since sdhost_init's own one-time write -- it never gets touched
+// again for any data command. On real BCM2835 silicon these "IRQ
+// enable" bits may double as internal event-detection/latch enables
+// for the data-phase state machine itself, not purely "route this to
+// the ARM interrupt controller" bits (this driver never enables the
+// interrupt controller for SDHOST at all, so setting them here cannot
+// cause a real IRQ to actually fire regardless). This exact symptom
+// -- CMD0/CMD8/ACMD41/CMD2/CMD3/CMD9/CMD7 (no data phase) succeed
+// 100% of the time, every real data command (CMD17/CMD24) wedges the
+// FSM 100% of the time, and a full controller reset doesn't fix it --
+// is consistent with the data-phase state machine never being told
+// (via these bits) that a data phase is even happening. Not yet
+// confirmed by a real-hardware log with this fix in place.
+//
+// ROUND 2026-09-18 (real-hardware investigation): 0x510 is now 0x518
+// -- adds SDHCFG_SLOW_CARD (bit3, 0x8). Real Linux's
+// bcm2835_sdhost_set_ios (user-provided source) sets this
+// UNCONDITIONALLY on every call, with its own comment: "Disable
+// clever clock switching, to cope with fast core clocks". Its
+// bcm2835_sdhost_set_clock has a matching comment explaining why:
+// this controller's SDCDIV is an 11-bit register during identify/
+// command mode, but hardware AUTOMATICALLY switches to honoring only
+// the BOTTOM 3 BITS of SDCDIV once the FSM enters real data mode
+// (READDATA/WRITEDATA) -- unless SLOW_CARD forces it to keep using
+// the full 11-bit value. Our own data-transfer div (8, for a 25MHz
+// target on a 250MHz core clock -- see the SDCDIV-set block above)
+// does NOT fit in 3 bits (max range 0-7): its bottom 3 bits are 0,
+// so an unmasked hardware auto-switch would silently run the actual
+// data-transfer clock at whatever the 3-bit-truncated divisor
+// produces, not the intended 25MHz -- exactly the kind of thing that
+// would wedge the FSM specifically during data commands, never
+// during identification (which has no data phase to trigger the
+// auto-switch), and never reproduce under QEMU (whose SD host model
+// has no reason to model this specific silicon quirk). A concrete,
+// named, documented hardware errata match for every real-hardware
+// symptom observed so far -- not yet confirmed by a real-hardware log
+// with this fix in place.
+// Invariant for every data transfer: the FIFO is empty when the command is
+// issued, so no transfer can return (or write) another transfer's words.
+// Returns the number of stale words discarded (0 normally); bounded by the
+// 16-word physical FIFO plus margin.
+fn sdhost_fifo_discard_stale() -> i64 {
+  let n: i64 = 0;
+  while n < 32 {
+    let fill: u32 = (sd_mmio_read_u32(SDEDM) >> (4 as u32)) & (0x1F as u32);
+    if fill == (0 as u32) { return n; }
+    let _ = sd_mmio_read_u32(SDDATA);
+    n = n + 1;
+  }
+  return n;
+}
+
+fn sdhost_fifo_check_before(what: Str, block_num: i64) -> i64 {
+  let stale: i64 = sdhost_fifo_discard_stale();
+  if stale != 0 {
+    let _ = uart_puts("SD: ");
+    let _ = uart_put_i64(stale);
+    let _ = uart_puts(" stale FIFO word(s) discarded before ");
+    let _ = uart_puts(what);
+    let _ = uart_puts(" of block ");
+    let _ = uart_put_i64(block_num);
+    let _ = uart_puts("\n");
+  }
+  return stale;
+}
+
+fn sdhost_read_block_once(block_num: i64, buf: mut ref i64) -> i64 {
+  let sdhbct: i64 = SDHBCT;
+  let sdhblc: i64 = SDHBLC;
+  let sdhsts: i64 = SDHSTS;
+  let sdcmd_read: u32 = 0x40 as u32;
+  let fsm_readwait: u32 = 4 as u32;
+
+  let addr: u32 = sdhost_card_addr(block_num);
+  let _ = sdhost_fifo_check_before("CMD17", block_num);
+  // 34th SD round follow-up (2026-09-26): read-side half of the same
+  // fix -- see sdhost_write_block_once's own matching comment for the
+  // full "why" (real U-Boot reissues CMD16/SET_BLOCKLEN before every
+  // single mmc_bread/mmc_bwrite, never just once at init).
+  let _ = sdhost_cmd(16 as u32, 512 as u32);
+  // REMOVED (2026-10-11): the 41st-round use_read_diag early-return
+  // above applied to EVERY read, not just the round-42 investigation's
+  // 8-block sweep -- "Production read path (every block outside
+  // 2100-2107) is completely unaffected" assumed DharaFS's own block
+  // allocator would never grow into that range, which was false: a
+  // real-HW boot showed a genuine DharaFS write land on block 2100
+  // (SDARG=0x00000834) and get silently routed into this frozen,
+  // unmaintained U-Boot-comparison C port instead of the real
+  // production path, hanging the boot post-PASS. The round-42 SD wedge
+  // investigation this scaffolding served is closed (commit bb1c4df);
+  // uboot_style_sdhost_read_block/write_block (boot/rpi1/uboot_sdhost_
+  // read.c/write.c) are kept for historical reference but are no
+  // longer called from anywhere.
+  // BUG found 2026-09-19 (real-hardware SD wedge investigation, fifth
+  // real-HW log): 0x518 included SDHCFG_BLOCK_IRPT_EN (bit8, 0x100)
+  // unconditionally -- confirmed against a fresh diagnostic capture
+  // that this is wrong for this driver's own single-block PIO
+  // transfers. Real Linux's bcm2835_sdhost_set_transfer_irqs (fetched
+  // fresh, not recalled) sets ONLY SDHCFG_DATA_IRPT_EN|BUSY_IRPT_EN at
+  // the START of a PIO transfer (dma_desc == NULL branch) -- BLOCK_
+  // IRPT_EN is explicitly masked OUT there, and only ever gets added
+  // later, by bcm2835_sdhost_data_irq, "for writes after the first
+  // block" (multi-block only). This driver's own transfers are ALWAYS
+  // exactly one block (SDHBLC=1 below), so Linux's own real, working
+  // sequence NEVER sets BLOCK_IRPT_EN for the class of transfer this
+  // driver ever does -- confirmed by reading bcm2835_sdhost_data_irq's
+  // own read-path branch directly, which never touches BLOCK_IRPT_EN
+  // at all. This project's own earlier comment on these bits ("may
+  // double as internal event-detection/latch enables for the data-
+  // phase state machine itself, not purely IRQ-routing") makes this a
+  // real, mechanistically plausible candidate: an extra enable bit set
+  // before the FSM was ever designed to see it. 0x518 -> 0x418 (drops
+  // bit8 only; SLOW_CARD/DATA_IRPT_EN/BUSY_IRPT_EN all unchanged and
+  // still independently justified by their own separate findings).
+  // 30th SD round (2026-09-25): OR in SDHCFG_WIDE_EXT_BUS (bit2,
+  // 0x04) when ACMD6 confirmed the card actually switched to 4-bit --
+  // see sdhost_init_at_speed's own ACMD6 comment for the full "why".
+  // Read path already worked at 1-bit (task #217) -- this only
+  // changes anything once is_4bit is actually 1.
+  // 42nd SD round follow-up (2026-09-27): real-HW retest of the masked-
+  // gap fix showed NO improvement (wedge counts statistically identical
+  // before/after: 22 vs 20 "read errs=0x08" occurrences, same NEW_FLAG-
+  // stuck/FAIL_FLAG-set counts) -- that fix was real and correctly
+  // closes the window it targeted, but it wasn't (the whole of) this
+  // symptom's cause. Comparing the SAME fresh log's own control-flow
+  // ordering found a real, concrete asymmetry instead: use_read_diag's
+  // own early return (above) happens BEFORE this read_sdhcfg is ever
+  // computed/written, so the 8-block sweep's diagnostic read never
+  // executes this line at all -- it inherits whatever SDHCFG the
+  // sweep's own immediately-prior diagnostic WRITE left behind
+  // (write_sdhcfg, sdhost_write_block_once, which -- unlike here --
+  // IS set before ITS OWN diag early-return). write_sdhcfg has always
+  // included SDHCFG_WIDE_INT_BUS (0x02) per this project's own round-30
+  // finding (real U-Boot's bcm2835_set_ios sets it UNCONDITIONALLY,
+  // "regardless of external bus width") -- but that finding was only
+  // ever applied to the write side. This read_sdhcfg constant has
+  // NEVER included it. The 8-block sweep's read (0x40E, inherited,
+  // WITH bit 0x02) succeeds every single time this project has ever
+  // captured; ordinary production reads (0x41C/0x418, explicitly set
+  // right here, WITHOUT bit 0x02) fail near-100% of the time in every
+  // captured log, including this one -- a clean, reproducible split
+  // this project's own control-flow, not a timing coincidence. Adding
+  // the missing bit (0x418->0x41A, 0x41C->0x41E) to close the gap.
+  //
+  // 42nd SD round, second follow-up (2026-09-27): that WIDE_INT_BUS fix
+  // (confirmed on real HW: command-level wedge storm eliminated, 0 of
+  // 21 wedges vs the prior log's 21) did NOT touch the read path's own
+  // remaining, separate FIFO_ERROR problem -- ~184 occurrences in the
+  // very same successful log, on essentially every ordinary read.
+  // Compared this line against write_sdhcfg (below) bit-for-bit: this
+  // constant is the ONLY place in the entire read path that still
+  // differs from what the sweep's own diagnostic read actually runs
+  // with (SDHCFG inherited from the sweep's immediately-prior
+  // diagnostic write, since use_read_diag's own early-return -- see
+  // above -- skips this line entirely for the sweep). That inherited
+  // value is write_sdhcfg, which has NEVER included SDHCFG_DATA_IRPT_EN
+  // (bit4, 0x10) -- round 27 removed it from the write side specifically
+  // ("U-Boot's own successful write path never sets SDHCFG_DATA_IRPT_
+  // EN"), but this read_sdhcfg constant has carried it since round 19
+  // ("Real Linux's bcm2835_sdhost_set_transfer_irqs... sets ONLY
+  // SDHCFG_DATA_IRPT_EN|BUSY_IRPT_EN at the START of a PIO transfer"),
+  // reasoned as read-specific and correct at the time. The real-HW
+  // evidence now directly contradicts that: the sweep's own read runs
+  // WITHOUT this bit and has succeeded every single time this project
+  // has ever captured; ordinary production reads run WITH it and fail
+  // with FIFO_ERROR essentially every time, in every log including the
+  // one that just confirmed the WIDE_INT_BUS fix. Bare Linux source
+  // (torvalds/linux drivers/mmc/host/bcm2835.c, fetched fresh this
+  // round) treats FIFO_ERROR as fatal, never a benign/retriable
+  // artifact -- ruling out "just ignore it" as a fix and leaving "this
+  // bit's presence is itself the problem" as the best-supported
+  // explanation. Dropping it here to match write_sdhcfg exactly --
+  // real, deterministic, reproducible real-HW A/B evidence (100% vs
+  // ~100% flipped) outweighs the untested reasoning that originally
+  // added it, per this project's own established practice of trusting
+  // fresh real-HW signal over prior speculative register analysis.
+  let read_sdhcfg: u32 = if sd_state_get_is_4bit() == 1 { 0x40E as u32 } else { 0x40A as u32 };
+  let _ = sd_mmio_write_u32(SDHCFG, read_sdhcfg);
+  let _ = sd_mmio_write_u32(sdhbct, 512 as u32);
+  let _ = sd_mmio_write_u32(sdhblc, 1 as u32);
+  // DIAGNOSTIC (2026-09-19, real-hardware SD wedge investigation, per
+  // the user's own structured debugging prompt): confirmed via the
+  // real bcm2835-sdhost.c FSM/FIFO-count bit definitions that the
+  // observed wedge SDEDM values decode to FSM=READDATA with FIFO=16/16
+  // (completely FULL) on read, and FSM=WRITEDATA with FIFO=0/16
+  // (completely EMPTY) on write -- both consistent with the controller
+  // believing there is MORE than 512 bytes left to transfer after this
+  // function's own fixed 128-word (512-byte) PIO loop already finished,
+  // not with a clock/threshold/FIFO-polling bug (this file's own FIFO-
+  // count decode and burst logic were checked word-for-word against
+  // bcm2835_sdhost_write_block_pio/transfer_pio and match). Reading
+  // SDHBCT/SDHBLC back immediately (not just writing them) and
+  // snapshotting SDEDM the INSTANT the fixed-length loop finishes --
+  // before sdhost_wait_transfer_complete's own poll has any chance to
+  // change what's visible -- is the smallest change that can confirm
+  // or rule out a block-count/length mismatch on the next real-hardware
+  // log, per this investigation's own "smallest test that distinguishes
+  // the hypotheses" standard.
+  let sdhbct_readback: u32 = sd_mmio_read_u32(sdhbct);
+  let sdhblc_readback: u32 = sd_mmio_read_u32(sdhblc);
+  // 42nd SD round (2026-09-27): CMD17 issuance folded directly into
+  // sdhost_drain_fifo_to_buffer_impl itself, right before it masks and
+  // drains -- see that function's own header comment (boot/sdcard_
+  // state.S) for the full "why" (a disassembly-level audit found a
+  // real unmasked window here between "command done" and "interrupts
+  // actually masked", 4x tighter in 4-bit mode than 1-bit for the same
+  // clock). This replaces the old separate sdhost_cmd(CMD17)-then-
+  // sdhost_drain_fifo_to_buffer two-step -- there is no longer a gap
+  // between them to have a bug in. The old FAIL_FLAG check and the
+  // round-41 pre-PIO SDHSTS check ("check 7") both moved into the asm
+  // too, immediately after the command completes, before the mask.
+  let drain_status: i64 = sdhost_read_pio(buf, sdcmd_read | (17 as u32), addr);
+  // 42nd SD round, 4th follow-up (2026-09-27): direct confirm/refute test
+  // for the "retry cap (400, ~222us) exhausts before the FIFO genuinely
+  // has a word ready in 4-bit mode, forcing a read of an empty/not-yet-
+  // ready FIFO -- a real underrun the FSM-state check can never catch
+  // since FSM validly stays in a read state the whole time" hypothesis --
+  // see boot/sdcard_state.S's own sd_drain_forced_fallback_count comment
+  // for the full "why". Two earlier SDHCFG hypotheses this same round
+  // either fixed a real, different problem (WIDE_INT_BUS, confirmed via
+  // real-HW retest: wedge storm eliminated) or made no measurable
+  // difference at all (DATA_IRPT_EN, confirmed via disassembly to have
+  // actually built and shipped) -- printed here, unconditionally on any
+  // nonzero count regardless of overall outcome, so the next real-HW log
+  // either confirms this mechanism directly (a nonzero count on failing
+  // reads) or cleanly rules it out too (always zero even when errs=0x08
+  // still fires), rather than another blind guess.
+  let drain_fallback_count: i64 = sd_state_get_drain_forced_fallback_count();
+  if drain_fallback_count != 0 {
+    let _ = uart_puts("SD DIAG: read drain forced-fallback count=");
+    let _ = uart_put_i64(drain_fallback_count);
+    let _ = uart_puts(" (retry cap exhausted before FIFO fill was ready -- see this round's own hypothesis)\n");
+  }
+  // 42nd SD round: command-phase outcomes (2/3/4) short-circuit BEFORE
+  // ever calling sdhost_wait_transfer_complete -- none of these reached
+  // the masked drain loop at all (the asm bails before ever masking),
+  // so there's no FSM-settle work for that function to do, matching the
+  // pre-42nd-round code's own short-circuit shape exactly (it returned
+  // immediately on FAIL_FLAG, never reaching drain/wait_transfer_
+  // complete either).
+  if drain_status == 2 {
+    // Command's own NEW_FLAG poll timed out inside the asm -- matches
+    // the pre-42nd-round "(status & sdcmd_new_flag) != 0" check's own
+    // external return code exactly, so sdhost_read_block's own wrapper-
+    // level "NEW_FLAG stuck" label still applies unchanged.
+    return 1;
+  }
+  if drain_status == 5 {
+    // 42nd SD round, 5th follow-up (2026-09-27): real U-Boot's own
+    // bcm2835_send_cmd leading FSM-idle check, bundled into the asm
+    // this round alongside every other identified gap. New external
+    // code (7) -- distinct from the pre-existing 1/4/6 so the next
+    // real-HW log can tell exactly which of the bundled checks fired.
+    let _ = uart_puts("SD DIAG: read FSM not idle before CMD17 issued SDEDM=0x");
+    let _ = uart_put_hex32(sd_mmio_read_u32(SDEDM));
+    let _ = uart_puts("\n");
+    return 7;
+  }
+  if drain_status == 6 {
+    // bcm2835_read_wait_sdcmd's own "wait for the previous command"
+    // check, bundled in alongside the FSM-idle check above. New
+    // external code (8).
+    let _ = uart_puts("SD DIAG: read previous command's NEW_FLAG never cleared before CMD17\n");
+    return 8;
+  }
+  if drain_status == 3 {
+    // CMD17 FAIL_FLAG -- read SDCMD back for the same diagnostic report
+    // the old separate sdhost_cmd call's return value used to feed.
+    let cmd17_status: u32 = sd_mmio_read_u32(SDCMD);
+    let _ = sdhost_cmd_report_failure("CMD17 (READ_SINGLE_BLOCK)", cmd17_status);
+    return 4;
+  }
+  if drain_status == 4 {
+    // Pre-PIO SDHSTS check (round 41's "check 7"), now performed inside
+    // the asm immediately before masking rather than as a separate
+    // post-return vani-level check.
+    let _ = uart_puts("SD DIAG: read pre-PIO SDHSTS already shows error=0x");
+    let _ = uart_put_hex32(sd_mmio_read_u32(sdhsts));
+    let _ = uart_puts("\n");
+    return 6;
+  }
+  let edm_after_pio: u32 = sd_mmio_read_u32(SDEDM);
+  let wait_status: i64 = sdhost_wait_transfer_complete(fsm_readwait);
+  let errs: u32 = sd_mmio_read_u32(sdhsts) & (0xF8 as u32);
+  let _ = sd_mmio_write_u32(sdhsts, errs);
+  if drain_status == 1 {
+    // 41st SD round (2026-09-27): sdhost_drain_fifo_to_buffer_impl now
+    // has a production-path counterpart to round 41's read-side C
+    // port's own check 5 (real U-Boot's bcm2835_transfer_block_pio FSM
+    // sanity check inside the burst-readiness poll) -- this fires only
+    // when it caught a genuine mid-burst FSM/SDHSTS error and bailed
+    // out early, instead of the old behavior of retrying 400 times and
+    // then silently forcing through whatever stale word happened to be
+    // in the FIFO. New, distinct return code (5) so this is never
+    // confused with the pre-existing wait_status(2)/errs(3) paths below.
+    let _ = uart_puts("SD DIAG: read drain bailed early (mid-burst FSM/SDHSTS error) SDEDM=0x");
+    let _ = uart_put_hex32(edm_after_pio);
+    let _ = uart_puts("\n");
+    return 5;
+  }
+  if wait_status != 0 {
+    // Only printed on the actual failure path -- this function runs
+    // for every DharaFS block access for the system's entire lifetime,
+    // not just the diagnostic sweep, so an unconditional print here
+    // would spam the UART well beyond what's needed to catch the next
+    // real-hardware wedge.
+    let _ = uart_puts("SD DIAG: read post-PIO (before wait) SDHBCT=0x");
+    let _ = uart_put_hex32(sdhbct_readback);
+    let _ = uart_puts(" SDHBLC=0x");
+    let _ = uart_put_hex32(sdhblc_readback);
+    let _ = uart_puts(" SDEDM=0x");
+    let _ = uart_put_hex32(edm_after_pio);
+    let _ = uart_puts("\n");
+    return 2;
+  }
+  if errs != (0 as u32) {
+    // 34th SD round (2026-09-26): the caller (the 8-block sweep) only
+    // ever prints "rd=3", never WHICH SDHSTS error bit (0xF8 mask:
+    // CMD_TIMEOUT|CRC16|CRC7|FIFO_ERROR|REW_TIMEOUT) actually fired --
+    // and by the time the caller reads SDHSTS itself for its own
+    // diagnostic print, this function has already cleared it (the
+    // write immediately above). This is the single most informative
+    // gap in the whole "wr=3/rd=3" symptom that has persisted since
+    // the 30th round's real-HW retest: distinguishing a genuine CRC
+    // failure (signal integrity/clock speed) from FIFO_ERROR (a real
+    // overrun/underrun) from REW_TIMEOUT/CMD_TIMEOUT (a real hardware
+    // timing gap) changes what to investigate next entirely. Printed
+    // here, before the clear above has any chance to matter for THIS
+    // observation (the value's already captured into `errs`).
+    let _ = uart_puts("SD DIAG: read errs=0x");
+    let _ = uart_put_hex32(errs);
+    let _ = uart_puts(" (CMD_TIMEOUT=0x40 CRC16=0x20 CRC7=0x10 FIFO_ERROR=0x08 REW_TIMEOUT=0x80)\n");
+    // Deliberately NOT reset/retried here -- see this function's own
+    // caller for why (QEMU-only persistent-SDHSTS regression found
+    // and reverted; real hardware never actually hit this path).
+    return 3;
+  }
+  return 0;
+}
+
+// TASK #357 follow-up (2026-10-18/19, real-HW SENTINEL corruption
+// investigation): raw SD blocks 8224/8225 -- the "slack for future
+// small raw regions" range already set aside past the WiFi firmware
+// raw-SD fallback (blocks 8192-8223) -- hold a before/after scheduler-
+// state snapshot bracketing the one call this round's own real-HW
+// evidence points at: sdhost_init_at_speed(), invoked from inside the
+// SD read/write wedge-retry loops below whenever a genuine SD wedge
+// is detected post-boot. User's own question: is the real-HW crash
+// landing at the exact same point every time, or different points?
+// UART text alone can't answer that reliably (the sentinel's own
+// print cuts off at a DIFFERENT byte count almost every real-HW
+// occurrence so far, consistent with the print pipeline itself being
+// perturbed, not a fixed instruction), and raw CPU registers (r0-r12)
+// are only inspectable from inside an asm context, not from here --
+// but current_task/ceiling_depth/eff_prio/tick_count/the three event
+// counters are all plain memory, readable from vani, and persisted to
+// SD survive the watchdog's own hardware reset (a .bss snapshot would
+// not). Read back on the next boot via the `sdckpt` shell command.
+// 2026-11-27: were 8224/8225 -- INSIDE critical config copy A (8224-8239).
+const SD_WEDGE_CKPT_BLOCK_PRE: i64 = 9840;
+
+const SD_WEDGE_CKPT_BLOCK_POST: i64 = 9841;
+
+fn sd_wedge_checkpoint(block_num: i64, tag: u32, attempt: u32, result: u32) -> i64 {
+  let buf: mut ref i64 = sd_wedge_ckpt_scratch_get();
+  let cur: u32 = current_task_get();
+  let _ = buf_write_u32(buf, 0 as u32, tag);
+  let _ = buf_write_u32(buf, 4 as u32, scheduler_get_tick_count());
+  let _ = buf_write_u32(buf, 8 as u32, cur);
+  let _ = buf_write_u32(buf, 12 as u32, ceiling_depth_table_get_at(cur));
+  let _ = buf_write_u32(buf, 16 as u32, eff_prio_table_get_at(cur));
+  let _ = buf_write_u32(buf, 20 as u32, context_switch_count_get() as u32);
+  let _ = buf_write_u32(buf, 24 as u32, irq_count_get() as u32);
+  let _ = buf_write_u32(buf, 28 as u32, prio_lock_count_get() as u32);
+  let _ = buf_write_u32(buf, 32 as u32, attempt);
+  let _ = buf_write_u32(buf, 36 as u32, result);
+  // Best-effort, deliberately NOT retried on failure: if the
+  // controller is already too wedged to accept even this one write,
+  // that failure is itself evidence, not something to chase further
+  // here -- retrying would risk recursing back into the exact wedge-
+  // handling code this checkpoint exists to observe from the outside.
+  let _ = sdhost_write_block_once(block_num, buf);
+  return 0;
+}
+
+fn sdhost_read_block(block_num: i64, buf: mut ref i64) -> i64 {
+  // 2026-10-31: dharafs_badblock_is_marked's own "skip with no real
+  // SD read at all" optimization (dharafs_init's comment on its own
+  // scan-loop call site) was, until now, ONLY ever consulted by that
+  // one boot-time scan -- every other reader in the system (wifikey/
+  // config reads during wifi_config_init/ble_config_init/dhdl_init,
+  // any shell `cat`, any production dharafs_read/write) called
+  // straight into this function with zero benefit from knowledge
+  // DharaFS already has. Found live: a real card with 1164/1353
+  // blocks already known-bad in its log region turned the ~20s this
+  // project's own history documents for "configs+crashlog_boot_
+  // increment" into ~14.5 minutes, because EACH of those config
+  // reads that happened to land on an already-known-dead block paid
+  // the full retry-ladder cost below (reinit + wedge-checkpoint
+  // write) all over again, for a block whose fate is already known
+  // and can't change. dharafs_badblock_is_marked's own bounds check
+  // (0..8191 only) makes this safe to consult unconditionally here --
+  // any caller reading outside the DharaFS log region (kernel slots,
+  // crypto metadata, the ECC/wear tables themselves) always gets
+  // "not marked" and falls through to the real read below, unchanged.
+  if dharafs_badblock_is_marked(block_num) == 1 {
+    return 9;
+  }
+  let attempt: i64 = 0;
+  while attempt < SD_MAX_ATTEMPTS {
+    // TASK #353 REAL-HW FOLLOW-UP #2 (2026-10-16): a wedged read here
+    // retries up to SD_MAX_ATTEMPTS times, each failed attempt
+    // followed by a FULL sdhost_init_at_speed/sdhost_init call (each
+    // independently ~150ms healthy, real-HW worse-case unmeasured) --
+    // dharafs_init()'s own per-iteration kick (this file's own
+    // immediately-prior fix) only covers the gap BETWEEN block reads,
+    // not a single call's own internal multi-attempt-plus-reinit
+    // retry sequence if THIS specific block happens to wedge. Found
+    // live: the per-iteration kick alone did not resolve a real
+    // watchdog-reset boot loop on a card that had just taken 366+
+    // consecutive hard resets with no intervening clean power cycle
+    // (a watchdog reset is CPU-only, it doesn't power-cycle the SD
+    // card itself) -- exactly the condition most likely to leave the
+    // card genuinely wedged going into the very next boot's own first
+    // reads. Kicking at the top of every attempt here closes the gap
+    // the outer per-iteration kick couldn't reach.
+    if hardware_is_real_hw_get() == (1 as u32) {
+      let _ = watchdog_kick();
+    }
+    let result: i64 = sdhost_read_block_once(block_num, buf);
+    // NAND-FTL ECC: only reached once the hardware transfer itself
+    // already succeeded -- buf now holds whatever the card actually
+    // returned, this verifies/corrects it against the stored BCH
+    // parity. Hooked at this retry-wrapper level (not inside sdhost_
+    // read_block_once itself) deliberately: several raw diagnostic
+    // paths -- sd_wedge_checkpoint_print_one, shell_dispatch_sentdump/
+    // lrdump -- call sdhost_read_block_once directly, bypassing this
+    // wrapper, specifically so they still work even when the SD
+    // controller itself is wedged; entangling new ECC logic with that
+    // emergency-diagnostic path would be exactly backwards. A result
+    // of 9 (uncorrectable -- more than dharafs_ecc_param_t() bit
+    // errors) falls through the same retry-then-report-failure path
+    // every other nonzero result below already uses.
+    let result: i64 = if result == 0 { dharafs_ecc_verify_on_read(block_num, buf) } else { result };
+    if result == 0 {
+      // Matches UBI's own "torture test passed" precedent -- a
+      // genuinely fresh controller reset (this exact boot) cleared
+      // whatever wedged this block last time, so forgive it rather
+      // than leave it sitting in the suspect table forever. See
+      // dharafs_suspect_forgive_on_success's own comment; O(1) in the
+      // overwhelmingly common zero-suspects case.
+      let _ = dharafs_suspect_forgive_on_success(block_num);
+      return 0;
+    }
+    if result == 3 {
+      return 3;
+    }
+    // 2026-11-26 (SD audit): ECC-uncorrectable (9) means the transfer
+    // itself succeeded (SD's own CRC16 protects the bus -- a bus error
+    // is result 3) and the bytes deterministically fail the stored
+    // parity. Resetting the controller, dropping the clock to 500 kHz
+    // and re-reading cannot change that outcome; it only cost three
+    // full card re-inits per block. Report it (same suspect/bad-block
+    // escalation as before) and return straight away.
+    if result == 9 {
+      let _ = dharafs_badblock_report_failure(block_num);
+      return 9;
+    }
+    attempt = attempt + 1;
+    if attempt < SD_MAX_ATTEMPTS {
+      let backoff_hz: i64 = if attempt == 1 { SD_SPEED_BACKOFF_HZ } else { 0 };
+      let _ = uart_puts("SD: read wedge detected (");
+      let _ = uart_puts(if result == 1 { "NEW_FLAG stuck" } else { if result == 4 { "FAIL_FLAG set" } else { if result == 9 { "ECC uncorrectable" } else { "FSM stuck" } } });
+      let _ = uart_puts(") -- resetting controller and retrying, attempt ");
+      let _ = uart_put_i64(attempt + 1);
+      let _ = uart_puts("/");
+      let _ = uart_put_i64(SD_MAX_ATTEMPTS);
+      let _ = uart_puts(" (backoff target_hz=");
+      let _ = uart_put_i64(backoff_hz);
+      let _ = uart_puts(")\n");
+      let _ = sd_wedge_checkpoint(SD_WEDGE_CKPT_BLOCK_PRE, 1 as u32, attempt as u32, result as u32);
+      let _ = sdhost_init_at_speed(backoff_hz);
+      let _ = sd_wedge_checkpoint(SD_WEDGE_CKPT_BLOCK_POST, 2 as u32, attempt as u32, result as u32);
+    } else {
+      let _ = uart_puts("SD: read wedge detected (");
+      let _ = uart_puts(if result == 1 { "NEW_FLAG stuck" } else { if result == 4 { "FAIL_FLAG set" } else { if result == 9 { "ECC uncorrectable" } else { "FSM stuck" } } });
+      let _ = uart_puts(") -- resetting controller, giving up after ");
+      let _ = uart_put_i64(SD_MAX_ATTEMPTS);
+      let _ = uart_puts(" attempts\n");
+      let _ = sdhost_init();
+      // 2026-10-31: report (not immediately mark) bad right here, not
+      // just during dharafs_init's own boot-time scan -- dharafs_
+      // badblock_mark's ONE call site used to be that scan loop, which
+      // only ever covers [scan_start_blk, max_blk) (the DharaFS log
+      // itself). Every block from max_blk upward -- crypto metadata,
+      // the checkpoint, the badblock bitmap's own backing blocks, the
+      // ECC/wear tables -- could physically go bad and pay this exact
+      // 3-attempt retry-with-reinit cost FOREVER, on every single
+      // access, with no way to ever skip it. This is also a CLEANER
+      // signal than the scan's own criteria (which conflates a real
+      // I/O failure with "content doesn't look like a valid log
+      // record," a weaker proxy that would wrongly flag a blank-but-
+      // healthy block): a genuine multi-attempt I/O failure,
+      // independent of what the block is supposed to contain.
+      // dharafs_badblock_report_failure (not a direct mark) is the
+      // real policy here -- see its own header comment: this
+      // project's own 42-round SD-wedge-saga history makes a one-shot
+      // permanent blacklist on the FIRST failure too aggressive on
+      // this specific hardware, where the dominant real failure mode
+      // has repeatedly turned out to be a controller/driver wedge a
+      // fresh boot's own reinit clears, not genuine media damage.
+      let _ = dharafs_badblock_report_failure(block_num);
+      return result;
+    }
+  }
+  return 2;
+}
+
+// See sdhost_read_block_once's own header comment for the SDHCFG
+// reasoning (the original 0x510 IRQ-enable bits, the 2026-09-18
+// SDHCFG_SLOW_CARD addition 0x510 -> 0x518, and the 2026-09-19
+// BLOCK_IRPT_EN removal 0x518 -> 0x418) -- shared history up through
+// 0x418, now DIVERGES from the read path below.
+//
+// 26th SD round (2026-09-25): the burst-write fix (25th round, commit
+// ba3ef0f) was confirmed genuinely exercised by a corrected real-HW
+// test (diag clone fix, commit 1a76e87) -- full 128-word block written
+// in clean 16-word bursts, byte-identical in structure to U-Boot's own
+// working trace -- and the wedge STILL occurred, FSM stuck at
+// WRITEDATA(3) after the transfer completes, every block, every retry.
+// This falsifies per-word-vs-per-burst polling as the (sole) root
+// cause and reopens the one other real difference found by the full
+// U-Boot bcm2835_sdhost.c re-comparison the same round: U-Boot's own
+// successful write path never sets SDHCFG_DATA_IRPT_EN (bit4, 0x10),
+// even though it (like this driver) is polling-only, never interrupt-
+// controller-driven, for this operation. Write-path ONLY (0x418 ->
+// 0x408): the read path already works (task #217, confirmed real-HW)
+// and is deliberately left untouched, matching this file's own
+// existing "don't touch a working path while isolating a write-only
+// variable" discipline (see sdhost_fill_fifo_from_buffer_diag's header
+// comment for the same reasoning applied to the FIFO loop). If this
+// alone doesn't clear the wedge, revert to 0x418 before trying the
+// next candidate -- one variable at a time.
+// TASK #357 follow-up (2026-10-19): #[no_mangle] so resume_pc_sentinel_
+// bad (boot/context_switch.S) can `bl` this directly by plain symbol
+// name for its own raw-SD diagnostic dump -- same requirement this
+// file's own timer_tick_dispatch already documents for the identical
+// asm-calls-into-vani pattern.
+#[no_mangle]
+fn sdhost_write_block_once(block_num: i64, buf: mut ref i64) -> i64 {
+  let sdhbct: i64 = SDHBCT;
+  let sdhblc: i64 = SDHBLC;
+  let sdhsts: i64 = SDHSTS;
+  let sdcmd_write: u32 = 0x80 as u32;
+  let fsm_writestart1: u32 = 0xA as u32;
+
+  let addr: u32 = sdhost_card_addr(block_num);
+  let _ = sdhost_fifo_check_before("CMD24", block_num);
+  // 38th SD round follow-up (2026-09-27): a temporary diagnostic print
+  // right here (block_num/is_sdhc/addr) previously confirmed via a
+  // real-HW trace (picocom_20260927_084408.log) that sd_state_get_
+  // is_sdhc() was reading back 0 despite being set to 1 during init --
+  // SDARG was increasing by exactly 0x200 (512) per block, the
+  // signature of byte-addressing on a card whose own OCR reports
+  // is_sdhc=1 (block-addressing required). Root cause found and fixed
+  // in boot/sdcard_state.S's own sd_state_set (see that function's own
+  // comment): an AAPCS two-i64-parameter register-pairing bug, the
+  // same class already fixed once in netif_state.S's own
+  // netif_set_slot_len, silently storing 0 into sd_is_sdhc on every
+  // call since this function was first written. The diagnostic print
+  // itself was removed again after serving its purpose -- it measurably
+  // shifted QEMU's own timing enough to fail phase4_milestone.py's
+  // unrelated tcprtx test (a real instance of this project's own
+  // documented UART-print-timing-confound risk) -- the existing
+  // pre-CMD24/post-CMD24-cmd-complete dumps in boot/rpi1/uboot_sdhost_
+  // write.c already reveal the corrected SDARG value directly, with no
+  // need for this second, more expensive print.
+  // 34th SD round follow-up (2026-09-26): real U-Boot's own
+  // mmc_bwrite/mmc_write_blocks NEVER sets the card's block length
+  // once at init -- mmc_set_blocklen (CMD16) is called at the START of
+  // EVERY single write, unconditionally, every time (drivers/mmc/
+  // mmc_write.c). DhruvaOS's own sdhost_init_at_speed sends CMD16=512
+  // exactly once, during bring-up, and never again -- flagged as a
+  // real, unexplained divergence during the 32nd round's own
+  // systematic U-Boot comparison but never actually tested, since the
+  // DMB-barrier fix (finding #3 from that same round) looked like the
+  // stronger lead at the time. With clock speed now also ruled out
+  // (identical CRC16/write, FIFO_ERROR/read, and even a genuine
+  // CMD_TIMEOUT on CMD24 itself, all reproduced byte-for-byte at
+  // 1MHz -- a 50x slower, far more conservative speed than the 50MHz
+  // this investigation started at -- signal integrity at speed no
+  // longer explains the symptom), and the UART corruption investigated
+  // separately, this is the last identified, never-tested divergence
+  // from the reference implementation. If the card's own internal
+  // notion of "current block length" has drifted from the 512 bytes
+  // set once at boot for any reason, a CMD24 write's own data phase
+  // could plausibly hit exactly a data CRC failure or a genuine card-
+  // side non-response, matching what's actually been observed.
+  // Deliberately unconditional (both the diagnostic sweep AND the
+  // production write path below), matching U-Boot's own real
+  // per-transfer behavior exactly, not just the 8-block test range.
+  let cmd16_rewrite_status: u32 = sdhost_cmd(16 as u32, 512 as u32);
+  // 30th SD round (2026-09-25): found while assembling the exact
+  // SDHCFG value the 28th round's C port (boot/rpi1/uboot_sdhost_
+  // write.c) would need if it ever ported bcm2835_set_ios too --
+  // U-Boot's own bcm2835_set_ios UNCONDITIONALLY sets SDHCFG_WIDE_
+  // INT_BUS (bit1, 0x02), regardless of external bus width (only
+  // SDHCFG_WIDE_EXT_BUS, bit2, is actually conditional on 4-bit
+  // mode): "host->hcfg |= SDHCFG_WIDE_INT_BUS;" runs every single
+  // call, unconditionally, with no width check at all. This bit has
+  // never been set by this driver at any point in this entire SD-
+  // wedge investigation -- 0x408 (SLOW_CARD|BUSY_IRPT_EN) does not
+  // include it. Final U-Boot write-path value: 0x40A. Not previously
+  // flagged by any earlier round's own SDHCFG re-comparison (they
+  // each focused on the IRQ-enable/BLOCK_IRPT_EN bits, never on the
+  // WIDE_INT_BUS/WIDE_EXT_BUS pair) -- found only by needing the
+  // COMPLETE assembled value for a literal port, not by re-reading
+  // the same bits again.
+  // 30th SD round follow-up: WIDE_INT_BUS alone (0x40A) got the write
+  // past the FSM wedge for the first time, but real-HW read-back
+  // showed a deterministic, clock-speed-independent corruption
+  // pattern with both the CMD24 address and source buffer content
+  // independently confirmed correct at write time -- the controller's
+  // internal datapath configured wide while the card was never told
+  // to use more than 1 DAT line. Now OR in SDHCFG_WIDE_EXT_BUS (0x04)
+  // once ACMD6 has actually switched the card, matching WIDE_INT_BUS
+  // with a genuinely wide external bus instead of a mismatched one.
+  let write_sdhcfg: u32 = if sd_state_get_is_4bit() == 1 { 0x40E as u32 } else { 0x40A as u32 };
+  let _ = sd_mmio_write_u32(SDHCFG, write_sdhcfg);
+  let _ = sd_mmio_write_u32(sdhbct, 512 as u32);
+  let _ = sd_mmio_write_u32(sdhblc, 1 as u32);
+  // DIAGNOSTIC (2026-09-19): see sdhost_read_block_once's own comment
+  // just above -- identical reasoning, write-side half of the same
+  // check. A wedge here shows FSM=WRITEDATA, FIFO=0/16 (EMPTY): the
+  // write-side mirror of the read-side FULL-FIFO wedge, equally
+  // consistent with the controller expecting more than 512 bytes.
+  let sdhbct_readback: u32 = sd_mmio_read_u32(sdhbct);
+  let sdhblc_readback: u32 = sd_mmio_read_u32(sdhblc);
+  // REMOVED (2026-10-11): the 28th-round use_write_diag early-return
+  // (routing into uboot_style_sdhost_write_block, boot/rpi1/uboot_
+  // sdhost_write.c) and the 19th-round pre-CMD24 CMD13 diagnostic that
+  // used to be gated on it both applied to EVERY write, not just the
+  // round-42 investigation's 8-block sweep -- see sdhost_read_block_
+  // once's matching comment for the real-HW evidence this silently
+  // broke a genuine DharaFS write. That investigation is closed
+  // (commit bb1c4df); uboot_style_sdhost_write_block is kept for
+  // historical reference but is no longer called from anywhere.
+  // 42nd SD round (2026-09-27): CMD24 issuance folded directly into
+  // sdhost_fill_fifo_from_buffer_impl itself, right before it masks and
+  // fills -- see that function's own header comment (boot/sdcard_
+  // state.S) and sdhost_read_block_once's own matching comment for the
+  // full "why". This replaces the old separate sdhost_cmd(CMD24)-then-
+  // sdhost_fill_fifo_from_buffer two-step. The old FAIL_FLAG check and
+  // the round-41 pre-PIO SDHSTS check ("check 7") both moved into the
+  // asm too, immediately after the command completes, before the mask.
+  // 20th SD round (2026-09-24): tried masking IRQ/FIQ directly around
+  // this call (matching Linux's own bcm2835_sdhost_write_block_pio,
+  // which wraps its equivalent loop in local_irq_save/restore) -- a
+  // real structural gap this driver had that Linux's doesn't. REVERTED:
+  // this function runs in USR-mode task context (task #253/#261 --
+  // "every real caller today is a USR-mode task", swi_entry.S's own
+  // header comment), where `cpsid`/`cpsie` are privileged and
+  // UNPREDICTABLE, exactly the bug class swi_entry.S's own two 2026-
+  // 09-19 fixes already hit once building the SWI trap for a different
+  // primitive. A live QEMU regression confirmed the damage (cascading
+  // failures well beyond SD/DharaFS -- eval/ping/ifconfig/tcpecho all
+  // newly broken, vs. only the already-accepted tcprtx artifact
+  // before). Doing this correctly needs a 6th SWI syscall trampoline
+  // (dhruva_mutex_lock/_unlock, dhruva_prio_lock/_unlock, task_sleep_
+  // ticks are the existing 5), not a direct asm call -- scoped out of
+  // this round, see docs/TODO.md for the writeup and open question.
+  let st0: u32 = sd_mmio_read_u32(TIMER_CLO);
+  let se0: u32 = sd_mmio_read_u32(SDEDM);
+  let fill_status: i64 = sdhost_fill_fifo_from_buffer(buf, sdcmd_write | (24 as u32), addr);
+  let _ = sdtr_fill_stat(99, st0, se0);
+  // 42nd SD round: command-phase outcomes (2/3/4) short-circuit BEFORE
+  // ever running the FIFO-drain-to-empty poll, wait_transfer_complete,
+  // or errs -- none of these reached the masked fill loop at all (the
+  // asm bails before ever masking), matching sdhost_read_block_once's
+  // own identical short-circuit shape.
+  if fill_status == 2 {
+    return 1;
+  }
+  if fill_status == 5 {
+    // 42nd SD round, 5th follow-up (2026-09-27): write-side counterpart
+    // of sdhost_read_block_once's own identical checks -- see that
+    // function's own comment for the full rationale.
+    let _ = uart_puts("SD DIAG: write FSM not idle before CMD24 issued SDEDM=0x");
+    let _ = uart_put_hex32(sd_mmio_read_u32(SDEDM));
+    let _ = uart_puts("\n");
+    return 7;
+  }
+  if fill_status == 6 {
+    let _ = uart_puts("SD DIAG: write previous command's NEW_FLAG never cleared before CMD24\n");
+    return 8;
+  }
+  if fill_status == 3 {
+    let cmd24_status: u32 = sd_mmio_read_u32(SDCMD);
+    let _ = sdhost_cmd_report_failure("CMD24 (WRITE_BLOCK)", cmd24_status);
+    return 4;
+  }
+  if fill_status == 4 {
+    let _ = uart_puts("SD DIAG: write pre-PIO SDHSTS already shows error=0x");
+    let _ = uart_put_hex32(sd_mmio_read_u32(sdhsts));
+    let _ = uart_puts("\n");
+    return 6;
+  }
+
+  // ROUND 2026-09-20 (task #278, real-HW SD write-wedge investigation,
+  // 17th round): FreeBSD's own independent bcm2835_sdhost driver
+  // (sys/arm/broadcom/bcm2835/bcm2835_sdhost.c, fetched fresh -- an
+  // SDHCI-shim architecture genuinely different from Linux/U-Boot's
+  // shared lineage, not just another copy of the same original
+  // reverse-engineering effort) does something neither of those two
+  // does in their own PIO fill loop: after pushing every word into
+  // the FIFO, it explicitly polls the SAME FIFO-occupancy field this
+  // driver's own fill loop already reads ((SDEDM>>4)&0x1F) until it
+  // reads exactly 0 -- "wait until FIFO is really empty", its own
+  // comment -- BEFORE ever looking at FSM state at all. This driver's
+  // own fill loop (sdhost_fill_fifo_from_buffer(_diag), boot/sdcard_
+  // state.S) stops the instant there's room for the LAST word, then
+  // goes straight to polling FSM state via sdhost_wait_transfer_
+  // complete below -- never confirming the FIFO itself actually
+  // finished draining out to the card first. Adding FreeBSD's own
+  // missing step as new instrumentation: bounded (1,000,000 iterations,
+  // matching sdhost_cmd's own "a wedged card can never hang the caller
+  // forever" cap), with a real diagnostic print on timeout -- new
+  // evidence either way, since no prior diagnostic in this
+  // investigation has ever read FIFO occupancy at this exact point,
+  // only FSM state. If this DOES resolve the wedge, the fill loop was
+  // returning before the FIFO genuinely finished draining and FSM
+  // state was never going to unstick on its own without this. If it
+  // does NOT (FIFO reads 0 immediately, no different from before),
+  // that's still new, real information: it rules out "FIFO itself
+  // stuck non-empty" and confirms the wedge is purely an FSM-state
+  // phenomenon, narrowing the search further.
+  // 2026-11-06 ROOT-CAUSE FIX (real-HW silent post-reboot hang,
+  // companion to sdhost_cmd's own identical fix above -- see that
+  // function's header comment for the full writeup): this loop's
+  // 1,000,000-iteration cap had no real wall-clock bound either, the
+  // exact bug class this project's own earlier measurement (two
+  // independent cycles at 18.156s/18.158s to hit a 15s watchdog window
+  // INSIDE this same loop, on a less-degraded card than today's) had
+  // already shown can run for many real seconds without the watchdog
+  // enabled to ever cut it off -- on today's more-degraded card,
+  // easily minutes, with zero output until (if ever) it completes all
+  // 1,000,000 iterations. Fixed with the same TIMER_CLO wall-clock
+  // bound as sdhost_cmd and sdhost_wait_transfer_complete (1 second,
+  // same already-validated magnitude) -- a real elapsed-time limit
+  // regardless of this card's own per-iteration SDEDM-read cost.
+  let fifo_drain_t0: u32 = sd_mmio_read_u32(TIMER_CLO);
+  let fifo_drain_timeout_us: u32 = 1000000 as u32;
+  let fifo_drain_iter: i64 = 0;
+  while wrapping_sub(sd_mmio_read_u32(TIMER_CLO), fifo_drain_t0) < fifo_drain_timeout_us {
+    if (hardware_is_real_hw_get() == (1 as u32)) && ((fifo_drain_iter & 4095) == 0) {
+      let _ = watchdog_kick();
+    }
+    let edm_drain: u32 = sd_mmio_read_u32(SDEDM);
+    let fifo_occupancy: u32 = (edm_drain >> (4 as u32)) & (0x1F as u32);
+    if fifo_occupancy == (0 as u32) {
+      break;
+    }
+    fifo_drain_iter = fifo_drain_iter + 1;
+  }
+  if ((sd_mmio_read_u32(SDEDM) >> (4 as u32)) & (0x1F as u32)) != (0 as u32) {
+    let _ = uart_puts("SD DIAG: FIFO-drain-to-empty poll timed out (new signal, never checked before) SDEDM=0x");
+    let _ = uart_put_hex32(sd_mmio_read_u32(SDEDM));
+    let _ = uart_puts("\n");
+  }
+
+  let edm_after_pio: u32 = sd_mmio_read_u32(SDEDM);
+  let wait_status: i64 = sdhost_wait_transfer_complete(fsm_writestart1);
+  let errs: u32 = sd_mmio_read_u32(sdhsts) & (0xF8 as u32);
+  let _ = sd_mmio_write_u32(sdhsts, errs);
+  if fill_status == 1 {
+    // 41st SD round follow-up (2026-09-27): write-side counterpart of
+    // sdhost_read_block_once's own identical check -- see that
+    // function's own comment for the full rationale. Distinct return
+    // code (5) so this is never confused with the pre-existing
+    // wait_status(2)/errs(3) paths below.
+    let _ = uart_puts("SD DIAG: write fill bailed early (mid-burst FSM/SDHSTS error) SDEDM=0x");
+    let _ = uart_put_hex32(edm_after_pio);
+    let _ = uart_puts("\n");
+    return 5;
+  }
+  if wait_status != 0 {
+    // Only printed on the actual failure path -- see sdhost_read_
+    // block_once's own identical comment for why this can't be
+    // unconditional.
+    let _ = uart_puts("SD DIAG: write post-PIO (before wait) SDHBCT=0x");
+    let _ = uart_put_hex32(sdhbct_readback);
+    let _ = uart_puts(" SDHBLC=0x");
+    let _ = uart_put_hex32(sdhblc_readback);
+    let _ = uart_puts(" SDEDM=0x");
+    let _ = uart_put_hex32(edm_after_pio);
+    let _ = uart_puts("\n");
+    // NEW DIAGNOSTIC (2026-09-20, real-hardware write-wedge investigation,
+    // round 12): every diagnostic this project has ever shipped for this
+    // bug reads the CONTROLLER's own FSM/FIFO state (SDEDM) -- never once
+    // asked the CARD ITSELF what state it believes it's in. CMD13 (SEND_
+    // STATUS) is a plain, addressed R1 command -- same shape as CMD7/CMD16
+    // above, no special response-length/busy flags -- and its response IS
+    // the card's own 32-bit status word, including bits[31:19] (OUT_OF_
+    // RANGE/ADDRESS_ERROR/BLOCK_LEN_ERROR/WP_VIOLATION/CARD_IS_LOCKED/
+    // COM_CRC_ERROR/ILLEGAL_COMMAND/CARD_ECC_FAILED/CC_ERROR/ERROR, per
+    // the SD spec's own card status table) that no prior diagnostic in
+    // this investigation has ever captured. If the controller's own FSM
+    // is wedged but the card itself reports a specific, decodable error
+    // (e.g. WP_VIOLATION despite the lock switch reading unlocked, or
+    // COM_CRC_ERROR suggesting a real signal-integrity issue this
+    // peripheral's own weak PIO timing can't compensate for), that is
+    // qualitatively new evidence -- everything captured so far has only
+    // ever shown "the controller didn't finish," never "here's what the
+    // card says went wrong." Deliberately best-effort: if CMD13 itself
+    // times out (the controller may genuinely be too wedged to issue any
+    // further command), that's still informative -- printed either way,
+    // never gates the function's own return value.
+    let cmd13_status: u32 = sdhost_cmd(13 as u32, sd_state_get_rca() as u32);
+    if sdhost_cmd_timed_out(cmd13_status) == 1 {
+      let _ = uart_puts("SD DIAG: post-wedge CMD13 (SEND_STATUS) timed out -- controller too wedged to respond\n");
+    } else {
+      let cmd13_r1: u32 = sd_mmio_read_u32(SDRSP0);
+      let cmd13_current_state: u32 = (cmd13_r1 >> (9 as u32)) & (0xF as u32);
+      let _ = uart_puts("SD DIAG: post-wedge CMD13 (SEND_STATUS) R1=0x");
+      let _ = uart_put_hex32(cmd13_r1);
+      let _ = uart_puts(" CURRENT_STATE=");
+      let _ = uart_put_i64(cmd13_current_state as i64);
+      let _ = uart_puts("\n");
+    }
+    return 2;
+  }
+  if errs != (0 as u32) {
+    // 34th SD round (2026-09-26): see sdhost_read_block_once's own
+    // matching comment -- same gap, write-side half. "wr=3" alone
+    // never says whether it was a CRC failure (signal integrity),
+    // FIFO_ERROR (a real overrun/underrun), or a REW_TIMEOUT/
+    // CMD_TIMEOUT (a real timing gap); each points somewhere
+    // completely different.
+    let _ = uart_puts("SD DIAG: write errs=0x");
+    let _ = uart_put_hex32(errs);
+    let _ = uart_puts(" (CMD_TIMEOUT=0x40 CRC16=0x20 CRC7=0x10 FIFO_ERROR=0x08 REW_TIMEOUT=0x80)\n");
+    // Deliberately NOT reset/retried here -- see sdhost_read_block_
+    // once's own caller for why (QEMU-only persistent-SDHSTS
+    // regression found and reverted; real hardware never actually hit
+    // this path).
+    return 3;
+  }
+  // See sdhost_wait_card_ready: the write isn't done until the card
+  // leaves PRG. A timeout returns 2 (FSM stuck) so sdhost_write_block's
+  // existing reset-and-retry path handles it.
+  if sdhost_wait_card_ready(500000 as u32) != 0 {
+    return 2;
+  }
+  return 0;
+}
+
+// 2026-11-26 (SD audit): after a write's data phase the card stays in
+// the PRG (programming) state, holding DAT0 busy, for up to 250 ms
+// (SDSC) / 500 ms (SDHC/SDXC) -- SD Physical Layer spec 4.6.2.2.
+// CMD16/CMD17/CMD24 are only legal in TRAN state, so a command issued
+// while the card is still programming gets no response: it fails with
+// CMD_TIME_OUT (SDHSTS=0x40) and surfaces as a "wedge" that only a
+// controller reset + retry hides. Neither reference driver leaves this
+// to chance -- Linux's mmc core polls CMD13 after every write
+// (card_busy_detect: until READY_FOR_DATA && state == TRAN, since
+// bcm2835 has no hardware busy detect for data writes), and U-Boot's
+// mmc_write_blocks is followed by mmc_poll_for_busy (the same CMD13
+// loop, bcm2835_sdhost having no wait_dat0 op). This driver never did:
+// the only CMD13 anywhere was in the failure-diagnostic branch. Same
+// loop here. CMD13 is legal in PRG state, so a transient CMD13
+// failure is retried until the deadline rather than treated as fatal.
+// Returns 0 once the card is ready, 1 on timeout.
+// 2026-11-29: multi-block write (CMD25 ... CMD12), data from the batch
+// buffer sd_mb_block(0..n-1). Model: Linux bcm2835-sdhost (rpi-6.6.y) PIO
+// writes -- SDHBLC = n, IRQs masked per BLOCK only (the FIFO must be fed
+// without gaps once a block is on the bus), and the stop is CMD12; the
+// card's busy after the stop is waited out with CMD13 (as for CMD24).
+// Between blocks we wait with IRQs ENABLED until the FIFO is empty and the
+// controller is in a write state, so the masked fill never waits on the
+// card. Returns 0 or a nonzero code; on failure the caller re-inits the
+// controller and rewrites the range with single-block writes.
+//   stat 0 multi writes, 1 blocks, 2 failures, 3 worst between-block wait
+//   us, 4 between-block waits > 1 ms, 5 last failure code, 6 fill stalls
+// 2026-12-01 diagnostic: SDEDM transitions between CMD25 blocks (`sdmb
+// trace`). 0x6D0000 is free RAM (docs/RAM_MAP.md): [0] 1 = armed,
+// 2 = captured; [1] entry count; entries at +0x10: (us since start, SDEDM).
+const SDTR: i64 = 0x006D0000;
+
+fn sdtr_capture(us: u32) -> i64 {
+  let t0: u32 = sd_mmio_read_u32(TIMER_CLO);
+  let prev: u32 = 0xFFFFFFFF as u32;
+  let n: u32 = 0 as u32;
+  while wrapping_sub(sd_mmio_read_u32(TIMER_CLO), t0) < us {
+    let edm: u32 = sd_mmio_read_u32(SDEDM) & (0x1FF as u32);
+    if (edm != prev) && (n < (200 as u32)) {
+      let _ = mmio_write_u32(SDTR + (16 as i64) + (n as i64) * 8, wrapping_sub(sd_mmio_read_u32(TIMER_CLO), t0));
+      let _ = mmio_write_u32(SDTR + (20 as i64) + (n as i64) * 8, edm);
+      n = n + (1 as u32);
+      prev = edm;
+    }
+  }
+  let _ = mmio_write_u32(SDTR + 4, n);
+  let _ = mmio_write_u32(SDTR, 2 as u32);
+  return 0;
+}
+
+// masked-time stats per fill SWI: SDTR+0x800 worst us, +0x804 SDEDM before,
+// +0x808 SDEDM after, +0x80C k (block in batch), +0x810 calls > 1 ms
+fn sdtr_fill_stat(k: i64, t0: u32, edm0: u32) -> i64 {
+  let d: u32 = wrapping_sub(sd_mmio_read_u32(TIMER_CLO), t0);
+  if d > (1000 as u32) { let _ = mmio_write_u32(SDTR + (0x810 as i64), mmio_read_u32(SDTR + (0x810 as i64)) + (1 as u32)); }
+  if d > mmio_read_u32(SDTR + (0x800 as i64)) {
+    let _ = mmio_write_u32(SDTR + (0x800 as i64), d);
+    let _ = mmio_write_u32(SDTR + (0x804 as i64), edm0);
+    let _ = mmio_write_u32(SDTR + (0x808 as i64), sd_mmio_read_u32(SDEDM));
+    let _ = mmio_write_u32(SDTR + (0x80C as i64), k as u32);
+  }
+  return 0;
+}
+
+fn sdhost_write_multi_once(block_num: i64, nblocks: i64) -> i64 {
+  let addr: u32 = sdhost_card_addr(block_num);
+  let _ = sdhost_fifo_check_before("CMD25", block_num);
+  let _ = sdhost_cmd(16 as u32, 512 as u32);
+  let write_sdhcfg: u32 = if sd_state_get_is_4bit() == 1 { 0x40E as u32 } else { 0x40A as u32 };
+  let _ = sd_mmio_write_u32(SDHCFG, write_sdhcfg);
+  let ft0: u32 = sd_mmio_read_u32(TIMER_CLO);
+  let fe0: u32 = sd_mmio_read_u32(SDEDM);
+  let first: i64 = sdhost_fill_fifo_from_buffer(sd_mb_block(0 as u32), (0x80 as u32) | (25 as u32) | ((nblocks as u32) << (16 as u32)), addr);
+  let _ = sdtr_fill_stat(0, ft0, fe0);
+  let code: i64 = if first == 0 { 0 } else { 20 + first };
+  let k: i64 = 1;
+  while (code == 0) && (k < nblocks) {
+    if (k == 1) && (mmio_read_u32(SDTR) == (1 as u32)) { let _ = sdtr_capture(40000 as u32); }
+    let t0: u32 = sd_mmio_read_u32(TIMER_CLO);
+    let ready: i64 = 0;
+    let it: i64 = 0;
+    while ready == 0 {
+      let edm: u32 = sd_mmio_read_u32(SDEDM);
+      let fsm: u32 = edm & (0xF as u32);
+      let fill: u32 = (edm >> (4 as u32)) & (0x1F as u32);
+      // ready: FIFO empty and a write state (WRITEDATA/WRITESTART1/2, the
+      // states Linux's PIO write tolerates). DATAMODE counts only under
+      // QEMU, whose model reports it throughout: real HW passes through
+      // DATAMODE between blocks too, and filling then stalled (code 1071,
+      // 5 of 495 batches on a 4 MB upload) -- so real HW keeps waiting.
+      let dm_ok: u32 = if hardware_is_real_hw_get() == (1 as u32) { 0 as u32 } else { 1 as u32 };
+      // 2026-12-01: NOT WRITEDATA (3). Real HW between CMD25 blocks (`sdmb
+      // trace`): WRITEDATA with the FIFO just emptied -> WRITECRC (6) ->
+      // WRITEWAIT1 (7, card busy, ~1.3 ms, 17+ ms when the card
+      // garbage-collects) -> WRITESTART1 (0xA, FIFO empty, waiting for
+      // data). Accepting 3/fill 0 started the next fill at the END of the
+      // previous block, so the fill SWI then sat out the whole card-busy
+      // time with IRQ+FIQ masked (17.6 ms tick gap seen). Waiting here for
+      // WRITESTART keeps that wait in task mode.
+      if (fill == (0 as u32)) && (((fsm == (1 as u32)) && (dm_ok == (1 as u32))) || (fsm == (0xA as u32)) || (fsm == (0xB as u32))) {
+        ready = 1;
+      } else {
+        if (sd_mmio_read_u32(SDHSTS) & (0xF8 as u32)) != (0 as u32) { ready = 2; }
+        if wrapping_sub(sd_mmio_read_u32(TIMER_CLO), t0) > (500000 as u32) { ready = 3; }
+        if (hardware_is_real_hw_get() == (1 as u32)) && ((it & 1023) == 0) { let _ = watchdog_kick(); }
+        it = it + 1;
+      }
+    }
+    let waited: u32 = wrapping_sub(sd_mmio_read_u32(TIMER_CLO), t0);
+    let _ = sd_mb_stat_max(3 as u32, waited);
+    if waited > (1000 as u32) { let _ = sd_mb_stat_add(4 as u32, 1 as u32); }
+    if ready != 1 {
+      code = 40 + ready;
+    } else {
+      let kt0: u32 = sd_mmio_read_u32(TIMER_CLO);
+      let ke0: u32 = sd_mmio_read_u32(SDEDM);
+      let f: i64 = sdhost_fill_fifo_from_buffer(sd_mb_block(k as u32), 0x80000000 as u32, 0 as u32);
+      let _ = sdtr_fill_stat(k, kt0, ke0);
+      if f == 11 { let _ = sd_mb_stat_add(6 as u32, 1 as u32); }
+      if f != 0 { code = (60 + f) + (k * 1000); }   // k*1000: which block of the batch
+    }
+    k = k + 1;
+  }
+  // drain, settle, collect errors (as the single-block path). After an
+  // aborted batch the FIFO cannot drain and the FSM never settles: skip
+  // those waits (they cost ~1.5 s of timeouts); the caller re-inits anyway.
+  let wait_status: i64 = 0;
+  if code == 0 {
+    let td: u32 = sd_mmio_read_u32(TIMER_CLO);
+    while (((sd_mmio_read_u32(SDEDM) >> (4 as u32)) & (0x1F as u32)) != (0 as u32)) && (wrapping_sub(sd_mmio_read_u32(TIMER_CLO), td) < (500000 as u32)) {
+      let _ = 0;
+    }
+    wait_status = sdhost_wait_transfer_complete(0xA as u32);
+  }
+  let errs: u32 = sd_mmio_read_u32(SDHSTS) & (0xF8 as u32);
+  let _ = sd_mmio_write_u32(SDHSTS, errs);
+  let stop: u32 = sdhost_cmd(12 as u32, 0 as u32);
+  if (code == 0) && (wait_status != 0) { code = 2; }
+  if (code == 0) && (errs != (0 as u32)) { code = 3; }
+  if (code == 0) && ((sdhost_cmd_timed_out(stop) == 1) || (sdhost_cmd_failed(stop) == 1)) { code = 80; }
+  if sdhost_wait_card_ready(500000 as u32) != 0 {
+    if code == 0 { code = 81; }
+  }
+  return code;
+}
+
+// Write n (1..16) blocks from the batch buffer starting at block_num.
+// Multi-block when enabled and the range is outside the DharaFS ECC scope
+// (ECC parity is per single-block write); otherwise, or after a multi-block
+// failure, plain single-block writes -- the proven path.
+fn sdhost_write_batch(block_num: i64, nblocks: i64) -> i64 {
+  if (nblocks <= 0) || (nblocks > 16) { return 0 - 1; }
+  let in_ecc: i64 = dharafs_ecc_in_scope(block_num) + dharafs_ecc_in_scope(block_num + nblocks - 1);
+  if (nblocks >= 2) && (sd_mb_enabled_get() == (1 as u32)) && (in_ecc == 0) && (fault_write_maybe_inject() == (0 as u32)) {
+    if hardware_is_real_hw_get() == (1 as u32) { let _ = watchdog_kick(); }
+    let r: i64 = sdhost_write_multi_once(block_num, nblocks);
+    if r == 0 {
+      let _ = sd_mb_stat_add(0 as u32, 1 as u32);
+      let _ = sd_mb_stat_add(1 as u32, nblocks as u32);
+      return 0;
+    }
+    let _ = sd_mb_stat_add(2 as u32, 1 as u32);
+    let _ = sd_mb_stat_max(5 as u32, r as u32);
+    let _ = uart_puts("SD: multi-block write failed (code ");
+    let _ = uart_put_i64(r);
+    let _ = uart_puts(", block ");
+    let _ = uart_put_i64(block_num);
+    let _ = uart_puts("+");
+    let _ = uart_put_i64(nblocks);
+    let _ = uart_puts(", SDEDM=0x");
+    let _ = uart_put_hex32(sd_mmio_read_u32(SDEDM));
+    let _ = uart_puts(" SDHSTS=0x");
+    let _ = uart_put_hex32(sd_mmio_read_u32(SDHSTS));
+    let _ = uart_puts(") -- re-init, rewriting with single-block writes\n");
+    let _ = sdhost_reinit_current();
+  }
+  let k: i64 = 0;
+  while k < nblocks {
+    let w: i64 = sdhost_write_block(block_num + k, sd_mb_block(k as u32));
+    if w != 0 { return w; }
+    k = k + 1;
+  }
+  return 0;
+}
+
+// 2026-11-29: multi-block read (CMD18 ... CMD12) into sd_mb_block(0..n-1),
+// the read-side counterpart of sdhost_write_multi_once. Reads need no
+// between-block busy wait: the controller stops the clock (READWAIT) while
+// the FIFO is full, and the drain polls from task mode, masking only each
+// burst copy (sdhost_drain_block).
+fn sdhost_read_multi_once(block_num: i64, nblocks: i64) -> i64 {
+  let addr: u32 = sdhost_card_addr(block_num);
+  let _ = sdhost_fifo_check_before("CMD18", block_num);
+  let _ = sdhost_cmd(16 as u32, 512 as u32);
+  let read_sdhcfg: u32 = if sd_state_get_is_4bit() == 1 { 0x40E as u32 } else { 0x40A as u32 };
+  let _ = sd_mmio_write_u32(SDHCFG, read_sdhcfg);
+  let first: i64 = sdhost_read_pio(sd_mb_block(0 as u32), (0x40 as u32) | (18 as u32) | ((nblocks as u32) << (16 as u32)), addr);
+  let code: i64 = if first == 0 { 0 } else { 20 + first };
+  let k: i64 = 1;
+  while (code == 0) && (k < nblocks) {
+    let d: i64 = sdhost_read_pio(sd_mb_block(k as u32), 0x80000000 as u32, 0 as u32);
+    if d != 0 { code = (60 + d) + (k * 1000); }
+    k = k + 1;
+  }
+  let wait_status: i64 = if code == 0 { sdhost_wait_transfer_complete(4 as u32) } else { 0 };
+  let errs: u32 = sd_mmio_read_u32(SDHSTS) & (0xF8 as u32);
+  let _ = sd_mmio_write_u32(SDHSTS, errs);
+  let stop: u32 = sdhost_cmd(12 as u32, 0 as u32);
+  if (code == 0) && (wait_status != 0) { code = 2; }
+  if (code == 0) && (errs != (0 as u32)) { code = 3; }
+  if (code == 0) && ((sdhost_cmd_timed_out(stop) == 1) || (sdhost_cmd_failed(stop) == 1)) { code = 80; }
+  if sdhost_wait_card_ready(500000 as u32) != 0 {
+    if code == 0 { code = 81; }
+  }
+  return code;
+}
+
+// Read n (1..16) blocks into the batch buffer: multi-block when enabled
+// and outside the DharaFS ECC scope (ECC is verified per single read),
+// else -- or after a multi-block failure -- the proven single-block path.
+fn sdhost_read_batch(block_num: i64, nblocks: i64) -> i64 {
+  if (nblocks <= 0) || (nblocks > 16) { return 0 - 1; }
+  let in_ecc: i64 = dharafs_ecc_in_scope(block_num) + dharafs_ecc_in_scope(block_num + nblocks - 1);
+  if (nblocks >= 2) && (sd_mb_enabled_get() == (1 as u32)) && (in_ecc == 0) {
+    if hardware_is_real_hw_get() == (1 as u32) { let _ = watchdog_kick(); }
+    let r: i64 = sdhost_read_multi_once(block_num, nblocks);
+    if r == 0 { return 0; }
+    let _ = sd_mb_stat_add(2 as u32, 1 as u32);
+    let _ = sd_mb_stat_max(5 as u32, r as u32);
+    let _ = uart_puts("SD: multi-block read failed (code ");
+    let _ = uart_put_i64(r);
+    let _ = uart_puts(", block ");
+    let _ = uart_put_i64(block_num);
+    let _ = uart_puts("+");
+    let _ = uart_put_i64(nblocks);
+    let _ = uart_puts(") -- re-init, reading single-block\n");
+    let _ = sdhost_reinit_current();
+  }
+  let k: i64 = 0;
+  while k < nblocks {
+    let w: i64 = sdhost_read_block(block_num + k, sd_mb_block(k as u32));
+    if w != 0 { return w; }
+    k = k + 1;
+  }
+  return 0;
+}
+
+fn sdhost_wait_card_ready(timeout_us: u32) -> i64 {
+  let t0: u32 = sd_mmio_read_u32(TIMER_CLO);
+  let iter: i64 = 0;
+  while wrapping_sub(sd_mmio_read_u32(TIMER_CLO), t0) < timeout_us {
+    if (hardware_is_real_hw_get() == (1 as u32)) && ((iter & 63) == 0) {
+      let _ = watchdog_kick();
+    }
+    let st: u32 = sdhost_cmd(13 as u32, sd_state_get_rca() as u32);
+    if (sdhost_cmd_timed_out(st) == 0) && (sdhost_cmd_failed(st) == 0) {
+      let r1: u32 = sd_mmio_read_u32(SDRSP0);
+      let state: u32 = (r1 >> (9 as u32)) & (0xF as u32);
+      if ((r1 & (0x100 as u32)) != (0 as u32)) && (state == (4 as u32)) {
+        return 0;
+      }
+    }
+    iter = iter + 1;
+  }
+  let _ = uart_puts("SD DIAG: card never returned to TRAN/READY_FOR_DATA after write (CMD13 R1=0x");
+  let _ = uart_put_hex32(sd_mmio_read_u32(SDRSP0));
+  let _ = uart_puts(")\n");
+  return 1;
+}
+
+fn sdhost_write_block(block_num: i64, buf: mut ref i64) -> i64 {
+  // 2026-10-31: captured ONCE, right here, before any early-return
+  // path (fault injection below, a retry-exhausted give-up, etc.)
+  // could ever skip past the one place (the result==0 success branch
+  // further down) that would otherwise consume it. dharafs_ecc_skip_
+  // next_protect_get_and_clear() is one-shot by design (same pattern
+  // as fault_write_maybe_inject's own countdown, right below) -- if it
+  // were only read deep inside the success branch, a failed write
+  // would leave it sitting at 1, silently skipping ECC protection on
+  // the NEXT, unrelated write too. Capturing into a local here
+  // guarantees exactly one consumption per call, regardless of
+  // outcome. See dharafs_ecc_protect_on_write's own header comment
+  // for the full "why" this flag exists.
+  let skip_protect_this_write: u32 = dharafs_ecc_skip_next_protect_get_and_clear();
+  // Round 62 (fault injection): `fault write <n>` -- see
+  // fault_write_maybe_inject's own comment. Checked before touching
+  // any hardware register at all, so an injected failure has zero
+  // side effects on the real SD controller state. Deliberately
+  // OUTSIDE the retry loop below: fault_write_maybe_inject is a
+  // one-shot countdown (see its own comment) -- calling it again on a
+  // retry would silently find the countdown already spent and report
+  // "no fault" on the second attempt, masking the exact single-fault
+  // behavior this injection mechanism exists to test.
+  if fault_write_maybe_inject() == (1 as u32) {
+    return 1;
+  }
+  let attempt: i64 = 0;
+  while attempt < SD_MAX_ATTEMPTS {
+    // TASK #353 REAL-HW FOLLOW-UP #2: same reasoning as sdhost_read_
+    // block's own matching kick -- a wedged write retries with a full
+    // reinit per failed attempt, which the caller-side per-iteration
+    // kicks (dharafs_init, etc.) don't reach into.
+    if hardware_is_real_hw_get() == (1 as u32) {
+      let _ = watchdog_kick();
+    }
+    let result: i64 = sdhost_write_block_once(block_num, buf);
+    if result == 0 {
+      // NAND-FTL ECC: only reached once the hardware write itself
+      // already succeeded durably -- compute and cache this block's
+      // BCH parity against the data actually written, never against
+      // data that might still be retried with different bytes. Best-
+      // effort: a failure persisting/loading the ECC table sector
+      // itself never fails the primary write (dharafs_ecc_cache_
+      // ensure already falls back to a zeroed sector on its own read
+      // failure) -- same posture as dharafs_badblock_bitmap_persist.
+      // Hooked here, not inside sdhost_write_block_once, for the same
+      // emergency-diagnostic-path reason given on the read side (sd_
+      // wedge_checkpoint itself writes via sdhost_write_block_once
+      // directly, specifically so it still works mid-wedge).
+      let _ = dharafs_ecc_protect_on_write(block_num, buf, skip_protect_this_write);
+      // See sdhost_read_block's own matching comment -- same forgive-
+      // on-success policy, write side.
+      let _ = dharafs_suspect_forgive_on_success(block_num);
+      return 0;
+    }
+    if result == 3 {
+      return 3;
+    }
+    attempt = attempt + 1;
+    if attempt < SD_MAX_ATTEMPTS {
+      let backoff_hz: i64 = if attempt == 1 { SD_SPEED_BACKOFF_HZ } else { 0 };
+      let _ = uart_puts("SD: write wedge detected (");
+      let _ = uart_puts(if result == 1 { "NEW_FLAG stuck" } else { if result == 4 { "FAIL_FLAG set" } else { if result == 9 { "ECC uncorrectable" } else { "FSM stuck" } } });
+      let _ = uart_puts(") -- resetting controller and retrying, attempt ");
+      let _ = uart_put_i64(attempt + 1);
+      let _ = uart_puts("/");
+      let _ = uart_put_i64(SD_MAX_ATTEMPTS);
+      let _ = uart_puts(" (backoff target_hz=");
+      let _ = uart_put_i64(backoff_hz);
+      let _ = uart_puts(")\n");
+      let _ = sd_wedge_checkpoint(SD_WEDGE_CKPT_BLOCK_PRE, 3 as u32, attempt as u32, result as u32);
+      let _ = sdhost_init_at_speed(backoff_hz);
+      let _ = sd_wedge_checkpoint(SD_WEDGE_CKPT_BLOCK_POST, 4 as u32, attempt as u32, result as u32);
+    } else {
+      let _ = uart_puts("SD: write wedge detected (");
+      let _ = uart_puts(if result == 1 { "NEW_FLAG stuck" } else { if result == 4 { "FAIL_FLAG set" } else { if result == 9 { "ECC uncorrectable" } else { "FSM stuck" } } });
+      let _ = uart_puts(") -- resetting controller, giving up after ");
+      let _ = uart_put_i64(SD_MAX_ATTEMPTS);
+      let _ = uart_puts(" attempts\n");
+      let _ = sdhost_init();
+      // See sdhost_read_block's own matching comment -- same
+      // report-not-immediately-mark two-tier policy, write side.
+      let _ = dharafs_badblock_report_failure(block_num);
+      return result;
+    }
+  }
+  return 2;
+}
+
+// TASK #357 follow-up (2026-10-18/19): prints whatever sd_wedge_
+// checkpoint last wrote to SD_WEDGE_CKPT_BLOCK_PRE/_POST -- see that
+// function's own header comment for the full "why". Reads the raw
+// blocks directly (sdhost_read_block_once, not through DharaFS), so
+// this works even if the SD wedge that triggered the checkpoint also
+// broke something DharaFS-level. tag 0 means that slot was never
+// written on this card -- most likely this build predates the
+// checkpoint existing, or the wedge-retry path was never reached.
+fn sd_wedge_checkpoint_print_one(label: Str, block_num: i64) -> i64 {
+  let buf: mut ref i64 = sd_wedge_ckpt_scratch_get();
+  let status: i64 = sdhost_read_block_once(block_num, buf);
+  let _ = uart_puts(label);
+  if status != 0 {
+    let _ = uart_puts(": read failed, status=");
+    let _ = uart_put_i64(status);
+    let _ = uart_puts("\n");
+    return 0;
+  }
+  let tag: u32 = buf_read_u32(buf, 0 as u32);
+  let _ = uart_puts(": tag=");
+  let _ = uart_put_i64(tag as i64);
+  let _ = uart_puts(if tag == (1 as u32) { " (PRE read-retry)" } else { if tag == (2 as u32) { " (POST read-retry)" } else { if tag == (3 as u32) { " (PRE write-retry)" } else { if tag == (4 as u32) { " (POST write-retry)" } else { " (never written)" } } } });
+  let _ = uart_puts(" tick=");
+  let _ = uart_put_i64(buf_read_u32(buf, 4 as u32) as i64);
+  let _ = uart_puts(" current_task=");
+  let _ = uart_put_i64(buf_read_u32(buf, 8 as u32) as i64);
+  let _ = uart_puts(" ceiling_depth=");
+  let _ = uart_put_i64(buf_read_u32(buf, 12 as u32) as i64);
+  let _ = uart_puts(" eff_prio=");
+  let _ = uart_put_i64(buf_read_u32(buf, 16 as u32) as i64);
+  let _ = uart_puts(" ctxsw=");
+  let _ = uart_put_i64(buf_read_u32(buf, 20 as u32) as i64);
+  let _ = uart_puts(" irqs=");
+  let _ = uart_put_i64(buf_read_u32(buf, 24 as u32) as i64);
+  let _ = uart_puts(" priolock=");
+  let _ = uart_put_i64(buf_read_u32(buf, 28 as u32) as i64);
+  let _ = uart_puts(" attempt=");
+  let _ = uart_put_i64(buf_read_u32(buf, 32 as u32) as i64);
+  let _ = uart_puts(" wedge_result=");
+  let _ = uart_put_i64(buf_read_u32(buf, 36 as u32) as i64);
+  let _ = uart_puts("\n");
+  return 0;
+}
+
+// Same divider math as sdhost_init_at_speed, for a new CORE rate; keeps the
+// recorded target speed. No card re-init needed -- only SDCDIV/SDTOUT depend
+// on the parent clock.
+fn sdhost_retune_divider(core_clock_hz: i64) -> i64 {
+  let target_hz: i64 = clk_sd_target_get() as i64;
+  if (core_clock_hz <= 0) || (target_hz <= 0) { return 0 - 1; }
+  let div0: i64 = core_clock_hz / target_hz;
+  let div1: i64 = if div0 < 2 { 2 } else { div0 };
+  let div2: i64 = if (core_clock_hz / div1) > target_hz { div1 + 1 } else { div1 };
+  let div3: i64 = div2 - 2;
+  let div4: i64 = if div3 > 0x7FF { 0x7FF } else { div3 };
+  let _ = sd_mmio_write_u32(SDCDIV, div4 as u32);
+  let _ = sd_mmio_write_u32(SDTOUT, ((core_clock_hz / (div4 + 2)) / 2) as u32);
+  let _ = clk_sd_rec_set(core_clock_hz as u32, div4 as u32, target_hz as u32);
+  return 0;
+}
+
+fn sd_describe() -> i64 {
+  let _ = uart_puts("sd: rca=");
+  let _ = uart_put_i64(sd_state_get_rca());
+  let _ = uart_puts(" is_sdhc=");
+  let _ = uart_puts(if sd_state_get_is_sdhc() == 1 { "yes" } else { "no" });
+  let _ = uart_puts(" is_4bit=");
+  let _ = uart_puts(if sd_state_get_is_4bit() == 1 { "yes" } else { "no" });
+  let _ = uart_puts(" drain_forced_fallback_count=");
+  let _ = uart_put_i64(sd_state_get_drain_forced_fallback_count());
+  let _ = uart_puts("\n");
+  return 0;
+}
+
+// TASK #355: shared byte-accumulation core, factored out of the
+// `chunk` handler's own former inline loop so BOTH that hex-decoded
+// path AND the new `stream` raw-binary IRQ-drain path (irq_dispatch,
+// below) feed the SAME one true place that writes kernelupload_
+// block_buf, flushes full 512-byte blocks to SD, and folds them into
+// the running incremental SHA-256 -- exactly the kind of duplication
+// this project's own sweep-sibling-functions-after-bugfix lesson
+// warns against letting happen across two call sites that do the
+// same real thing. Returns -1 (and leaves kernelupload_active as the
+// caller finds it -- this function never touches that flag itself)
+// on an SD write failure, 0 on success; the caller decides what to
+// print and whether to abort, since `chunk` and the IRQ-level stream
+// path want different handling (the former replies synchronously on
+// the same shell line, the latter is running inside an ISR and can
+// only use uart_putc_nonblocking, never a blocking print).
+// `sdclock <hz>`: re-initialize the SD card with a data clock of <hz>
+// (runtime experiment knob; the boot default is sdhost_init's). Shell
+// commands already run under the DharaFS ceiling (task_f), so no other
+// task touches the card meanwhile.
+fn sdclock_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  let a: i64 = cmd_end + 1;
+  let e: i64 = if a < line_len { shell_find_space(line_buf, a, line_len) } else { a };
+  let hz: i64 = shell_parse_decimal(line_buf, a, e);
+  if (hz < 100000) || (hz > 50000000) {
+    let _ = uart_puts("usage: sdclock <hz>   (100000..50000000; boot default 25000000)\n");
+    return 0;
+  }
+  let t0: u32 = mmio_read_u32(TIMER_CLO);
+  let r: i64 = sdhost_init_at_speed(hz);
+  let _ = uart_puts("sdclock: init at ");
+  let _ = uart_put_i64(hz);
+  let _ = uart_puts(" Hz -> ");
+  let _ = uart_puts(if r >= 0 { "OK" } else { "FAILED" });
+  let _ = uart_puts(" (4-bit=");
+  let _ = uart_put_i64(sd_state_get_is_4bit());
+  let _ = uart_puts(", SDCDIV=0x");
+  let _ = uart_put_hex32(sd_mmio_read_u32(SDCDIV));
+  let _ = uart_puts(", ");
+  let _ = uart_put_i64(wrapping_sub(mmio_read_u32(TIMER_CLO), t0) as i64);
+  let _ = uart_puts(" us)\n");
+  // Self-check before anything else can use the card at this speed: write
+  // and read back 32 test-region blocks (single-block path); on any
+  // failure go straight back to the proven boot default.
+  let ok: i64 = 1;
+  if r < 0 { ok = 0; }
+  if ok == 1 {
+    let saved: u32 = sd_mb_enabled_get();
+    let _ = sd_mb_enabled_set(0 as u32);
+    if sdmb_region_test(1, 32, 1) != 0 { ok = 0; }
+    let _ = sd_mb_enabled_set(saved);
+  }
+  if ok == 0 {
+    let _ = uart_puts("sdclock: self-check FAILED -- reverting to the safe speed (1000000 Hz)\n");
+    let _ = sdhost_init_at_speed(SD_SAFE_HZ);
+  } else {
+    let _ = uart_puts("sdclock: self-check PASS\n");
+  }
+  return 0;
+}
+
+// Boot: before DharaFS mounts, prove the data clock with a 32-block
+// write/readback in the test region; on failure re-init at SD_SAFE_HZ.
+fn sd_speed_selfcheck_boot() -> i64 {
+  if sd_cur_hz_get() <= SD_SAFE_HZ { return 0; }
+  let saved: u32 = sd_mb_enabled_get();
+  let _ = sd_mb_enabled_set(0 as u32);
+  let r: i64 = sdmb_region_test(1, 32, 0);
+  let _ = sd_mb_enabled_set(saved);
+  if r != 0 {
+    let _ = uart_puts("SD: boot speed self-check FAILED at ");
+    let _ = uart_put_i64(sd_cur_hz_get());
+    let _ = uart_puts(" Hz -- falling back to ");
+    let _ = uart_put_i64(SD_SAFE_HZ);
+    let _ = uart_puts(" Hz\n");
+    let _ = sdhost_init_at_speed(SD_SAFE_HZ);
+    return 1;
+  }
+  let _ = uart_puts("SD: data clock ");
+  let _ = uart_put_i64(sd_cur_hz_get());
+  let _ = uart_puts(" Hz verified (32-block write/readback)\n");
+  return 0;
+}
+
+// Fill batch block k with a pattern unique to (pass, block).
+fn sdmb_pattern(k: i64, seed: u32) -> i64 {
+  return sdmb_pattern_into(sd_mb_block(k as u32), k, seed);
+}
+
+fn sdmb_pattern_into(b: mut ref i64, k: i64, seed: u32) -> i64 {
+  let i: i64 = 0;
+  while i < 512 {
+    let v: u32 = wrapping_mul(seed, 2654435761 as u32) ^ wrapping_mul(k as u32, 40503 as u32) ^ wrapping_mul(i as u32, 2246822519 as u32);
+    let _ = buf_write_byte(b, i as u32, (v >> (13 as u32)) & (0xFF as u32));
+    i = i + 1;
+  }
+  return 0;
+}
+
+const SDMB_TEST_BASE: i64 = 34304;   // last 512 blocks of kernel slot B (unused by a < 5.75 MB image)
+
+const SDMB_TEST_BLOCKS: i64 = 256;
+
+// Write nblocks blocks of a fresh pattern into the test region (batches of
+// `batch`, current multi-block mode), read each back and compare. Prints
+// one result line; returns 0 on PASS.
+fn sdmb_region_test(batch: i64, nblocks: i64, verbose: i64) -> i64 {
+  let seed: u32 = mmio_read_u32(TIMER_CLO);
+  let _ = sd_mb_stat_reset();
+  let wus: u32 = 0 as u32;
+  let werr: i64 = 0;
+  let blk: i64 = 0;
+  while (blk < nblocks) && (werr == 0) {
+    let k: i64 = 0;
+    while k < batch { let _ = sdmb_pattern(k, wrapping_add(seed, blk as u32)); k = k + 1; }
+    let t0: u32 = mmio_read_u32(TIMER_CLO);
+    let w: i64 = sdhost_write_batch(SDMB_TEST_BASE + blk, batch);
+    wus = wus + wrapping_sub(mmio_read_u32(TIMER_CLO), t0);
+    if w != 0 { werr = w; }
+    blk = blk + batch;
+  }
+  let rbuf: mut ref i64 = sd_mb_rbuf_get();
+  let bad: i64 = 0;
+  let rus: u32 = 0 as u32;
+  // read back with the current mode (CMD18 batches when multi-block is
+  // ON) into the batch buffer; regenerate each expected block into rbuf
+  let rb: i64 = 0;
+  while (rb < blk) && (werr == 0) {
+    let t1: u32 = mmio_read_u32(TIMER_CLO);
+    let r: i64 = sdhost_read_batch(SDMB_TEST_BASE + rb, batch);
+    rus = rus + wrapping_sub(mmio_read_u32(TIMER_CLO), t1);
+    let kk: i64 = 0;
+    while kk < batch {
+      let _ = sdmb_pattern_into(rbuf, kk, wrapping_add(seed, rb as u32));
+      if (r != 0) || (dh_memcmp_off(rbuf, sd_mb_block(kk as u32), 512 as u32) != 0) {
+        if (bad < 3) && (verbose == 1) {
+          let _ = uart_puts("sdmb test: MISMATCH at block ");
+          let _ = uart_put_i64(SDMB_TEST_BASE + rb + kk);
+          let _ = uart_puts(" (read status ");
+          let _ = uart_put_i64(r);
+          let _ = uart_puts(")\n");
+        }
+        bad = bad + 1;
+      }
+      kk = kk + 1;
+    }
+    rb = rb + batch;
+  }
+  // verbose=0 (boot): silent on success -- boot harnesses key on "PASS"
+  if (verbose == 1) || (werr != 0) || (bad != 0) {
+    let _ = uart_puts("sdmb test: ");
+    let _ = uart_put_i64(blk);
+    let _ = uart_puts(" blocks, batch ");
+    let _ = uart_put_i64(batch);
+    let _ = uart_puts(", multi ");
+    let _ = uart_puts(if sd_mb_enabled_get() == (1 as u32) { "ON" } else { "OFF" });
+    let _ = uart_puts(": write ");
+    let _ = uart_put_i64(wus as i64);
+    let _ = uart_puts(" us, read ");
+    let _ = uart_put_i64(rus as i64);
+    let _ = uart_puts(" us, write status ");
+    let _ = uart_put_i64(werr);
+    let _ = uart_puts(", mismatches ");
+    let _ = uart_put_i64(bad);
+    let _ = uart_puts(if (werr == 0) && (bad == 0) { " -> PASS\n" } else { " -> FAIL\n" });
+  }
+  return if (werr == 0) && (bad == 0) { 0 } else { 1 };
+}
+
+// `sdmb on|off|status|test [batch]`
+//   test: writes SDMB_TEST_BLOCKS blocks in the test region with the
+//   current mode (batches of [batch], default 16), reads every block back
+//   and compares, then reports time and the multi-block stats.
+fn sdmb_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  let a: i64 = cmd_end + 1;
+  let e: i64 = if a < line_len { shell_find_space(line_buf, a, line_len) } else { a };
+  if (a < line_len) && (shell_word_matches(line_buf, a, e, "on") == 1) { let _ = sd_mb_enabled_set(1 as u32); }
+  if (a < line_len) && (shell_word_matches(line_buf, a, e, "off") == 1) { let _ = sd_mb_enabled_set(0 as u32); }
+  if (a < line_len) && (shell_word_matches(line_buf, a, e, "trace") == 1) {
+    let _ = mmio_write_u32(SDTR, 1 as u32);
+    let _ = sdmb_region_test(16, 16, 1);
+    let n: i64 = mmio_read_u32(SDTR + 4) as i64;
+    let _ = uart_puts("sdmb trace: SDEDM after CMD25 block 0 (us, fsm, fill):");
+    let i: i64 = 0;
+    while (i < n) && (mmio_read_u32(SDTR) == (2 as u32)) {
+      let edm: u32 = mmio_read_u32(SDTR + (20 as i64) + i * 8);
+      let _ = uart_puts(" ");
+      let _ = uart_put_i64(mmio_read_u32(SDTR + (16 as i64) + i * 8) as i64);
+      let _ = uart_puts(":");
+      let _ = uart_put_i64((edm & (0xF as u32)) as i64);
+      let _ = uart_puts("/");
+      let _ = uart_put_i64(((edm >> (4 as u32)) & (0x1F as u32)) as i64);
+      i = i + 1;
+    }
+    let _ = mmio_write_u32(SDTR, 0 as u32);
+    let _ = uart_puts(" end\nsdmb fill SWI: worst ");
+    let _ = uart_put_i64(mmio_read_u32(SDTR + (0x800 as i64)) as i64);
+    let _ = uart_puts(" us masked at block ");
+    let _ = uart_put_i64(mmio_read_u32(SDTR + (0x80C as i64)) as i64);
+    let _ = uart_puts(" SDEDM before 0x");
+    let _ = uart_put_hex32(mmio_read_u32(SDTR + (0x804 as i64)));
+    let _ = uart_puts(" after 0x");
+    let _ = uart_put_hex32(mmio_read_u32(SDTR + (0x808 as i64)));
+    let _ = uart_puts(", calls > 1 ms: ");
+    let _ = uart_put_i64(mmio_read_u32(SDTR + (0x810 as i64)) as i64);
+    let _ = uart_puts("\n");
+    return 0;
+  }
+  if (a < line_len) && (shell_word_matches(line_buf, a, e, "test") == 1) {
+    let a2: i64 = e + 1;
+    let e2: i64 = if a2 < line_len { shell_find_space(line_buf, a2, line_len) } else { a2 };
+    let pb: i64 = shell_parse_decimal(line_buf, a2, e2);
+    let batch: i64 = if (pb >= 1) && (pb <= 16) { pb } else { 16 };
+    let _ = sd_mb_stat_reset();
+    let _ = sdmb_region_test(batch, SDMB_TEST_BLOCKS, 1);
+  }
+  let _ = uart_puts("sdmb: multi-block writes ");
+  let _ = uart_puts(if sd_mb_enabled_get() == (1 as u32) { "ON" } else { "OFF" });
+  let _ = uart_puts("; writes=");
+  let _ = uart_put_i64(sd_mb_stat_get(0 as u32) as i64);
+  let _ = uart_puts(" blocks=");
+  let _ = uart_put_i64(sd_mb_stat_get(1 as u32) as i64);
+  let _ = uart_puts(" failures=");
+  let _ = uart_put_i64(sd_mb_stat_get(2 as u32) as i64);
+  let _ = uart_puts(" last_fail_code=");
+  let _ = uart_put_i64(sd_mb_stat_get(5 as u32) as i64);
+  let _ = uart_puts(" worst_gap_us=");
+  let _ = uart_put_i64(sd_mb_stat_get(3 as u32) as i64);
+  let _ = uart_puts(" gaps_over_1ms=");
+  let _ = uart_put_i64(sd_mb_stat_get(4 as u32) as i64);
+  let _ = uart_puts(" fill_stalls=");
+  let _ = uart_put_i64(sd_mb_stat_get(6 as u32) as i64);
+  let _ = uart_puts("\n");
+  return 0;
+}
+

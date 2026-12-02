@@ -1,0 +1,488 @@
+// kernel/app/selftest.vani -- boot self-tests, demo tasks, benchmarks
+// (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
+
+// Round 66: the ring-buffer half of this section's own "not yet
+// started" note -- see boot/diag_ring_state.S's own header comment for
+// why it samples the counters above once per tick instead of pushing
+// at each individual increment site (that would mean touching
+// context_switch.S's own scheduler_pick_next/dhruva_prio_lock, exactly
+// the fragile hand-written-asm area this project has already taken two
+// real, hard-to-diagnose bugs from).
+// RTOS audit follow-up (2026-10-17): see diag_ring_state.S's own
+// diag_ring_push comment -- `diagnose` must set this before reading
+// head/count/the four arrays and clear it after, so a timer tick
+// landing mid-read defers its push instead of racing a torn sample.
+
+// Translates a LOGICAL sample index (0 = oldest available, count-1 =
+// newest) into the PHYSICAL array slot diag_ring_get_*_at needs --
+// deliberately done here in vani rather than in diag_ring_state.S
+// itself (see that file's own header comment): before the ring has
+// filled (count < 32), the oldest sample is always physical slot 0;
+// once full, the oldest sample is wherever `head` currently points
+// (about to be overwritten by the next push), and physical slots wrap
+// modulo 32 from there.
+fn diag_ring_physical_index(logical_index: i64) -> i64 {
+  let count: i64 = diag_ring_get_count();
+  let head: i64 = diag_ring_get_head();
+  let start: i64 = if count < 32 { 0 } else { head };
+  return (start + logical_index) % 32;
+}
+
+// 2026-09-26: real-HW UART corruption investigation -- see
+// boot/uart_clock_state.S's own header comment for the full "why".
+// Queries the UART's own clock rate live (mailbox GET_CLOCK_RATE,
+// clock id 2), to directly test whether it shifts when the CPU
+// frequency governor changes the ARM clock (id 3) at runtime.
+// 2026-09-26: real-HW investigation, second hypothesis after directly
+// ruling out the first (UART clock proven independent of the ARM
+// clock the governor scales, see uart_clock_governor_cross_check_
+// self_test). See boot/throttled_state.S's own header comment for the
+// full "why" -- real Raspberry Pi firmware's own hardware-detected
+// undervoltage/throttling status, completely independent of anything
+// this codebase's software does.
+// TEST-ONLY, task #3 verification -- see boot/sdcard_state.S.
+#[stack_cost(bytes=4)]
+extern "C" fn test_fill_pattern(buf: mut ref i64, byte_count: i64) -> i64;
+
+#[stack_cost(bytes=8)]
+extern "C" fn test_compare_buffers(a: mut ref i64, b: mut ref i64, byte_count: i64) -> i64;
+
+// 30th SD round -- see boot/sdcard_state.S's own header comment.
+#[stack_cost(bytes=12)]
+extern "C" fn test_dump16(buf: mut ref i64) -> i64;
+
+// Diagnostic-only (TASK #357 real-HW follow-up, sixth attempt): a
+// blocking-PIO twin of uart_puts_bounded, for use from INSIDE uart_
+// puts's own DMA branch where calling uart_puts itself would create a
+// self-recursive call-graph edge (confirmed: the vani stack-depth
+// analyzer correctly rejected every #[bounded_stack] task that
+// transitively calls uart_puts once uart_puts called itself, even
+// though the recursive call always took the short-string, non-DMA
+// branch at runtime -- static analysis can't see that). Also avoids
+// uart_puts_bounded's own uart_putc_nonblocking, which queues into the
+// TX ring buffer and relies on timer_tick_dispatch's idle-time drain
+// pump -- not running yet this early in boot, which is what made this
+// project's FIFTH #357 diagnostic attempt's own labels come out
+// dropped identically to the real bug under investigation. Uses plain
+// blocking uart_putc (direct to hardware), same primitive uart_puts's
+// own non-DMA fallback loop already relies on successfully. Not a
+// general-purpose replacement for uart_puts_bounded -- that function's
+// own WCET-safety reasoning (uart_putc's FIFO-full wait has no static
+// bound) still applies; this is strictly for pre-scheduler diagnostic
+// use where blocking briefly on a full FIFO is harmless.
+fn diag_puts_blocking(s: Str) -> i64 {
+  let n: i64 = str_len_bytes(s);
+  let i: i64 = 0;
+  while i < n {
+    let b: i64 = str_byte_at(s, i);
+    let _ = uart_putc(b);
+    i = i + 1;
+  }
+  return 0;
+}
+
+// Status bits[3:0] == 0b1101 (0xD) identifies a section permission
+// fault under the plain (non-remapped, non-LPAE) ARMv6 short-
+// descriptor format this project's page table uses -- called out
+// explicitly here since it's the ONE fault type this round's own live
+// verification deliberately triggers (a write to the read-only code
+// section, or an execute attempt from an XN-marked data section) to
+// prove W^X is actually enforced, not just present in the table.
+fn abort_fault_is_section_permission(status: u32) -> i64 {
+  if (status & (0xF as u32)) == (0xD as u32) {
+    return 1;
+  }
+  return 0;
+}
+
+#[no_mangle]
+#[no_heap]
+fn abort_report_data(addr: u32, status: u32, fault_pc: u32, orig_r0: u32, orig_r1: u32, orig_r2: u32, orig_r3: u32, orig_lr: u32) -> i64 {
+  let _ = uart_puts("\nFATAL: Data Abort at address ");
+  let _ = uart_put_hex32(addr);
+  let _ = uart_puts(" status=");
+  let _ = uart_put_hex32(status);
+  if abort_fault_is_section_permission(status) == 1 {
+    let _ = uart_puts(" (section permission fault)");
+  }
+  let _ = uart_puts(" pc=");
+  let _ = uart_put_hex32(fault_pc);
+  let _ = uart_puts(" current_task=");
+  let _ = uart_put_hex32(current_task_get());
+  // Round 62c (task #154): the faulting instruction's own r0-r3 at the
+  // moment of the abort -- for this codebase's overwhelmingly common
+  // `str rD, [rBASE, rOFFSET]`/`ldr ...` fault shape, r0 is very
+  // frequently the base pointer and r1 the byte offset (buf_write_u32/
+  // buf_read_byte/etc.'s own AAPCS argument order) -- seeing the ACTUAL
+  // register values (not just the computed fault address) is what can
+  // finally distinguish "the base pointer itself was zeroed" from "a
+  // corrupted offset was added to an otherwise-valid base," which this
+  // investigation has not yet been able to tell apart.
+  let _ = uart_puts(" r0=");
+  let _ = uart_put_hex32(orig_r0);
+  let _ = uart_puts(" r1=");
+  let _ = uart_put_hex32(orig_r1);
+  let _ = uart_puts(" r2=");
+  let _ = uart_put_hex32(orig_r2);
+  let _ = uart_puts(" r3=");
+  let _ = uart_put_hex32(orig_r3);
+  // Round 68: lr_svc at the moment of the fault -- see vectors.S's own
+  // comment for why this is exactly the faulting function's real
+  // return address (its caller's call site), not the fault_pc's own
+  // +8-offset abort-mode convention above. addr2line this directly.
+  let _ = uart_puts(" lr=");
+  let _ = uart_put_hex32(orig_lr);
+  let _ = uart_puts(" ctxsw=");
+  let _ = uart_put_i64(context_switch_count_get());
+  let _ = uart_puts(" irqs=");
+  let _ = uart_put_i64(irq_count_get());
+  let _ = uart_puts(" -- halting\n");
+  // Persist this to DharaFS before halting -- see crashlog_record_
+  // crash's own header comment for the full design. Best-effort:
+  // its own return value is intentionally ignored here, same as
+  // this function's own callers already ignore ITS return value --
+  // the system halts regardless of whether the write succeeded.
+  let _ = crashlog_record_crash(crashlog_type_data_abort(), addr, status, fault_pc, orig_r0, orig_r1, orig_r2, orig_r3, orig_lr);
+  let _ = kernlog_write_fault(kernlog_level_fatal(), "Data Abort", addr, status, fault_pc, orig_r0, orig_r1, orig_r2, orig_r3, orig_lr);
+  return 0;
+}
+
+// TASK #357 (2026-10-15): best-effort stack dump, called from BOTH
+// fault_data_abort and fault_prefetch_abort (boot/rpi1/vectors.S)
+// strictly AFTER abort_report_data/_prefetch has already reached the
+// UART -- see those call sites' own header comments for the full
+// "why this ordering matters" (a double-fault in here, from EITHER
+// sp_usr or sp_svc turning out to also be garbage, is bounded by the
+// existing re-entry protection and never costs the original report).
+//
+// Added investigating a real, reproducible crash where pc/lr both
+// resolved (via addr2line against the exact crashed binary) into
+// diag_wait_1 -- a one-time, linear, no-branch-target cold-boot
+// sequence that should be unreachable once any task has ever run, yet
+// was reached again 9,740 context switches and ~20 minutes into real
+// uptime. Leading hypothesis this is meant to confirm or refute: a
+// task's own saved resume frame (the PC/SPSR a context switch pops
+// off ITS OWN stack to resume it -- see context_switch.S's own
+// `mov sp, r0` + epilogue) got corrupted to something that decodes as
+// address 0 -- which, via THIS board's own real reset vector at
+// address 0 (`ldr pc, [pc, #24]` -> boot_entry, see boot/rpi1/
+// vectors.S's own header comment), would branch into boot_entry and
+// fall straight through boot_entry -> diag_wait_0 -> diag_wait_1,
+// exactly matching the observed pc. Dumping words forward from each
+// SP shows whether a valid-looking saved PC/SPSR pair sits where one
+// should, or whether it's been overwritten with 0/garbage -- the
+// single most direct way to confirm or rule this out on a recurrence,
+// short of a full GDB session this project has never had available
+// on real hardware (no JTAG, per vectors.S's own existing comment).
+#[no_mangle]
+#[no_heap]
+fn abort_dump_task_stacks(spsr: u32) -> i64 {
+  let _ = uart_puts("spsr_abt=");
+  let _ = uart_put_hex32(spsr);
+  let _ = uart_puts(" (interrupted mode bits=");
+  let _ = uart_put_hex32(spsr & (0x1F as u32));
+  let _ = uart_puts(", 0x10=USR 0x13=SVC)\n");
+  // REVISED same day as the first attempt (see vectors.S's own
+  // header comment for the full story of why a live sp_usr/sp_svc
+  // mode-switch is architecturally impossible to do safely). Instead,
+  // dump the current task's own SAVED resume frame -- sp_table/
+  // usr_sp_table (boot/context_switch.S) are the SAME per-task state
+  // the scheduler's own context-switch code reads to resume a task,
+  // safely readable from ABT/SVC with no mode switch at all. The
+  // 68-byte SVC-side frame layout (context_switch.S's own "Round 68"
+  // comment): offset 0=spsr, 4=pad, 8..56=r0-r12, 60=true_lr,
+  // 64=resume_pc -- dumping all 17 words shows directly whether
+  // resume_pc/true_lr look like valid code addresses or 0/garbage,
+  // which is exactly what the corrupted-resume-PC hypothesis predicts.
+  let cur_task: u32 = current_task_get();
+  let _ = uart_puts("current_task=");
+  let _ = uart_put_hex32(cur_task);
+  let sp_svc_val: u32 = sp_table_get_at(cur_task);
+  let _ = uart_puts(" sp_table[task]=");
+  let _ = uart_put_hex32(sp_svc_val);
+  let _ = uart_puts(" (68-byte frame: spsr,pad,r0-r12,true_lr,resume_pc):");
+  for i from 0 to 17 {
+    let off: u32 = wrapping_mul((i as u32), (4 as u32));
+    let addr: u32 = wrapping_add(sp_svc_val, off);
+    let word: u32 = mmio_read_u32(addr as i64);
+    let _ = uart_puts(" ");
+    let _ = uart_put_hex32(word);
+  }
+  let sp_usr_val: u32 = ptr_to_u32(usr_sp_table_get_at(cur_task));
+  let _ = uart_puts("\nusr_sp_table[task]=");
+  let _ = uart_put_hex32(sp_usr_val);
+  let _ = uart_puts(":");
+  for i from 0 to 16 {
+    let off: u32 = wrapping_mul((i as u32), (4 as u32));
+    let addr: u32 = wrapping_add(sp_usr_val, off);
+    let word: u32 = mmio_read_u32(addr as i64);
+    let _ = uart_puts(" ");
+    let _ = uart_put_hex32(word);
+  }
+  let _ = uart_puts("\n");
+  return 0;
+}
+
+#[no_mangle]
+#[no_heap]
+fn abort_report_prefetch(addr: u32, status: u32, fault_pc: u32, orig_r0: u32, orig_r1: u32, orig_r2: u32, orig_r3: u32, orig_lr: u32) -> i64 {
+  let _ = uart_puts("\nFATAL: Prefetch Abort at address ");
+  let _ = uart_put_hex32(addr);
+  let _ = uart_puts(" status=");
+  let _ = uart_put_hex32(status);
+  if abort_fault_is_section_permission(status) == 1 {
+    let _ = uart_puts(" (section permission fault)");
+  }
+  let _ = uart_puts(" current_task=");
+  let _ = uart_put_hex32(current_task_get());
+  // Preemptive-audit follow-up (2026-10-03, task #325's own real-HW
+  // Prefetch Abort during idle): this handler used to report only the
+  // bare wild address -- vectors.S's own fault_prefetch_abort never
+  // captured r0-r3/lr before its IFAR/IFSR MRC reads clobbered r0/r1.
+  // Now mirrors abort_report_data's own capture exactly (see that
+  // function's own header comment for why r0-r3/lr are the fields that
+  // actually distinguish failure classes, not just the address alone):
+  // orig_lr in particular is the faulting function's own return
+  // address -- for a wild jump through a corrupted function pointer,
+  // this is the call site that made the bad jump, which is often far
+  // more actionable than the garbage destination address itself.
+  let _ = uart_puts(" r0=");
+  let _ = uart_put_hex32(orig_r0);
+  let _ = uart_puts(" r1=");
+  let _ = uart_put_hex32(orig_r1);
+  let _ = uart_puts(" r2=");
+  let _ = uart_put_hex32(orig_r2);
+  let _ = uart_puts(" r3=");
+  let _ = uart_put_hex32(orig_r3);
+  let _ = uart_puts(" lr=");
+  let _ = uart_put_hex32(orig_lr);
+  let _ = uart_puts(" ctxsw=");
+  let _ = uart_put_i64(context_switch_count_get());
+  let _ = uart_puts(" irqs=");
+  let _ = uart_put_i64(irq_count_get());
+  let _ = uart_puts(" -- halting\n");
+  // addr IS the faulting PC for a Prefetch Abort (the CPU tried to
+  // FETCH an instruction from there) -- passed as both fault_addr and
+  // pc below, same as vectors.S's own fault_pc=addr copy.
+  let _ = crashlog_record_crash(crashlog_type_prefetch_abort(), addr, status, fault_pc, orig_r0, orig_r1, orig_r2, orig_r3, orig_lr);
+  let _ = kernlog_write_fault(kernlog_level_fatal(), "Prefetch Abort", addr, status, fault_pc, orig_r0, orig_r1, orig_r2, orig_r3, orig_lr);
+  return 0;
+}
+
+// 2026-11-26: `fsrepair [apply]` -- recovers blocks the pre-797ca8f
+// write-back ECC parity bug wrongly classified as bad. After an unclean
+// reset, rewritten blocks were left with the previous content's parity,
+// decoded as UNCORRECTABLE, and the two-tier classifier escalated them to
+// permanent bad marks -- making intact log records unreadable.
+// (The bitmap is also the recovery scan's "no valid record here" cache,
+// so empty blocks are marked too; they never pass the record check.)
+// For each block in the DharaFS log region that is marked bad or pending
+// as a suspect: raw-read it (no ECC, no bad-block gate). It is restored
+// ONLY if the read succeeds and it carries a valid DharaFS record
+// (stored checksum == buf_checksum(4..512) and seq != 0 -- the same test
+// the log scan uses); then its parity is rewritten from the actual bytes
+// and it leaves the bad/suspect tables. Anything else stays marked.
+// Without `apply` it only reports. Root only.
+// fsrepair's own end-to-end check (`fsrepair selftest`, root): reproduce
+// exactly the old failure -- an intact record whose block got marked bad
+// -- then repair it and require the original bytes back.
+// 2026-11-27: `bench` -- wall-clock micro-benchmarks (TIMER_CLO) of the
+// paths that dominate software CCMP, to measure the cache options on
+// real hardware rather than guess. `cachectl stack on|off|status`
+// toggles data caching of task-stack pages (option B).
+fn bench_report(label: Str, t0: u32) -> i64 {
+  let _ = uart_puts("  ");
+  let _ = uart_puts(label);
+  let _ = uart_puts(": ");
+  let _ = uart_put_i64(wrapping_sub(mmio_read_u32(TIMER_CLO), t0) as i64);
+  let _ = uart_puts(" us\n");
+  return 0;
+}
+
+fn bench_cmd() -> i64 {
+  let _ = uart_puts("bench (stack data cache ");
+  let _ = uart_puts(if dhruva_stack_cache_get() == (1 as u32) { "ON" } else { "OFF" });
+  let _ = uart_puts("):\n");
+  let t0: u32 = mmio_read_u32(TIMER_CLO);
+  let i: i64 = 0;
+  let acc: i64 = 0;
+  while i < 100000 { acc = acc + (i & 3); i = i + 1; }
+  let _ = bench_report("100000 empty loop iterations", t0);
+  let hb: mut ref i64 = dhruva_alloc_bytes(64);
+  t0 = mmio_read_u32(TIMER_CLO);
+  i = 0;
+  let x: u32 = 0 as u32;
+  while i < 10000 { x = x ^ buf_read_byte(hb, (i & 63) as u32); i = i + 1; }
+  let _ = bench_report("10000 heap buf_read_byte", t0);
+  let key: [u8; 16] = zero16_bytes();
+  let w: [u8; 176] = zero176_bytes();
+  let _ = aes128_key_expansion(ref key, mut ref w);
+  let blk: [u8; 16] = zero16_bytes();
+  let outb: [u8; 16] = zero16_bytes();
+  t0 = mmio_read_u32(TIMER_CLO);
+  i = 0;
+  while i < 100 { let _ = aes128_encrypt_block_w(ref w, ref blk, mut ref outb); blk[0] = outb[0]; i = i + 1; }
+  let _ = bench_report("100 AES blocks, state on stack", t0);
+  let wh: mut ref i64 = dhruva_alloc_bytes(176);
+  let bh: mut ref i64 = dhruva_alloc_bytes(16);
+  let oh: mut ref i64 = dhruva_alloc_bytes(16);
+  let kh: mut ref i64 = dhruva_alloc_bytes(16);
+  let _ = aes128_key_expand_heap(kh, wh);
+  t0 = mmio_read_u32(TIMER_CLO);
+  i = 0;
+  while i < 100 { let _ = aes128_encrypt_block_heap_w(wh, bh, oh); i = i + 1; }
+  let _ = bench_report("100 AES blocks via heap wrapper", t0);
+  let nonce: mut ref i64 = dhruva_alloc_bytes(16);
+  let aad: mut ref i64 = dhruva_alloc_bytes(32);
+  let body: mut ref i64 = dhruva_alloc_bytes(640);
+  let tag: mut ref i64 = dhruva_alloc_bytes(16);
+  t0 = mmio_read_u32(TIMER_CLO);
+  let _ = aes_ccmp_decrypt(kh, nonce, aad, 22, body, 600, tag, body);
+  let _ = bench_report("CCMP decrypt, 600-byte frame", t0);
+  // DharaFS read path (read-only): raw SD block read vs ECC-verified read
+  // of log block 1, and one parity computation, fast vs bit-serial.
+  let fsb: mut ref i64 = dhruva_alloc_bytes(512);
+  t0 = mmio_read_u32(TIMER_CLO);
+  i = 0;
+  while i < 20 { let _ = sdhost_read_block_once(1, fsb); i = i + 1; }
+  let _ = bench_report("20 raw SD block reads", t0);
+  t0 = mmio_read_u32(TIMER_CLO);
+  i = 0;
+  while i < 20 { let _ = dharafs_block_read(1, fsb); i = i + 1; }
+  let _ = bench_report("20 DharaFS block reads (ECC verify)", t0);
+  let par: [u8; 32] = bch_zero32_bytes();
+  if dharafs_ecc_fast_ensure() == 1 {
+    t0 = mmio_read_u32(TIMER_CLO);
+    let _ = dharafs_ecc_fast_parity(dharafs_ecc_fast_table_get(), fsb, mut ref par);
+    let _ = bench_report("1 BCH parity, byte-table", t0);
+  }
+  let plainb: [u8; 512] = [0 as u8; 512];
+  let gpb: [u8; 32] = dharafs_ecc_gen_poly();
+  t0 = mmio_read_u32(TIMER_CLO);
+  let _ = bch_encode(ref plainb, dharafs_ecc_param_data_bits(), ref gpb, dharafs_ecc_param_parity_bits(), mut ref par);
+  let _ = bench_report("1 BCH parity, bit-serial (reference)", t0);
+  if (acc == 0 - 1) || (x == (0x1234 as u32)) { let _ = uart_puts(""); }
+  return 0;
+}
+
+// Media (at-rest) encryption for DharaFS's own on-disk blocks, layered
+// on the existing ChaCha20 stream cipher above rather than adding a
+// new cipher primitive (AES stays a separate, independent backlog
+// item if ever wanted for spec/interop reasons -- there's no reason
+// to block a working encryption feature on it when a real, KAT-
+// verified cipher already exists). Hooked in at dharafs_block_read/
+// dharafs_block_write -- the single, backend-agnostic (SDHOST/USB-MSD/
+// host-virtual-disk) choke point round 36's own block-device
+// abstraction created -- so every higher FS layer (checksums, headers,
+// journaling, compaction, permissions) keeps operating on plaintext;
+// only the physical bytes that actually reach storage are ciphertext.
+//
+// ROUND 69 UPDATE: the two-time-pad weakness described just below is
+// FIXED, and this feature now has real tamper detection, both via the
+// per-block metadata region introduced here. The original honest-
+// limitation writeup is kept (next paragraph) as the historical
+// record of exactly what was wrong and why, per this project's own
+// documentation discipline -- see dharafs_crypto_encrypt_block/
+// decrypt_block below for the actual current scheme.
+//
+// ORIGINAL (round 62) design: nonce = 12 bytes, all zero except the
+// low 4 bytes holding block_num (big-endian) -- unique per block
+// under a fixed key, matching a classic sector-tweak scheme. HONEST,
+// DELIBERATE LIMITATION (not an oversight): because the nonce was a
+// pure function of block_num, not a fresh value per WRITE, overwriting
+// the SAME block twice under the SAME key reused the SAME keystream --
+// an attacker holding two on-disk snapshots of that block could
+// recover plaintext_old XOR plaintext_new (the classic stream-cipher
+// "two-time pad" problem). There was also no MAC/tag anywhere, so a
+// bit-flipped or swapped on-disk block decrypted "successfully" into
+// silent garbage instead of being detected.
+//
+// Off by default (dharafs_crypto_enabled starts at 0): every existing
+// test (phase4_milestone.py, heap_stress.py, power_yank.py, the host
+// harness) keeps running against plaintext blocks completely
+// unchanged unless something explicitly turns this on -- matching
+// round 36's own dharafs_block_dev toggle precedent.
+
+
+// Round 62 (fault-injection framework completion): checks and
+// decrements a fault-injection countdown, returning 1 exactly on the
+// call where it reaches 0 (the "inject now" signal), matching round
+// 51's own dhruva_fault_inject_alloc_arm contract. 0 (disarmed) always
+// returns 0. Shared shape for all three of write/irqburst/netdrop
+// below -- each has its own get/set pair (boot/fault_inject_state.S)
+// since vani has no way to pass "a reference to a specific global
+// counter" as an argument.
+fn fault_write_maybe_inject() -> u32 {
+  let c: u32 = fault_write_countdown_get();
+  if c == (0 as u32) {
+    return 0 as u32;
+  }
+  let c2: u32 = c - (1 as u32);
+  let _ = fault_write_countdown_set(c2);
+  if c2 == (0 as u32) {
+    return 1 as u32;
+  }
+  return 0 as u32;
+}
+
+// Different shape from the "Nth call" pattern above: irqburst has no
+// analogous "Nth tick" concept worth having (a burst is logically
+// "right now"), so `fault irqburst <n>` arms the burst SIZE directly,
+// takes effect on the very next real timer tick, and self-disarms.
+// Safe to read-then-clear in two steps rather than a single atomic
+// op: this is only ever called from irq_dispatch, and this single-
+// core system only ever runs one IRQ at a time.
+fn fault_irqburst_take() -> u32 {
+  let n: u32 = fault_irqburst_countdown_get();
+  if n > (0 as u32) {
+    let _ = fault_irqburst_countdown_set(0 as u32);
+  }
+  return n;
+}
+
+fn fault_netdrop_maybe_inject() -> u32 {
+  let c: u32 = fault_netdrop_countdown_get();
+  if c == (0 as u32) {
+    return 0 as u32;
+  }
+  let c2: u32 = c - (1 as u32);
+  let _ = fault_netdrop_countdown_set(c2);
+  if c2 == (0 as u32) {
+    return 1 as u32;
+  }
+  return 0 as u32;
+}
+
+// ROUND 2026-09-20 (task #279): same "arm the size directly, self-
+// disarm" shape as fault_irqburst_take above -- see fault_inject_
+// state.S's own header comment ("stuck:") for the full design.
+fn fault_stuck_ticks_take() -> u32 {
+  let n: u32 = fault_stuck_ticks_get();
+  if n > (0 as u32) {
+    let _ = fault_stuck_ticks_set(0 as u32);
+  }
+  return n;
+}
+
+// ROUND 2026-09-20 (task #280): same shape again, targeting task_c's
+// own ceiling-0 hold -- see fault_inject_state.S's own header comment
+// ("stuckceiling:") for the full design.
+fn fault_stuck_ceiling_ticks_take() -> u32 {
+  let n: u32 = fault_stuck_ceiling_ticks_get();
+  if n > (0 as u32) {
+    let _ = fault_stuck_ceiling_ticks_set(0 as u32);
+  }
+  return n;
+}
+
+// Same shape again, targeting task_mutex_demo_low's own mutex hold --
+// see fault_inject_state.S's own header comment ("stuckmutex:") for
+// the full design.
+fn fault_stuck_mutex_ticks_take() -> u32 {
+  let n: u32 = fault_stuck_mutex_ticks_get();
+  if n > (0 as u32) {
+    let _ = fault_stuck_mutex_ticks_set(0 as u32);
+  }
+  return n;
+}
+

@@ -1,0 +1,1062 @@
+// kernel/board/rpi1/board.vani -- Raspberry Pi 1 board: interrupt controller, power manager / watchdog, system timer, PMU, boot diagnostics
+// (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
+
+// System Timer (base 0x20003000)
+#[mmio(size=4)]
+const TIMER_CS: i64 = 0x20003000;
+
+#[mmio(size=4)]
+const TIMER_CLO: i64 = 0x20003004;
+
+#[mmio(size=4)]
+const TIMER_C1: i64 = 0x20003010;
+
+// Interrupt controller (base 0x2000B000)
+#[mmio(size=4)]
+const IC_PENDING1: i64 = 0x2000B204;
+
+#[mmio(size=4)]
+const IC_PENDING2: i64 = 0x2000B208;
+
+#[mmio(size=4)]
+const IC_ENABLE1: i64 = 0x2000B210;
+
+#[mmio(size=4)]
+const IC_ENABLE2: i64 = 0x2000B214;
+
+// Task #246 (RTOS true-compliance pass, 2026-09-18): IC_DISABLE1 and
+// FIQ_CONTROL, for routing the timer tick to FIQ instead of ordinary
+// IRQ -- BCM2835's one real interrupt-priority mechanism. Register
+// facts confirmed directly against real Linux (drivers/irqchip/
+// irq-bcm2835.c, rpi-6.1.y, user-fetched source, not recalled from
+// memory): IC_DISABLE1 = base+0x1C (bank-1 IRQ disable, matching
+// IC_ENABLE1's own base+0x10 for the same bank); FIQ_CONTROL =
+// base+0x0C, bit 7 = FIQ generation enable, bits[6:0] = source select
+// using the FIQ register's OWN numbering (GPU bank-1 sources 0-31
+// map directly, no offset -- confirmed by hand-tracing the real
+// driver's own hwirq_to_fiq() helper for our exact source, GPU bank-1
+// bit 1, the same one IC_PENDING1/IC_ENABLE1 already expose as bit
+// 1). The real driver's own header comment states the one hard
+// requirement this project's timer_ic_init now follows: "An interrupt
+// must be disabled [via IC_DISABLE1] before configuring it for FIQ
+// generation otherwise both handlers will fire at the same time."
+#[mmio(size=4)]
+const IC_DISABLE1: i64 = 0x2000B21C;
+
+#[mmio(size=4)]
+const FIQ_CONTROL: i64 = 0x2000B20C;
+
+// TASK #357 follow-up (2026-10-18, real-HW SENTINEL corruption
+// investigation): IC_DISABLE2/IC_DISABLE_BASIC, for quiescing EVERY
+// interrupt-enable bit this project doesn't itself own, at the very
+// start of boot -- see boot_quiesce_interrupt_controller's own header
+// comment for the full "why" (confirmed real Linux bug this exact
+// combination of hardware/bootloader has: the Raspberry Pi
+// Foundation's closed-source GPU firmware is documented, upstream,
+// to hand off to the OS with at least the USB controller's own
+// interrupt-enable bit already set -- "irqchip/bcm2835: Quiesce IRQs
+// left enabled by bootloader", Lukas Wunner, accepted into Linux
+// 5.7). Register facts: same base/layout family as IC_ENABLE1/
+// IC_DISABLE1 above (base+0x214/base+0x21C for bank 2), plus the
+// "basic" bank's own enable/disable pair this project has never
+// needed a constant for before now (base+0x218 Enable_Basic_IRQs,
+// base+0x224 Disable_Basic_IRQs) -- all confirmed against the same
+// real irq-bcm2835.c register layout IC_DISABLE1's own comment above
+// already cites.
+#[mmio(size=4)]
+const IC_DISABLE2: i64 = 0x2000B220;
+
+#[mmio(size=4)]
+const IC_DISABLE_BASIC: i64 = 0x2000B224;
+
+// Power management / watchdog (base 0x20100000)
+#[mmio(size=4)]
+const PM_RSTC: i64 = 0x2010001C;
+
+#[mmio(size=4)]
+const PM_WDOG: i64 = 0x20100024;
+
+// Task #164 follow-up: bulk endpoint/toggle state for real 802.11
+// frame TX/RX -- see boot/usb_wifi_state.S's own comment.
+
+// Round 2026-09-16: persistent state backing uart_putc_nonblocking's
+// own TX ring buffer -- see boot/uart_tx_ring_state.S's own header
+// comment for the full root-cause writeup (a real, previously-
+// undiagnosed dropped-byte bug in command-line echo) and why this is
+// ONE combined extern call rather than separate get/set accessors
+// (the first attempt, at 6 separate extern round-trips per byte,
+// blew irq_dispatch's own WCET budget from real ARM call overhead).
+#[stack_cost(bytes=12)]
+
+// Task #319 regression fix (2026-10-02): gating the tick-dot's own
+// uart_putc_nonblocking(46) call behind boot_debug_enabled() silently
+// removed this ring's only idle-time drain pump too (see this file's
+// own header comment, "the ONLY thing ever draining this ring when
+// nothing else happened to be printing"). Drain-only, no push -- keeps
+// the ring pumped every tick unconditionally, independent of whether
+// the visible dot itself is gated. Pushes {r4,r5,r6,r7,lr} = 20 bytes;
+// called directly from already-privileged FIQ context, same as uart_
+// tx_ring_push_and_drain_impl's own "already privileged" path.
+#[stack_cost(bytes=20)]
+// 2026-12-01: interrupt-driven UART TX queue (boot/uart_txq.S)
+
+// Task #317 follow-up ("implement it. fix limitation", 2026-10-02):
+// generic UART-output capture, fixing the DHDL roadmap's own long-
+// standing open question ("whether describe fns print directly or
+// return structured data") without touching any of the 10 already-
+// registered describe fns at all. boot/uart_capture_state.S's own
+// header comment has the full design -- the short version: uart_putc
+// (every print primitive in this file funnels through it) checks
+// this state first, and when active, appends the raw byte into the
+// registered buffer instead of touching real hardware at all.
+
+// Round 2026-09-15 real-hardware timing investigation: TIMER_CLO
+// snapshots taken at boot.S's own 7 pre-kernel_main LED checkpoints (see
+// boot/rpi1/boot.S's SNAP_TIMER macro) -- printed once uart_init() has
+// run, to localize the ~5-10 minute real-hardware pause the user
+// reported to one specific checkpoint transition instead of boot.S's
+// ~250-line span as a whole.
+#[stack_cost(bytes=1)]
+extern "C" fn boot_diag_get_checkpoint_0() -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn boot_diag_get_checkpoint_1() -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn boot_diag_get_checkpoint_2() -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn boot_diag_get_checkpoint_3() -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn boot_diag_get_checkpoint_4() -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn boot_diag_get_checkpoint_5() -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn boot_diag_get_checkpoint_6() -> u32;
+
+// Task #308 Phase 5: slot index stage-0 passed in r0, stashed by
+// boot_entry's own first instructions (boot/rpi1/boot.S) before anything
+// else can clobber r0 -- see kernel_slot_mark_boot_good() below.
+#[stack_cost(bytes=1)]
+extern "C" fn boot_diag_get_boot_slot_index() -> u32;
+
+// Task #308 follow-up ("I need unattended debugging"/"reset reason"):
+// upper byte of the same r0 handoff, stage0's own computed reset
+// reason -- see shell_dispatch_resetreason below and stage0_main.c's
+// own final-jump comment for the packing.
+#[stack_cost(bytes=1)]
+extern "C" fn boot_diag_get_boot_reset_reason() -> u32;
+
+// 2026-09-26: ARM1176JZF-S Performance Monitor cycle counter, CP15
+// c15 (see boot/pmccntr_state.S's own header for the exact register
+// encoding and why this predates the ARMv7 c9-based PMU). Closes the
+// RTOS_GAP_ANALYSIS.md gap noting sdhost_cmd's 1,000,000-iteration
+// poll cap had never had a real absolute-time bound computed, only
+// an iteration count, for lack of any cycle counter in this codebase.
+// PMU: enable, reset the event counters (bit1) and CCNT (bit2)
+fn pmccntr_enable() -> i64 { return pmu_ctrl_write(7 as u32); }
+
+fn pmccntr_read() -> u32 { return pmu_ccnt_read(); }
+
+// BUG FIX (2026-11-06, real-HW kernelupload slowdown + MEDIUM deadline-
+// miss root cause): `delay(count)`'s loop is a raw CPU-cycle count, not
+// a wall-clock duration -- every existing call site's own magic number
+// is calibrated against whatever CPU clock was live when it was tuned
+// (see e.g. delay(161000)'s own ~50ms-at-700MHz recalibration history
+// just below). That calibration silently breaks whenever this board's
+// own DVFS governor (Phase 5, governor_apply) throttles down -- live-
+// confirmed via `diagnose` showing "cpu freq: 250 MHz" while task_c's
+// own delay(161000) critical section (held at ceiling 0, blocking
+// EVERY other task) was taking close to a full second in practice, not
+// the documented ~50ms, which both stalled kernelupload (task_f
+// couldn't run at all for that whole window) and made MEDIUM miss its
+// own 500ms deadline repeatedly. Not a fix to `delay()` itself --
+// changing its unit would silently break every other call site's own
+// already-tuned magic number -- this is a NEW, separate, frequency-
+// INDEPENDENT primitive for call sites (task_c's own critical section,
+// specifically) where the real-time BOUND is the actual point, not an
+// approximate busy-wait. TIMER_CLO is a real free-running 1MHz hardware
+// counter, unaffected by ARM core clock scaling.
+fn delay_us_wallclock(target_us: u32) -> i64 {
+  let t0: u32 = mmio_read_u32(TIMER_CLO);
+  while wrapping_sub(mmio_read_u32(TIMER_CLO), t0) < target_us {
+  }
+  return 0;
+}
+
+// ROUND 2026-09-17 (RTOS/DharaFS safety-certification audit): real,
+// measured cost of delay(N) at the current CPU clock, via TIMER_CLO
+// (a real free-running 1MHz hardware counter, same one every other
+// "DIAG: ...t=...us" print in this codebase already uses -- not a
+// theoretical cycle count, an actual measured wall-clock duration
+// under whatever clock rate is live at the moment this runs).
+// Motivation: task_c (LOW, kernel_main's own demo task set) holds a
+// priority-CEILING-protected lock at ceiling 0 (HIGH's own priority)
+// across delay(N) -- meaning EVERY other real task in the system is
+// provably blocked for that entire duration, by design (the ceiling
+// protocol's whole point is bounding priority inversion to "at most
+// the duration of the longest critical section held at or above my
+// own priority," not eliminating it). Whether that bound is actually
+// SAFE relative to the other tasks' own periods (HIGH sleeps 3 ticks,
+// MEDIUM sleeps 1 tick, both at 500ms/tick = scheduler_tick_
+// interval_us) is exactly a WCET question this project had no
+// measured answer to before this -- "should be well under 500ms" was
+// an assumption, not a fact, and this project has already been burned
+// once by trusting a busy-loop timing assumption instead of measuring
+// it for real (BLINK_N, task #207).
+//
+// ROUND 2026-09-20 (task #276): burned a SECOND time by exactly this
+// same class of mistake, this time platform-dependence rather than a
+// flat wrong guess -- this self-test's own QEMU-measured result
+// (delay(3000000)=49906us) was reused, un-cross-checked, both to size
+// an unrelated SD-driver settle delay (task #274/#275) AND as
+// test/schedulability_analysis.py's own blocking-term input for this
+// exact task_c critical section. Two real picocom logs already
+// sitting in this project's own history since 2026-09-18
+// (picocom_20260918_074005.log/163633.log) had the real answer the
+// whole time: delay(3000000)=930168us/930098us on REAL Pi 1B hardware
+// -- an ~18.6x discrepancy. QEMU's TCG JIT executes a tight,
+// register-only busy loop (no memory/peripheral access to slow it
+// down) at a completely different effective rate than real ARM1176
+// silicon, while still correctly emulating TIMER_CLO's own 1MHz tick
+// -- so THIS self-test's own "real, measured wall-clock duration"
+// framing above is true only in the narrow sense that TIMER_CLO
+// itself is accurate; the LOOP RATE it's timing is platform-dependent
+// and this self-test has only ever actually been exercised under
+// QEMU. Real per-iteration cost, from the real-hardware measurement:
+// 930133/3000000 ~= 0.310044us (using the average of both real
+// samples).
+//
+// Fixed at the root rather than patched around: task_c's own real
+// count is now 161000 (real ~49.92ms, matching this project's own
+// long-standing ~50ms design intent for the demo almost exactly --
+// see task_c's own updated comment) instead of the QEMU-miscalibrated
+// 3000000 (real ~930ms) -- correctness and safety over raw duration,
+// per the user's own explicit direction, and this choice also
+// happens to be the FASTER one: a ~50ms critical section blocks the
+// rest of the system for far less real time than a ~930ms one did,
+// not just a safer one. Measures the exact count task_c actually uses
+// (161000) plus two bracketing values (for a rough per-iteration-cost
+// sanity check, not a claim of true linearity across compiler
+// optimization boundaries) so a future WCET tool has real numbers to
+// work from instead of a guess -- and so this exact QEMU-vs-real
+// divergence is visible on every real boot from now on, not just
+// discovered once and forgotten.
+fn delay_wcet_measure_self_test() -> i64 {
+  let timer_clo: i64 = TIMER_CLO;
+
+  let t0: u32 = mmio_read_u32(timer_clo);
+  let _ = delay(100000);
+  let t1: u32 = mmio_read_u32(timer_clo);
+  let us_100k: u32 = t1 - t0;
+
+  let t2: u32 = mmio_read_u32(timer_clo);
+  let _ = delay(161000); // exactly task_c's own real usage
+  let t3: u32 = mmio_read_u32(timer_clo);
+  let us_3m: u32 = t3 - t2;
+
+  let t4: u32 = mmio_read_u32(timer_clo);
+  let _ = delay(10000000);
+  let t5: u32 = mmio_read_u32(timer_clo);
+  let us_10m: u32 = t5 - t4;
+
+  let _ = uart_puts("WCET DIAG: delay(100000)=");
+  let _ = uart_put_i64(us_100k as i64);
+  let _ = uart_puts("us delay(161000)=");
+  let _ = uart_put_i64(us_3m as i64);
+  let _ = uart_puts("us delay(10000000)=");
+  let _ = uart_put_i64(us_10m as i64);
+  let _ = uart_puts("us -- task_c's own critical-section hold time (delay(161000), while holding a ceiling-0 lock) is the middle figure\n");
+  return 0;
+}
+
+// 2026-09-26: RTOS_GAP_ANALYSIS.md, section 4, flags this precisely:
+// "this project has no cycle counter wired up anywhere to measure
+// [sdhost_cmd's poll-body cost]... presenting a specific millisecond
+// figure without that would be false precision, not a real bound."
+// Every other WCET self-test in this file (delay_wcet_measure_self_
+// test, i64_div_wcet_measure_self_test, sd_fill_poll_body_wcet_
+// measure_self_test above) derives its own per-iteration cost from
+// TIMER_CLO (1us resolution, amortized over 100,000 iterations) --
+// good enough for those, but this closes the SPECIFIC documented gap
+// by using a genuine, independent cycle counter instead, per the
+// user's own explicit direction to wire up PMCCNTR.
+//
+// Cross-validates PMCCNTR against TIMER_CLO FIRST, before trusting any
+// number derived from it: ARM1176JZF-S's performance-monitor CP15 c15
+// registers are real, architecturally-guaranteed hardware on real
+// silicon, but whether QEMU's own arm1176 CPU model actually
+// implements them is genuinely unknown until tested -- an
+// unimplemented MRC on this class of "implementation-defined" CP15
+// register is specified to read back a fixed/undefined value, not
+// trap, so a SILENT WRONG ANSWER (PMCCNTR never advancing) is the
+// real failure mode to guard against, not a crash.
+fn pmccntr_self_test() -> i64 {
+  let _ = pmccntr_enable();
+
+  let t0: u32 = mmio_read_u32(TIMER_CLO);
+  let c0: u32 = pmccntr_read();
+  let busy_iter: i64 = 0;
+  while busy_iter < 1000000 {
+    busy_iter = busy_iter + 1;
+  }
+  let c1: u32 = pmccntr_read();
+  let t1: u32 = mmio_read_u32(TIMER_CLO);
+  let elapsed_us: u32 = t1 - t0;
+  let elapsed_cycles: u32 = c1 - c0;
+
+  let _ = uart_puts("PMCCNTR DIAG: cross-check vs TIMER_CLO -- elapsed_us=");
+  let _ = uart_put_i64(elapsed_us as i64);
+  let _ = uart_puts(" elapsed_cycles=");
+  let _ = uart_put_i64(elapsed_cycles as i64);
+
+  if elapsed_cycles == (0 as u32) {
+    let _ = uart_puts(" -- PMCCNTR NOT COUNTING (unimplemented on this core/emulator) -- cannot derive a real SD WCET time bound from it here\n");
+    return 0 - 1;
+  }
+
+  let implied_clock_mhz: i64 = (elapsed_cycles as i64) / (elapsed_us as i64);
+  let _ = uart_puts(" implied_clock_mhz=");
+  let _ = uart_put_i64(implied_clock_mhz);
+  let _ = uart_puts("\n");
+  return implied_clock_mhz;
+}
+
+// TASK #357 follow-up (2026-10-18, real-HW SENTINEL corruption
+// investigation): quiesce every interrupt-enable bit across all three
+// BCM2835 interrupt-controller banks (basic, bank 1, bank 2) at the
+// very start of boot, before this project's own init code (timer_ic_
+// init/uart_rx_irq_init, both called later) selectively re-enables
+// exactly what it needs. Confirmed real upstream Linux bug for this
+// exact hardware/bootloader combination: "irqchip/bcm2835: Quiesce
+// IRQs left enabled by bootloader" (Lukas Wunner, accepted Linux
+// 5.7) -- the Raspberry Pi Foundation's closed-source GPU firmware
+// hands off to the OS with at least the USB controller's own
+// interrupt-enable bit already set from its own earlier use of it,
+// not cleared on handoff the way a reset would leave it. This
+// project's own irq_dispatch() (further down this file) only ever
+// checks IC_PENDING2's UART bit -- it has no else-branch for any
+// OTHER source, so if a leftover-enabled peripheral (USB, matching
+// the cited upstream finding exactly) asserts its own interrupt line
+// at any point after this project's own USB bring-up starts touching
+// it, irq_entry.S would take a real IRQ for it, irq_dispatch would
+// find the UART bit clear and do nothing, and the ACTUAL pending
+// condition -- a level-triggered line -- would never get acknowledged
+// at its source, re-asserting immediately on every single return from
+// that IRQ. A tight IRQ-storm of that shape dramatically multiplies
+// how often ANY narrow FIQ/IRQ-entry race (see fiq_entry.S's own
+// header comment on the ARM IRQ-auto-masks-I-not-F hazard) actually
+// gets hit in practice, without needing the race itself to be common
+// -- and fits this investigation's own most puzzling fact (the real-
+// HW crash is consistently right after USB bring-up/PASS, far more
+// reproducible than under QEMU, whose emulated bootloader/USB model
+// does not replicate this exact leftover-enable-bit behavior).
+// Written unconditionally to all three disable registers regardless
+// of what the bootloader actually left set -- safe by construction:
+// every source this project actually needs gets explicitly re-enabled
+// by name afterward (timer_ic_init's own FIQ_CONTROL write, uart_rx_
+// irq_init's own IC_ENABLE2 write), so there is no risk of silently
+// losing something this code still depends on.
+fn boot_quiesce_interrupt_controller() -> i64 {
+  let ic_disable_basic: i64 = IC_DISABLE_BASIC;
+  let ic_disable1: i64 = IC_DISABLE1;
+  let ic_disable2: i64 = IC_DISABLE2;
+  let all_bits: u32 = 0xFFFFFFFF as u32;
+  let _ = mmio_write_u32(ic_disable_basic, all_bits);
+  let _ = mmio_write_u32(ic_disable1, all_bits);
+  let _ = mmio_write_u32(ic_disable2, all_bits);
+  let _ = mem_barrier();
+  return 0;
+}
+
+fn timer_ic_init() -> i64 {
+  let timer_cs: i64 = TIMER_CS;
+  let timer_clo: i64 = TIMER_CLO;
+  let timer_c1: i64 = TIMER_C1;
+
+  // Arm the first compare match one tick out.
+  let now: u32 = mmio_read_u32(timer_clo);
+  let interval: u32 = scheduler_tick_interval_us();
+  // Same wraparound fix as timer_tick_dispatch's own matching site
+  // (2026-11-06) -- `now` is a raw TIMER_CLO microsecond snapshot and
+  // legitimately wraps near 0xFFFFFFFF; plain `+` traps in vani.
+  let first: u32 = wrapping_add(now, interval);
+  let _ = mmio_write_u32(timer_c1, first);
+
+  // Clear any stale match flag for channel 1 before enabling its IRQ.
+  let _ = mmio_write_u32(timer_cs, 2 as u32);
+
+  // BUG (round 19 audit, 2026-08-28): the write above is this
+  // function's own stated guarantee ("clear any stale match flag...
+  // before enabling its IRQ") -- but timer_cs (system timer, base
+  // 0x20003000) and ic_enable1 (interrupt controller, base
+  // 0x2000B000) are two different peripherals, and nothing enforced
+  // that the clear had actually landed before the enable below
+  // reached the IC. A genuinely stale match flag left over from
+  // whatever ran before this (or simply a slow-draining posted write)
+  // could let IC line 1 come up already pending, firing IRQ1 the
+  // instant interrupts are unmasked (start_multitasking's restore,
+  // much later in boot) rather than at the first real compare match.
+  // In practice CPSR's I-bit stays set for the rest of kernel_main
+  // (see this function's own two call sites and start_multitasking's
+  // comment), so a huge amount of intervening work almost certainly
+  // drains any posted write long before that matters -- but "almost
+  // certainly, given how much code runs after this" is exactly the
+  // kind of reasoning rounds 16-18 already found isn't a substitute
+  // for the barrier Broadcom's own BCM2835 guidance calls for at a
+  // cross-peripheral switch (see context_switch.S's mem_barrier
+  // comment). uart_rx_irq_init's own IMSC-then-IC_ENABLE2 switch,
+  // right next to this one, does NOT need the same fix -- PL011's
+  // interrupt line is level-sensitive, re-evaluated live from IMSC &
+  // RIS, not a one-shot flag a race could permanently corrupt, so
+  // write order between those two specific registers can't lose an
+  // event the way it can here.
+  let _ = mem_barrier();
+
+  // Task #246 (RTOS true-compliance pass, 2026-09-18): route the timer
+  // tick to FIQ instead of ordinary IRQ -- BCM2835's one real hardware
+  // interrupt-priority mechanism (see the IC_DISABLE1/FIQ_CONTROL
+  // const comments above for the register facts, confirmed directly
+  // against real Linux's own irq-bcm2835.c). The real driver's own
+  // header comment states a hard ordering requirement: an interrupt
+  // must be DISABLED on the ordinary IRQ path before being configured
+  // for FIQ generation, "otherwise both handlers will fire at the same
+  // time" -- so IC_DISABLE1 bit 1 is written FIRST (this bank's own
+  // enable/disable pair are truly independent write-only bits per the
+  // real hardware, not a read-modify-write toggle -- writing 1 to
+  // DISABLE clears the corresponding ENABLE bit unconditionally,
+  // regardless of ic_enable1's own prior state), then FIQ_CONTROL gets
+  // bit7 (enable) | source-select=1 (this timer's own GPU-bank-1 bit
+  // position, unchanged from what IC_PENDING1/IC_ENABLE1 already used).
+  let ic_disable1: i64 = IC_DISABLE1;
+  let fiq_control: i64 = FIQ_CONTROL;
+  let _ = mmio_write_u32(ic_disable1, 2 as u32);
+  let _ = mem_barrier();
+  let _ = mmio_write_u32(fiq_control, 0x81 as u32);
+  return 0;
+}
+
+// TASK #357 follow-up (2026-10-19, real-HW SENTINEL corruption
+// investigation): called once, immediately before start_multitasking
+// -- see that function's own call site comment for the full "why".
+// timer_ic_init (above) arms the FIRST compare match one tick-interval
+// out from whenever IT runs, early in kernel_main, with interrupts
+// still masked for the entire rest of boot (every self-test, DharaFS
+// init, USB/framebuffer bring-up, DHCP...). By the time start_
+// multitasking finally unmasks I/F -- the ONE moment in this whole
+// boot where the CPU can take its very first real interrupt -- several
+// seconds and therefore several whole tick intervals have elapsed.
+// The timer's own match flag (TIMER_CS bit1) is edge-latched, not
+// level-sensitive like the UART's (see timer_ic_init's own comment on
+// exactly that distinction) -- it has been sitting PENDING at the
+// hardware level since the first interval elapsed, unable to actually
+// interrupt anything only because CPSR's I/F bits were masked, not
+// because the condition went away. uart_rx_irq_init's own line is
+// level-sensitive and re-evaluated live, so it needs no equivalent
+// treatment -- if a byte is genuinely waiting in the RX FIFO, that is
+// the TRUE, current state, not a stale artifact.
+//
+// Net effect without this fix: the very first interrupt ever taken on
+// real hardware is not a single, isolated FIQ landing on an otherwise
+// idle system -- it is a timer match that has been pending for
+// multiple seconds, firing in the same instant I/F unmask, with
+// whatever UART RX state also happens to be live at that exact
+// nanosecond (test harness traffic routinely arrives right around
+// this same point in boot). That is close to the worst-case
+// precondition for the FIQ-interrupting-IRQ's-early-entry race this
+// round's own fiq_entry.S fix already defends against -- not a rare,
+// occasional coincidence the way a steady-state tick landing badly
+// would be, but the first possible opportunity, every single boot.
+//
+// Fix: re-arm the compare match to one FRESH interval from right now
+// (not from whenever timer_ic_init happened to run) and clear the
+// stale match flag, in the same order and with the same mem_barrier
+// discipline timer_ic_init's own header comment already established
+// for this exact pair of registers -- so the first real interrupt
+// taken after unmasking is a genuinely fresh one, not a multi-second
+// backlog firing the instant it's finally allowed to.
+fn timer_clear_stale_match_before_handoff() -> i64 {
+  let timer_cs: i64 = TIMER_CS;
+  let timer_clo: i64 = TIMER_CLO;
+  let timer_c1: i64 = TIMER_C1;
+  let now: u32 = mmio_read_u32(timer_clo);
+  let interval: u32 = scheduler_tick_interval_us();
+  // Same wraparound fix as timer_tick_dispatch's own matching site
+  // (2026-11-06) -- `now` is a raw TIMER_CLO microsecond snapshot and
+  // legitimately wraps near 0xFFFFFFFF; plain `+` traps in vani.
+  let fresh: u32 = wrapping_add(now, interval);
+  let _ = mmio_write_u32(timer_c1, fresh);
+  let _ = mmio_write_u32(timer_cs, 2 as u32);
+  let _ = mem_barrier();
+  return 0;
+}
+
+fn watchdog_arm(timeout_ticks: u32) -> i64 {
+  let pm_password: u32 = 0x5A000000 as u32;
+  let pm_rstc: i64 = PM_RSTC;
+  let pm_wdog: i64 = PM_WDOG;
+  let wrcfg_clr: u32 = 0xFFFFFFCF as u32;
+  let wrcfg_full_reset: u32 = 0x00000020 as u32;
+
+  let _ = mmio_write_u32(pm_wdog, pm_password | (timeout_ticks & (0xFFFFF as u32)));
+  // 2026-10-23 audit: added for consistency with every other MMIO
+  // write-then-cross-register-access site in this codebase -- real
+  // risk here is negligible (PM_WDOG and PM_RSTC are independent
+  // registers, and the watchdog fires asynchronously ~N seconds
+  // later regardless of a microsecond-scale posted-write delay), but
+  // there's no reason to rely on that incidentally rather than
+  // guaranteeing it explicitly.
+  let _ = mem_barrier();
+  let cur: u32 = mmio_read_u32(pm_rstc);
+  let _ = mmio_write_u32(pm_rstc, pm_password | (cur & wrcfg_clr) | wrcfg_full_reset);
+  let _ = mem_barrier();
+  return 0;
+}
+
+// Ticks run at 65536 Hz (a fixed property of this peripheral, same
+// SECS_TO_WDOG_TICKS(x) = x << 16 constant Linux's bcm2835_wdt driver
+// uses) -- entirely independent of scheduler_tick_interval_us's own
+// tick period (a SEPARATE hardware counter, confirmed when round 191
+// audited every tick-count constant in this codebase for hidden
+// wall-clock assumptions -- this one had none).
+//
+// TASK #353 REAL-HW FOLLOW-UP #6 (2026-10-16): widened 2 -> 10 seconds.
+// The original 2-second value was reasoned about for STEADY-STATE
+// per-tick operation only ("four missed 500ms scheduler ticks"); it
+// was never validated against kernel_main's own one-time boot
+// sequence, because QEMU can't exercise a real PM_RSTC write at all.
+// First real-silicon exercise (task #353's own deployment) measured
+// several individual boot-time phases directly via TIMER_CLO
+// checkpoints -- dharafs_init() 3.8s, configs+crashlog_boot_increment
+// 20s, eval/governor self-tests 7.3s -- all legitimately real work,
+// not a bug, just far outside the 2-second regime this value was
+// ever reasoned about for. Five rounds of adding kicks one phase at a
+// time (follow-ups #1-#5) kept finding ANOTHER unmeasured real-HW
+// phase past the last fix; widening the shared window is the more
+// robust fix than continuing to hunt each one individually. 10
+// seconds still reliably catches a genuine stuck scheduler (the
+// mechanism this constant's own original comment cared about proving)
+// well within what "unattended recovery, no physical reflash" needs,
+// with real margin for whatever boot-time phase hasn't been
+// individually measured yet.
+//
+// Widened 10 -> 15 seconds (2026-10-30): dharafs_init()'s own recovery
+// scan was re-measured live at 8.3s on the real card (up from the
+// 3.8s baseline above -- more accumulated history, same already-kicks-
+// every-iteration loop), 83% of the old 10s window with no margin left
+// for further growth. This is now the rare path (the checkpoint +
+// badblock-bitmap-persist fixes landing the same day make a FULL
+// rescan something that should only happen once per card, not every
+// boot -- see DharaFsCheckpoint's own header comment), but "rare"
+// still needs real headroom, not just whatever happened to pass once.
+// watchdog_arm's own 20-bit PM_WDOG field (timeout_ticks & 0xFFFFF)
+// hard-caps any value here at 0xFFFFF ticks = ~16.0s -- confirmed by
+// re-deriving it directly from that mask, not assumed -- so 15s is
+// the real practical ceiling with a small margin below it, not an
+// arbitrary round number. (This also means the earlier, never-flashed
+// "30-second" test build never actually armed 30s at all: 30<<16
+// truncated under this same mask to roughly 14s, silently -- caught
+// here before it was ever relied on.)
+fn watchdog_init() -> i64 {
+  let fifteen_seconds_in_ticks: u32 = 983040 as u32; // 15 << 16, see this fn's own header comment for the 16.0s hardware ceiling
+  let _ = watchdog_arm(fifteen_seconds_in_ticks);
+  // BUG FOUND 2026-11-16 (real-HW board hang, watchdog audit): this had
+  // NO diagnostic print at all -- no way to confirm after the fact,
+  // from the UART log alone, whether this function (and therefore the
+  // whole 15s safety-net watchdog) actually ran on a given boot, versus
+  // WATCHDOG_ENABLE_FOR_REAL_HARDWARE simply not being 1 in whatever
+  // image was actually flashed. A register readback right after the
+  // arm (not just trusting the write succeeded) matches this project's
+  // own established "verify, don't trust" discipline for exactly this
+  // kind of real-HW register write.
+  let pm_wdog_readback: u32 = mmio_read_u32(PM_WDOG);
+  let pm_rstc_readback: u32 = mmio_read_u32(PM_RSTC);
+  let _ = uart_puts("BOOT DIAG: watchdog_init armed (15s timeout), PM_WDOG readback=0x");
+  let _ = uart_put_hex32(pm_wdog_readback);
+  let _ = uart_puts(" PM_RSTC readback=0x");
+  let _ = uart_put_hex32(pm_rstc_readback);
+  let _ = uart_puts("\n");
+  return 0;
+}
+
+fn watchdog_kick() -> i64 {
+  // 2026-11-26: a no-op off real hardware. QEMU's PM model resets the
+  // machine on ANY PM_RSTC write (see watchdog_arm's callers above), so
+  // a kick under QEMU is always a reset. Every existing caller already
+  // guarded on hardware_is_real_hw_get() itself; two new loops
+  // (tcpsink, the WiFi DHCP acquire) didn't and rebooted QEMU mid-test.
+  // Centralizing the guard here makes that mistake impossible.
+  if hardware_is_real_hw_get() != (1 as u32) {
+    return 0;
+  }
+  // 2026-11-27: a panic/FATAL armed a last-resort reset -- never kick it
+  // away (see dhruva_fatal_halt_flag in boot/rpi1/runtime_stubs.c).
+  if dhruva_fatal_halt_get() != (0 as u32) {
+    return 0;
+  }
+  let fifteen_seconds_in_ticks: u32 = 983040 as u32;
+  let _ = watchdog_arm(fifteen_seconds_in_ticks);
+  return 0;
+}
+
+// TASK #353 (2026-10-12): cancels a pending watchdog reset -- the
+// counterpart to boot/stage0/stage0_main.c's own stage0_arm_watchdog
+// (the one-shot 15-second arm it does right before jumping here,
+// covering the gap between that jump and this kernel's own first
+// watchdog_kick() above, gated by STAGE0_PREJUMP_WATCHDOG_FOR_REAL_
+// HARDWARE there). Without this, a healthy boot that reaches PASS in
+// under 15 seconds (the common case) would still get reset by stage0's
+// own leftover armed countdown mid-interactive-session, confusingly,
+// with no hang to explain it -- same risk class this round's own
+// "unattended" requirement exists to close, just self-inflicted this
+// time instead of a real hang.
+//
+// WRCFG=0 (not WRCFG_FULL_RESET) tells the hardware to take no action
+// when PM_WDOG's countdown reaches zero -- the natural inverse of
+// watchdog_arm's own `(cur & wrcfg_clr) | wrcfg_full_reset`, same
+// password-gated PM_RSTC write, just without OR-ing the full-reset
+// bit back in. Matches Linux's own bcm2835_wdt driver's stop()
+// behavior for this exact peripheral.
+fn watchdog_disable() -> i64 {
+  let pm_password: u32 = 0x5A000000 as u32;
+  let pm_rstc: i64 = PM_RSTC;
+  let wrcfg_clr: u32 = 0xFFFFFFCF as u32;
+  let cur: u32 = mmio_read_u32(pm_rstc);
+  let _ = mmio_write_u32(pm_rstc, pm_password | (cur & wrcfg_clr));
+  return 0;
+}
+
+// ROUND 2026-09-18 (task #246): the timer tick's own dispatch,
+// extracted from irq_dispatch's former `if (pending & 2)` branch and
+// called EXCLUSIVELY from boot/fiq_entry.S now that the timer is
+// FIQ-routed -- unlike irq_dispatch (still shared, still checks its
+// own pending bits since multiple IRQ sources could exist), this
+// function is only ever invoked because a real timer FIQ fired, so it
+// needs no pending-bit check of its own: every call IS a real tick,
+// by construction (FIQ_CONTROL routes exactly one source here). Always
+// returns 1 (was_timer_tick), for scheduler_switch_from_irq's own
+// tick_count-increment gating, mirroring irq_dispatch's own
+// was_timer_tick==1 contract exactly.
+//
+// ROUND 2026-09-18 (task #246): priority=0 (S-20's own "lower number =
+// higher urgency" convention, parser.rs) -- genuinely correct now, not
+// just copied from the old combined function: this runs in FIQ mode,
+// which has REAL hardware priority over irq_dispatch's own IRQ mode
+// (FIQ preempts an in-progress IRQ; IRQ can never preempt FIQ) --
+// giving these two functions the SAME priority number (as an earlier,
+// mechanical version of this split briefly did, before this review)
+// would have silently disabled S-20's own pairwise priority-inversion
+// check between them (`if pi == pj { continue; }`, safety.rs) for
+// exactly the class of hazard that check exists to catch, on exactly
+// the two functions where a real preemption relationship now exists
+// for the first time in this project. Verified neither function (nor
+// anything reachable from scheduling_decision_prelude, which both
+// call) actually calls dhruva_mutex_lock -- so the check has nothing
+// to flag today -- but the priority numbers themselves need to be
+// honest regardless, for whenever that changes.
+#[no_mangle]
+#[interrupt(priority=0)]
+#[bounded_stack(bytes=1024)]
+#[wcet(cycles=130000)]
+fn timer_tick_dispatch() -> i64 {
+  // Real measured full timer-FIQ-dispatch cost -- see irq_tick_worst_
+  // us's own header comment in context_switch.S. Task #243's own
+  // measurement, semantics unchanged by the FIQ move (still "how long
+  // does the timer tick's own dispatch take"), just simpler now that
+  // this function is dedicated to exactly that case (no more sharing
+  // the entry/exit timestamps with an unrelated UART RX path).
+  let irq_t0: u32 = mmio_read_u32(TIMER_CLO);
+
+  let _ = scheduling_decision_prelude();
+
+  let timer_cs: i64 = TIMER_CS;
+  let timer_clo: i64 = TIMER_CLO;
+  let timer_c1: i64 = TIMER_C1;
+
+  // Acknowledge channel 1's match (write-1-to-clear) and reschedule
+  // the next one tick out (scheduler_tick_interval_us -- round 191,
+  // single source of truth shared with timer_ic_init), before doing
+  // anything else -- if the tick-handling work below ever took long
+  // enough to matter, the next deadline should already be armed, not
+  // computed late.
+  let _ = mmio_write_u32(timer_cs, 2 as u32);
+  let now: u32 = mmio_read_u32(timer_clo);
+  let interval: u32 = scheduler_tick_interval_us();
+  // BUG FIX (2026-11-06, real-HW kernelupload panic root-cause): `now`
+  // is a raw TIMER_CLO microsecond snapshot, which wraps every ~71.6
+  // minutes -- plain `+` traps in vani on that legitimate rollover
+  // (same reasoning as the TCP sequence-number wraparound fix above,
+  // rst_ack = wrapping_add(seg_seq, seg_len)). This call site runs on
+  // EVERY timer tick regardless of what else the system is doing, so
+  // it panics the whole board once per wrap, independent of USB/SD/
+  // kernelupload -- confirmed live via two real-HW kernelupload
+  // transfers that each panicked here after ~60-65 minutes of uptime,
+  // both resolving to this exact LR after rebuilding the exact commit
+  // the board was running.
+  let next: u32 = wrapping_add(now, interval);
+  let _ = mmio_write_u32(timer_c1, next);
+  let was_skip: u32 = mmio_read_u32(TICKLESS_ACTIVE);
+  let _ = mmio_write_u32(TICKLESS_ACTIVE, 0 as u32);   // 2026-12-01: a skip (if any) ended here
+  // 2026-11-30: start the next due HID interrupt-IN poll on DWC2 channel 2
+  // (kernel/usb_hidq.vani). Off = one load and a branch.
+  let _ = usb_hq_tick();
+
+  // ROUND 2026-09-18 (RTOS true-compliance pass, task #242): replenish
+  // this tick's UART RX IRQ budget -- see uart_rx_irq_budget's own
+  // header comment in boot/uart_rx_budget_state.S for the full
+  // sporadic-server design. If the previous tick's own budget got
+  // exhausted (a real sustained RX burst), the RX branch in irq_
+  // dispatch masked UART_IMSC's RXIM+RTIM bits to avoid a livelock --
+  // re-enable them now that a fresh budget exists, so the level-
+  // triggered condition (if still genuinely pending) can fire and get
+  // serviced again. 0x50, matching uart_rx_irq_init's own RXIM|RTIM
+  // value (task #324) -- re-enabling RXIM alone here would have
+  // silently reintroduced the exact single-byte-never-serviced bug
+  // that fix exists to close, just scoped to the much rarer budget-
+  // exhaustion path instead of every boot.
+  // 2026-11-30 Scheduler v2 P2: 1 ms tick. Catch-up is derived from time,
+  // not counted -- an SD write can mask interrupts for ~42 ms, so one
+  // interrupt may stand for many ticks (docs/SCHEDULER_V2_DESIGN.md 3.2).
+  let last_tick_clo: u32 = sched_last_tick_clo_get();
+  if last_tick_clo != (0 as u32) {
+    let el: u32 = wrapping_sub(now, last_tick_clo);
+    if was_skip == (0 as u32) {
+      // 2026-12-01: after a tickless catch-up this tick was programmed one
+      // interval after the catch-up, not on the last_tick_clo grid: measure
+      // the gap from the catch-up point (else a skip ended by an IRQ late
+      // in a tick period reads as a ~2 ms gap -- seen on real HW, nothing
+      // was masked)
+      let cu: u32 = mmio_read_u32(TL_CU);
+      let cu_rem: u32 = if cu != (0 as u32) { wrapping_sub(mmio_read_u32(TL_CU_X), (cu - (1 as u32)) * interval) } else { 0 as u32 };
+      let gap_el: u32 = if cu_rem < el { el - cu_rem } else { el };
+      let _ = rtprobe_tick_gap(gap_el, interval);   // 2026-12-01: latency probe diagnostics (an intentional tickless skip is not a gap)
+      if (gap_el >= (interval * (2 as u32))) && (el > mmio_read_u32(TL_GAP_WORST)) {
+        let _ = mmio_write_u32(TL_GAP_WORST, el);
+        let _ = mmio_write_u32(TL_GAP_CU, mmio_read_u32(TL_CU));
+        let _ = mmio_write_u32(TL_GAP_PROG, mmio_read_u32(TL_PROG));
+        let _ = mmio_write_u32(TL_GAP_X, mmio_read_u32(TL_CU_X));
+      }
+    }
+    if el >= (interval * (2 as u32)) {
+      let _ = scheduler_set_tick_count_test_only(wrapping_add(scheduler_get_tick_count(), (el / interval) - (1 as u32)));
+      if was_skip == (1 as u32) {
+        let _ = task_run_ticks_add_at(3 as u32, (el / interval) - (1 as u32));   // tickless skip: that time was idle
+      }
+    }
+  }
+  let _ = sched_last_tick_clo_set(now);
+  // Duties that are per-time, not per-tick (UART RX budget per 500 ms --
+  // unchanged bytes/s -- watchdog kick, kernel-upload stall detector) run
+  // every SCHED_SLOW_US of elapsed time.
+  let slow_due: i64 = if wrapping_sub(now, sched_slow_last_clo_get()) >= SCHED_SLOW_US { 1 } else { 0 };
+  if slow_due == 1 {
+  let _ = sched_slow_last_clo_set(now);
+  let _ = uart_rx_irq_budget_set(UART_RX_IRQ_BUDGET_PER_TICK as u32);
+  if uart_rx_deferred_get() == (1 as u32) {
+    let _ = mmio_write_u32(UART_IMSC, (mmio_read_u32(UART_IMSC) & (0x20 as u32)) | (0x50 as u32));   // keep TXIM
+    let _ = uart_rx_deferred_set(0 as u32);
+  }
+
+  // ROUND 2026-09-17: wired, gated by the same runtime-detected flag
+  // watchdog_arm's own header comment explains in full -- real hardware
+  // watchdogs cannot be armed here without permanently breaking every
+  // QEMU test run, so this stays off under QEMU and on automatically
+  // for an actual hardware deployment build (hardware_is_real_hw_get(),
+  // no manual flag to flip anymore -- see its own call site).
+  if hardware_is_real_hw_get() == (1 as u32) {
+    let _ = watchdog_kick();
+  }
+
+  // 2026-10-23 real-HW hang investigation (task #357 follow-up):
+  // independent, task_f-agnostic stall detector -- see
+  // kernelupload_watchdog_last_total_len's own header comment in
+  // boot/kernelupload_state.S for the full "why" this exists (a real
+  // continuous unpaced 3MB transfer went completely silent after
+  // ~131KB with NO existing diagnostic ever printing anything, then a
+  // genuine watchdog-triggered hard reset -- task_f's own 10s-
+  // inactivity check is stamped right before it calls into the code
+  // that then hangs, so it never gets back to the top of its own loop
+  // to notice). Pure reads of already-existing globals plus (only on
+  // the one-shot latch) a handful of uart_putc_nonblocking/uart_put_
+  // hex32_irq calls -- the SAME IRQ-safe-only primitives this
+  // function already uses for its own '.' tick character just below,
+  // no SD/peripheral access and no dhruva_prio_lock (uart_puts is NOT
+  // safe to call from FIQ context -- see its own header comment).
+  // `now` (TIMER_CLO microseconds) reused from just above rather than
+  // scheduler_get_tick_count(), so this has zero dependency on
+  // exactly when the scheduler's own tick counter advances relative
+  // to this function's own execution.
+  if kernelupload_stream_active_get() == (1 as u32) {
+    let wd_total_len: u32 = kernelupload_total_len_get();
+    let wd_last_len: u32 = kernelupload_watchdog_last_total_len_get();
+    if wd_total_len != wd_last_len {
+      let _ = kernelupload_watchdog_last_total_len_set(wd_total_len);
+      let _ = kernelupload_watchdog_last_progress_tick_set(now);
+      let _ = kernelupload_watchdog_stall_reported_set(0 as u32);
+    } else {
+      let wd_last_progress: u32 = kernelupload_watchdog_last_progress_tick_get();
+      // BUG FIX (found live, 2026-10-31, via a real ~2.5MB-in kernelupload
+      // panic on real hardware -- "integer overflow in u32 add" at this
+      // function's own LR, confirmed by rebuilding the exact commit the
+      // board was running and matching the address): now/wd_last_progress
+      // are both raw TIMER_CLO microsecond snapshots, which wrap every
+      // ~71.6 minutes -- plain `-` traps in vani (see e.g. the TCP
+      // retransmission math above, or the SD/USB bringup timeouts, which
+      // already use wrapping_sub for exactly this reason). This specific
+      // call site (added 2026-10-23 for the stall watchdog) was the one
+      // place that still used plain `-`, latent since then because
+      // nothing in QEMU ever runs long enough to cross a real wrap, and no
+      // real-HW kernelupload stream had previously spanned one either.
+      if wrapping_sub(now, wd_last_progress) > (5000000 as u32) {
+        if kernelupload_watchdog_stall_reported_get() == (0 as u32) {
+          let _ = kernelupload_watchdog_stall_reported_set(1 as u32);
+          let wd_cur_task: u32 = current_task_get();
+          let _ = uart_putc_nonblocking(10);
+          let _ = uart_putc_nonblocking(70);  // F
+          let _ = uart_putc_nonblocking(73);  // I
+          let _ = uart_putc_nonblocking(81);  // Q
+          let _ = uart_putc_nonblocking(87);  // W
+          let _ = uart_putc_nonblocking(68);  // D
+          let _ = uart_putc_nonblocking(32);  // ' '
+          let _ = uart_putc_nonblocking(83);  // S
+          let _ = uart_putc_nonblocking(84);  // T
+          let _ = uart_putc_nonblocking(65);  // A
+          let _ = uart_putc_nonblocking(76);  // L
+          let _ = uart_putc_nonblocking(76);  // L
+          let _ = uart_putc_nonblocking(32);  // ' '
+          let _ = uart_putc_nonblocking(116); // t
+          let _ = uart_putc_nonblocking(111); // o
+          let _ = uart_putc_nonblocking(116); // t
+          let _ = uart_putc_nonblocking(97);  // a
+          let _ = uart_putc_nonblocking(108); // l
+          let _ = uart_putc_nonblocking(61);  // =
+          let _ = uart_put_hex32_irq(wd_total_len);
+          let _ = uart_putc_nonblocking(32);  // ' '
+          let _ = uart_putc_nonblocking(116); // t
+          let _ = uart_putc_nonblocking(97);  // a
+          let _ = uart_putc_nonblocking(115); // s
+          let _ = uart_putc_nonblocking(107); // k
+          let _ = uart_putc_nonblocking(61);  // =
+          let _ = uart_put_hex32_irq(wd_cur_task);
+          let _ = uart_putc_nonblocking(32);  // ' '
+          let _ = uart_putc_nonblocking(99);  // c
+          let _ = uart_putc_nonblocking(101); // e
+          let _ = uart_putc_nonblocking(105); // i
+          let _ = uart_putc_nonblocking(108); // l
+          let _ = uart_putc_nonblocking(61);  // =
+          let _ = uart_put_hex32_irq(ceiling_depth_table_get_at(wd_cur_task));
+          // TRIMMED (2026-11-07, sibling of the TEMPDIAG2 ring-overflow
+          // find this round): this print had grown back to ~140 bytes
+          // (9 full 32-bit hex fields alone are 72 bytes, more than the
+          // 64-byte TX ring, before any label text) despite the SAME
+          // function's own 2026-10-23 comment already once trimming it
+          // for this exact reason and declaring "keeping this print
+          // short is now the priority" -- ep/irq/rxgap/overr/ctx/tick
+          // were added back afterward and blew back through that
+          // budget. Cut back to the 3 fields that most directly answer
+          // "why is kernelupload stalled" (total/task/ceil: is the
+          // transfer stuck, which task was running, is it holding a
+          // lock) -- rather than re-trim-and-hope, since this
+          // diagnostic only ever gets ONE shot (one-shot latch) and
+          // needs to survive intact exactly when a real stall happens.
+          let _ = uart_putc_nonblocking(13);
+          let _ = uart_putc_nonblocking(10);
+        }
+      }
+    }
+  }
+  }   // end slow duties (every SCHED_SLOW_US)
+  // Task #323 (2026-10-02, same-day regression fix): pump the TX
+  // ring's drain side EVERY tick, unconditionally -- see uart_tx_ring_
+  // drain_only's own header comment (boot/uart_tx_ring_state.S) for
+  // the full story. Gating the visible dot below also silently gated
+  // this ring's only idle-time drain pump, letting stale backlog bytes
+  // from any earlier print splice into later, unrelated output. Drain-
+  // only (no push), so a quiet tick enqueues nothing new.
+  let _ = uart_txq_tick();   // 2026-12-01: TX queue safety net (re-arm a lost TX interrupt)
+  //
+  // '.' instead of "tick\n": uart_puts's own wait loop makes it
+  // unboundable under #[wcet(...)] (see uart_putc_nonblocking's
+  // comment) -- a single best-effort byte keeps ticks visible in
+  // the log without reintroducing a blocking call to a hard-RT ISR.
+  // Task #319 (2026-10-02): gated behind boot_debug_enabled() like
+  // everything else this round -- same O(1) single-.bss-read shape
+  // uart_rx_deferred_get() above already proves fits this function's
+  // own #[wcet(cycles=130000)] budget. Only the VISIBLE character is
+  // gated here; the ring-drain pump above runs regardless (task #323).
+  if boot_debug_enabled() == 1 {
+    let _ = uart_putc_nonblocking(46);
+  }
+
+  // Round 62 (fault injection): `fault irqburst <n>` -- see
+  // fault_irqburst_take's own comment for exactly what this does
+  // and does NOT simulate. Jumps the clock forward by n EXTRA ticks
+  // before scheduler_switch_from_irq (called by our own caller,
+  // fiq_entry.S) does its normal +1 -- net effect, this tick's
+  // tick_count advances by n+1 instead of 1.
+  let irqburst_extra: u32 = fault_irqburst_take();
+  if irqburst_extra > (0 as u32) {
+    let _ = scheduler_set_tick_count_test_only(scheduler_get_tick_count() + irqburst_extra);
+  }
+
+  // Round 66: sample the running counters into the history ring buffer
+  // once per real tick -- ties "last N seconds" semantics to wall-clock
+  // ticks, not arbitrary IRQ frequency. scheduler_get_tick_count() is
+  // read fresh here rather than reusing anything already in scope --
+  // this project's own tick advance happens in scheduler_switch_from_
+  // irq, called by our own caller (fiq_entry.S) AFTER this function
+  // returns, so the value at this exact point is still last tick's
+  // count, one behind what this sample will actually represent by the
+  // time anything reads it back. Not a bug worth chasing: the counters
+  // sampled alongside it (context_switch/irq/prio_lock) are already
+  // exactly "as of now," and being one tick's worth of x-axis label
+  // behind them is a cosmetic granularity question, not a correctness
+  // one, for a "roughly what was activity like recently" query.
+  let _ = diag_ring_push(scheduler_get_tick_count(), context_switch_count_get() as u32, irq_count_get() as u32, prio_lock_count_get() as u32);
+
+  // Round 68 (this investigation): per-task stack overflow canary
+  // check (see boot/stack_canary.S's own header for the full "why").
+  // Same once-per-real-tick cadence as diag_ring_push just above --
+  // catches a breach within ~500ms of it happening and names the
+  // exact task, instead of the corruption silently propagating until
+  // it eventually surfaces as an unrelated wild-pointer crash
+  // arbitrarily far downstream, which is what made every one of this
+  // bug class's four prior incidents (round 9, 27, 60, 67) so hard to
+  // diagnose. A complementary, defense-in-depth layer alongside the
+  // real MMU guard pages every task stack now has (round 76/192,
+  // see stack_canary.S's own header for the full story and Gap A's
+  // 2026-09-17 live-verified fault-injection confirmation) -- this
+  // canary catches the rare "single write leaps clean over an entire
+  // 4KB guard page" case and gives a softer, per-task/per-tick
+  // diagnostic; the guard pages themselves are what genuinely
+  // PREVENT overflow now, not just detect it.
+  //
+  // ROUND 2026-09-17: dacr_open_all()'s one and only reason to exist
+  // is stack_canary_check_all's own cross-task read -- always
+  // correctly re-restricted by scheduler_pick_next before this
+  // exception ever returns to task-level code, same guarantee as
+  // before. ROUND 2026-09-18 (task #246): this whole function only
+  // ever runs for a real tick now (no more UART-RX sharing to avoid
+  // paying for), so there's no longer a reason to gate this behind a
+  // was_timer_tick check at all -- it's unconditional here by
+  // construction.
+  let _ = dacr_open_all();
+  let canary_breach: u32 = stack_canary_check_all();
+  if canary_breach != (0 as u32) {
+    // Fixed, unrolled sequence of single-byte non-blocking putc
+    // calls -- not uart_puts (blocking `while`, unbounded under
+    // #[wcet(...)], see uart_put_hex32_irq's own comment above for
+    // why) -- printing "CANARY mask=<hex> tick=<hex>\n" one
+    // hardcoded byte at a time.
+    let _ = uart_putc_nonblocking(67); // C
+    let _ = uart_putc_nonblocking(65); // A
+    let _ = uart_putc_nonblocking(78); // N
+    let _ = uart_putc_nonblocking(65); // A
+    let _ = uart_putc_nonblocking(82); // R
+    let _ = uart_putc_nonblocking(89); // Y
+    let _ = uart_putc_nonblocking(32); // ' '
+    let _ = uart_put_hex32_irq(canary_breach);
+    let _ = uart_putc_nonblocking(32); // ' '
+    let _ = uart_put_hex32_irq(scheduler_get_tick_count());
+    let _ = uart_putc_nonblocking(13); // '\r' -- see uart_putc_nonblocking's
+                                        // own comment: raw LF alone
+                                        // staircases on a live terminal,
+                                        // hand-added here to match the
+                                        // shell-echo path's own explicit
+                                        // CR+LF pattern a few hundred
+                                        // lines above, not centralized.
+    let _ = uart_putc_nonblocking(10); // '\n'
+  }
+
+  // 2026-12-01: tickless idle -- push the next tick out while only idle runs
+  let skip: u32 = tickless_idle_ticks();
+  let _ = mmio_write_u32(TL_CU, 0 as u32);
+  let _ = mmio_write_u32(TL_PROG, skip);
+  if skip >= (2 as u32) {
+    let _ = mmio_write_u32(timer_c1, wrapping_add(now, skip * interval));
+    let _ = mmio_write_u32(TICKLESS_ACTIVE, 1 as u32);
+    let _ = mmio_write_u32(TICKLESS_SKIPS, mmio_read_u32(TICKLESS_SKIPS) + (1 as u32));
+    let _ = mmio_write_u32(TICKLESS_SKIPPED, mmio_read_u32(TICKLESS_SKIPPED) + (skip - (1 as u32)));
+  }
+  let irq_t1: u32 = mmio_read_u32(TIMER_CLO);
+  // BUG FIX (2026-11-01): same sibling bug class as kernelupload_
+  // accumulate_bytes's own matching fix -- plain `-` on two TIMER_CLO
+  // microsecond snapshots, here on EVERY SINGLE IRQ for the system's
+  // entire uptime, not just during a kernelupload stream. The single
+  // highest-exposure site of this whole bug class: any board left
+  // running past a ~71.6-minute TIMER_CLO wrap boundary would
+  // eventually take an ordinary interrupt whose irq_t0/irq_t1 straddle
+  // it and panic, completely unrelated to whatever that interrupt
+  // actually was.
+  let irq_elapsed: u32 = wrapping_sub(irq_t1, irq_t0);
+  let _ = mmio_write_u32(TICK_COST_SUM, wrapping_add(mmio_read_u32(TICK_COST_SUM), irq_elapsed));
+  let _ = mmio_write_u32(TICK_COST_COUNT, wrapping_add(mmio_read_u32(TICK_COST_COUNT), 1 as u32));
+  let irq_worst: u32 = irq_tick_worst_us_get();
+  if irq_elapsed > irq_worst {
+    let _ = irq_tick_worst_us_set(irq_elapsed);
+  }
+  return 1;
+}
+
+// Task #318 follow-up (2026-10-02): the one check every gated self-
+// test call / tick dot / DIAG print below reads, reusing /config/
+// loglevel's own mask rather than inventing a second config file --
+// `write /config/loglevel 16` (or 20/28/etc. to combine with DEMO/GC)
+// before a reboot, or live via `write /dev/loglevel 16`/`dhdl set
+// loglevel 16`, turns the full verbose boot back on for active
+// diagnosis; anything else (no config file, or any value with bit 16
+// clear) is a clean, fast boot by default.
+fn boot_debug_enabled() -> i64 {
+  if (log_state_get_mask() & (16 as u32)) != (0 as u32) {
+    return 1;
+  }
+  return 0;
+}
+
+fn bcm2835_rng_init() -> i64 {
+  let _ = mmio_write_u32(RNG_STATUS, 0x40000 as u32);
+  let _ = mmio_write_u32(RNG_CTRL, 1 as u32);
+  return 0;
+}
+
+// Blocks until at least one word is available (RNG_STATUS bits
+// [31:24] != 0), then pops and returns it.
+//
+// ROOT-CAUSE FIX (2026-11-09, real-HW intermittent boot hang): this
+// was a genuinely UNBOUNDED spin -- no iteration cap, no wall-clock
+// bound, and (unlike every other potentially-long loop already fixed
+// this same round) not even a single watchdog_kick() call. Called 8
+// times, unconditionally, on EVERY boot (csprng_init(), right before
+// dharafs_crypto_key_init()'s own PBKDF2 call) -- if the hardware ring-
+// oscillator RNG is ever genuinely slow to produce its first word
+// (real entropy-accumulation timing varies boot to boot by design,
+// especially this soon after bcm2835_rng_init()'s own enable write),
+// this loop would spin with zero chance for the FIQ-driven watchdog
+// kick's own usual safety net to matter -- it doesn't need to, since
+// NOTHING here masks interrupts, but a genuinely stuck loop still
+// needs its OWN kick, same as pbkdf2_hmac_sha256's already-fixed
+// 10000-iteration loop (see that function's own "follow-up #7"
+// comment) and dwc2_wait_chan0_done (this same round). Live-reproduced:
+// boot hangs at a variable point around this exact call (BOOT DIAG
+// checkpoint 12, before checkpoint 13 ever prints) on some boots but
+// not others -- exactly the signature of a hardware-timing-dependent
+// stall with no bound, not a deterministic code bug. 2 seconds is
+// generous (a healthy RNG produces a word in microseconds); on
+// timeout, returns whatever RNG_DATA currently holds rather than
+// looping forever -- boot-time entropy seeding from 8 words, one
+// timed-out word degrades the seed's own entropy slightly in the
+// most pathological case, which is a vastly better outcome than an
+// unbounded hang or a real-HW watchdog reset.
+fn bcm2835_rng_read_word() -> u32 {
+  let rng_t0: u32 = mmio_read_u32(TIMER_CLO);
+  while ((mmio_read_u32(RNG_STATUS) >> (24 as u32)) == (0 as u32)) && (wrapping_sub(mmio_read_u32(TIMER_CLO), rng_t0) < (2000000 as u32)) {
+    if hardware_is_real_hw_get() == (1 as u32) {
+      let _ = watchdog_kick();
+    }
+  }
+  return mmio_read_u32(RNG_DATA);
+}
+

@@ -1,0 +1,1045 @@
+// kernel/drivers/uart/pl011.vani -- PL011 UART driver and console glue
+// (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
+
+// UART0 / PL011 (base 0x20201000)
+#[mmio(size=4)]
+const UART_DR: i64 = 0x20201000;
+
+// Receive Status Register / Error Clear Register (same address,
+// read=RSR status for the next char in the FIFO, write=clears FE/PE/
+// BE/OE unconditionally regardless of value written). Added for task
+// #355/#356's real-HW overrun finding (2026-10-15): a sustained,
+// near-line-rate `kernelupload stream` burst set UARTRIS's OERIS bit
+// (confirmed via a live register dump at the exact moment task_f's
+// own inactivity-abort fired -- ris=0x420, bit 10 set) and NOTHING in
+// this driver ever wrote here to clear it -- a genuine missing step
+// versus a complete UART driver, not previously needed because every
+// earlier caller (interactive typing, the old `chunk`-based upload)
+// never sustained anywhere near the throughput required to overrun
+// the PL011's own 16-byte RX FIFO in the first place.
+#[mmio(size=4)]
+const UART_RSR_ECR: i64 = 0x20201004;
+
+#[mmio(size=4)]
+const UART_FR: i64 = 0x20201018;
+
+#[mmio(size=4)]
+const UART_IBRD: i64 = 0x20201024;
+
+#[mmio(size=4)]
+const UART_FBRD: i64 = 0x20201028;
+
+#[mmio(size=4)]
+const UART_LCRH: i64 = 0x2020102C;
+
+#[mmio(size=4)]
+const UART_CR: i64 = 0x20201030;
+
+#[mmio(size=4)]
+const UART_IMSC: i64 = 0x20201038;
+
+// Raw Interrupt Status -- read-only, reflects the PL011's own live
+// interrupt-condition bits BEFORE masking (unlike UARTMIS, which
+// would read as 0 for anything masked out in IMSC). Added for task
+// #355/#356's own real-HW stall diagnostic (task_f's inactivity-
+// abort branch) -- reading this tells us whether RXRIS/RTRIS were
+// still asserting at the moment of a stall (IMSC fine but somehow
+// not being serviced) versus genuinely clear (no new bytes ever
+// reached the hardware FIFO at all).
+#[mmio(size=4)]
+const UART_RIS: i64 = 0x2020103C;
+
+#[mmio(size=4)]
+const UART_ICR: i64 = 0x20201044;
+
+// ROUND 2026-09-18 (task #242): UART RX interrupt work, bounded
+// against a real sporadic-server-style budget -- see uart_rx_irq_
+// budget's own header comment in boot/uart_rx_budget_state.S for the
+// full design.
+// TASK #352/#164 FOLLOW-UP (2026-10-12, real-HW finding): this constant's
+// own original comment (preserved below in spirit, corrected in fact)
+// assumed each service call could drain "up to 128 bytes" -- the
+// irq_dispatch RX loop's own defensive bound against shell_line_buf's
+// capacity, not a realistic per-call yield. The real PL011 hardware
+// FIFO is only 16 bytes deep; one service call can only ever find
+// what's ACTUALLY sitting in that 16-byte FIFO at entry time (the
+// 128-iteration poll just busy-waits through empty reads otherwise,
+// confirmed by reading irq_dispatch's own loop -- a `for` bound, not a
+// real drain amount). So the real per-tick ceiling with budget=4 was
+// 4*16=64 bytes, not the documented 512 -- confirmed live, the hard
+// way: a single `kernelupload chunk <96 hex chars>` line (~115 bytes)
+// and an unrelated bare 100-character test line BOTH wedged identically
+// at 56-58 characters in, every single time, with no recovery even
+// minutes later. Not merely delayed: once budget hits 0, irq_dispatch
+// masks UART_IMSC's RXIM/RTIM bits until the next tick's own replenish
+// (timer_tick_dispatch, confirmed correct) -- but while masked, any
+// MORE bytes arriving (the UART doesn't pause transmission) overflow
+// and are PERMANENTLY dropped at the 16-byte hardware FIFO itself, not
+// queued -- including, fatally, whatever byte happens to land there,
+// possibly the line's own terminating \r. The line's shell_line_buf
+// entry then waits forever for a \r that already arrived and was lost,
+// with every subsequent command's bytes silently appending onto that
+// same stuck, unterminated line instead of starting fresh -- exactly
+// the "permanently wedged, no amount of waiting recovers it" symptom
+// observed, as opposed to a merely slow one.
+//
+// ROOT-CAUSE FIX (2026-10-24, first-ever real-HW `wifikey chunk` test):
+// the "8 * 16 = 128, with no slack" sizing above was wrong about what
+// each entry actually drains. uart_rx_irq_init's own comment (above)
+// documents the REAL configured trigger level: RXIM fires at the
+// PL011's default of 1/8 FIFO = 2 bytes, not a full 16-byte FIFO --
+// 16 bytes/entry only happens if the CPU is slow enough to let the
+// FIFO fill further before the ISR actually runs, not the general
+// case for a fast-responding system draining a continuous burst. Live-
+// confirmed: a single 110-byte `wifikey chunk <96 hex chars>` command
+// (exactly the line length docs/HARDWARE_IN_LOOP.md's own chunk-size
+// choice was designed around) sent in one host-side burst silently
+// lost most of its bytes -- echo stopped dead partway through, no
+// terminating newline ever arrived, shell_line_ready never set, the
+// command never dispatched -- reproduced identically with
+// UART_DMA_ADOPT_FOR_REAL_HARDWARE at both 0 and 1, ruling out DMA and
+// confirming this budget as the real mechanism. The prior round's own
+// comment explicitly flagged this exact risk ("re-run schedulability
+// analysis... not done as part of this fix") and it was never
+// followed up on until this real-HW test finally exercised a line
+// long enough to expose it -- every earlier real-HW interactive
+// command this project ever typed was short enough (well under the
+// ~16-24 byte margin the flawed assumption accidentally still covered)
+// to never trip this gap.
+//
+// Corrected sizing: shell_line_buf's real 128-byte worst-case line, at
+// the REAL 2-byte trigger granularity, needs up to 128/2=64 entries in
+// the worst case (every entry draining only the trigger minimum,
+// never catching up to a full FIFO) -- 80 keeps that exact margin this
+// constant's own history already established (25% headroom over a
+// computed floor, not an arbitrary round number). Each entry's own
+// WCET stays fixed (irq_dispatch's `#[wcet(cycles=130000)]`, ~520us at
+// 250MHz, unchanged by this constant) -- worst-case aggregate RX-IRQ
+// time per 500ms tick rises from 8*520us=4.16ms to 80*520us=41.6ms,
+// still under 10% of the tick period and nowhere near HIGH/MEDIUM/
+// LOW's own declared deadlines (1500/500/1000ms) -- test/
+// schedulability_analysis.py's own real DhruvaOS task-set check
+// doesn't model this constant at all (it tracks GC/SD-write blocking
+// terms for HIGH/MEDIUM/LOW, not UART-IRQ entry count), so this bound
+// is argued directly here rather than re-asserted against a tool that
+// was never wired to it.
+const UART_RX_IRQ_BUDGET_PER_TICK: i64 = 80;
+
+fn uart_init() -> i64 {
+  let _ = uart_txq_init();   // 2026-12-01: empty TX queue, polled until uart_rx_irq_init
+  let _ = gpio_uart_alt_init();
+
+  // BUG (round 18 audit, 2026-08-28): gpio_uart_alt_init() just wrote
+  // GPIO peripheral registers (GPFSEL1/GPPUD/GPPUDCLK0, base
+  // 0x20200000) to mux pins 14/15 onto the PL011 UART -- the writes
+  // immediately below are the first access to a genuinely DIFFERENT
+  // peripheral (PL011 UART, base 0x20201000). Round 17's "same
+  // peripheral always arrives in-order" finding does NOT cover this:
+  // that finding only applies WITHIN one peripheral's own registers;
+  // this is exactly the case Broadcom's own BCM2835 guidance (see
+  // context_switch.S's mem_barrier comment) says DOES need a barrier
+  // -- "a memory write barrier before the first write to a
+  // peripheral" when switching from one peripheral to another. On
+  // real hardware, nothing guaranteed the GPIO mux write had actually
+  // landed before UART_CR/IBRD/FBRD/LCRH start programming a
+  // peripheral whose pins might not be routed yet. Invisible under
+  // QEMU for the same reason every other barrier gap in this project
+  // is: TCG never reorders anything.
+  let _ = mem_barrier();
+
+  let uart_cr: i64 = UART_CR;
+  let uart_icr: i64 = UART_ICR;
+  let uart_ibrd: i64 = UART_IBRD;
+  let uart_fbrd: i64 = UART_FBRD;
+  let uart_lcrh: i64 = UART_LCRH;
+
+  let _ = mmio_write_u32(uart_cr, 0 as u32);
+  let _ = mmio_write_u32(uart_icr, 0x7FF as u32);
+  // 115200 baud @ assumed 3MHz UART clock: IBRD=1, FBRD=40.
+  let _ = mmio_write_u32(uart_ibrd, 1 as u32);
+  let _ = mmio_write_u32(uart_fbrd, 40 as u32);
+  // 8 bits, no parity, 1 stop bit, FIFOs enabled.
+  let _ = mmio_write_u32(uart_lcrh, 0x70 as u32);
+  // Enable UART + TX + RX.
+  let _ = mmio_write_u32(uart_cr, 0x301 as u32);
+  return 0;
+}
+
+// Phase 4 -- UART0's own interrupt (RX FIFO non-empty), routed through
+// the same BCM2835 interrupt controller as the Phase 2 timer, but a
+// different GPU IRQ line (57, not 1) landing in the controller's
+// SECOND pending/enable register (IRQs 32-63), not the first --
+// confirmed against QEMU's own hw/arm/raspi_platform.h source rather
+// than assumed, the same discipline every other MMIO peripheral in
+// this project has needed. PL011 register offsets (IMSC/RIS/MIS/ICR)
+// are the standard ARM PrimeCell UART layout, not BCM2835-specific --
+// already load-bearing elsewhere in this file (uart_icr at the same
+// 0x44 offset used here, from uart_init/the existing TX path).
+fn uart_rx_irq_init() -> i64 {
+  let uart_imsc: i64 = UART_IMSC;
+  // Task #324 real-HW fix (2026-10-02, user-observed multi-second
+  // per-keystroke lag + intermittent command corruption): RXIM (bit 4)
+  // ALONE, as this project originally shipped it, only fires once the
+  // RX FIFO crosses its trigger level -- the PL011 default (1/8 of a
+  // 16-byte FIFO) is 2 BYTES, not 1, despite this file's own prior
+  // comment claiming "close enough to every keystroke." A single
+  // isolated byte (the common case for real human typing, where
+  // keystrokes arrive well under one at a time per RX-FIFO-threshold
+  // window) sits in the hardware FIFO UNSERVICED until a second byte
+  // happens to arrive and cross the threshold -- confirmed directly
+  // against Linux's own `drivers/tty/serial/amba-pl011.c` and
+  // corroborating reports (raspberrypi/pico-sdk#500, "UART interrupts
+  // incompletely enabled for FIFO mode"; Linux commit 9b96fbacda34,
+  // "to get an interrupt for the last few characters in FIFO mode, the
+  // receive timeout interrupt needs to be enabled"): every real PL011
+  // driver enables RTIM (bit 6, Receive Timeout Interrupt -- fires
+  // after ~32 bit periods of RX inactivity with at least one byte
+  // still in the FIFO) ALONGSIDE RXIM for exactly this reason. Without
+  // it, this project's own RX path silently stalled on any FIFO
+  // occupancy below 2 bytes -- real-HW-reproduced as 1-2+ second lag
+  // per keystroke and, worse, functional shell-line corruption when a
+  // command's own trailing byte(s) sat unserviced long enough to
+  // collide with whatever arrived next. Never caught under QEMU: that
+  // model's own UART behavioral emulation doesn't reproduce real FIFO-
+  // trigger-level timing at all. RXIM|RTIM = 0x10|0x40 = 0x50.
+  let _ = mmio_write_u32(uart_imsc, 0x50 as u32);
+
+  let ic_enable2: i64 = IC_ENABLE2;
+  // GPU IRQ 57 (UART0) is bit 25 of the controller's second
+  // enable/pending register group (IRQs 32-63).
+  let _ = mmio_write_u32(ic_enable2, 0x02000000 as u32);
+  let _ = uart_txq_set_ready(1 as u32);   // 2026-12-01: TX queue now interrupt-driven
+  return 0;
+}
+
+fn uart_putc(c: i64) -> i64 {
+  // Task #317 follow-up (2026-10-02): checked FIRST, before any real
+  // hardware access -- see boot/uart_capture_state.S's own header
+  // comment for the full design. Captures the logical byte as-is,
+  // deliberately bypassing the CR-before-LF step below entirely: that
+  // step exists only to adapt a logical '\n' for a real raw terminal,
+  // and a captured buffer gets REPLAYED through this same function
+  // later (dharafs_print_data, not in capture mode), where the CR
+  // adaptation naturally re-applies correctly on its own -- doing it
+  // twice would double every newline in the final printed output.
+  if uart_capture_get_active() == (1 as u32) {
+    let cur_len: u32 = uart_capture_get_len();
+    let cur_cap: u32 = uart_capture_get_cap();
+    if cur_len < cur_cap {
+      let cap_buf: mut ref i64 = uart_capture_get_buf_ptr();
+      let _ = buf_write_byte(cap_buf, cur_len, c as u32);
+      let _ = uart_capture_set_len(cur_len + (1 as u32));
+    }
+    return 0;
+  }
+  // 2026-12-01: bytes go into the interrupt-driven TX queue
+  // (boot/uart_txq.S) -- no PIO wait on the wire, no DMA, no ceiling.
+  let _ = con_putc(c as u32);   // HDMI console mirror (kernel/ui/ui.vani), no-op when off
+  return uart_txq_put(c as u32);
+}
+
+// Best-effort, WCET-safe single-char write for hard-RT contexts.
+// ROUND 2026-09-16: no longer writes the hardware FIFO directly --
+// pushes into uart_tx_ring_push_and_drain's own ring buffer instead
+// (an O(1), always-bounded operation, no MMIO status wait needed in
+// vani code at all -- see boot/uart_tx_ring_state.S's own header
+// comment for the full root-cause writeup and why the push+drain
+// logic lives there as one combined assembly routine rather than
+// separate vani-level accessor calls). Fixes a real, previously-
+// undiagnosed bug: the OLD "check FIFO once, silently drop if full"
+// behavior was a correct tradeoff for this function's original
+// callers (the timer-tick '.' dot, the CANARY diagnostic) but broke
+// command-line ECHO (round 72's own reuse of this same function)
+// under real FIFO contention -- a genuinely dropped byte in user-
+// visible output, not a harmless missed debug character. Still
+// cannot block -- still fully WCET-provable, just no longer silently
+// lossy under ordinary contention (only drops if the ring itself is
+// full, a 64-byte buffer versus the hardware FIFO's own 16 bytes).
+
+// 2026-12-01: TX queue (boot/uart_txq.S) helpers.
+const UART_TXQ_MAX_WAITS: i64 = 4000;
+
+// The queue is full: let it drain. A task (USR mode) sleeps one tick so
+// lower-priority work keeps running; privileged code (boot, before the
+// scheduler) drains by polling instead.
+fn uart_txq_wait_room() -> i64 {
+  if uart_cpu_is_usr() == (1 as u32) {
+    return task_sleep_ticks(1);   // direct: keeps 512-byte demo-task stacks within budget
+  }
+  return uart_txq_flush_sync();
+}
+
+fn uart_txq_put(c: u32) -> i64 {
+  let tries: i64 = 0;
+  while tries < UART_TXQ_MAX_WAITS {
+    if uart_txq_push(c) == (0 as u32) {
+      return 0;
+    }
+    let _ = uart_txq_wait_room();
+    tries = tries + 1;
+  }
+  return uart_txq_drop_count_bump();
+}
+
+// 2026-11-30: NOT mirrored to the HDMI console -- this is the interrupt-
+// safe print path (WCET-bounded callers: uart_puts_bounded, the UART RX
+// echo inside irq_dispatch). Keyboard echo is mirrored by ui_shell_inject
+// in task context instead.
+fn uart_putc_nonblocking(c: i64) -> i64 {
+  // 2026-12-01: one push into the TX queue; dropped (and counted) if full.
+  // A single assembly call per byte: irq_dispatch's RX echo runs this up
+  // to 128 x per interrupt under a 130000-cycle WCET budget.
+  return uart_txq_push_nb(c as u32);
+}
+
+// Bounded, non-blocking hex-digit printer for hard-RT contexts (this
+// project's own irq_dispatch's stack-canary check is the only caller
+// as of round 68). uart_put_hex32 below deliberately uses blocking
+// uart_putc inside a `while` loop -- exactly the "unbounded under
+// #[wcet(...)]" problem irq_dispatch's own UART RX FIFO drain comment
+// already documents in full (only a `for i from LOW to HIGH` range
+// loop, not `while`, carries a statically-known trip count the WCET
+// estimator can multiply through), so it can't be reused here. Same
+// best-effort trade-off as uart_putc_nonblocking itself: a nibble is
+// silently dropped if the UART's TX FIFO happens to be full at that
+// exact instant -- already accepted project-wide for anything printed
+// from IRQ context.
+fn uart_put_hex32_irq(v: u32) -> i64 {
+  for shift_idx from 0 to 8 {
+    let shift: u32 = (28 - (shift_idx * 4)) as u32;
+    let nibble: u32 = (v >> shift) & (0xF as u32);
+    let n: i64 = nibble as i64;
+    if n < 10 {
+      let _ = uart_putc_nonblocking(48 + n);
+    } else {
+      let _ = uart_putc_nonblocking(55 + n);
+    }
+  }
+  let _ = uart_txq_kick_nb();   // send the batch (see uart_txq_push_nb)
+  return 0;
+}
+
+// TASK #185 FIX (2026-09-14): uart_puts had no mutual exclusion across
+// tasks -- found live as a side effect of round 184's own scheduler-
+// aging demo, which reliably produced byte-for-byte interleaved output
+// between two tasks' own uart_puts calls (each call's own uart_putc
+// loop could be preempted mid-string by another task's own call to
+// this same function). Fixed with this project's own established
+// priority-CEILING protocol (dhruva_prio_lock/unlock,
+// boot/context_switch.S) -- boosting to ceiling 0 (HIGH's own
+// priority, the highest in the system) for the duration of the print
+// makes this task un-preemptible by anything, matching the exact
+// "entering critical section" pattern already used elsewhere in this
+// project for other shared resources. Unlike dhruva_mutex_lock, this
+// primitive is unconditional (no wait queue, no context switch, ever)
+// -- confirmed safe to call from single-threaded pre-scheduler boot
+// code too, not just from real tasks post-start_multitasking.
+// current_eff_prio() snapshots this task's OWN priority before the
+// boost so it restores to the correct value regardless of caller (a
+// hardcoded restore constant, the pattern this project's own demo
+// tasks use for a KNOWN fixed base priority, wouldn't work here since
+// uart_puts is called from every task at every priority level).
+//
+// Deliberately scoped to uart_puts ONLY, not swept across every other
+// uart_put_* helper (uart_put_hex32/uart_put_i64/uart_put_hex_byte/
+// uart_put_ip) despite those having the exact same theoretical race:
+// those are also called from abort_report_data/abort_report_prefetch
+// (vectors.S's own Data/Prefetch Abort handlers, running in exception
+// context whose entire job is reporting corruption reliably even when
+// other state is already broken). dhruva_prio_lock/unlock write
+// eff_prio_table[current_task] -- a WRITE through current_task as an
+// array index, not just a read -- and if the very corruption that
+// caused the fault happened to also corrupt current_task itself, that
+// write becomes a new wild-write risk introduced BY this fix, in
+// exactly the one path that must never gain new failure modes. The
+// confirmed, reproduced bug (round 184) was specifically uart_puts
+// racing with uart_puts; fixing exactly that without extending new
+// risk into the fault handler is the right scope for this round.
+// ROUND 2026-09-17 (task #219-222): shell echo task-preemption
+// interleave gap. shell_echo_char (round 72) runs entirely inside
+// irq_dispatch, one UART RX interrupt at a time -- each interrupt's own
+// echo work is atomic (irq_dispatch has no re-entrancy), but genuinely
+// SEPARATE keystrokes arrive as genuinely SEPARATE interrupts, with
+// real task-level code (including other tasks' own uart_puts calls)
+// running normally in the real time between them -- exactly like any
+// two independent writers sharing one tty. Confirmed via a deliberate
+// live repro (byte-at-a-time typing under QEMU) that this can glue an
+// unrelated task's ENTIRE message directly onto the tail of a still-
+// being-typed command with ZERO separator (e.g. "ping 0.0.0.0LOW:
+// locked, entering critical section") when that message's own
+// uart_puts call happens to run in the gap between two keystrokes.
+//
+// Confirmed, directly from shell_rx_push_char's own code (boot/
+// shell_state.S), that this is COSMETIC ONLY: it only touches
+// shell_line_buf/shell_line_len/shell_line_ready, a data path entirely
+// separate from shell_echo_char/uart_putc_nonblocking (the DISPLAY
+// path) -- an interleaved async message can garble what's SHOWN on the
+// terminal but can never corrupt the command the shell actually
+// receives and executes (the same live repro's own "PING 0.0.0.0" /
+// "reply from 0.0.0.0 seq=1" response, appearing right after the
+// glued-together line, proves the command still ran exactly as typed).
+// That ruled out a scheduling-level redesign (e.g. making a whole
+// human-paced command line non-preemptible, which the project's own
+// prior analysis already correctly rejected -- it would starve every
+// other task for as long as a human takes to type) in favor of the
+// much smaller fix actually needed: a display-ordering nicety, not a
+// correctness fix.
+//
+// Fix: before printing, check whether a command is currently mid-typing
+// (buffered but not yet submitted -- shell_line_ready()==0 AND
+// shell_get_line_len()>0). If so, break to a fresh line first so this
+// message can never glue onto the tail of the user's own not-yet-
+// finished input. Deliberately does NOT attempt to redraw/replay the
+// in-progress line afterward -- shell_line_buf holds the RAW typed
+// bytes even during su/passwd password suppression (shell_echo_char
+// deliberately never echoes those characters at all, not even as
+// asterisks -- see its own header comment), so reprinting it verbatim
+// would leak a password onto the screen. The user's own held keystrokes
+// remain completely intact internally regardless (this only affects
+// what's momentarily visible), and they simply keep typing normally --
+// no different from any other tty where an async writer's output
+// doesn't redraw your shell's own readline buffer either.
+//
+// Both accessor reads happen inside the SAME dhruva_prio_lock(0)
+// section as the message itself (not a separate lock/unlock pair) so
+// the break and the message stay one atomic unit -- otherwise another
+// task's own uart_puts could still interleave between the break and
+// this message, reintroducing a narrower version of the same gap one
+// level down.
+//
+// KNOWN RESIDUAL GAP, found live while verifying this fix: callers that
+// build ONE logical line out of SEVERAL separate uart_puts calls (e.g.
+// governor_step's "GOVERNOR: step ready=...desired_mhz=...apply_
+// status=..." -- 5 separate calls, interleaved with unprotected uart_
+// put_i64 calls in between) now get a break inserted before EACH piece
+// if a shell line is still mid-typing across the whole sequence,
+// fragmenting what used to print as one line into several. This is a
+// real but strictly SMALLER problem than before this fix (the user's
+// own typed command still never gets glued into; only an unrelated
+// task's own already-multi-call print fragments further) and is a
+// symptom of a separate, PRE-EXISTING gap task #185 deliberately scoped
+// out at the time ("Deliberately scoped to uart_puts ONLY, not swept
+// across every other uart_put_* helper" -- see that fix's own comment
+// above uart_puts): uart_put_i64/uart_put_hex32/etc. have no mutual
+// exclusion of their own, so a multi-call print built from them was
+// already vulnerable to a DIFFERENT task's own full message interleaving
+// between its pieces, with or without this round's own change. Not
+// fixed here -- consolidating every such multi-call print site into a
+// single uart_puts call (or giving uart_put_i64/etc. their own locking)
+// is a real, separate, larger cleanup outside this task's own scope
+// (shell-echo-vs-typed-command interleaving specifically), left for a
+// future round if it turns out to matter in practice.
+// Task #317 follow-up (2026-10-02): starts/stops uart_putc's own
+// capture mode. NOT mutual-exclusion-safe on their own -- see boot/
+// uart_capture_state.S's own header comment; callers must wrap the
+// whole begin/call/end sequence in dhruva_prio_lock(0)/_unlock
+// themselves (dhdl_call_by_id_captured below is the one real caller
+// that does this correctly).
+fn uart_capture_begin(buf: mut ref i64, cap: u32) -> i64 {
+  let _ = uart_capture_set_buf_ptr(buf);
+  let _ = uart_capture_set_cap(cap);
+  let _ = uart_capture_set_len(0 as u32);
+  let _ = uart_capture_set_active(1 as u32);
+  return 0;
+}
+
+fn uart_capture_end() -> i64 {
+  let _ = uart_capture_set_active(0 as u32);
+  return uart_capture_get_len() as i64;
+}
+
+// Task #357 (adopts boot/dma_uart_state.S's own proven-but-previously-
+// diagnostic-only DMA TX for real, bulk output): below UART_DMA_MIN_
+// LEN, DMA's own setup cost (populate an 8-word CB, kick CS.ACTIVE,
+// several mem_barrier round trips) isn't worth it for a string that
+// already fits inside the hardware's own 16-byte FIFO with little or
+// no wait -- 8 is half that FIFO depth, a deliberate margin rather
+// than the full 16, since the plain PIO loop below is already cheap
+// at this size and simpler is better when there's nothing real to
+// gain. UART_DMA_SCRATCH_CAP (512) is this project's own established
+// "generous costs nothing for a one-time persistent buffer" margin
+// over the longest single uart_puts string literal actually measured
+// in this file today (257 bytes) -- see uart_dma_scratch_addr's own
+// comment (boot/scratch_state.S). A string outside [MIN, CAP], or any
+// call before uart_dma_ready_set(1) has run (every uart_puts call
+// before this project's own single "allocate all scratch buffers"
+// init point in kernel_main, which is itself well after many boot
+// checkpoints' own uart_puts calls), falls through to the exact same
+// byte-by-byte uart_putc loop this function has always used -- never
+// a correctness requirement, only a performance one, so there is
+// always a safe, already-proven fallback.
+//
+// UART_DMA_ADOPT_FOR_REAL_HARDWARE gates the DMA branch itself,
+// default 0 (checked-in behavior unchanged -- plain PIO always).
+// Found live, 2026-10-16: with boot_debug_enabled() forced on to
+// directly compare against dma_uart_tx_self_test's own ALREADY-
+// working call (same dma_uart_tx_start/_busy, called directly with
+// its own small fixed buffer, not through this function), THIS
+// function's own first real call under QEMU hits "qemu-system-arm:
+// warning: Blocked re-entrant IO on MemoryRegion: bcm2835-dma at
+// addr: 0x0" and the whole system hangs -- confirmed via a clean A/B:
+// disabling only this function's own DMA branch (UART_DMA_MIN_LEN set
+// past any real string length) let the SAME self-test run successfully
+// moments later in the identical boot, proving the underlying driver
+// itself is sound and the gap is specific to this call site/context
+// under QEMU's own bcm2835-dma model, not a general QEMU DMA-to-
+// peripheral limitation -- joining SDHOST/GPIO-pull on this project's
+// own "untestable under QEMU, real-HW-only" list (corrects this same
+// file's own earlier, unverified claim that QEMU's model fully
+// supports this). Real root cause not yet isolated (plausibly QEMU's
+// own device-level re-entrancy guard tripping on the DMA engine's own
+// completion path, not necessarily anything wrong in boot/dma_uart_
+// state.S's own CB/CS mechanics) -- real-hardware trial is the next
+// step, gated here exactly like every other real-HW-only feature in
+// this codebase (WATCHDOG_ENABLE_FOR_REAL_HARDWARE etc.) rather than
+// risking the QEMU regression baseline chasing a QEMU-specific
+// dispatch quirk further.
+const UART_DMA_ADOPT_FOR_REAL_HARDWARE: i64 = 1;
+
+const UART_DMA_MIN_LEN: i64 = 8;
+
+const UART_DMA_SCRATCH_CAP: i64 = 512;
+
+fn uart_puts(s: Str) -> i64 {
+  // 2026-12-01: no dhruva_prio_lock(0) any more. The old version held the
+  // highest ceiling while bytes went out on the wire (~87 us each at
+  // 115200), blocking every task -- hard-RT included -- for milliseconds
+  // per line. Now the whole string is copied into the TX queue inside one
+  // short masked section (boot/uart_txq.S, <= 256 bytes per section) and
+  // the PL011 TX interrupt sends it. A line stays atomic unless the
+  // 16 KB queue is full, in which case the caller waits (outside any
+  // lock) and continues.
+  if (shell_get_line_ready() == (0 as u32)) && (shell_get_line_len() > (0 as u32)) {
+    let _ = uart_putc(13);
+    let _ = uart_putc(10);
+  }
+  let n: i64 = str_len_bytes(s);
+  if uart_capture_get_active() == (1 as u32) {
+    let ci: i64 = 0;
+    while ci < n {
+      let _ = uart_putc(str_byte_at(s, ci));
+      ci = ci + 1;
+    }
+    return 0;
+  }
+  if ui_mode_get() != (0 as u32) {
+    let mi: i64 = 0;
+    while mi < n {
+      let _ = con_putc(str_byte_at(s, mi) as u32);
+      mi = mi + 1;
+    }
+  }
+  let off: u32 = 0 as u32;
+  let tries: i64 = 0;
+  while ((off as i64) < n) && (tries < UART_TXQ_MAX_WAITS) {
+    let next: u32 = uart_txq_puts_from(s, off);
+    if next == off {
+      let _ = uart_txq_wait_room();
+      tries = tries + 1;
+    }
+    off = next;
+  }
+  if (off as i64) < n {
+    let _ = uart_txq_drop_count_bump();
+  }
+  return 0;
+}
+
+// ROUND 2026-09-17 (RTOS/DharaFS safety-certification audit, gap
+// #235): a genuinely WCET-safe print primitive, for #[wcet(...)]-
+// tagged task bodies that need to print status output without losing
+// their own compiler-enforced cycle bound. Plain `uart_puts` can NEVER
+// pass a #[wcet(...)] check -- confirmed empirically, not assumed: its
+// own `while i < n` string-length loop (n = the real, data-dependent
+// string length) is unconditionally treated as unbounded by vani's
+// static estimator, and #[wcet(...)] performs TRANSITIVE call-graph
+// analysis, so ANY caller of uart_puts inherits that same rejection.
+// Even a `for` loop bounded by a runtime PARAMETER doesn't help --
+// the estimator's own error message is explicit that the bound must
+// be a real compile-time constant ("a non-const-bound `for` loop" is
+// listed as its own separate unbounded case).
+//
+// Fix: a FIXED, compile-time-constant iteration count (matching
+// irq_dispatch's own proven pattern -- `for i from 0 to 128`, an `if`
+// guard inside skipping iterations past the real content instead of a
+// `break`, since this project has no prior example of `break` inside a
+// `for` loop to trust). UART_PUTS_BOUNDED_MAX_LEN (96) comfortably
+// covers every current demo-task message (the longest today is 78
+// characters, MUTEX-LOW's own hold-notice) -- a real, disclosed
+// tradeoff: a caller-supplied string longer than 96 bytes is silently
+// truncated, not an error, matching this project's own established
+// "correctness first, but a print truncation is not a correctness
+// bug" bar (nothing safety-relevant is ever communicated ONLY through
+// a status message this function would print). Uses uart_putc_
+// nonblocking, not blocking uart_putc, for the exact same reason
+// irq_dispatch itself does (see that function's own comment) --
+// uart_putc's own FIFO-full wait loop has no static bound either.
+// Keeps the SAME dhruva_prio_lock(0) cross-task mutual exclusion
+// (task #185) and shell-echo-interleave-gap newline-break (task #219)
+// real uart_puts already has -- a WCET-safe print path is worthless if
+// it reintroduces either of those two already-fixed real bugs.
+const UART_PUTS_BOUNDED_MAX_LEN: i64 = 96;
+
+// 2026-12-01: the UART TX queue is vani now (was an asm extern at a flat 10 cycles): every queued byte is counted (~500 model cycles: IRQ mask, ring checks, CR/LF), plus one FIFO top-up per call
+#[wcet(cycles=54000)]
+fn uart_puts_bounded(s: Str) -> i64 {
+  let saved_prio: u32 = current_eff_prio();
+  let _ = dhruva_prio_lock(0);
+  if (shell_get_line_ready() == (0 as u32)) && (shell_get_line_len() > (0 as u32)) {
+    let _ = uart_putc_nonblocking(13);
+    let _ = uart_putc_nonblocking(10);
+  }
+  let n: i64 = str_len_bytes(s);
+  for i from 0 to UART_PUTS_BOUNDED_MAX_LEN {
+    if i < n {
+      let b: i64 = str_byte_at(s, i);
+      let _ = uart_putc_nonblocking(b);
+    }
+  }
+  let _ = dhruva_prio_unlock(saved_prio as i64);
+  let _ = uart_txq_kick_nb();   // send the batch (see uart_txq_push_nb)
+  return 0;
+}
+
+// Debug helper for bringing up new MMIO peripherals (Phase 3's SD
+// driver first): print a u32 as 8 hex digits, most-significant nibble
+// first. Not on any hard-RT path, so plain uart_putc's blocking wait
+// is fine here (unlike irq_dispatch's uart_putc_nonblocking).
+fn uart_put_hex32(v: u32) -> i64 {
+  let shift: i64 = 28;
+  while shift >= 0 {
+    let nibble: u32 = (v >> (shift as u32)) & (0xF as u32);
+    let n: i64 = nibble as i64;
+    if n < 10 {
+      let _ = uart_putc(48 + n);
+    } else {
+      let _ = uart_putc(55 + n);
+    }
+    shift = shift - 4;
+  }
+  return 0;
+}
+
+// Round 28: same nibble-printing logic as uart_put_hex32 right above,
+// just two digits instead of eight -- needed for MAC address
+// formatting (AA:BB:CC:DD:EE:FF), where a full 32-bit-wide print
+// would be wrong for a single byte.
+fn uart_put_hex_byte(v: u32) -> i64 {
+  let shift: i64 = 4;
+  while shift >= 0 {
+    let nibble: u32 = (v >> (shift as u32)) & (0xF as u32);
+    let n: i64 = nibble as i64;
+    if n < 10 {
+      let _ = uart_putc(48 + n);
+    } else {
+      let _ = uart_putc(55 + n);
+    }
+    shift = shift - 4;
+  }
+  return 0;
+}
+
+// Task #10: decimal (not hex) printer for eval's results -- a
+// calculator that only ever prints hex isn't a useful demo. Iterative,
+// not recursive (build the digit string in reverse into a scratch
+// buffer, then print it forwards): this project's vani v1 checkers
+// have already shown real friction with anything not statically
+// bounded (see eval_expr_raw's own header comment), so a fixed-size
+// scratch buffer (24 bytes -- comfortably more than i64's own max 20
+// decimal digits plus a sign) sidesteps the question entirely rather
+// than relying on however deep vani's recursion support actually goes.
+// BUG (round 6 audit, 2026-08-27): this function used to negate the
+// whole value up front (`value = 0 - value`) to convert a negative
+// input into the positive domain before building its digit string.
+// i64::MIN is the one i64 value whose own negation overflows -- its
+// magnitude (9223372036854775808) is one more than i64::MAX can hold
+// -- and unconditionally executing an operation that can overflow,
+// rather than checking first, is the exact bug class round 2's audit
+// spent a whole pass closing in eval_apply (see i64_mul_would_overflow's
+// own comment): confirmed live against the real vani-compiler on this
+// target that negating i64::MIN panics ("integer overflow in int64_t
+// sub") in `vanic run`'s own interpreter, and this project has already
+// separately confirmed that same trap's firing behavior is inconsistent
+// between that interpreted context and the actual llc-compiled ARM
+// object code this kernel ships as -- meaning the realistic outcomes
+// here were either a silent wrong answer (a wraparound negation stays
+// negative, so the digit loop below would never run, printing "-0"
+// instead of "-9223372036854775808") or a full kernel hang
+// (runtime_stubs.c's exit() is an infinite halt loop with no OS to
+// return to). No caller passes i64::MIN today, but this is a general-
+// purpose print helper used throughout the codebase -- worth closing
+// before some future caller does.
+//
+// Fixed by working in the NEGATIVE domain throughout instead: a
+// negative value's own quotient and remainder by 10 always shrink in
+// magnitude (never grow), so neither can ever land on something i64
+// can't represent, and the single-digit remainder negated at the very
+// end (`0 - d`, d always in [-9, 0]) never comes close to overflowing
+// either. This avoids ever negating the full value, so i64::MIN prints
+// correctly with no special-case needed.
+fn uart_put_i64(v: i64) -> i64 {
+  let is_neg: i64 = 0;
+  if v < 0 {
+    is_neg = 1;
+  }
+  let neg_value: i64 = v;
+  if v > 0 {
+    neg_value = 0 - v;
+  }
+  let digits: mut ref i64 = uart_digits_scratch_get();
+  let n: i64 = 0;
+  if neg_value == 0 {
+    let _ = buf_write_byte(digits, 0 as u32, 48 as u32);
+    n = 1;
+  } else {
+    while neg_value < 0 {
+      let d: i64 = 0 - (neg_value - ((neg_value / 10) * 10));
+      let _ = buf_write_byte(digits, n as u32, (48 + d) as u32);
+      n = n + 1;
+      neg_value = neg_value / 10;
+    }
+  }
+  if is_neg == 1 {
+    let _ = uart_putc(45); // '-'
+  }
+  let i: i64 = n - 1;
+  while i >= 0 {
+    let c: u32 = buf_read_byte(digits, i as u32);
+    let _ = uart_putc(c as i64);
+    i = i - 1;
+  }
+  return 0;
+}
+
+const UART_PUT_I64_BOUNDED_MAX_DIGITS: i64 = 20;
+
+// ROUND 2026-09-17 (Gap #235): bounded counterpart to uart_put_i64,
+// needed because governor_step (called from task_d's new WCET-tagged
+// wake body) prints a ready/desired/status summary via uart_put_i64,
+// and uart_put_i64's own two `while` loops (digit extraction, then
+// digit-reversal print) are exactly the same "unbounded, transitively
+// poisons any caller" problem uart_puts already had -- same fix shape
+// as uart_puts_bounded: swap `while` for a compile-time-bound
+// `for i from 0 to N { if ... }` loop, and uart_putc for
+// uart_putc_nonblocking. i64's max magnitude is 19 digits
+// (9223372036854775807), so 20 safely covers every value.
+#[no_heap]
+// 2026-12-01: the UART TX queue is vani now (was an asm extern at a flat 10 cycles): every queued byte is counted (~500 model cycles: IRQ mask, ring checks, CR/LF), plus one FIFO top-up per call
+#[wcet(cycles=18000)]
+fn uart_put_i64_bounded(v: i64) -> i64 {
+  let is_neg: i64 = 0;
+  if v < 0 {
+    is_neg = 1;
+  }
+  let neg_value: i64 = v;
+  if v > 0 {
+    neg_value = 0 - v;
+  }
+  let digits: mut ref i64 = uart_digits_scratch_get();
+  let n: i64 = 0;
+  if neg_value == 0 {
+    let _ = buf_write_byte(digits, 0 as u32, 48 as u32);
+    n = 1;
+  } else {
+    for i from 0 to UART_PUT_I64_BOUNDED_MAX_DIGITS {
+      if neg_value < 0 {
+        let d: i64 = 0 - (neg_value - ((neg_value / 10) * 10));
+        let _ = buf_write_byte(digits, n as u32, (48 + d) as u32);
+        n = n + 1;
+        neg_value = neg_value / 10;
+      }
+    }
+  }
+  if is_neg == 1 {
+    let _ = uart_putc_nonblocking(45); // '-'
+  }
+  for j from 0 to UART_PUT_I64_BOUNDED_MAX_DIGITS {
+    let idx: i64 = n - 1 - j;
+    if idx >= 0 {
+      let c: u32 = buf_read_byte(digits, idx as u32);
+      let _ = uart_putc_nonblocking(c as i64);
+    }
+  }
+  let _ = uart_txq_kick_nb();   // send the batch (see uart_txq_push_nb)
+  return 0;
+}
+
+// Receives the oldest pending frame into out_buf, returning its
+// length, or -1 if nothing is queued OR the queued frame is larger
+// than max_len (see below).
+//
+// BUG (found via audit, 2026-08-27, same shape as round 1's socket_
+// udp_recv/tcp_conn_handle_segment fixes, just one layer lower): this
+// used to copy up to 512 bytes (a queued frame's real length, valid
+// per netif_send_frame's own 512-byte-slot check) into out_buf with
+// no idea how big out_buf actually is. Every current caller happens
+// to either use a 512-byte buffer (matching the slot size exactly) or
+// a smaller one paired with self-generated traffic that never
+// actually exceeds it -- but that's a property of today's callers,
+// not something this function itself ever enforced. Since all netif
+// traffic shares ONE queue, nothing stops a future/different sender's
+// larger frame from being the next one a smaller-buffered caller
+// dequeues. max_len is now required (no way to ask a dhruva_alloc_
+// bytes result its own size at runtime) and a too-large frame is
+// dropped (dequeued, not left stuck blocking the queue forever) and
+// reported as -1, same "reject, don't guess/truncate" posture as
+// every other bounds check this project's networking layer uses.
+// Round 56: CDC-ECM RX dispatch. Reads bulk_in_mps-sized chunks in a
+// loop, accumulating into out_buf, until a SHORT packet (< mps) comes
+// back -- CDC-ECM's own short-packet-terminates-the-frame convention
+// (confirmed against QEMU's hw/usb/dev-network.c usb_net_handle_
+// datain, the non-RNDIS branch), mirroring netif_send_frame's own TX
+// side of the same convention. dwc2_net_bulk_in's own -1 return (NAK/
+// timeout/error, all indistinguishable at this driver's level) means
+// "nothing to receive right now" when it happens on the FIRST chunk of
+// a poll (the overwhelmingly common case -- most polls find nothing
+// waiting), which is the expected non-blocking "no frame ready" signal
+// every caller of netif_recv_frame already relies on for the loopback
+// path too.
+//
+// Timing caveat, flagged rather than silently assumed: dwc2_wait_
+// chan0_done's own 1,000,000-iteration poll bound means an empty RX
+// endpoint is NOT an instant "-1", it's bounded-but-not-fast -- this
+// project's other bulk/control transfers only ever poll while genuine
+// data is expected imminently, never as a repeated "is anything
+// there" check the way network RX polling fundamentally is. Whether
+// this makes every idle netif_recv_frame poll unacceptably slow in
+// practice (as opposed to merely non-infinite) is exactly what this
+// round's live QEMU verification needs to confirm empirically, not
+// guess.
+
+
+// Phase 6: ARP (RFC 826), built directly on netif's own Ethernet
+// framing. Field layout (offsets within the full 42-byte frame,
+// after netif's own 14-byte dst/src/ethertype header):
+//   14-15 hwtype(1=Ethernet)  16-17 ptype(0x0800=IPv4)
+//   18 hwlen(6)  19 plen(4)  20-21 op(1=request,2=reply)
+//   22-27 sender_mac  28-31 sender_ip
+//   32-37 target_mac  38-41 target_ip
+// A loopback link doesn't actually need address resolution (there's
+// no separate "other host" on the wire to resolve), but the packet
+// format and cache logic below are real and directly testable without
+// one -- exactly like eval_expr_raw or the governor were verified via
+// self-test rather than live input earlier in this project.
+
+
+// Phase 6: IPv4 (RFC 791), no options (IHL always 5 -- a 20-byte
+// header, deliberately not supporting IP options at all: nothing this
+// project's own from-scratch stack sends or needs to receive requires
+// them, matching the doc's own "scoped like uIP/picoTCP" framing for
+// this whole phase). Sits directly on netif's Ethernet framing, no
+// new persistent state needed -- unlike ARP's cache, there's nothing
+// here that needs to survive across calls, so this stays pure vani
+// logic over the existing buf_* helpers with no new assembly file.
+//
+// Header layout (offsets relative to ip_offset, i.e. 14 bytes into
+// the full Ethernet frame for anything netif-backed):
+//   0 version(4 bits)+IHL(4 bits)   1 DSCP+ECN (unused, 0)
+//   2-3 total length (header+payload)   4-5 identification (unused, 0)
+//   6-7 flags+fragment offset (unused, 0 -- no fragmentation support)
+//   8 TTL   9 protocol (1=ICMP, 6=TCP, 17=UDP)
+//   10-11 header checksum   12-15 source IP   16-19 destination IP
+
+
+// Prints ip in dotted-quad form directly to the UART (no intermediate
+// string buffer -- matches this file's own established style of
+// printing incrementally via uart_puts/uart_put_i64 rather than
+// building a formatted string first).
+fn uart_put_ip(ip: u32) -> i64 {
+  let a: u32 = (ip >> (24 as u32)) & (0xFF as u32);
+  let b: u32 = (ip >> (16 as u32)) & (0xFF as u32);
+  let c: u32 = (ip >> (8 as u32)) & (0xFF as u32);
+  let d: u32 = ip & (0xFF as u32);
+  let _ = uart_put_i64(a as i64);
+  let _ = uart_puts(".");
+  let _ = uart_put_i64(b as i64);
+  let _ = uart_puts(".");
+  let _ = uart_put_i64(c as i64);
+  let _ = uart_puts(".");
+  let _ = uart_put_i64(d as i64);
+  return 0;
+}
+
+// 2026-09-26: real-HW investigation -- a fresh picocom capture showed
+// genuine UART bit-level corruption (recognizable text like "idle"/
+// "GOVERNOR" degrading into repeated garbage, including picocom's own
+// "M-I" notation for a byte with the high bit incorrectly set --
+// definitive proof of real serial-line corruption, not a software
+// print bug) starting just a few lines after the live governor_step's
+// own FIRST real (not self-test) ARM-clock change of the boot. This
+// project's own UART init hardcodes its baud-rate divisor assuming a
+// fixed 3MHz UART clock, never queried live -- a well-known real
+// Raspberry Pi gotcha exists for exactly this shared-PLL dependency on
+// some firmware/config.txt combinations (UART baud drifting when core/
+// ARM clock changes at runtime).
+//
+// Direct test, run here (a plain boot-time self-test, deliberately NOT
+// inside governor_step itself -- an earlier attempt to add this same
+// query there pushed task_d_wake_body's own #[wcet(cycles=100000)]
+// static estimate to 129465 cycles via the mailbox round-trip's own
+// bounded-100000-iteration poll loops; this project's own WCET checker
+// caught that correctly, and a diagnostic has no business spending a
+// real task's declared safety budget): query the UART clock, make a
+// REAL governor_apply_freq_mhz call (the same mailbox SET_CLOCK_RATE
+// the live governor uses, ARM clock id 3), query the UART clock again
+// immediately after, and compare. Restores a safe default afterward --
+// this self-test's own job is to OBSERVE, not leave the system at an
+// arbitrary frequency for the rest of boot.
+fn uart_clock_governor_cross_check_self_test() -> i64 {
+  let uart_hz_before: i64 = uart_get_clock_hz();
+  let _ = uart_puts("UART DIAG: clock before a real governor_apply_freq_mhz call = ");
+  let _ = uart_put_i64(uart_hz_before);
+  let _ = uart_puts("Hz\n");
+
+  let apply_status: i64 = governor_apply_freq_mhz(700);
+  let uart_hz_after: i64 = uart_get_clock_hz();
+  let _ = uart_puts("UART DIAG: clock after governor_apply_freq_mhz(700) (status=");
+  let _ = uart_put_i64(apply_status);
+  let _ = uart_puts(") = ");
+  let _ = uart_put_i64(uart_hz_after);
+  let _ = uart_puts("Hz");
+  if uart_hz_after == uart_hz_before {
+    let _ = uart_puts(" -- UNCHANGED (UART clock independent of the ARM clock on this build -- rules out this hypothesis)\n");
+  } else {
+    let _ = uart_puts(" -- CHANGED (UART clock is NOT independent of the ARM clock the governor scales -- likely root cause of the real-HW UART corruption seen after governor activity)\n");
+  }
+
+  // 2026-09-26: with the ARM clock just deliberately forced to 700MHz
+  // above (this project's own highest current-draw state) and the
+  // UART-clock hypothesis directly ruled out, check real Raspberry Pi
+  // firmware's own hardware-detected power status right now -- a
+  // marginal supply/wiring sagging under load could plausibly degrade
+  // BOTH UART and SD signal integrity at once (this project's SD
+  // investigation has independently found real CMD_TIMEOUT/CRC16/
+  // FIFO_ERROR symptoms on this exact board), even though each
+  // peripheral's own clock source stays technically correct. Bit 0 =
+  // under-voltage detected right now; bit 16 = has occurred since
+  // boot (sticky, so this catches an EARLIER dip too, not just one
+  // happening at this exact instant).
+  let throttled: i64 = get_throttled_status();
+  let _ = uart_puts("POWER DIAG: GET_THROTTLED = 0x");
+  let _ = uart_put_hex32(throttled as u32);
+  if throttled == (0 - 1) {
+    let _ = uart_puts(" (mailbox query failed)\n");
+  } else {
+    let uv_now: i64 = throttled & 1;
+    let uv_since_boot: i64 = (throttled >> 16) & 1;
+    let _ = uart_puts(" under_voltage_now=");
+    let _ = uart_put_i64(uv_now);
+    let _ = uart_puts(" under_voltage_since_boot=");
+    let _ = uart_put_i64(uv_since_boot);
+    if (uv_now != 0) || (uv_since_boot != 0) {
+      let _ = uart_puts(" -- REAL HARDWARE-DETECTED UNDER-VOLTAGE (likely root cause of the real-HW UART/SD signal-integrity symptoms)\n");
+    } else {
+      let _ = uart_puts(" -- clean, no under-voltage detected at or before this point\n");
+    }
+  }
+
+  return 0;
+}
+
+// TASK #164 FOLLOW-UP (2026-09-14): operator-facing path to actually
+// GET the WiFi MCU firmware onto the device over the existing UART/
+// SSH shell -- the plain `write`/`writev` commands are ASCII-line-
+// oriented (and capped by shell_line_scratch's own 128-byte line
+// buffer anyway), unusable for a ~16KB binary file. Streams the file
+// as repeated hex-encoded chunks (reusing shell_parse_hex_bytes, the
+// same strict parser sshkey add already established), accumulating
+// into usb_wifi_fw_buf at a running offset, committed to DharaFS as
+// ONE real file only once the whole upload is confirmed complete --
+// `dharafs_append_raw` itself has no incremental-append semantics
+// (each call replaces a path's own latest version outright, doesn't
+// concatenate onto a prior write), so chunk-by-chunk DharaFS writes
+// would silently overwrite each other rather than build up the file.
+//
+// `wifikey chunk <hex>` -- decode and append up to 48 bytes (96 hex
+// chars) to the in-progress upload. `wifikey commit` -- write the
+// accumulated bytes to /wifi/fw.bin as one real DharaFS file (task
+// #164's own file-size-cap fix makes this fit as a NORMAL file, no
+// special-casing needed) and reset the upload counter. `wifikey abort`
+// -- discard an in-progress upload without committing. Root-only,
+// same reasoning as sshkey add: this configures what a boot-time
+// hardware sequence trusts and executes, not a self-service operation.
+//
+// REAL BUG FOUND AND FIXED (2026-09-14, while actually testing this
+// command against the real firmware file end to end, not just a small
+// synthetic payload): originally allowed 64 bytes (128 hex chars) per
+// chunk, but "wifikey chunk " (14 characters) plus 128 hex characters
+// is 142 characters total -- OVER shell_line_scratch's own 128-byte
+// line buffer. Every chunk at the old max silently overflowed the
+// line buffer before ever reaching a recognized end-of-line, and
+// NOTHING after the very first overflowed attempt was processed at
+// all for the rest of the session -- confirmed live: a full 252-chunk
+// real-file upload produced zero successful chunks and no further
+// shell responses whatsoever, not just a cosmetic echo glitch. 48
+// bytes (96 hex chars) + the 14-character prefix = 110, comfortably
+// under 128 with real margin, not just barely fitting.
+//
+// A real, honest limitation, not silently glossed over: with a
+// 96-hex-char (48-byte) chunk cap, the real 16126-byte firmware file
+// needs ~337 separate `wifikey chunk` commands. Genuinely tedious to
+// type by hand -- intended to be driven by a small host-side script
+// (hex-encode the file, send one `wifikey chunk <hex>\r` per line over
+// the same serial/SSH connection every other host-side tool in this
+// project already uses), not interactive typing. That script is
+// deliberately NOT written as part of this round (see docs/
+// HARDWARE_IN_LOOP.md's own new section for the manual process this
+// enables today) -- a reasonable, clearly-scoped follow-up, not a
+// silent gap.
+
+// Generic data-integrity check for a file reconstructed in RAM from
+// ANY chunked upload protocol over ANY interface (UART today -- the
+// only transport this codebase has; a future USB-mass-storage or
+// network-based upload path would use this exact same function
+// unchanged, since nothing here is UART-specific). 2026-11-09 (user
+// request: "any file sent uart whether kernel or vendor firmware or
+// something else should have data integrity verification at final
+// step of reconstruction... make validation check generic"):
+// factored out of wifikey's own commit handler (its first real user)
+// rather than left inline, so the NEXT chunked-upload command this
+// project ever adds -- a different vendor blob, a config bundle,
+// anything accumulated into a contiguous RAM buffer before being
+// committed somewhere -- gets this for free by calling it, instead of
+// re-deriving the same hash-and-compare loop (or, worse, skipping
+// verification entirely because nobody remembered to copy it).
+//
+// Deliberately NOT a replacement for kernelupload's own existing
+// upload-time/readback sha256 checks (shell_dispatch_kernelupload's
+// "commit" branch): those hash data as it streams in and re-hash it
+// from SD after writing, two structurally different shapes (streaming
+// accumulation; block-device readback) that this function's own
+// "hash one already-fully-assembled contiguous RAM buffer" contract
+// doesn't fit. This covers the OTHER real shape -- a protocol that
+// accumulates a whole file in RAM first (wifikey's own fixed-size
+// firmware buffer today) -- the one case in this codebase that had NO
+// verification at all before this round.
+//
+// buf/total_len: the reconstructed data and its real length.
+// claimed_digest_buf: 32 raw bytes, the sha256 the far end claims this
+// data should hash to (already hex-decoded by the caller). Returns 1
+// if they match, 0 if they don't -- never partial-credits a mismatch;
+// the caller's own job is to refuse to commit on a 0.
+fn uart_upload_verify_sha256(buf: mut ref i64, total_len: i64, claimed_digest_buf: mut ref i64) -> i64 {
+  let ctx: Sha256Ctx = sha256_init();
+  let window: [u8; 256] = zero256_bytes();
+  let offset: i64 = 0;
+  while offset < total_len {
+    let take: i64 = if (total_len - offset) < 256 { total_len - offset } else { 256 };
+    let wi: i64 = 0;
+    while wi < take {
+      window[wi] = buf_read_byte(buf, (offset + wi) as u32) as u8;
+      wi = wi + 1;
+    }
+    ctx = sha256_update(ref ctx, mut ref window, take);
+    offset = offset + take;
+  }
+  let digest: [u8; 32] = sha256_finalize(ref ctx);
+  let digest_buf: mut ref i64 = dharafs_sd_scratch_get();
+  let di: i64 = 0;
+  while di < 32 {
+    let _ = buf_write_byte(digest_buf, di as u32, digest[di] as u32);
+    di = di + 1;
+  }
+  return sha256_bytes_equal(digest_buf, claimed_digest_buf, 32);
+}
+

@@ -1,0 +1,250 @@
+// kernel/drivers/fb/videocore.vani -- VideoCore framebuffer
+// (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
+
+// Round 71: HDMI output via the VideoCore mailbox property-channel
+// interface (boot/fb_state.S's mbox_property_call, generalized from
+// governor_apply_freq_mhz's own already-verified transport). Real
+// hardware note: the GPU firmware does the actual HDMI signal
+// generation -- this code only asks it, via the mailbox, to allocate
+// a pixel buffer at a given resolution/depth and report back where
+// that buffer lives and how it's laid out; software then just writes
+// pixels into that buffer directly (plain RAM, not a device register
+// -- see fb_fill_pixel below).
+//
+// Builds ONE combined mailbox call with 6 tags -- SET_PHYSICAL_
+// WIDTH_HEIGHT, SET_VIRTUAL_WIDTH_HEIGHT, SET_DEPTH, SET_PIXEL_ORDER,
+// FRAMEBUFFER_ALLOCATE, FRAMEBUFFER_GET_PITCH -- matching the common
+// bare-metal-Pi convention of bundling all mode-setup tags into one
+// round trip. This is safe specifically because of how QEMU (and, per
+// the standard property-interface spec, real firmware too) processes
+// a buffer's tags strictly in order against one shared, in-progress
+// config: by the time the ALLOCATE tag runs, the SET_* tags earlier
+// in this SAME buffer have already updated the pending config, so
+// ALLOCATE's own size response and the trailing GET_PITCH tag both
+// correctly reflect the just-requested resolution/depth, not a stale
+// previous one. Confirmed directly against QEMU 10.0.0's own
+// hw/misc/bcm2835_property.c source (bcm2835_property_mbox_push's own
+// single local `fbconfig`, mutated tag-by-tag across one pass before
+// any of it is applied) before relying on this ordering.
+//
+// Byte layout (all little-endian, the mailbox's own wire format):
+//   [0] total size (120) | [4] request code (0)
+//   [8] tag=SET_PHYSICAL_WIDTH_HEIGHT | [12] bufsize=8 | [16] 0 | [20] width | [24] height
+//   [28] tag=SET_VIRTUAL_WIDTH_HEIGHT | [32] bufsize=8 | [36] 0 | [40] width | [44] height
+//   [48] tag=SET_DEPTH | [52] bufsize=4 | [56] 0 | [60] bpp
+//   [64] tag=SET_PIXEL_ORDER | [68] bufsize=4 | [72] 0 | [76] 1 (RGB)
+//   [80] tag=FRAMEBUFFER_ALLOCATE | [84] bufsize=8 | [88] 0 | [92] alignment(in)/base(out) | [96] size(out)
+//   [100] tag=FRAMEBUFFER_GET_PITCH | [104] bufsize=4 | [108] 0 | [112] pitch(out)
+//   [116] end tag (0)
+fn fb_init(width: i64, height: i64, bpp: i64) -> i64 {
+  let buf: mut ref i64 = fb_mbox_buf_ptr();
+
+  let _ = buf_write_u32_le(buf, 0, 120 as u32);
+  let _ = buf_write_u32_le(buf, 4, 0 as u32);
+
+  let _ = buf_write_u32_le(buf, 8, 0x00048003 as u32);
+  let _ = buf_write_u32_le(buf, 12, 8 as u32);
+  let _ = buf_write_u32_le(buf, 16, 0 as u32);
+  let _ = buf_write_u32_le(buf, 20, width as u32);
+  let _ = buf_write_u32_le(buf, 24, height as u32);
+
+  let _ = buf_write_u32_le(buf, 28, 0x00048004 as u32);
+  let _ = buf_write_u32_le(buf, 32, 8 as u32);
+  let _ = buf_write_u32_le(buf, 36, 0 as u32);
+  let _ = buf_write_u32_le(buf, 40, width as u32);
+  let _ = buf_write_u32_le(buf, 44, height as u32);
+
+  let _ = buf_write_u32_le(buf, 48, 0x00048005 as u32);
+  let _ = buf_write_u32_le(buf, 52, 4 as u32);
+  let _ = buf_write_u32_le(buf, 56, 0 as u32);
+  let _ = buf_write_u32_le(buf, 60, bpp as u32);
+
+  let _ = buf_write_u32_le(buf, 64, 0x00048006 as u32);
+  let _ = buf_write_u32_le(buf, 68, 4 as u32);
+  let _ = buf_write_u32_le(buf, 72, 0 as u32);
+  let _ = buf_write_u32_le(buf, 76, 1 as u32);
+
+  let _ = buf_write_u32_le(buf, 80, 0x00040001 as u32);
+  let _ = buf_write_u32_le(buf, 84, 8 as u32);
+  let _ = buf_write_u32_le(buf, 88, 0 as u32);
+  let _ = buf_write_u32_le(buf, 92, 16 as u32);
+  let _ = buf_write_u32_le(buf, 96, 0 as u32);
+
+  let _ = buf_write_u32_le(buf, 100, 0x00040008 as u32);
+  let _ = buf_write_u32_le(buf, 104, 4 as u32);
+  let _ = buf_write_u32_le(buf, 108, 0 as u32);
+  let _ = buf_write_u32_le(buf, 112, 0 as u32);
+
+  let _ = buf_write_u32_le(buf, 116, 0 as u32);
+
+  let status: i64 = mbox_property_call(buf);
+  if status != 0 {
+    return status;
+  }
+
+  let base: u32 = buf_read_u32_le(buf, 92);
+  let size: u32 = buf_read_u32_le(buf, 96);
+  let pitch: u32 = buf_read_u32_le(buf, 112);
+
+  // Real hardware only (invisible under QEMU's mailbox model, which
+  // returns the plain physical address directly): FRAMEBUFFER_ALLOCATE
+  // returns a "bus address" with the top 2 bits encoding the VideoCore
+  // cache-alias policy, not a directly usable ARM physical address.
+  // Confirmed 2026-09-13 against rsta2/circle's own bcmframebuffer.cpp
+  // (m_nBufferPtr = ...nBufferBaseAddress & 0x3FFFFFFF) after a real
+  // Pi 1B Data Abort in fb_fill_pixel: base came back as 0x5EACE000,
+  // outside every range boot/mmu_init.S maps; masking gives 0x1EACE000,
+  // a clean physical address.
+  let base_phys: u32 = base & (0x3FFFFFFF as u32);
+
+  let _ = fb_base_set(base_phys as i64);
+  let _ = fb_size_set(size as i64);
+  let _ = fb_pitch_set(pitch as i64);
+  return 0;
+}
+
+// Writes one 32-bit-per-pixel value directly into the allocated
+// framebuffer -- plain RAM once fb_init has run, not a device
+// register, so a literal mmio_write_u32 (which just needs SOME
+// integer address, hardware or not) is the right tool, matching the
+// convention this codebase already uses for "write a raw word to a
+// literal address" everywhere else. Out-of-range x/y is a silent
+// no-op (never writes outside the allocated buffer) rather than a
+// crash -- this project's own "reject, don't guess" posture applied
+// to a caller error here specifically means "don't corrupt adjacent
+// memory," not "return an error code" (no caller currently checks
+// one, and a wild write would be far worse than a dropped pixel).
+fn fb_fill_pixel(x: i64, y: i64, color: u32) -> i64 {
+  let width_px: i64 = fb_pitch_get() / 4;
+  if (x < 0) || (x >= width_px) || (y < 0) {
+    return 0;
+  }
+  if (y * fb_pitch_get()) >= fb_size_get() {
+    return 0;
+  }
+  let addr: i64 = fb_base_get() + (y * fb_pitch_get()) + (x * 4);
+  let _ = mmio_write_u32(addr, color);
+  return 0;
+}
+
+// Self-test, run once at boot: verifies fb_init's own arithmetic
+// against QEMU's real, genuinely-modeled framebuffer property tags
+// (confirmed via QEMU's own source, see fb_init's header comment) --
+// unlike EDID (docs/TODO.md), every tag used here is actually
+// implemented, so pitch/size can be checked against real expected
+// values, not just "the call didn't hang."
+fn fb_self_check() -> i64 {
+  let ok: i64 = 1;
+  let status: i64 = fb_init(640, 480, 32);
+  if status != 0 {
+    ok = 0;
+  }
+  // 32bpp = 4 bytes/pixel; pitch must be exactly width*4, size exactly
+  // pitch*height -- real arithmetic QEMU's own device model computes
+  // from the resolution/depth this call just requested (see fb_init's
+  // header comment for why this isn't a stale/previous value).
+  if fb_pitch_get() != (640 * 4) {
+    ok = 0;
+  }
+  if fb_size_get() != (fb_pitch_get() * 480) {
+    ok = 0;
+  }
+  if fb_base_get() == 0 {
+    ok = 0;
+  }
+
+  let _ = uart_puts("FB: mailbox framebuffer allocate (640x480x32, real pitch/size arithmetic verified, QEMU-modeled)");
+  if ok == 1 {
+    let _ = uart_puts(" (PASS)\n");
+  } else {
+    let _ = uart_puts(" (FAIL)\n");
+  }
+
+  // Round 71 FIX (2026-09-05): a real pixel-write round trip, not just
+  // mode-set arithmetic -- this is the specific check that would have
+  // caught the actual bug this round found live (fb_fill_pixel's
+  // target address, real VideoCore RAM at ~0x1C000000+, was outside
+  // every range boot/mmu_init.S's own MMU table mapped, so the very
+  // first real pixel write anywhere in this project took a Data
+  // Abort; the checks above never wrote a single pixel, so they
+  // passed the whole time regardless). Two corners, two different
+  // colors, so a wrong pitch/stride calculation that happened to work
+  // for (0,0) couldn't hide behind it.
+  // This exact check (writing then reading back a real pixel) is what
+  // actually caught the round-71 bug below -- initially misdiagnosed
+  // one level too shallow as a vani/LLVM compiler bug (an `if
+  // mmio_read_u32(addr) != const` comparison seemed to miscompile,
+  // reproducibly, depending on unrelated code shape nearby). GDB
+  // against the real failing build proved otherwise: fb_pitch_get/
+  // fb_base_get/fb_size_get (boot/fb_state.S) are declared `-> i64`
+  // here but their assembly only ever set r0, leaving the AAPCS
+  // 64-bit return's high word (r1) as leftover garbage from whatever
+  // call happened before. `last_x = fb_pitch_get() / 4 - 1` performs
+  // genuine 64-bit division, correctly trusting r1 per the ABI
+  // contract -- garbage there corrupted the result into a huge
+  // positive number, which fb_fill_pixel's own bounds check then
+  // correctly (and silently) rejected, so the far-corner pixel write
+  // never happened. Different code shapes nearby just changed which
+  // stale value happened to be sitting in r1, which is why the
+  // symptom looked tied to "let vs. inline" rather than to its real
+  // cause. Fixed at the source (boot/fb_state.S now explicitly zeros
+  // r1 in all three getters); no workaround needed here once the real
+  // bug was found. See project memory for the fuller writeup and the
+  // sweep this prompted across the rest of the codebase for the same
+  // bug class.
+  // BUG FIX (2026-11-01, real-HW crash): this whole pixel-write round
+  // trip used to run unconditionally, even when fb_init() above
+  // already failed (ok == 0) -- fb_base_get()/fb_pitch_get()/fb_size_
+  // get() are only ever validly set by fb_init's own success path
+  // (fb_base_set/_pitch_set/_size_set, right before its `return 0`),
+  // so a failed mailbox call leaves them at whatever they were before
+  // (0 on a cold boot, a sentinel, or stale garbage). Writing/reading
+  // through mmio_write_u32/mmio_read_u32 at an address built from
+  // those unset values is a real, unguarded wild memory access -- a
+  // genuinely-failed mailbox call (confirmed live: real hardware, this
+  // round, right after dwc2_init's own VideoCore mailbox USB power-on
+  // call -- plausibly the SAME shared mailbox property interface
+  // being asked for a second request sooner, in real wall-clock time,
+  // than it used to be once USB enumeration moved off the boot path)
+  // escalated what should have been an honest "(FAIL)" report into a
+  // Data Abort that took the whole system down. Gated on `ok` so a
+  // real FB-init failure is reported, safely, as a failure -- never
+  // a crash.
+  let pix_ok: i64 = 1;
+  if ok == 1 {
+    let _ = fb_fill_pixel(0, 0, 0x00112233 as u32);
+    let corner_addr: i64 = fb_base_get();
+    if mmio_read_u32(corner_addr) != (0x00112233 as u32) {
+      pix_ok = 0;
+    }
+    let last_x: i64 = (fb_pitch_get() / 4) - 1;
+    let last_y: i64 = 479;
+    let _ = fb_fill_pixel(last_x, last_y, 0x00445566 as u32);
+    let far_addr: i64 = fb_base_get() + (last_y * fb_pitch_get()) + (last_x * 4);
+    if mmio_read_u32(far_addr) != (0x00445566 as u32) {
+      pix_ok = 0;
+    }
+  } else {
+    pix_ok = 0;
+  }
+
+  let _ = uart_puts("FB: pixel write/readback round trip at two corners of the allocated buffer (real VideoCore RAM, mapped by boot/mmu_init.S)");
+  if pix_ok == 1 {
+    let _ = uart_puts(" (PASS)\n");
+  } else {
+    let _ = uart_puts(" (FAIL)\n");
+  }
+  return 0;
+}
+
+fn display_describe() -> i64 {
+  let _ = uart_puts("display: base=0x");
+  let _ = uart_put_hex32(fb_base_get() as u32);
+  let _ = uart_puts(" size=0x");
+  let _ = uart_put_hex32(fb_size_get() as u32);
+  let _ = uart_puts(" pitch=0x");
+  let _ = uart_put_hex32(fb_pitch_get() as u32);
+  let _ = uart_puts("\n");
+  return 0;
+}
+

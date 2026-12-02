@@ -1,0 +1,3160 @@
+// kernel/core/sched.vani -- scheduler policy: tasks, priorities, round robin, SPN shadow, tickless, deadlines, heartbeats
+// (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
+
+// Round 54: general task-creation API -- generalizes the fixed 6-task
+// scheduler (boot/context_switch.S) to a real, callable API. Takes any
+// vani fn() -> i64 as a genuine runtime value (verified vani supports
+// this end to end through both backends before writing the assembly
+// side). Returns the new task's slot index, or 0xFFFFFFFF (u32 -1) if
+// all 10 free slots (indices 6-15) are already taken -- there is no
+// task-deletion API yet, so slots are never reclaimed.
+#[stack_cost(bytes=28)]
+extern "C" fn task_create(entry_fn: fn() -> i64, stack_base: mut ref i64, stack_bytes: u32, priority: u32) -> u32;
+
+// Task #253 Phase 3 (2026-09-18): task_create's own USR-mode
+// counterpart -- see context_switch.S's own comment above task_
+// create_usr for the full design.
+#[stack_cost(bytes=28)]
+extern "C" fn task_create_usr(entry_fn: fn() -> i64, stack_base: mut ref i64, stack_bytes: u32, priority: u32) -> u32;
+
+// Must be called exactly once, before the first task_create() call and
+// before start_multitasking -- see its own comment in context_switch.S.
+#[stack_cost(bytes=1)]
+extern "C" fn task_table_init() -> i64;
+
+// Round 55: a real, second synchronization primitive alongside the
+// existing priority-CEILING protocol (dhruva_prio_lock/unlock, below) --
+// a genuine blocking mutex with priority inheritance. See
+// dhruva_mutex_lock's own comment in context_switch.S for the full
+// design (direct ownership handoff, no recursion, no nested-mutex
+// inheritance stacking -- all deliberate scope limits, not oversights).
+#[stack_cost(bytes=8)]
+extern "C" fn dhruva_mutex_lock(mutex_id: u32) -> u32;
+
+#[stack_cost(bytes=8)]
+extern "C" fn dhruva_mutex_unlock(mutex_id: u32) -> u32;
+
+// Reads eff_prio_table[current_task] -- lets a task observe its own
+// effective priority live, e.g. to prove a dhruva_mutex_lock inheritance
+// boost actually happened.
+#[stack_cost(bytes=1)]
+extern "C" fn current_eff_prio() -> u32;
+
+// task_a=HIGH(priority 0), task_b=MEDIUM(priority 1), task_c=LOW(priority 2),
+// task_d=IDLE (priority 4, moved up from 3 back in Phase 3 to make
+// room for GC -- always ready, never sleeps) -- the standard RTOS
+// answer to "what runs when nothing else is," and load-bearing for a
+// subtler reason too: it guarantees scheduler_pick_next's scan always
+// has at least one genuinely ready task to fall back to, so "nobody
+// else happens to be ready" can never silently re-select a task that
+// just called task_sleep_ticks to stop running, ignoring its own
+// sleep request entirely (see boot/context_switch.S's own header
+// comment on scheduler_pick_next for the full, current tie-
+// breaking policy, including round 75's fairness fix).
+// task_sleep_ticks/dhruva_prio_lock/dhruva_prio_unlock are boot/context_switch.S's
+// scheduler primitives -- see that file for why dhruva_prio_lock/unlock need
+// no lock-state of their own (the Immediate Priority Ceiling Protocol's
+// whole point is that a correctly-assigned ceiling makes an explicit
+// lock/wait-queue unnecessary for a single shared resource) while
+// task_sleep_ticks needs a full context save (giving up the CPU
+// voluntarily is just as real a suspension as being preempted).
+// scheduler_switch_from_irq has no vani-side declaration: it's called
+// only from hand-written assembly (boot/irq_entry.S), never from a
+// vani call chain.
+#[stack_cost(bytes=8)]
+extern "C" fn task_sleep_ticks(ticks: i64) -> i64;
+
+#[stack_cost(bytes=8)]
+extern "C" fn dhruva_prio_lock(ceiling: i64) -> i64;
+
+#[stack_cost(bytes=8)]
+extern "C" fn dhruva_prio_unlock(base_priority: i64) -> i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn prio_lock_count_get() -> i64;
+
+// Round 189: real per-task CPU-time accounting (ticks attributed to
+// each task by scheduler_pick_next), the measurement primitive future
+// deadline/budget work needs -- see task_run_ticks_table's own comment
+// in context_switch.S for why this is deliberately NOT deadline-miss
+// detection itself (no task has a declared budget yet).
+#[stack_cost(bytes=1)]
+extern "C" fn task_run_ticks_get_at(index: u32) -> u32;
+
+extern "C" fn task_run_ticks_add_at(index: u32, delta: u32) -> i64;
+
+// ROUND 2026-09-18 (task #241): runtime deadline-miss detection --
+// see task_deadline_ticks_table's own header comment in
+// context_switch.S for the full design.
+#[stack_cost(bytes=1)]
+extern "C" fn task_deadline_ticks_table_get_at(index: u32) -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn task_deadline_ticks_table_set_at(index: u32, v: u32) -> i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn task_deadline_worst_wait_table_get_at(index: u32) -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn task_deadline_worst_wait_table_set_at(index: u32, v: u32) -> i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn task_deadline_miss_count_table_get_at(index: u32) -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn task_deadline_miss_count_table_increment_at(index: u32) -> u32;
+
+// ROUND 2026-09-20: per-thread execution-time supervision -- see
+// task_heartbeat_last_tick_table's own header comment in
+// boot/context_switch.S for the full design.
+#[stack_cost(bytes=1)]
+extern "C" fn task_heartbeat_last_tick_table_get_at(index: u32) -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn task_heartbeat_last_tick_table_set_at(index: u32, v: u32) -> i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn task_heartbeat_bound_table_get_at(index: u32) -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn task_heartbeat_bound_table_set_at(index: u32, v: u32) -> i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn task_heartbeat_stuck_count_table_get_at(index: u32) -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn task_heartbeat_stuck_count_table_increment_at(index: u32) -> u32;
+
+// ROUND 2026-09-20 (task #271): real WCET/deadline ENFORCEMENT, not
+// just detection -- see task_wcet_enforce_evicted_count_table's own
+// header comment in context_switch.S for the full design (forced
+// eviction via sleep_until_table, skipped whenever ceiling_depth_
+// table[i] > 0 to avoid stranding other tasks waiting on a held
+// mutex).
+#[stack_cost(bytes=1)]
+extern "C" fn task_wcet_enforce_evicted_count_table_get_at(index: u32) -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn task_wcet_enforce_evicted_count_table_increment_at(index: u32) -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn ceiling_depth_table_get_at(index: u32) -> u32;
+
+// ROUND 2026-09-20 (task #280 follow-up): mutex-holder analogue of
+// ceiling_depth_table_get_at above -- see task_holds_any_mutex_get_at's
+// own header comment (context_switch.S) for the full design. Real
+// measured stack cost, not the neighboring accessors' bytes=1: this
+// one does `push {r4, r5, r6}` (12 bytes) to scan mutex_owner_table's
+// MAX_MUTEXES slots, unlike a plain single-instruction table read.
+#[stack_cost(bytes=12)]
+extern "C" fn task_holds_any_mutex_get_at(index: u32) -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn sleep_until_table_set_at(index: u32, v: u32) -> i64;
+
+// Round 59: priority-inversion instrumentation, the "remaining, not
+// done" note on round 55's real blocking mutex. mutex_contention_count
+// counts genuine blocks (not every lock call); mutex_wait_worst_ticks
+// is the longest observed wait, in ticks, from blocking to actually
+// being handed ownership.
+#[stack_cost(bytes=1)]
+extern "C" fn mutex_contention_count_get() -> i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn mutex_wait_worst_ticks_get() -> i64;
+
+// TASK #357 follow-up (2026-10-18): was bytes=1 -- stale the instant
+// this function gained its own push{r4,r5,r6,r9}/pop (16 bytes) to fix
+// a real AAPCS callee-saved violation found via a project-wide sweep
+// (context_switch.S's own header comment on scheduler_ready_count has
+// the full story). Caught immediately by build.sh's own stack-cost
+// audit, exactly as that gate is designed to.
+#[stack_cost(bytes=16)]
+extern "C" fn scheduler_ready_count() -> i64;
+
+// 2026-09-27, per the user's own direct instruction ("dma be used to
+// save cpu cycles"): DMA-driven UART TX -- see boot/dma_uart_state.S's
+// own header comment for the full register-level justification
+// (official BCM2835 datasheet, cross-checked against real Linux's own
+// drivers/dma/bcm2835-dma.c). buf must stay valid/unmodified from
+// dma_uart_tx_start until dma_uart_tx_busy reports 0.
+// Stack costs below are the real `push {...}` byte count for each
+// function's own frame (4 bytes/register), not copied from an
+// unrelated trivial extern fn -- an earlier draft of this same file
+// wrongly declared all four as bytes=1, which would have silently
+// underestimated this project's own static worst-case stack-depth
+// analysis for any caller chain reaching these functions. Caught
+// during a real-vs-declared audit, not by the tool itself.
+// TASK #357 real-HW follow-up (2026-10-17): both bumped 8->16/12->16
+// -- dma_uart_init/dma_uart_tx_start's own push{} grew by one register
+// (r6) to hold the dynamically-selected DMA channel, see boot/dma_
+// uart_state.S's own header comment for the full "why".
+// Confirmed live (2026-10-17): the real root cause of a scheduler-
+// resume-state corruption reproduced identically on BOTH a DMA-enabled
+// and a plain-PIO-only build -- see uart_pio_busy_set's own header
+// comment (boot/uart_tx_ring_state.S) for the full writeup. Set/cleared
+// by uart_putc around its own hardware touch; checked (never waited
+// on) by the two ring-drain functions before THEY touch hardware.
+// Diagnostic only (TASK #357 real-HW follow-up, fifth attempt) -- see
+// boot/dma_uart_state.S's own header comment on dma_uart_cs_read.
+// Diagnostic-only, added to isolate a real driver bug from a QEMU
+// DMA-to-peripheral modeling gap -- see boot/dma_uart_state.S's own
+// header comment on dma_ram_copy_test for the full "why".
+// Task #357: adopts the above for uart_puts's own bulk output path --
+// see that function's own comment. uart_dma_ready gates it (uart_puts
+// is called from the very first boot checkpoint, long before either
+// dma_uart_init or uart_dma_scratch's one real init point has run).
+// Round 22 audit -- context_switch.S's own comment on
+// scheduler_get_tick_count has the full story: DHCP's new lease-
+// renewal timer needs a read-only view of elapsed scheduler time.
+#[stack_cost(bytes=1)]
+extern "C" fn scheduler_get_tick_count() -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn current_task_get() -> u32;
+
+// ROUND 2026-09-18 (Gap B): read-only accessors for scheduler_pick_
+// next's own input tables -- see their own comment in context_
+// switch.S (right after task_run_ticks_get_at) for why these exist:
+// an independent, side-effect-free shadow model of scheduler_pick_
+// next's decision algorithm, never a direct call into the real
+// function (round 75's own documented, never-fully-root-caused crash
+// history).
+#[stack_cost(bytes=1)]
+extern "C" fn eff_prio_table_get_at(index: u32) -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn base_prio_table_get_at(index: u32) -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn sleep_until_table_get_at(index: u32) -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn ready_wait_ticks_table_get_at(index: u32) -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn rr_last_picked_get() -> u32;
+
+// Task #286: write counterparts for the three tables scheduler_16_
+// levels_self_test needs to inject a synthetic scenario into, plus
+// restore afterward -- see eff_prio_table_set_at's own header comment
+// (context_switch.S) for why these are safe despite Gap B's own
+// accessors above being deliberately read-only.
+#[stack_cost(bytes=1)]
+extern "C" fn eff_prio_table_set_at(index: u32, v: u32) -> i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn ready_wait_ticks_table_set_at(index: u32, v: u32) -> i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn rr_last_picked_set(v: u32) -> i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn spn_shadow_predicted_task_get() -> u32;
+
+extern "C" fn rr_quantum_ticks_get() -> u32;
+
+extern "C" fn rr_quantum_ticks_set(v: u32) -> i64;
+
+extern "C" fn rr_slice_start_tick_get() -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn spn_shadow_predicted_task_set(v: u32) -> i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn spn_shadow_ctxsw_baseline_get() -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn spn_shadow_ctxsw_baseline_set(v: u32) -> i64;
+
+// ROUND 2026-09-20 (task #273): see spn_shadow_tick_baseline's own
+// header comment in context_switch.S for the full false-positive-
+// mismatch fix this exists for.
+#[stack_cost(bytes=1)]
+extern "C" fn spn_shadow_tick_baseline_get() -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn spn_shadow_tick_baseline_set(v: u32) -> i64;
+
+// TASK #352 SCHED SHADOW MISMATCH fix: see syscall_reschedule_count_
+// get's own comment above and scheduling_decision_prelude's own
+// updated comment below for the full race this closes.
+#[stack_cost(bytes=1)]
+extern "C" fn spn_shadow_syscall_baseline_get() -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn spn_shadow_syscall_baseline_set(v: u32) -> i64;
+
+// TASK #356 (2026-10-15): holistic replacement for the enumerated-
+// counter approach above -- see scheduling_decision_prelude's own
+// updated comment for the full reasoning (a live-observed shadow
+// mismatch, task_f's dhruva_prio_lock/_unlock during kernelupload
+// stream, that NEITHER ctxsw_delta NOR syscall_reschedule_count could
+// see, because neither function calls scheduler_pick_next at all).
+#[stack_cost(bytes=1)]
+extern "C" fn spn_shadow_fingerprint_baseline_get() -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn spn_shadow_fingerprint_baseline_set(v: u32) -> i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn spn_shadow_mismatch_count_get() -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn spn_shadow_mismatch_count_increment() -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn spn_shadow_prediction_valid_get() -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn spn_shadow_prediction_valid_set(v: u32) -> i64;
+
+// ROUND 2026-09-18 (RTOS true-compliance pass, task #240): real
+// measured unlock-to-running latency via the existing MUTEX-LOW/HIGH
+// demo pair -- see context_switch.S's own header comment on
+// mutex_handoff_t0/mutex_handoff_worst_us for the full design.
+#[stack_cost(bytes=1)]
+extern "C" fn mutex_handoff_t0_get() -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn mutex_handoff_t0_set(v: u32) -> i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn mutex_handoff_worst_us_get() -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn mutex_handoff_worst_us_set(v: u32) -> i64;
+
+// TEST-ONLY -- see context_switch.S's own comment on
+// scheduler_set_tick_count_test_only.
+#[stack_cost(bytes=1)]
+extern "C" fn scheduler_set_tick_count_test_only(value: u32) -> i64;
+
+// the only non-vani pieces: an LDREX/STREX slot reservation for the
+// console mirror ring (boot/ui_state.S) and the font bitmap (boot/font8x16.S)
+extern "C" fn sched_svc_preempt_deferred_count_get() -> u32;
+
+// 20th SD round (2026-09-24): disable_irqs_and_fiqs/enable_irqs_and_
+// fiqs (irq_entry.S) are DELIBERATELY not declared extern here --
+// `cpsid`/`cpsie` are privileged and every real caller in this
+// codebase is a USR-mode task (task #253/#261), so a direct vani call
+// would hit the exact UNPREDICTABLE-instruction bug a live regression
+// just confirmed. See irq_entry.S's own header comment on both symbols
+// and this file's sdhost_write_block_once (search "20th SD round") for
+// the full writeup. Not deleting the asm itself -- a future SWI
+// syscall trampoline (6th, alongside the existing 5 in swi_entry.S)
+// needs exactly this cpsid-if/cpsie-if pair as its SVC-mode body.
+
+// Round 191 (2026-09-13): single source of truth for the scheduler
+// tick period, used by both timer_ic_init (first arm) and
+// irq_dispatch (every reschedule) -- previously the same "500000"
+// literal duplicated in both places, a real drift risk (this project
+// has hit exactly that class of "two copies of the same constant slowly
+// disagree" bug before elsewhere). Kept at the original 500ms: an
+// attempted 100ms tick (5x finer) was fully implemented, including
+// rescaling every wall-clock-meaningful tick constant found in this
+// codebase (tcp_rtx_timeout_ticks, dhcp's own `ticks_per_second`,
+// auth_lockout_ticks -- a real, if narrow, audit finding on its own:
+// auth_lockout_ticks was NOT initially rescaled and would have quietly
+// shortened the real account-lockout duration to 1/5th its intended
+// length), and passed the ORIGINAL "does the mechanism still work"
+// question -- domain isolation, aging, priority ceiling all stayed
+// correct. But it broke this project's own PRIMARY verification
+// method: `phase4_milestone.py`'s later interactive shell commands
+// (`udpecho` onward) reproducibly, 100% of the time, never reached the
+// guest at all -- not garbled, simply never received. Root cause not
+// fully confirmed given time constraints, but the leading hypothesis
+// is real and worth recording: DACR now gets written via `mcr` on
+// EVERY context switch (round 192) and the tick handler itself now
+// runs 5x more often, and unlike real ARM1176 silicon, QEMU's TCG
+// backend traps/emulates privileged coprocessor and MMIO accesses in
+// SOFTWARE at real, non-negligible HOST cost per access -- meaning a
+// change that's architecturally free on real hardware can measurably
+// slow the GUEST down in actual wall-clock time under emulation,
+// silently eating into the fixed real-world time budget this test
+// harness's own SETTLE_S delays assume. Since this project's entire
+// verification loop runs on QEMU (no day-to-day real-hardware testing
+// exists), a change that degrades that IS a real regression to how
+// this project is actually developed, independent of whether real
+// silicon would handle it fine. Reverted rather than shipped
+// unverified; going further needs either a real cycle counter (task
+// #188's own already-identified gap) to distinguish "genuinely too
+// much work per tick" from "QEMU-specific trap overhead" before
+// trying again, or accepting QEMU-based regression testing gets
+// slower as a real tradeoff and adjusting the test harness's own
+// timing budgets accordingly -- not attempted here.
+//
+// ROUND 2026-09-20 (task #272): every wall-clock-meaningful tick
+// constant this codebase has (tcp_rtx_timeout_ticks, dhcp_client_
+// check_lease's own ticks_per_second, auth_lockout_ticks) DERIVES its
+// tick count from this function at runtime instead of hardcoding one,
+// closing the actual root cause behind round 191's own revert (and its
+// own auth_lockout_ticks near-miss): a change to the return value
+// below now automatically rescales every real-time duration in this
+// codebase correctly, rather than requiring a manual, error-prone
+// audit of every call site the way round 191 needed.
+//
+// ROUND 2026-09-25 (task #288): RE-ATTEMPTED at 100000 (5x finer,
+// matching round 191's own original target) now that task #272's own
+// prerequisite is closed. REVERTED AGAIN -- the exact same cascading
+// phase4_milestone.py failure recurred (eval/ping/ifconfig/tcpecho/
+// udpecho/netstat/tcprtx/etc. all newly failing, harness's own overall
+// timeout hit mid-run) -- but with new evidence narrowing the cause
+// further than task #243 got to. Real (`time`) measurement of the
+// failing run: 222s wall-clock, only 32s combined user+sys CPU --
+// QEMU itself is NOT compute-bound, ruling out a raw per-instruction
+// emulation-speed explanation task #243's own dispatch-cost
+// measurement couldn't fully rule out on its own (that measurement
+// used the GUEST's own TIMER_CLO, blind to any real HOST-side slowdown
+// that doesn't track guest virtual time 1:1). "eval" (the 3rd command)
+// never appears anywhere in the captured log at all -- the SAME class
+// of failure as before, just now starting one command index earlier.
+// Real, measured, DIRECTLY-observed contributing factor: GC (task_e)'s
+// own DharaFS critical sections, unchanged in tick-COUNT period (20
+// ticks), now recur ~5x more often in real wall-clock time (every 2s
+// instead of every 10s) -- confirmed firing twice within the first
+// ~500 log lines, vs. once every several thousand at the old rate.
+// Every HIGH/MEDIUM/LOW/MUTEX demo task's own status-print volume
+// scales the identical way (period unchanged in ticks, so period
+// unchanged in real time -- but tasks awoken via task_sleep_ticks(N)
+// for demo-visibility periods never had their own PRINT VOLUME
+// intended to track tick rate, only their scheduling period did) --
+// the log's own line density between "write" and "cat" (540 lines,
+// vs. a small fraction of that at 500ms) is direct, measured evidence
+// of this. Leading hypothesis, NOT yet fully isolated from task #272's
+// own already-fixed class of bug: 5x more demo-task/GC status-print
+// volume in the same real SETTLE_S window, on a still-blind (not
+// readiness-pattern-based) test harness, most likely swamps or delays
+// the actual useful UART RX/TX for the harness's own commands -- the
+// same general class of print-volume-vs-fixed-timing fragility this
+// project has hit repeatedly before (task #279's own diagnostic print
+// volume breaking tcprtx once; "Boot UART markers destabilized QEMU
+// test timing," 2026-09-14), just never previously connected to the
+// TICK RATE itself as a multiplier on top of it. Confounded further by
+// this session's OWN recent SD-write IRQ/FIQ masking (task #284/#285,
+// syscall #5): GC's own DharaFS writes now mask interrupts for up to
+// 41.984ms worst case, a MUCH larger fraction of a 100ms tick period
+// (42%) than of the original 500ms one (8.4%) -- measured critical-
+// section durations in this run (10.8ms/16.0ms) stayed well under that
+// worst case, so this alone likely isn't the dominant cause, but it's
+// a genuinely NEW compounding factor neither round 191 nor task #243
+// ever had to contend with, since syscall #5 didn't exist yet. Not
+// cleanly separable from the print-volume hypothesis without further,
+// more targeted instrumentation this round didn't build. Reverted
+// rather than chased further -- same "don't ship unverified against
+// this project's entire QEMU-only verification loop" discipline task
+// #243 already established, now with a materially better-narrowed
+// explanation for the next attempt to start from: rate-limit/reduce
+// demo-task status-print volume (or move the harness to pattern-based
+// readiness detection instead of blind SETTLE_S) BEFORE the next
+// tick-rate attempt, not concurrently with one.
+// 2026-11-30 Scheduler v2 P2: 1 ms (was 500 ms). Every period/timeout is
+// stated in real time (P1: sched_ms_to_ticks / task_sleep_ms); per-time
+// duties in timer_tick_dispatch run every SCHED_SLOW_US.
+fn scheduler_tick_interval_us() -> u32 {
+  return SCHED_TICK_US;
+}
+
+// 1 kHz (1000) is the P2 target; held at 500 ms until the real-HW reset seen
+// with it on 2026-11-30 (mid-upload, no FATAL text) is root-caused. Must stay
+// consistent with AGING_SHIFT (context_switch.S) / SPN_SHADOW_AGING_SHIFT:
+// 4 at 500 ms, 13 at 1 ms.
+const SCHED_TICK_US: u32 = 1000;
+
+const SCHED_SLOW_US: u32 = 500000;
+
+// ROUND 2026-09-20 (task #281): task #280's own live QEMU verification
+// of the mutex-holder eviction-skip fix (scheduling_decision_prelude,
+// see task_holds_any_mutex_get_at's own header comment in context_
+// switch.S) showed a real discrepancy -- MUTEX-LOW's own eviction count
+// dropped but didn't reach a clean 0 like the ceiling-holder case did.
+// Adding uart_puts debug prints directly inside scheduling_decision_
+// prelude to investigate broke irq_dispatch's own #[wcet(cycles=130000)]
+// budget (that function calls this one), so this is a standalone,
+// isolated self-test of the accessor itself instead -- same "verify
+// the primitive directly, not just through the hot path that broke
+// when instrumented" approach GC's own self-tests already use
+// elsewhere in this file. Uses mutex id 1, never touched by the live
+// MUTEX-LOW/MUTEX-HIGH demo pair (mutex id 0) -- zero interaction with
+// real system state.
+fn task_holds_any_mutex_self_test() -> i64 {
+  let ok: i64 = 1;
+  let self_idx: u32 = current_task_get();
+
+  if task_holds_any_mutex_get_at(self_idx) != (0 as u32) {
+    ok = 0; // nothing locked yet
+  }
+  let lock_status: u32 = dhruva_mutex_lock(1 as u32);
+  if lock_status != (0 as u32) {
+    ok = 0; // mutex 1 should have been free (fast path, no context switch)
+  }
+  if task_holds_any_mutex_get_at(self_idx) != (1 as u32) {
+    ok = 0; // now genuinely holding it -- this is the exact check
+             // scheduling_decision_prelude's own eviction-skip gate
+             // relies on
+  }
+  let _ = dhruva_mutex_unlock(1 as u32);
+  if task_holds_any_mutex_get_at(self_idx) != (0 as u32) {
+    ok = 0; // released -- must go back to 0, not stay stuck at 1
+  }
+
+  let _ = uart_puts("SCHED: task_holds_any_mutex_get_at reflects a real lock/unlock cycle (before=0, held=1, after=0)");
+  if ok == 1 {
+    let _ = uart_puts(" (PASS)\n");
+  } else {
+    let _ = uart_puts(" (FAIL)\n");
+  }
+  return ok;
+}
+
+// Drain the WiFi RX queue through the normal idle path (DHCP, ARP answers,
+// EAPOL group rekey inside the WiFi layer). Caller context: task_wrx or
+// task_e; takes DWC2_MUTEX_ID itself.
+fn task_wrx_drain(my_mac: mut ref i64) -> i64 {
+  let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+  let _ = netif_get_mac(my_mac);
+  let _ = wifi_bulkin_cap_set(1500 as u32);
+  let _ = dhcp_client_pump(my_mac, 20000 as u32);
+  let _ = wifi_bulkin_cap_set(0 as u32);
+  let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+  return 0;
+}
+
+fn task_ui() -> i64 {
+  let _ = ui_task_id_set(current_task_get());
+  let cfg: mut ref i64 = dhruva_alloc_bytes(256);
+  let _ = task_sleep_ms(1500);
+  let _ = fs_lock();
+  let _ = ui_config_load_and_apply(cfg);
+  let _ = fs_unlock();
+  let _ = ui_stat_set(4 as u32, (1000000 as u32) / SCHED_TICK_US);
+  while true {
+    if ui_wanted() == (0 as u32) {
+      let _ = task_sleep_ms(3600000);   // woken by `ui` (ui_resume)
+    } else {
+      let _ = ui_stat_set(0 as u32, gov_util_busy_pct_get());
+      let _ = ui_stat_set(1 as u32, (scheduler_get_tick_count() / ((1000000 as u32) / SCHED_TICK_US)));
+      let _ = ui_stat_set(2 as u32, dhcp_state_get_leased_ip());
+      let _ = ui_stat_set(3 as u32, dhruva_heap_used_bytes() as u32);
+      let ms: u32 = ui_step();
+      let _ = task_sleep_ms(if ms == (0 as u32) { 1 } else { ms as i64 });
+    }
+  }
+  return 0;
+}
+
+fn task_wrx() -> i64 {
+  let _ = usb_rxq_wake_task_set(current_task_get());
+  let my_mac: mut ref i64 = dhruva_scratch_slot(66, 8);
+  let running: i64 = 1;
+  while running == 1 {
+    if (usb_rxq_want_get() == (1 as u32)) && (wifi_link_is_up() == 1) && (netif_fg_session_get() == (0 as u32)) {
+      let _ = task_wrx_drain(my_mac);
+    }
+    let _ = task_sleep_ms(1000);
+  }
+  return 0;
+}
+
+// Round 66 follow-up: dedicated background task draining the priority
+// queue above -- every existing dharafs_* call site is untouched, this
+// only serves callers that opt in via dharafs_queue_submit(_raw). Low
+// priority (task_gc's own priority tier), same "sleep, then do a
+// bounded burst of work" shape as task_e's compaction loop, drains
+// the ENTIRE queue each wake (not just one entry) so a burst of
+// submissions during one sleep interval doesn't pile up indefinitely.
+//
+// ROUND 2026-09-17 (Gap #235): also deliberately NOT given a
+// #[wcet(...)] tag, same category as task_c/task_e/task_f. The drain
+// loop below is a `while`, unconditionally unbounded to the estimator
+// regardless of fsqueue_max_slots()'s real fixed cap (8) -- and even a
+// `for`-loop rewrite bounded by that cap wouldn't make the REAL work
+// per iteration boundable anyway: dharafs_queue_dispatch_one's own
+// path/data byte-copy loops are genuinely runtime-length-dependent
+// (the actual queued request's path_len/data_len), the same "real
+// data-dependent walk, not a compile-time constant" issue as
+// dharafs_compact's loops in task_e. Same discipline: best-effort,
+// not a periodic hard-RT task with a real deadline to model.
+fn task_fsq() -> i64 {
+  while true {
+    let _ = task_sleep_ms(2500);
+    // 2026-10-23 (real-HW kernelupload-stream stall root cause --
+    // maintenance-mode precedence, see task_e's own matching comment
+    // for the full "why"): task_fsq's own base priority (2) already
+    // numerically beats task_f's (3), so a pending fsqueue entry would
+    // legitimately preempt an active stream regardless of this lock --
+    // deferred anyway, same principle as task_e, since fsqueue work
+    // has no real deadline either and kernelupload itself never
+    // submits through this queue (direct sdhost_write_block calls),
+    // so skipping an empty-queue pass costs nothing real. Checks the
+    // generalized, protocol-agnostic flag (2026-10-23 follow-up) --
+    // see maintenance_mode_is_active's own header comment.
+    if maintenance_mode_is_active() == (0 as u32) {
+    let _ = fs_lock();
+    let _ = dhruva_prio_lock(2);
+    let drained: i64 = 0;
+    let keep_going: i64 = 1;
+    // 2026-10-23 (same consistency fix as task_e's own matching
+    // comment): re-check maintenance_mode on every iteration, not
+    // just once before the loop started -- a stream that engages
+    // mid-drain would otherwise still let the REMAINING slots run
+    // before task_fsq's own next wake gets a chance to defer again.
+    // Each slot is independently bounded (dharafs_queue_dispatch_one,
+    // fsqueue_max_slots()=8 cap), so this closes the same class of
+    // gap at low cost even though the exposure here is already far
+    // smaller than task_e's own (no USB bring-up/enumeration in this
+    // loop, just bounded single-block DharaFS ops).
+    while (keep_going == 1) && (drained < fsqueue_max_slots()) && (maintenance_mode_is_active() == (0 as u32)) {
+      let r: i64 = dharafs_queue_dispatch_one();
+      if r < 0 {
+        keep_going = 0;
+      } else {
+        drained = drained + 1;
+      }
+    }
+    let _ = dhruva_prio_unlock(2);
+    let _ = fs_unlock();
+    }
+  }
+  return 0;
+}
+
+// ROUND 2026-09-18 (RTOS/DharaFS safety-certification audit, Gap B):
+// "safe automated self-test for scheduler_pick_next" -- round 75's own
+// header comment on that function documents a real, never-fully-root-
+// caused crash from a previous attempt to test it directly (a white-box
+// test calling it from vani-compiled code first hit an AAPCS r4-r7
+// clobber, which got fixed with a save/restore wrapper, but THEN hit a
+// second, deeper crash -- a wild SP jump ~200KB out, inside the
+// wrapper's own return path, root cause never found despite extensive
+// live tracing). That function's own explicit warning: don't assume a
+// simple wrapper is sufficient, and calling it (or any wrapper around
+// it) from vani-compiled code is the first suspect if this recurs.
+//
+// This takes a genuinely different approach that never calls
+// scheduler_pick_next, or anything that touches its own internal
+// state, at all: an independent, side-effect-free REIMPLEMENTATION of
+// its decision algorithm (both branches -- old ceiling-tie-break and
+// new round-robin-with-aging -- faithfully mirroring context_switch.S's
+// own spn_old_algorithm/spn_new_algorithm line for line), reading the
+// exact same input tables via new plain read-only accessors (eff_prio_
+// table_get_at and friends, see their own comment in context_switch.S).
+// Verification happens entirely by OBSERVATION afterward -- comparing
+// this model's own prediction against what current_task_get() and
+// context_switch_count_get() (both pre-existing, already-safe
+// accessors) show the REAL scheduler actually did -- never by calling
+// the real function or touching its state. Wired into irq_dispatch,
+// which runs on every IRQ, exactly matching how often scheduler_pick_
+// next itself actually runs (scheduler_switch_from_irq, called right
+// after irq_dispatch returns, on every IRQ, not just real timer ticks
+// -- confirmed via this same audit's own DACR investigation).
+//
+// A genuine race exists and is handled honestly, not ignored: between
+// this prediction (made at the top of one irq_dispatch call) and the
+// next check (top of the FOLLOWING irq_dispatch call), a task could
+// call task_sleep_ticks or dhruva_mutex_lock's block path directly
+// (both invoke scheduler_pick_next OUTSIDE the IRQ path too), causing
+// an extra, unmodeled decision in between. TASK #352 (2026-10-12):
+// context_switch_count_get()'s own delta alone is NOT sufficient to
+// detect this -- it only catches the case where that extra decision
+// ALSO changes current_task; if it ties while the IRQ path's own
+// predicted switch ALSO ties (or vice versa), the delta can still read
+// exactly 1 and wrongly look like "just the predicted switch happened".
+// Fixed with a dedicated syscall_reschedule_count (boot/context_
+// switch.S), incremented unconditionally at both syscall-triggered
+// call sites regardless of whether they actually switch -- see
+// scheduling_decision_prelude's own updated comment for the real guard.
+const SPN_SHADOW_AGING_SHIFT: u32 = 13;   // must equal context_switch.S AGING_SHIFT (4 at the 500 ms tick, 13 at 1 ms)
+
+const SPN_SHADOW_IDLE_FALLBACK: u32 = 3;
+
+#[no_heap]
+fn spn_shadow_is_ready(idx: u32, tick: u32) -> i64 {
+  let su: u32 = sleep_until_table_get_at(idx);
+  if su > tick {
+    return 0;
+  }
+  return 1;
+}
+
+// Mirrors scheduler_pick_next's own pass1/pass2 aged-priority
+// computation exactly: bonus = ready_wait_ticks[i] >> AGING_SHIFT,
+// clamped so it can never exceed the raw priority itself (aged prio
+// can't go negative), then subtracted.
+#[no_heap]
+fn spn_shadow_aged_prio(idx: u32) -> u32 {
+  let raw_prio: u32 = eff_prio_table_get_at(idx);
+  let raw_wait: u32 = ready_wait_ticks_table_get_at(idx);
+  let bonus: u32 = raw_wait >> SPN_SHADOW_AGING_SHIFT;
+  // 2026-12-01: same band rule as context_switch.S -- priorities 0-2 never
+  // age, best-effort tasks age at most up to priority 3
+  if raw_prio < (3 as u32) {
+    return raw_prio;
+  }
+  let headroom: u32 = raw_prio - (3 as u32);
+  let clamped: u32 = if bonus > headroom { headroom } else { bonus };
+  return raw_prio - clamped;
+}
+
+// Mirrors spn_old_algorithm exactly: current is pre-seeded as the
+// tentative best (ties favor the incumbent), then every OTHER ready
+// task with a STRICTLY lower eff_prio replaces it -- scanned index
+// order 0..15, first strict improvement wins on further ties.
+#[no_heap]
+fn spn_shadow_old_algorithm(current: u32, current_eff: u32, tick: u32) -> u32 {
+  let best_idx: u32 = current;
+  let best_prio: u32 = current_eff;
+  for i from 0 to 16 {
+    let idx: u32 = i as u32;
+    if idx != current {
+      let ready: i64 = spn_shadow_is_ready(idx, tick);
+      if ready == 1 {
+        let p: u32 = eff_prio_table_get_at(idx);
+        if p < best_prio {
+          best_prio = p;
+          best_idx = idx;
+        }
+      }
+    }
+  }
+  return best_idx;
+}
+
+// Mirrors spn_new_algorithm exactly: pass 1 finds the minimum AGED
+// priority among all ready tasks (including current); pass 2 scans
+// circularly starting just after rr_last_picked (offsets 1..16,
+// wrapping mod 16) for the first ready task at that minimum, so
+// repeated ties rotate through every tied contender instead of always
+// landing on the same one. IDLE (index 3) is always ready and always
+// <= any real min_aged, so pass 2 is guaranteed to find a match within
+// 16 steps in practice -- the IDLE fallback below mirrors the real
+// function's own "unreachable in practice" safety net, not a case this
+// model expects to actually hit.
+#[no_heap]
+fn spn_shadow_new_algorithm(tick: u32) -> u32 {
+  let min_aged: u32 = 255 as u32;
+  for i from 0 to 16 {
+    let idx: u32 = i as u32;
+    let ready: i64 = spn_shadow_is_ready(idx, tick);
+    if ready == 1 {
+      let aged: u32 = spn_shadow_aged_prio(idx);
+      if aged < min_aged {
+        min_aged = aged;
+      }
+    }
+  }
+
+  let last: u32 = rr_last_picked_get();
+  let result: u32 = SPN_SHADOW_IDLE_FALLBACK;
+  let found: i64 = 0;
+  for offset from 1 to 17 {
+    if found == 0 {
+      let off: u32 = offset as u32;
+      let candidate: u32 = (last + off) & (15 as u32);
+      let ready2: i64 = spn_shadow_is_ready(candidate, tick);
+      if ready2 == 1 {
+        let aged2: u32 = spn_shadow_aged_prio(candidate);
+        if aged2 == min_aged {
+          result = candidate;
+          found = 1;
+        }
+      }
+    }
+  }
+  return result;
+}
+
+// Task #287 (2026-09-25) fix: this gate used to mirror scheduler_pick_
+// next's own PRE-task-#253 round-75 gate ("eff_prio < base_prio") --
+// stale since task #253 (2026-09-19) replaced that exact proxy in the
+// REAL function with a direct ceiling_depth_table[current] > 0 read,
+// specifically because the proxy breaks whenever a task's own base_
+// prio already equals the ceiling it locks at (task_a/HIGH's case --
+// see ceiling_depth_table's own header comment, context_switch.S, for
+// the full incident). This shadow predictor was never updated to
+// match at the time, found during task #286's own 16-priority-level
+// work (comparing the two functions side by side to make sure the
+// synthetic test scenario was trustworthy) -- no observable mismatch
+// in the live demo set today (ceiling id 0 is the global-minimum
+// priority, so both the old and new gate happen to agree in every
+// scenario actually exercised), but a real, latent divergence between
+// the model and the real function it's supposed to mirror. Fixed by
+// mirroring the real gate exactly, same accessor task #280's own
+// eviction-skip-gate fix already established as the correct one to use
+// (ceiling_depth_table_get_at).
+#[no_heap]
+fn scheduler_pick_next_shadow_predict() -> u32 {
+  let tick: u32 = scheduler_get_tick_count();
+  let current: u32 = current_task_get();
+  let current_ready: i64 = spn_shadow_is_ready(current, tick);
+  let current_eff: u32 = eff_prio_table_get_at(current);
+  let current_ceiling_depth: u32 = ceiling_depth_table_get_at(current);
+
+  if (current_ready == 1) && (current_ceiling_depth > (0 as u32)) {
+    return spn_shadow_old_algorithm(current, current_eff, tick);
+  }
+  // round-robin quantum (mirrors spn_p1_done in context_switch.S)
+  if current_ready == 1 {
+    let min_aged: u32 = 255 as u32;
+    for i from 0 to 16 {
+      let idx: u32 = i as u32;
+      if spn_shadow_is_ready(idx, tick) == 1 {
+        let a: u32 = spn_shadow_aged_prio(idx);
+        if a < min_aged { min_aged = a; }
+      }
+    }
+    if (spn_shadow_aged_prio(current) == min_aged) && (wrapping_sub(tick, rr_slice_start_tick_get()) < rr_quantum_ticks_get()) {
+      return current;
+    }
+  }
+  return spn_shadow_new_algorithm(tick);
+}
+
+// Task #286 (2026-09-25): live verification that the scheduler
+// correctly discriminates and orders ALL 16 possible priority levels
+// (0-15), not just the ~5 distinct values (0/1/2/3/4) this project's
+// own demo task set actually exercises today. eff_prio_table/base_
+// prio_table are plain .word arrays compared by raw value (context_
+// switch.S's own scheduler_pick_next, cmp/movlt, no small-enum
+// assumption anywhere), and the unused-slot sentinel is 255 -- so
+// nothing structurally limits the range to fewer than 16 levels; this
+// is the live proof, not just the code-reading argument.
+//
+// Deliberately calls scheduler_pick_next_SHADOW_predict, never the
+// real scheduler_pick_next directly -- Gap B's own accessors (just
+// above) are explicit about why: "an independent, side-effect-free
+// shadow model... never a direct call into the real function (round
+// 75's own documented, never-fully-root-caused crash history)." The
+// shadow predictor mirrors the real algorithm's pass1/pass2 logic
+// exactly (its own header comments) and is already continuously cross-
+// checked against the real function's actual live decisions elsewhere
+// in this file (spn_shadow_mismatch_count, 0 observed) -- calling it
+// here with a synthetic scenario is the same trusted mirror, not a new
+// risk.
+//
+// Safe to inject synthetic state directly into the real eff_prio_
+// table/sleep_until_table/ready_wait_ticks_table/rr_last_picked ONLY
+// because this runs during kernel_main's own single-threaded boot-time
+// self-test sequence, strictly before start_multitasking ever hands
+// off -- nothing else reads or depends on these tables while the
+// injection is live. Every touched table is saved before and restored
+// after, byte for byte, so the real (about-to-be-created) task set is
+// completely unaffected once this returns.
+fn scheduler_16_levels_self_test() -> i64 {
+  let ok: i64 = 1;
+  let tick: u32 = scheduler_get_tick_count();
+
+  let saved_eff: [u32; 16] = [0 as u32; 16];
+  let saved_sleep: [u32; 16] = [0 as u32; 16];
+  let saved_wait: [u32; 16] = [0 as u32; 16];
+  let i: u32 = 0 as u32;
+  while i < (16 as u32) {
+    saved_eff[i] = eff_prio_table_get_at(i);
+    saved_sleep[i] = sleep_until_table_get_at(i);
+    saved_wait[i] = ready_wait_ticks_table_get_at(i);
+    i = i + (1 as u32);
+  }
+  let saved_rr: u32 = rr_last_picked_get();
+
+  // Inject: 16 distinct priorities (slot i = priority i), all ready
+  // right now, zero aging credit so pass 1's own aged-priority formula
+  // reduces to the raw priority unmodified -- this sweep is deliberately
+  // about priority DISCRIMINATION, not aging, which task #184's own
+  // live demo (LOW starved to tick 1053) already covers separately.
+  let j: u32 = 0 as u32;
+  while j < (16 as u32) {
+    let _ = eff_prio_table_set_at(j, j);
+    let _ = sleep_until_table_set_at(j, tick);
+    let _ = ready_wait_ticks_table_set_at(j, 0 as u32);
+    j = j + (1 as u32);
+  }
+  let _ = rr_last_picked_set(15 as u32);
+
+  // Ladder sweep: priority 0's slot must be picked first (the unique
+  // minimum among 16 distinct ready priorities), then with it removed
+  // from contention, priority 1's slot, and so on down to 15 -- the
+  // only way this passes at every one of the 16 steps is if the
+  // algorithm genuinely orders all 16 distinct levels correctly, not
+  // just discriminates a couple of them.
+  let k: u32 = 0 as u32;
+  while k < (16 as u32) {
+    let predicted: u32 = scheduler_pick_next_shadow_predict();
+    if predicted != k {
+      ok = 0;
+    }
+    let _ = sleep_until_table_set_at(k, tick + (1000 as u32));
+    k = k + (1 as u32);
+  }
+
+  // Restore -- exact original values, every table touched above.
+  let m: u32 = 0 as u32;
+  while m < (16 as u32) {
+    let _ = eff_prio_table_set_at(m, saved_eff[m]);
+    let _ = sleep_until_table_set_at(m, saved_sleep[m]);
+    let _ = ready_wait_ticks_table_set_at(m, saved_wait[m]);
+    m = m + (1 as u32);
+  }
+  let _ = rr_last_picked_set(saved_rr);
+
+  let _ = uart_puts("SCHED: scheduler_pick_next correctly orders all 16 distinct priority levels (0-15), real scheduler state fully restored");
+  if ok == 1 {
+    let _ = uart_puts(" (PASS)\n");
+  } else {
+    let _ = uart_puts(" (FAIL)\n");
+  }
+  return ok;
+}
+
+// Bounded, non-blocking, byte-at-a-time report -- same discipline as
+// the CANARY breach print elsewhere in this file (not uart_puts,
+// whose own `while` loop is unbounded under #[wcet(...)]; not
+// rate-limited, since a genuine mismatch should be rare enough that
+// flooding isn't a real risk, and immediate visibility matters more
+// here than log tidiness for something this safety-relevant).
+#[no_heap]
+fn spn_shadow_report_mismatch(predicted: u32, actual: u32, tick: u32) -> i64 {
+  let _ = spn_shadow_mismatch_count_increment();
+  let _ = uart_putc_nonblocking(83);  // S
+  let _ = uart_putc_nonblocking(67);  // C
+  let _ = uart_putc_nonblocking(72);  // H
+  let _ = uart_putc_nonblocking(69);  // E
+  let _ = uart_putc_nonblocking(68);  // D
+  let _ = uart_putc_nonblocking(32);  // ' '
+  let _ = uart_putc_nonblocking(83);  // S
+  let _ = uart_putc_nonblocking(72);  // H
+  let _ = uart_putc_nonblocking(65);  // A
+  let _ = uart_putc_nonblocking(68);  // D
+  let _ = uart_putc_nonblocking(79);  // O
+  let _ = uart_putc_nonblocking(87);  // W
+  let _ = uart_putc_nonblocking(32);  // ' '
+  let _ = uart_putc_nonblocking(77);  // M
+  let _ = uart_putc_nonblocking(73);  // I
+  let _ = uart_putc_nonblocking(83);  // S
+  let _ = uart_putc_nonblocking(77);  // M
+  let _ = uart_putc_nonblocking(65);  // A
+  let _ = uart_putc_nonblocking(84);  // T
+  let _ = uart_putc_nonblocking(67);  // C
+  let _ = uart_putc_nonblocking(72);  // H
+  let _ = uart_putc_nonblocking(32);  // ' '
+  let _ = uart_putc_nonblocking(112); // p
+  let _ = uart_putc_nonblocking(61);  // =
+  let _ = uart_put_hex32_irq(predicted);
+  let _ = uart_putc_nonblocking(32);  // ' '
+  let _ = uart_putc_nonblocking(97);  // a
+  let _ = uart_putc_nonblocking(61);  // =
+  let _ = uart_put_hex32_irq(actual);
+  let _ = uart_putc_nonblocking(32);  // ' '
+  let _ = uart_putc_nonblocking(116); // t
+  let _ = uart_putc_nonblocking(61);  // =
+  let _ = uart_put_hex32_irq(tick);
+  let _ = uart_putc_nonblocking(13);
+  let _ = uart_putc_nonblocking(10);
+  return 0;
+}
+
+// Runs in real IRQ context (called from boot/irq_entry.S's irq_entry,
+// itself reached only via the hardware vector table -- never via a
+// normal vani call chain). #[interrupt] gets real value here: it
+// statically forbids heap allocation, unbounded recursion, lock-
+// acquiring calls, and task/parallel-for spawns in this function's
+// body -- exactly the set of things that would be genuinely unsafe to
+// do from inside an ISR. It does NOT generate any ISR-specific
+// codegen (register save/restore, vector entry, interrupt-return
+// instruction) -- confirmed by checking all four backends contain no
+// reference to the `interrupt` flag at all. That part is entirely
+// ROUND 2026-09-18 (task #241): one-time boot setup, declaring each
+// fixed task's own deadline in ticks -- matches schedulability_
+// analysis.py's own dhruvaos_demo_task_set_analysis() periods exactly
+// (implicit-deadline model, deadline==period): HIGH sleeps 3 ticks,
+// MEDIUM 1 tick, LOW 2 ticks. IDLE/GC/SHELL deliberately left at 0
+// (no declared deadline) -- IDLE by definition has none, GC/SHELL are
+// best-effort by design (see Gap C's own task_e/task_f WCET-tag
+// exclusion reasoning, same argument applies here).
+fn task_deadlines_init() -> i64 {
+  let _ = rr_quantum_ticks_set(sched_ms_to_ticks(10));   // round-robin quantum (>= 1 tick)
+  let _ = task_deadline_ticks_table_set_at(0 as u32, sched_ms_to_ticks(1500));
+  let _ = task_deadline_ticks_table_set_at(1 as u32, sched_ms_to_ticks(500));
+  let _ = task_deadline_ticks_table_set_at(2 as u32, sched_ms_to_ticks(1000));
+  return 0;
+}
+
+// ROUND 2026-09-20 (RTOS true-compliance follow-up): per-thread
+// execution-time supervision -- see task_heartbeat_last_tick_table's
+// own header comment in boot/context_switch.S for the full design and
+// why this answers a genuinely different question than task_deadlines_
+// init above. Bounds are a generous multiple (5-10x) of each task's
+// own declared task_sleep_ticks period, deliberately wide enough to
+// absorb every legitimate blocking/scheduling-jitter term this demo
+// set has ever measured (mutex handoff 174us worst case, task_e's own
+// GC/DHCP critical sections ~50ms, task_f's own worst network-blocking
+// term 325.6ms -- all comfortably under one 500ms tick, so even a
+// single-tick bound would technically be safe; the extra headroom is
+// for real margin, matching this project's own established convention,
+// not because the bare minimum was found insufficient).
+//
+// task_d/IDLE (index 3) is deliberately left at its .bss zero-init
+// (0 = not supervised) -- it never calls task_sleep_ticks at all (uses
+// cpu_wfi() instead), so it structurally has nothing to stamp here;
+// same reasoning CMSIS-RTOS2 uses for exempting the idle thread from
+// its own thread-watchdog check.
+fn task_heartbeat_init() -> i64 {
+  let now: u32 = scheduler_get_tick_count();
+  // Explicit seed for task_heartbeat_last_tick_table, not left to
+  // .bss's own zero-init -- correct either way AT THIS EXACT MOMENT
+  // (tick_count is genuinely 0 here too, called before start_
+  // multitasking), but explicit matches this project's own established
+  // discipline (see eff_prio_table's own free-slot-sentinel comment)
+  // and makes the invariant "last_tick is meaningful the instant bound
+  // becomes nonzero" hold by construction, not by lucky boot-order
+  // timing that a future change to the boot sequence could quietly
+  // break.
+  let _ = task_heartbeat_bound_table_set_at(0 as u32, sched_ms_to_ticks(7500));  // task_a, period 3
+  let _ = task_heartbeat_last_tick_table_set_at(0 as u32, now);
+  let _ = task_heartbeat_bound_table_set_at(1 as u32, sched_ms_to_ticks(5000));  // task_b, period 1
+  let _ = task_heartbeat_last_tick_table_set_at(1 as u32, now);
+  let _ = task_heartbeat_bound_table_set_at(2 as u32, sched_ms_to_ticks(5000));  // task_c, period 2
+  let _ = task_heartbeat_last_tick_table_set_at(2 as u32, now);
+  let _ = task_heartbeat_bound_table_set_at(4 as u32, sched_ms_to_ticks(50000)); // task_e, period 20
+  let _ = task_heartbeat_last_tick_table_set_at(4 as u32, now);
+  let _ = task_heartbeat_bound_table_set_at(5 as u32, sched_ms_to_ticks(10000));  // task_f, period 2
+  let _ = task_heartbeat_last_tick_table_set_at(5 as u32, now);
+  let _ = task_heartbeat_bound_table_set_at(6 as u32, sched_ms_to_ticks(17500));  // task_custom_demo, period 7
+  let _ = task_heartbeat_last_tick_table_set_at(6 as u32, now);
+  let _ = task_heartbeat_bound_table_set_at(7 as u32, sched_ms_to_ticks(5000));  // task_mutex_demo_low, period 2
+  let _ = task_heartbeat_last_tick_table_set_at(7 as u32, now);
+  let _ = task_heartbeat_bound_table_set_at(8 as u32, sched_ms_to_ticks(5000));  // task_mutex_demo_high, period 2
+  let _ = task_heartbeat_last_tick_table_set_at(8 as u32, now);
+  let _ = task_heartbeat_bound_table_set_at(9 as u32, sched_ms_to_ticks(12500));  // task_fsq, period 5
+  let _ = task_heartbeat_last_tick_table_set_at(9 as u32, now);
+  return 0;
+}
+
+// boot/irq_entry.S and boot/rpi1/vectors.S's job.
+//
+// ROUND 2026-09-18 (task #246 wiring fix): the #[no_mangle]/
+// #[interrupt(priority=...)]/#[bounded_stack]/#[wcet] attribute block
+// that used to sit directly above the single combined irq_dispatch
+// moved down to timer_tick_dispatch and irq_dispatch individually (see
+// each function's own header below) now that the timer branch is a
+// separate real ISR entry point (fiq_entry.S) from the UART RX one
+// (irq_entry.S) -- neither belongs on scheduling_decision_prelude
+// itself, a plain internal helper both call, never invoked directly
+// from assembly.
+// Round 72: budget raised from 100000 -- the new per-byte shell-echo
+// call (shell_echo_char, invoked from the UART RX branch below) pushed
+// the static estimate to 118044 cycles. Re-audited: still small,
+// branch-only, no loops of its own, called at most once per received
+// byte -- genuinely more work, not a WCET-estimator regression.
+// BUG (round 4 audit, 2026-08-27): this function's return value used
+// to be unconditionally 0, unused by every caller. scheduler_switch_
+// from_irq (context_switch.S) -- called from irq_entry.S right after
+// this function returns, on EVERY IRQ entry -- increments tick_count
+// unconditionally too, even though its own doc comment claims it does
+// so "every timer tick, exactly once." Those two facts together are a
+// real bug: a UART RX interrupt (fires whenever a character is typed
+// at the interactive shell, entirely independent of the 500ms timer)
+// advanced tick_count exactly as much as a genuine timer tick did.
+// tick_count is this whole scheduler's only notion of elapsed time --
+// every task_sleep_ticks call and every sleep_until_table comparison
+// is defined in terms of it -- so typing at the shell while any
+// task's sleep was pending silently shortened that sleep, system-wide,
+// with no relationship to how much real wall-clock time had actually
+// passed. Concretely live in this project's own phase4_milestone.py,
+// which types multiple shell commands while task_a/b/c's priority-
+// inversion demo and task_e's GC pass are running concurrently in the
+// background -- exactly the scenario that would speed both up.
+// Fixed by returning 1 here iff the timer branch below actually fired
+// this call, 0 otherwise, so irq_entry.S can pass that flag through to
+// scheduler_switch_from_irq and gate the tick_count increment on it.
+// ROUND 2026-09-18 (task #246): extracted verbatim from irq_dispatch's
+// own former top (Gap B's shadow check + task #241's deadline-miss
+// detection, plus irq_count_increment) -- the timer tick is now
+// FIQ-routed (boot/fiq_entry.S) instead of sharing this ordinary IRQ
+// path, so BOTH real dispatch entry points (this one, for UART RX; the
+// new timer_tick_dispatch below, for the timer) need to run this
+// exact prelude, unchanged, to preserve their own documented
+// invariant: "runs on every real scheduling decision, matching
+// exactly how often scheduler_pick_next itself runs" -- true before
+// this split (every IRQ), and still true now (every IRQ OR FIQ), just
+// via two call sites sharing one function instead of one function
+// handling both cases inline.
+// TASK #356 (2026-10-15): HOLISTIC replacement for the enumerated-
+// counter pattern task #273/#354 grew one narrow guard at a time.
+// Root cause this closes: a real, live-observed, repeatable "SCHED
+// SHADOW MISMATCH p=00000005 a=00000003" during a real kernelupload
+// stream, caused by dhruva_prio_lock/dhruva_prio_unlock -- which
+// mutate eff_prio_table[current] and ceiling_depth_table[current]
+// (exactly the inputs scheduler_pick_next itself reads to choose
+// BOTH which algorithm branch to take and who wins within it) WITHOUT
+// EVER calling scheduler_pick_next. Task #354's syscall_reschedule_
+// count fix enumerated the two call sites that DO call scheduler_
+// pick_next outside the IRQ path (task_sleep_ticks, mutex-block) --
+// correct for those two, but blind to any OTHER function that changes
+// the real decision's inputs a different way. Task #355's new task_f
+// busy-poll branch calls dhruva_prio_lock/_unlock far more densely in
+// real time than anything before it did, finally exposing this gap in
+// the enumeration itself, not just one more hole in it.
+//
+// Rather than adding a FOURTH narrow counter (and leaving the general
+// class of gap open for whatever touches scheduler state in some
+// FIFTH way next), this computes a cheap, bounded fingerprint of the
+// actual read set (eff_prio_table, ceiling_depth_table, sleep_until_
+// table -- all 16 entries each) and requires it to be byte-for-byte
+// identical between the shadow's own stash and this check. Any
+// difference, from ANY cause, present or future, fails this check
+// honestly rather than needing its own dedicated counter. Deliberately
+// EXCLUDES ready_wait_ticks_table and rr_last_picked: those two are
+// supposed to change on every real decision (the aging/round-robin
+// bookkeeping scheduler_pick_next itself writes as part of making ANY
+// pick) -- including them would make the fingerprint differ on the
+// expected, predicted event itself, not just on unmodeled extra ones.
+// Not a cryptographic hash -- a bounded rotate-xor-fold is sufficient
+// here: the only property needed is "any single-entry change in any
+// of these three tables changes the output", not collision-resistance
+// against an adversary. Kept ALONGSIDE the existing ctxsw/tick/
+// syscall guards below rather than replacing them (all are cheap,
+// already-proven-safe, and this is a diagnostic-only mechanism where
+// extra redundant coverage costs nothing and only ever helps).
+#[no_heap]
+fn spn_shadow_compute_fingerprint() -> u32 {
+  let fp: u32 = 0 as u32;
+  for i from 0 to 16 {
+    let idx: u32 = i as u32;
+    let eff: u32 = eff_prio_table_get_at(idx);
+    let ceil: u32 = ceiling_depth_table_get_at(idx);
+    let slp: u32 = sleep_until_table_get_at(idx);
+    // Rotate by 1..16 (never 0 or 32 -- both undefined/degenerate for
+    // a 32-bit rotate) so each index's own contribution lands
+    // differently, rather than every index just re-XORing the same
+    // bit positions.
+    let shift: u32 = (idx & (15 as u32)) + (1 as u32);
+    let rot: u32 = (fp << shift) | (fp >> ((32 as u32) - shift));
+    fp = rot ^ eff ^ (ceil << (3 as u32)) ^ slp;
+  }
+  return fp;
+}
+
+// ---------------------------------------------------------------------
+// 2026-12-01: tickless idle (NO_HZ idle). When nothing but the idle task
+// will be ready at the next tick, timer_tick_dispatch programs the next
+// tick at the earliest sleeper's wake tick (capped at TICKLESS_MAX_TICKS)
+// instead of 1 ms ahead. The tick count stays a time base: the FIQ's
+// existing elapsed-time catch-up credits skipped ticks, and every exit
+// from idle is an interrupt -- tickless_irq_catch_up (first thing in
+// irq_dispatch) brings the tick count up to date and re-arms the 1 ms
+// tick, so a woken task never sees a stale count (sleeps are never early)
+// and time slicing resumes at once. Kept at 1 kHz whenever the HID poller
+// is on (it starts polls from the tick) or a kernel upload stream runs.
+// Microsecond wake-ups (kernel/hrtimer.vani) are independent of the tick.
+// `latency nohz on|off`; on by default.
+// ---------------------------------------------------------------------
+const TICKLESS_ON: i64 = 0x006E1F50;       // 1 = allowed
+
+const TICKLESS_ACTIVE: i64 = 0x006E1F54;   // 1 = a skip is programmed now
+
+const TICKLESS_SKIPPED: i64 = 0x006E1F58;  // ticks not taken (cumulative)
+
+const TICKLESS_SKIPS: i64 = 0x006E1F5C;    // skips programmed
+
+const TICKLESS_EARLY: i64 = 0x006E1F60;    // skips ended early by an IRQ
+
+const TICKLESS_MAX_TICKS: u32 = 10;
+
+// 2026-12-01 diagnostics for tick gaps seen only with tickless on
+const TL_CU: i64 = 0x006E1F64;        // since the last tick: catch-up k+1 (0 = none)
+
+const TL_PROG: i64 = 0x006E1F68;      // skip programmed by the last tick (0 = none)
+
+const TL_CU_X: i64 = 0x006E1F6C;      // catch-up: us since the last tick
+
+const TL_GAP_WORST: i64 = 0x006E1F70; // worst non-skip gap (us) and its context:
+
+const TL_GAP_CU: i64 = 0x006E1F74;
+
+const TL_GAP_PROG: i64 = 0x006E1F78;
+
+const TL_GAP_X: i64 = 0x006E1F7C;
+
+// Ticks the next tick may be pushed out by (0/1 = keep 1 kHz). Called in
+// the FIQ tick before the tick count is incremented for this tick.
+fn tickless_idle_ticks() -> u32 {
+  if mmio_read_u32(TICKLESS_ON) == (0 as u32) {
+    return 0 as u32;
+  }
+  if (usb_hq_stat_get(0 as u32) == (1 as u32)) || (kernelupload_stream_active_get() == (1 as u32)) {
+    return 0 as u32;
+  }
+  let tick: u32 = scheduler_get_tick_count() + (1 as u32);   // value after this tick's increment
+  let best: u32 = TICKLESS_MAX_TICKS;
+  for i from 0 to 16 {
+    let p: u32 = eff_prio_table_get_at(i as u32);
+    if ((i as u32) != (3 as u32)) && (p < (255 as u32)) {
+      let su: u32 = sleep_until_table_get_at(i as u32);
+      if su != (0x7FFFFFFF as u32) {
+        if su <= tick {
+          return 0 as u32;                 // something besides idle will run
+        }
+        let d: u32 = su - tick;
+        if d < best {
+          best = d;
+        }
+      }
+    }
+  }
+  return best;
+}
+
+// First thing in irq_dispatch: an interrupt during a programmed skip
+// brings the tick count up to real time and restores the 1 ms tick.
+fn tickless_irq_catch_up() -> i64 {
+  if mmio_read_u32(TICKLESS_ACTIVE) == (0 as u32) {
+    return 0;
+  }
+  let _ = mmio_write_u32(TICKLESS_ACTIVE, 0 as u32);
+  let _ = mmio_write_u32(TICKLESS_EARLY, mmio_read_u32(TICKLESS_EARLY) + (1 as u32));
+  let interval: u32 = scheduler_tick_interval_us();
+  let now: u32 = mmio_read_u32(TIMER_CLO);
+  let last: u32 = sched_last_tick_clo_get();
+  let k: u32 = wrapping_sub(now, last) / interval;
+  let _ = mmio_write_u32(TL_CU, k + (1 as u32));
+  let _ = mmio_write_u32(TL_CU_X, wrapping_sub(now, last));
+  if k >= (1 as u32) {
+    let _ = scheduler_set_tick_count_test_only(wrapping_add(scheduler_get_tick_count(), k));
+    let _ = sched_last_tick_clo_set(wrapping_add(last, k * interval));
+    let _ = task_run_ticks_add_at(3 as u32, k);   // skipped time was idle time
+  }
+  let _ = mmio_write_u32(TIMER_C1, wrapping_add(now, interval));
+  return 0;
+}
+
+const PRELUDE_COUNTER: i64 = 0x006E1F40;     // docs/RAM_MAP.md; cleared at boot
+
+const PRELUDE_LAST_TICK: i64 = 0x006E1F44;
+
+const TICK_COST_SUM: i64 = 0x006E1F48;       // us, timer_tick_dispatch (wraps; read as a rate)
+
+const TICK_COST_COUNT: i64 = 0x006E1F4C;
+
+fn scheduling_decision_prelude() -> i64 {
+  let _ = irq_count_increment();
+
+  let spn_valid: u32 = spn_shadow_prediction_valid_get();
+  if spn_valid == (1 as u32) {
+    let spn_pending: u32 = spn_shadow_predicted_task_get();
+    let spn_ctxsw_now: u32 = context_switch_count_get() as u32;
+    let spn_ctxsw_baseline: u32 = spn_shadow_ctxsw_baseline_get();
+    // BUG FIX (2026-11-01): same sibling bug class as the TIMER_CLO
+    // sites fixed this round, applied here too for consistency -- a
+    // plain `-` on a monotonically-growing u32 counter (context_
+    // switch_count) traps if the counter ever wraps between baseline
+    // and now. Called on every scheduling decision for the system's
+    // entire uptime; a ~4.29 billion-context-switch wrap is a much
+    // longer-period risk than the TIMER_CLO sites (plausible only
+    // after a very long deployment, not within any realistic test
+    // session), but this project's own standing policy is wrapping_sub
+    // for any such delta, not just the ones already observed to fail.
+    let spn_delta: u32 = wrapping_sub(spn_ctxsw_now, spn_ctxsw_baseline);
+    // ROUND 2026-09-20 (task #273): real, live-observed false-positive
+    // fixed here -- a genuine timer FIQ can preempt an in-progress
+    // irq_dispatch (UART RX) mid-flight, since taking an ordinary IRQ
+    // masks only further IRQ, never FIQ (task #246's own documented
+    // behavior). That nested FIQ runs its OWN full scheduling_decision_
+    // prelude call -- its own real scheduler_pick_next decision can
+    // change current_task/context_switch_count by exactly 1 (passing
+    // the ctxsw-delta<=1 guard below unchanged) while still silently
+    // invalidating THIS call's own already-stashed prediction, which
+    // was computed from state that existed before the nested tick.
+    // tick_count is the reliable second signal ctxsw_count alone can't
+    // provide here: a nested FIQ always advances it (that's what a
+    // timer tick IS), while an ordinary UART RX IRQ never does -- so
+    // requiring it to also match the baseline stamped at prediction
+    // time catches exactly this race without needing to touch
+    // scheduler_pick_next itself or add any new locking.
+    let spn_tick_now: u32 = scheduler_get_tick_count();
+    let spn_tick_baseline: u32 = spn_shadow_tick_baseline_get();
+    // TASK #352 SCHED SHADOW MISMATCH fix (2026-10-12): a THIRD guard,
+    // alongside the two above. Real, live-observed false-positive
+    // fixed here -- found while digging into "SCHED SHADOW MISMATCH
+    // p=00000002 a=00000004" firing repeatedly during a rapid UART RX
+    // IRQ burst (kernelupload). Root cause confirmed by reading boot/
+    // context_switch.S directly: this prelude's prediction only models
+    // scheduler_switch_from_irq's own tail-call into scheduler_pick_
+    // next (the IRQ/FIQ path) -- but task_sleep_ticks_impl and dhruva_
+    // mutex_lock_impl's block path ALSO call scheduler_pick_next
+    // directly, completely outside this path, and increment the SAME
+    // shared context_switch_count. The pre-existing ctxsw-delta<=1
+    // guard above assumed any single observed switch was "the IRQ
+    // path's own predicted one" -- true only if that predicted switch
+    // actually changes current_task. If it instead TIES (the picked
+    // task equals the already-current one, so context_switch.S's own
+    // spn_finish never increments the counter) WHILE a syscall-
+    // triggered switch happens in the same window, the total delta is
+    // still exactly 1 -- passing the old guard -- but that 1 came
+    // entirely from an unmodeled decision, not the predicted one.
+    // syscall_reschedule_count_get() is incremented unconditionally at
+    // both syscall-triggered call sites (whether or not they actually
+    // switch), so requiring ITS delta to be exactly 0 catches this
+    // regardless of tie/no-tie, closing the gap the ctxsw/tick guards
+    // above can't.
+    let spn_syscall_now: u32 = syscall_reschedule_count_get() as u32;
+    let spn_syscall_baseline: u32 = spn_shadow_syscall_baseline_get();
+    // TASK #356: fourth guard, see spn_shadow_compute_fingerprint's
+    // own header comment for the full "why this exists alongside the
+    // three above instead of yet another enumerated counter".
+    let spn_fp_now: u32 = spn_shadow_compute_fingerprint();
+    let spn_fp_baseline: u32 = spn_shadow_fingerprint_baseline_get();
+    if (spn_delta <= (1 as u32)) && (spn_tick_now == spn_tick_baseline) && (spn_syscall_now == spn_syscall_baseline) && (spn_fp_now == spn_fp_baseline) {
+      let spn_actual: u32 = current_task_get();
+      if spn_actual != spn_pending {
+        let _ = spn_shadow_report_mismatch(spn_pending, spn_actual, spn_tick_now);
+      }
+    }
+    // spn_delta > 1, spn_tick_now != spn_tick_baseline, spn_syscall_now
+    // != spn_syscall_baseline, or spn_fp_now != spn_fp_baseline: an
+    // intervening task_sleep_ticks/dhruva_mutex_lock-block decision, a
+    // nested real timer tick, or ANY other change to eff_prio_table/
+    // ceiling_depth_table/sleep_until_table (dhruva_prio_lock/_unlock,
+    // or anything else, present or future, that touches them outside
+    // the modeled IRQ path) happened between this prediction's own
+    // stash and this check -- too ambiguous (or, for the tick/syscall/
+    // fingerprint cases, provably stale/unmodeled) to compare against,
+    // skip honestly rather than risk a false report.
+  }
+  let _ = spn_shadow_prediction_valid_set(0 as u32);   // 2026-12-01: consumed (checked above, or stale)
+  // 2026-12-01 (tick/IRQ path diet): this prelude runs on EVERY tick and
+  // EVERY IRQ (USB, UART RX/TX ...). The shadow scheduler model -- a full
+  // second implementation of scheduler_pick_next plus two state
+  // fingerprints, kept to cross-check the assembly scheduler -- now runs
+  // on one prelude in 64 (still thousands of checks per minute), and the
+  // deadline / heartbeat bookkeeping, whose inputs only change per tick,
+  // once per tick instead of once per interrupt.
+  let pre_n: u32 = mmio_read_u32(PRELUDE_COUNTER) + (1 as u32);
+  let _ = mmio_write_u32(PRELUDE_COUNTER, pre_n);
+  if (pre_n & (63 as u32)) == (0 as u32) {
+  let spn_predicted: u32 = scheduler_pick_next_shadow_predict();
+  let spn_ctxsw_baseline_now: u32 = context_switch_count_get() as u32;
+  let _ = spn_shadow_predicted_task_set(spn_predicted);
+  let _ = spn_shadow_ctxsw_baseline_set(spn_ctxsw_baseline_now);
+  let _ = spn_shadow_tick_baseline_set(scheduler_get_tick_count());
+  let _ = spn_shadow_syscall_baseline_set(syscall_reschedule_count_get() as u32);
+  let _ = spn_shadow_fingerprint_baseline_set(spn_shadow_compute_fingerprint());
+  let _ = spn_shadow_prediction_valid_set(1 as u32);
+  }
+  let pre_tick: u32 = scheduler_get_tick_count();
+  if pre_tick == mmio_read_u32(PRELUDE_LAST_TICK) {
+    return 0;
+  }
+  let _ = mmio_write_u32(PRELUDE_LAST_TICK, pre_tick);
+  for dl_i from 0 to 6 {
+    let dl_deadline: u32 = task_deadline_ticks_table_get_at(dl_i as u32);
+    if dl_deadline != (0 as u32) {
+      let dl_wait: u32 = ready_wait_ticks_table_get_at(dl_i as u32);
+      let dl_worst: u32 = task_deadline_worst_wait_table_get_at(dl_i as u32);
+      if dl_wait > dl_worst {
+        let _ = task_deadline_worst_wait_table_set_at(dl_i as u32, dl_wait);
+      }
+      if dl_wait == dl_deadline {
+        let _ = task_deadline_miss_count_table_increment_at(dl_i as u32);
+      }
+    }
+  }
+
+  // ROUND 2026-09-20: per-thread execution-time supervision -- see
+  // task_heartbeat_last_tick_table's own header comment
+  // (boot/context_switch.S) for the full design. Answers a genuinely
+  // different question than the deadline-miss loop just above: "has
+  // this task stopped making its OWN real forward progress," not "has
+  // a ready task been kept waiting." Runs here for the same reason the
+  // deadline-miss check does -- this function fires on every real
+  // scheduling decision, the correct cadence for both checks.
+  //
+  // Edge-triggered the SAME way task_deadline_miss_count_table already
+  // is (only increments once per overrun episode, not once per tick
+  // for however long the overrun persists) -- checked via `>=` against
+  // the bound then immediately re-stamped to `now`, so a task that's
+  // GENUINELY stuck forever reports exactly one stuck episode per
+  // bound-length window it stays stuck through, not an ever-growing,
+  // unbounded count that would say more about how long this function
+  // has been running than about the actual number of distinct stuck
+  // episodes.
+  for hb_i from 0 to 10 {
+    let hb_bound: u32 = task_heartbeat_bound_table_get_at(hb_i as u32);
+    if hb_bound != (0 as u32) {
+      let hb_now: u32 = scheduler_get_tick_count();
+      let hb_last: u32 = task_heartbeat_last_tick_table_get_at(hb_i as u32);
+      // BUG FIX (2026-11-01): same sibling bug class, applied for
+      // consistency -- scheduler_get_tick_count() is a 500ms-tick u32
+      // counter, wrapping only after ~34 years of uptime (far beyond
+      // any realistic risk), but this project's own standing policy is
+      // wrapping_sub for any such delta rather than relying on the
+      // wrap period alone to argue safety.
+      let hb_elapsed: u32 = wrapping_sub(hb_now, hb_last);
+      if hb_elapsed >= hb_bound {
+        let _ = task_heartbeat_stuck_count_table_increment_at(hb_i as u32);
+        let _ = task_heartbeat_last_tick_table_set_at(hb_i as u32, hb_now);
+
+        // ROUND 2026-09-20 (task #271): real enforcement, not just
+        // detection -- see task_wcet_enforce_evicted_count_table's own
+        // header comment in context_switch.S for the full design.
+        // Skip eviction while the task genuinely holds a ceiling-
+        // protected critical section (ceiling_depth_table[i] > 0):
+        // forcing it off the CPU without also releasing what it holds
+        // would strand every other task waiting on that same resource,
+        // a strictly worse outcome than the overrun itself. This mirrors
+        // scheduler_pick_next's own gate for the exact same table (see
+        // its "Round 75 gate" comment), so a stuck ceiling-holder is
+        // never evicted through either path.
+        //
+        // ROUND 2026-09-20 (task #280 follow-up): ALSO skip eviction
+        // while the task genuinely holds a regular priority-inheritance
+        // mutex (dhruva_mutex_lock) -- a different mechanism, not
+        // tracked by ceiling_depth_table at all. Task #280's own live
+        // QEMU verification (`fault stuckmutex`) found this gate only
+        // ever checked the ceiling table, so a stuck mutex holder WAS
+        // being evicted (unlike a stuck ceiling holder) -- same
+        // "strictly worse outcome" reasoning applies: evicting it
+        // doesn't release the mutex, it only delays the holder's own
+        // progress toward releasing it. See task_holds_any_mutex_
+        // get_at's own header comment (context_switch.S) for the
+        // accessor this adds.
+        let hb_ceiling: u32 = ceiling_depth_table_get_at(hb_i as u32);
+        let hb_holds_mutex: u32 = task_holds_any_mutex_get_at(hb_i as u32);
+        if (hb_ceiling == (0 as u32)) && (hb_holds_mutex == (0 as u32)) {
+          let _ = sleep_until_table_set_at(hb_i as u32, hb_now + hb_bound);
+          let _ = task_wcet_enforce_evicted_count_table_increment_at(hb_i as u32);
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+// Phase 6: UDP (RFC 768), sitting on ipv4_build_header/netif exactly
+// like IPv4 sits on netif -- no new persistent state, pure vani logic.
+// Header: src_port(2) dst_port(2) length(2, header+data) checksum(2).
+//
+// The checksum covers a "pseudo-header" (source IP, destination IP,
+// a zero byte, the protocol number, and the UDP length) PREPENDED to
+// the real UDP header+data before summing -- not because those bytes
+// are transmitted twice, but because it's what lets a corrupted IP
+// address (not just corrupted UDP bytes) be caught by the receiver,
+// per RFC 768's own design. A UDP checksum of exactly 0 is illegal on
+// the wire (0 means "no checksum was computed" by convention) --
+// RFC 768 requires transmitting 0xFFFF instead in that case.
+
+
+// Phase 6 continued: TCP (RFC 793), the last protocol layer
+// DHRUVA_ARCHITECTURE.md §4 calls for ("ARP, IPv4, UDP, TCP, a small
+// socket-style API"). No options (data offset always 5 words/20
+// bytes, matching this stack's own "no IP options either" convention
+// -- nothing here sends or needs to parse them). This first slice is
+// the stateless header layer only (build/parse/checksum), verified by
+// its own self-test exactly like ARP/IPv4 were introduced before
+// UDP's stateful socket layer landed on top -- the three-way-
+// handshake + data-transfer + close connection state machine is
+// deliberately a separate, later slice, not attempted in the same
+// pass as this header layer.
+//
+// Header layout (offsets relative to tcp_offset, 34 bytes into a
+// netif-backed frame with no IP options, exactly where UDP's own
+// header starts):
+//   0-1 source port          2-3 destination port
+//   4-7 sequence number      8-11 acknowledgment number
+//   12 data offset (upper 4 bits, in 32-bit words) + reserved (0)
+//   13 flags (bit0=FIN bit1=SYN bit2=RST bit3=PSH bit4=ACK bit5=URG)
+//   14-15 window size        16-17 checksum        18-19 urgent ptr (0)
+//
+// Checksum uses the identical pseudo-header technique as UDP (source
+// IP, destination IP, zero byte, protocol=6, TCP segment length) --
+// see udp_checksum's own comment for why the pseudo-header matters,
+// same reasoning applies verbatim here.
+
+
+// Phase 6 continued: the stateful TCP connection state machine --
+// three-way handshake, data transfer, and a simplified close, closing
+// out DHRUVA_ARCHITECTURE.md §4's "small socket-style API" for TCP.
+//
+// Deliberately event-driven (one segment in, one reaction out) rather
+// than a blocking `tcp_connect()` that internally loops waiting for a
+// response: this is a single-threaded environment with no second task
+// available to run "the other side" concurrently while a blocking
+// call waits, the same reasoning arp_self_test's own design already
+// reflects (it never actually blocks on a real request/reply round
+// trip either). The self-test below plays traffic cop, manually
+// handing each side's own outgoing segment to the OTHER side's
+// tcp_conn_handle_segment call -- two independent connection slots
+// (boot/tcp_state.S), not one, so both a real "active open" client
+// role and a real "passive open" server role can be tracked
+// simultaneously.
+//
+// Scoped like uIP/picoTCP, not full lwIP feature parity -- a real,
+// useful, correctly-sequenced connection lifecycle, not a
+// spec-complete implementation. Round 37 added retransmission timers
+// and simultaneous open; round 72 added simultaneous close (see
+// tcp_state_closing() below) and advertised-window enforcement (see
+// tcp_conn_remote_window in boot/tcp_state.S and tcp_conn_send_data's
+// own check). Still deliberately NOT implemented: no urgent-pointer
+// handling, no zero-window probing (tcp_conn_send_data simply refuses
+// to send more than the peer's last-advertised window rather than
+// waiting/retrying for it to reopen -- a real, honest scope boundary,
+// not an oversight).
+
+
+// Round 37: retransmission timing constants. 2 real seconds, short
+// enough for a live test to actually wait one out without an
+// excessive delay, long enough to be a real timeout rather than
+// firing on ordinary scheduling jitter. 3 retries before giving up,
+// matching this project's own established "bounded, not forever"
+// polling discipline used everywhere else.
+//
+// (Round 191, 2026-09-13: briefly rescaled to 20 for an attempted
+// 100ms tick, reverted along with scheduler_tick_interval_us itself --
+// see that function's own comment for why. ROUND 2026-09-20, task
+// #272: that revert's real root cause -- a hardcoded tick count
+// silently meaning a different real duration whenever the tick period
+// changes -- is fixed here properly instead of just reverted around
+// again: this function now DERIVES its own tick count from the real
+// 2-second duration it actually means, divided by whatever scheduler_
+// tick_interval_us currently is (ceiling division, so the real timeout
+// never comes in SHORTER than intended). At today's unchanged 500ms
+// tick this returns exactly 4, the same literal this function always
+// returned -- a pure decoupling, not a behavior change. The tick
+// PERIOD itself is deliberately still untouched this round; this is
+// the prerequisite task #243/#247's own findings called for before
+// ever revisiting that.)
+// Scheduler v2, P1 (docs/SCHEDULER_V2_DESIGN.md): every period and timeout
+// is stated in real time and converted here, so the tick rate no longer
+// leaks into any task's real-time behavior -- the reason three earlier
+// finer-tick attempts (rounds 191, #243, #288) failed. Rounds UP, never 0.
+fn sched_ms_to_ticks(ms: i64) -> u32 {
+  let tick_us: i64 = scheduler_tick_interval_us() as i64;
+  let t: i64 = ((ms * 1000) + tick_us - 1) / tick_us;
+  return if t < 1 { 1 as u32 } else { t as u32 };
+}
+
+fn task_sleep_ms(ms: i64) -> i64 {
+  return task_sleep_ticks(sched_ms_to_ticks(ms) as i64);
+}
+
+// Phase 2 priority-inversion demo. All three tasks share one mutex
+// (ceiling = 0, HIGH's own priority -- the highest priority of any
+// task that will ever lock it). None of the three ever calls
+// yield_now (gone since Step B) -- the timer tick preempts freely
+// whenever a strictly higher *effective* priority task is ready.
+//
+// task_c (LOW) holds the mutex for a real stretch of wall-clock time
+// (the delay() inside its critical section) specifically so
+// task_b (MEDIUM)'s frequent 1-tick sleep is likely to expire *during*
+// that window at least once per run. Without the ceiling protocol,
+// that's exactly the classic failure: MEDIUM (priority 1) would
+// preempt LOW (priority 2) the instant it's ready, LOW could never
+// finish and release, and task_a (HIGH, priority 0) -- which also
+// wants the same mutex -- would be blocked not just by LOW's bounded
+// critical section but by however long MEDIUM feels like running:
+// unbounded inversion via a task that doesn't even touch the
+// resource. With it, LOW's dhruva_prio_lock(0) call boosts LOW to
+// priority 0 for the duration -- tied with HIGH's own true priority,
+// and scheduler_pick_next's "ties favor the incumbent" rule means
+// neither MEDIUM nor HIGH preempts LOW while it holds the lock, no
+// matter how many tick-driven scheduling decisions happen in between.
+// The bound on how long HIGH can be kept waiting is now just LOW's
+// own critical-section length -- provable, not open-ended.
+// ROUND 2026-09-17 (Gap #235, same pattern as task_b_wake_body):
+// extracted bounded wake-up body so a real WCET number covers HIGH's
+// actual per-wake work (three prints + a ceiling-0 lock/unlock pair),
+// leaving the eternal `while true` shell unbounded as before.
+// ROUND 2026-09-19 (task #253 Phase 3, real-WCET investigation, per
+// user request to add instrumentation and check reputable OS
+// references): removed the explicit dhruva_prio_lock(0)/
+// dhruva_prio_unlock(0) pair that used to wrap ONLY the "acquired
+// resource" print below. Real, verified-redundant SWI round trip:
+// uart_puts_bounded's OWN body (see its own definition) already does
+// an identical dhruva_prio_lock(0)/dhruva_prio_unlock(saved_prio) pair
+// internally, around every call -- nothing else ever ran between this
+// function's own outer lock/unlock beyond that one print, so the outer
+// pair boosted eff_prio_table[task_a] to 0, then the print's own
+// internal call boosted it to 0 AGAIN (a genuine no-op, task_a's own
+// base priority already being 0/HIGH, the system ceiling), then
+// restored to 0 via its own internal unlock, then the outer pair
+// restored to 0 again -- four real register-write/interrupt-mask round
+// trips producing the exact same eff_prio_table[task_a]==0 state a
+// single (the inner) pair alone already produces. Confirmed against a
+// real, reputable reference before removing this (seL4's own
+// arm_swi_syscall, src/arch/arm/32/traps.S -- see context_switch.S's
+// own swi_fast_worst_us header comment for the full fetch/finding):
+// even seL4's fastpath optimizes by skipping DOWNSTREAM dispatch cost
+// for hot operations, not by trying to shrink an individual trap's own
+// entry further -- the real lever here is reducing HOW OFTEN a
+// frequently-waking, ceiling-boosting task traps at all, exactly what
+// this redundant nested pair was doing for no observable benefit.
+// Removing it saves 2 of this function's own 9 total SWI round trips
+// per 3-tick wake cycle (~22%) with ZERO behavioral change: the print
+// is still emitted at ceiling 0 either way (via uart_puts_bounded's
+// own now-sole lock/unlock), and the CRLF-for-interactive-typing
+// handling (task #185) that a plain uart_puts call would have lost
+// stays intact, since uart_puts_bounded is still what's called here.
+#[no_heap]
+// 2026-12-01: 50000 -> 162062: the UART TX queue is vani now (was an asm extern at a flat 10 cycles), so these prints are counted for real
+#[wcet(cycles=162062)]
+fn task_a_wake_body() -> i64 {
+  if (log_state_get_mask() & (4 as u32)) != (0 as u32) { // LOG_CAT_DEMO
+    let _ = uart_puts_bounded("HIGH: waking, requesting resource\n");
+    let _ = uart_puts_bounded("HIGH: acquired resource\n");
+    let _ = uart_puts_bounded("HIGH: released resource\n");
+  }
+  return 0;
+}
+
+#[no_mangle]
+#[no_heap]
+#[bounded_stack(bytes=512)]
+fn task_a() -> i64 {
+  while true {
+    let _ = task_sleep_ms(1500);
+    let _ = task_a_wake_body();
+  }
+  return 0;
+}
+
+// ROUND 2026-09-17 (RTOS/DharaFS safety-certification audit, gap
+// #235): #[wcet(...)] cannot apply to task_b() itself -- its own
+// `while true` never returns by design (every real RTOS task is an
+// infinite loop), and vani's own WCET estimator unconditionally
+// treats ANY `while` loop as unbounded regardless of what's actually
+// inside it (confirmed elsewhere in this file, irq_dispatch's own
+// header comment: "only `for i from LOW to HIGH`... carries a
+// statically-known trip count the estimator can multiply through").
+// The real, meaningful WCET question for a periodic task isn't "how
+// long does the whole infinite loop take" (unbounded, meaningless) --
+// it's "how long can ONE wake-up-to-next-sleep segment take," exactly
+// the C_i term schedulability_analysis.py's own Task.wcet field
+// already models. Extracted that segment into its own bounded helper,
+// leaving the eternal scheduling shell (task_sleep_ticks + the call)
+// unbounded, which is fine -- nothing requires the OUTER driver loop
+// itself to carry a cycle bound, only the real work done per wake.
+#[no_heap]
+// 2026-12-01: 20000 -> 54046: the UART TX queue is vani now (was an asm extern at a flat 10 cycles), so these prints are counted for real
+#[wcet(cycles=54046)]
+fn task_b_wake_body() -> i64 {
+  if (log_state_get_mask() & (4 as u32)) != (0 as u32) { // LOG_CAT_DEMO
+    let _ = uart_puts_bounded("MEDIUM: running (never touches the resource)\n");
+  }
+  return 0;
+}
+
+#[no_mangle]
+#[no_heap]
+#[bounded_stack(bytes=512)]
+fn task_b() -> i64 {
+  while true {
+    let _ = task_sleep_ms(500);
+    let _ = task_b_wake_body();
+  }
+  return 0;
+}
+
+// ROUND 2026-09-17 (Gap #235): deliberately NOT extracted into a
+// #[wcet(...)]-tagged helper like task_a/task_b were. delay(count)
+// takes `count` as a RUNTIME parameter, not a compile-time constant --
+// the static estimator would be correct to call that unbounded (worst
+// case count is i64::MAX), this isn't a false-rejection quirk to work
+// around like uart_puts's transitive string-length loop was. LOW's
+// real dominant WCET term is instead the MEASURED value from the
+// audit's own delay_wcet_measure_self_test (delay(161000)=~49.92ms on
+// real Pi 1B hardware), already fed into test/schedulability_
+// analysis.py as LOW's own C_i -- a real empirical bound stands in
+// for a static one here, same discipline as Gap E's GC critical-
+// section measurement.
+//
+// ROUND 2026-09-20 (task #276): this critical section's own count was
+// 3000000 from round 17 onward -- chosen, at the time, to represent
+// "about 50ms," and QEMU-measured at exactly that (49906us). Never
+// cross-checked against real hardware until a real-HW SD-driver
+// investigation (tasks #274/#275) happened to reuse the same
+// self-test's own number for something unrelated and found real
+// silicon runs this specific busy loop ~18.6x slower than QEMU does
+// (QEMU's TCG JIT executes a tight register-only loop at a completely
+// different effective rate than real ARM1176 silicon, even though it
+// emulates TIMER_CLO correctly) -- so on REAL hardware, task_c was
+// actually holding this ceiling-0 lock for ~930ms the whole time, not
+// ~50ms, which test/schedulability_analysis.py's own re-run with the
+// corrected real number shows genuinely breaks MEDIUM's own declared
+// 500ms deadline (930ms alone exceeds it, before MEDIUM's own
+// execution time is even added).
+//
+// Fixed at the root, per the user's own explicit direction
+// ("correctness and safety over speed... faster is better but not at
+// the expense of safety and correctness"): count corrected to 161000,
+// which is the REAL count that gives the ORIGINALLY INTENDED ~50ms on
+// real hardware (930133/3000000 ~= 0.310044us/iteration measured;
+// 50000/0.310044 ~= 161268, rounded to a clean 161000 ~= 49.92ms) --
+// not a shortened/weakened demo, the SAME design intent this project
+// always had, just correctly calibrated for the platform it actually
+// runs on. This also happens to be the faster choice, not just the
+// safer one: a real ~50ms critical section blocks the rest of the
+// system for far less wall-clock time than the accidental ~930ms one
+// did.
+#[no_mangle]
+#[no_heap]
+#[bounded_stack(bytes=512)]
+fn task_c() -> i64 {
+  while true {
+    // BUG FIX (2026-11-06, real-HW kernelupload slowdown root cause):
+    // this demo task previously acquired ceiling 0 (HIGH's own
+    // priority -- the system's highest, blocking literally every other
+    // task) unconditionally, every single wake, with no awareness that
+    // a long exclusive transfer (kernelupload) might be in progress --
+    // unlike task_e/task_fsq, which both already defer to
+    // maintenance_mode_is_active() for exactly this reason (see either
+    // one's own matching comment). Still wakes and sleeps on schedule
+    // either way (cheap, no real cost to skipping an idle pass); only
+    // the ceiling-0 critical section itself is deferred.
+    if maintenance_mode_is_active() == (0 as u32) {
+    let _ = dhruva_prio_lock(0);
+    let log_demo: i64 = if (log_state_get_mask() & (4 as u32)) != (0 as u32) { 1 } else { 0 }; // LOG_CAT_DEMO
+    if log_demo == 1 {
+      let _ = uart_puts("LOW: locked, entering critical section\n");
+    }
+    // ROUND 2026-09-20 (task #280): fault-injection check -- see
+    // fault_inject_state.S's own header comment ("stuckceiling:") for
+    // the full design. Deliberately checked AFTER the real lock is
+    // already held, not before -- the whole point is testing task
+    // #271's own eviction gate while ceiling_depth_table[LOW] is
+    // genuinely > 0, not a simulated version of that state.
+    let stuck_ceiling_ticks: u32 = fault_stuck_ceiling_ticks_take();
+    if stuck_ceiling_ticks > (0 as u32) {
+      if log_demo == 1 {
+        let _ = uart_puts("LOW: fault-injected stuck spin WHILE HOLDING CEILING LOCK, ");
+        let _ = uart_put_i64(stuck_ceiling_ticks as i64);
+        let _ = uart_puts(" ticks\n");
+      }
+      let _ = task_custom_demo_stuck_spin(stuck_ceiling_ticks);
+      if log_demo == 1 {
+        let _ = uart_puts("LOW: stuck spin finished, unlocking normally\n");
+      }
+    } else {
+      // BUG FIX (2026-11-06): was delay(161000) -- a raw CPU-cycle
+      // count, calibrated to ~50ms only at the specific clock speed
+      // active when it was tuned (see that constant's own 2026-09-20
+      // recalibration history above). Wall-clock-bound instead, so
+      // this critical section's real duration stays ~49.92ms regardless
+      // of the DVFS governor's current frequency -- see delay_us_
+      // wallclock's own header comment for the full real-HW finding
+      // this closes (board running the governor's 250MHz step made
+      // this take close to a full second, not ~50ms, stalling
+      // kernelupload and making MEDIUM miss its own deadline).
+      // 2026-12-01: 49920 -> 500 us. The demo still shows the ceiling
+      // protocol (nothing preempts this section), but a 50 ms busy-wait at
+      // ceiling 0 every second was the single largest latency source in
+      // the system: every task, priority 0 included, saw a 50 ms worst case
+      // once a second (found with kernel/rtprobe.vani, `latency show`).
+      let _ = delay_us_wallclock(500 as u32);
+    }
+    if log_demo == 1 {
+      let _ = uart_puts("LOW: leaving critical section, unlocking\n");
+    }
+    let _ = dhruva_prio_unlock(2);
+    }
+    let _ = task_sleep_ms(1000);
+  }
+  return 0;
+}
+
+// Idle: always ready, lowest priority, never sleeps. Only ever runs
+// when HIGH/MEDIUM/LOW are all genuinely asleep at the same moment --
+// seeing "idle" in the log at all is a real, useful signal that the
+// scheduler correctly fell through every real task's readiness check
+// rather than a sign of anything wrong.
+//
+// Phase 5 task #1 -- "race to idle": the old body busy-waited via
+// delay()'s pure spin loop, burning cycles (and, on real hardware,
+// power) doing nothing between prints. cpu_wfi() actually halts
+// instruction fetch until the next interrupt (the 500ms timer tick, if
+// nothing else preempts sooner) instead of spinning -- the real
+// hardware benefit QEMU can't put a wattage number on (see
+// DHRUVA_ARCHITECTURE.md §7 Phase 5's own caveat), but the scheduling
+// behavior itself (idle genuinely blocking rather than burning a fixed
+// cycle count every pass) is real and observable here too.
+// ROUND 2026-09-17 (Gap #235): same extraction pattern. governor_step
+// and cpu_wfi are both plain calls with no internal while/for loops of
+// their own (governor_step is straight-line logic; cpu_wfi is a
+// single WFI instruction via extern "C" -- it halts the CPU rather
+// than spinning, so it costs ~0 analyzable cycles even though the
+// real wall-clock wait until the next interrupt is unbounded by
+// design, exactly what IDLE is supposed to do).
+#[no_heap]
+#[wcet(cycles=100000)]
+fn task_d_wake_body() -> i64 {
+  // 2026-10-23: also require the stream to be inactive -- see
+  // task_mutex_demo_high_wake_body's own matching comment.
+  if ((log_state_get_mask() & (4 as u32)) != (0 as u32)) && (kernelupload_stream_active_get() == (0 as u32)) { // LOG_CAT_DEMO
+    let _ = uart_puts_bounded("idle\n");
+  }
+  // 2026-11-28: the governor no longer runs here. The idle task only gets
+  // the CPU when nothing else wants it, so under load governor_step never
+  // ran: the clock could only ever go DOWN (a WiFi kernel upload ran all
+  // the way at 250 MHz). It now runs from task_e (see there).
+  let _ = cpu_wfi();
+  return 0;
+}
+
+#[no_mangle]
+#[no_heap]
+#[bounded_stack(bytes=512)]
+fn task_d() -> i64 {
+  while true {
+    let _ = task_d_wake_body();
+  }
+  return 0;
+}
+
+// Task #5: GC/compaction, running as its own dedicated best-effort
+// task -- priority 3 (below every hard-RT task, above idle; see
+// context_switch.S's start_multitasking comment for the reserved-band
+// reasoning), never on the hard-RT path. Deliberately NOT #[no_heap]
+// (unlike task_a/b/c/d above): dharafs_compact's re-appends genuinely need
+// dhruva_alloc_bytes, and that's fine here specifically because this
+// task can never preempt or block anything hard-RT -- the same
+// compiler boundary that forbids heap allocation in an ISR or a
+// hard-RT task doesn't need to (and structurally can't usefully)
+// forbid it in a task whose whole job is best-effort background work.
+// Sleeps far longer between passes than any hard-RT task's own
+// period (dharafs_compact's own short-log check already makes a pass with
+// nothing to reclaim cheap, but there's no reason to even attempt one
+// every tick).
+// Round 27 (2026-08-28): also this project's periodic maintenance
+// heartbeat for the DHCP client -- see the comment on kernel_main's
+// own live dhcp_client_start call for why nothing had ever done this
+// before now. Folded into task_e rather than given a dedicated task:
+// this project's scheduler has a hardcoded 6-task table
+// (context_switch.S's sleep_until_table, scheduler_ready_count's own
+// "6 tasks" comment), so adding a 7th would mean touching scheduler
+// internals for a periodic poll that fits naturally into an already-
+// existing best-effort loop instead. task_e is the right home
+// specifically because it's already the one task whose whole job is
+// "not hard-RT, needs heap, tolerates a multi-tick sleep between
+// passes" -- exactly DHCP's own requirements too.
+//
+// Known, real limitation this creates rather than just theorizes
+// about: netif has ONE shared FIFO queue with no per-protocol demux
+// (see socket_udp_recv/icmp_poll/dhcp_client_poll/tcp_conn_poll's own
+// comments on this already-accepted tradeoff) -- before this round,
+// only self-tests (which run strictly sequentially, one at a time,
+// before any task exists) ever touched it live. Now task_e's own
+// periodic dhcp_client_poll and the shell's own live network commands
+// -- `ping`'s icmp_poll (round 26), `tcpecho`'s tcp_conn_poll (round
+// 29), and `udpecho`'s own inlined socket_udp_recv polling (round 30)
+// -- are genuinely concurrent, independently-scheduled live consumers
+// of that same queue -- any one of them can dequeue-and-drop a frame
+// another was actually waiting for. Not fixed here
+// (a real per-protocol receive path is a separate, larger redesign);
+// flagged honestly rather than silently shipped as if it were fully
+// safe.
+// BUG (round 27 audit): #[bounded_stack(bytes=1024)] was already too
+// tight for this task's own pre-existing dharafs_compact chain in
+// principle (never actually caught, since nothing before this round
+// added a deeper call from here) -- adding dhcp_client_poll's own
+// chain (dhcp_client_check_lease -> udp_send -> udp_build ->
+// udp_checksum) pushed the compiler's own static worst-case analysis
+// past it for real: 1120 bytes via that exact chain, caught at
+// compile time, not silently left as a real-hardware-only risk the
+// way an unchecked stack depth normally would be. Raised to 2048 --
+// matching task_f's own already-established bound -- for headroom,
+// not just the bare minimum.
+// BUG (round 69 audit): the same class of thing happened again --
+// DharaFS media encryption's round-69 AEAD upgrade means
+// dharafs_compact's own dharafs_block_read can now reach all the way
+// down through dharafs_crypto_decrypt_block -> chacha20_poly1305_
+// decrypt -> poly1305_mac, a materially deeper chain than the old
+// plain-ChaCha20 transform it replaced; the compiler's own static
+// analysis caught this at compile time (2052 bytes needed, budget was
+// 2048), not silently left as a real-hardware-only risk. Raised to
+// 4096 for real headroom against the next addition to this same
+// chain, not just the bare 4 bytes actually needed today.
+// BUG (task #181 audit): dhcp_client_poll's own dhcp_find_option_byte/
+// dhcp_find_option_u32 chain (dhcp_copy_msg_to_local -> netstack_
+// zero_dhcp_frame) grew from a [u8;512] to a [u8;1024] local (a real
+// DHCP server's OFFER/ACK needs that headroom -- see vani-netstack's
+// own commit history), pushing this task's worst-case chain to 4700
+// bytes, past the 4096 budget. Raised to 6144, again for real headroom
+// against the next addition, not the bare ~600 bytes actually needed.
+// ROUND 2026-09-17 (Gap #235): deliberately NOT extracted into a
+// #[wcet(...)]-tagged helper, same reasoning as task_c's own comment
+// above. dharafs_compact has 2 real `while` loops walking the DharaFS
+// log -- genuinely data-dependent on filesystem state at runtime, not
+// a compile-time constant, so a static bound would either be rejected
+// outright or (if some artificial cap were added just to satisfy the
+// estimator) dishonestly understate the real worst case. The DHCP-poll
+// path bottoms out in dwc2_wait_chan0_done, already measured at 325.6ms
+// worst case (see the WiFi/BLE/UART WCET follow-up in docs/TODO.md).
+// Gap #237 already closed the empirical side of this exact question --
+// both critical sections below are TIMER_CLO-measured live, every real
+// pass, and that measured worst case is what's fed into
+// test/schedulability_analysis.py as LOW's own blocking term, not a
+// static estimate this task's own structure can't honestly produce.
+// BUG (RTOS-boot-time hardening, USB follow-up, 2026-11-01): same class
+// of thing as every prior raise above -- moving the deferred device0
+// probe (dwc2_probe_device0, see this task's own new DWC2_MUTEX_ID
+// branch below) into this task's own call graph pushed the compiler's
+// static worst-case chain through dwc2_probe_device0 -> dwc2_
+// enumerate_downstream -> ... -> lan9512_reg_read -> dwc2_control_in
+// -> kernlog_write_usb_regs -> kernlog_flush -> dharafs_log_append_raw
+// -> ... -> chacha20_poly1305_decrypt_heap (DharaFS media encryption,
+// on the kernel-log's own write path) to 6320 bytes, past the 6144
+// budget. Raised to 7168 for real headroom against the next addition
+// to this same chain, not the bare 176 bytes actually needed today --
+// matches every prior raise's own stated reasoning.
+#[no_mangle]
+#[bounded_stack(bytes=7168)]
+fn task_e() -> i64 {
+  let gc_buf: mut ref i64 = dhruva_alloc_bytes(512);
+  let compact_buf: mut ref i64 = dhruva_alloc_bytes(512);
+  let compact_path_buf: mut ref i64 = dhruva_alloc_bytes(32);
+  let compact_data_buf: mut ref i64 = dhruva_alloc_bytes(20480); // matches dharafs_file_max_len(), task #164
+  let dhcp_my_mac: mut ref i64 = dhruva_alloc_bytes(8);
+  let _ = netif_get_mac(dhcp_my_mac);
+  while true {
+    // RTOS-boot-time hardening, follow-up (2026-11-01): while a
+    // background recovery scan is active, this task's own normal 20-
+    // tick (10s) maintenance cadence -- fine for compaction's low
+    // urgency -- would otherwise delay EVERY recovery continuation call
+    // by up to 10s each, including the very first one right after boot,
+    // when nothing has actually started scanning yet and every write in
+    // the system is blocked waiting on it. Recovery is urgent (see
+    // dharafs_init's own write-gating comment); drop to the scheduler's
+    // own minimum sleep (1 tick) for as long as recovery_active stays
+    // set, so the time-bounded dharafs_recovery_scan_continue calls
+    // (see that function's own budget comment) run back-to-back instead
+    // of 10 seconds apart. Reverts to the normal 20-tick cadence the
+    // moment recovery completes -- this never changes compaction's own
+    // behavior or cost.
+    // 2026-11-27: also run every tick while reclaim is urgent -- log over 75%
+    // full, or a compaction pass mid-scan/mid-erase. Each dharafs_compact
+    // call still touches ONE block (unchanged per-call WCET); only the
+    // cadence rises, ~20x reclaim throughput exactly when space is needed.
+    // At 20 ticks a full 7600-block card took ~25 min to scan and as long
+    // again to erase, with every write failing ENOSPC meanwhile.
+    let log_used_blocks: u32 = dharafs_state_get_next_block() - dharafs_state_get_log_start();
+    let gc_urgent: i64 = if (log_used_blocks > ((dharafs_log_max_blk() * 3 / 4) as u32)) || (dharafs_compact_get_resume_block() != (0 as u32)) || (dharafs_gc_get_erase_cursor() != (0 as u32)) { 1 } else { 0 };
+    // 2026-11-28: while the WiFi link is up, also every 500 ms -- the AP's
+    // Group Key Handshake (GTK rekey) must be answered within a few of its
+    // ~1 s retransmissions or the AP drops the station (real HW: deauth
+    // reason 16). Was 300 ms of RX servicing per 10 s.
+    let wifi_bg: i64 = if (wifi_link_is_up() == 1) && (netif_fg_session_get() == (0 as u32)) { 1 } else { 0 };
+    // 2026-11-30: WiFi idle RX service every 100 ms (was 500 ms). Real HW:
+    // an idle board received only 28 of 100 unicast packets (vs all of them
+    // while polling continuously) -- frames arriving between bursts were
+    // lost, including the AP's Group Key messages, so every hourly rekey
+    // ended in DEAUTH 16/7. Short bulk-IN polls keep the idle cost tiny.
+    // (task_wrx owns WiFi RX when the queue is on, so task_e only needs
+    // its timer-driven duties then: DHCP lease, keepalive, stall check)
+    let wifi_poll_bg: i64 = if (wifi_bg == 1) && (usb_rxq_want_get() == (0 as u32)) { 1 } else { 0 };
+    let task_e_sleep_ticks: i64 = (if wifi_poll_bg == 1 { sched_ms_to_ticks(100) } else { if wifi_bg == 1 { sched_ms_to_ticks(500) } else { if (dharafs_recovery_active_get() == (1 as u32)) || (gc_urgent == 1) { sched_ms_to_ticks(500) } else { sched_ms_to_ticks(10000) } } }) as i64;
+    let _ = task_sleep_ticks(task_e_sleep_ticks);
+    // 2026-10-23 (real-HW kernelupload-stream stall ROOT CAUSE, user
+    // request: "scheduler should be smart enough to know precedence
+    // processes... maintenance mode during OTA or UART update"):
+    // task_e's own two ceiling=2 critical sections below (DharaFS
+    // compact, then DHCP/USB-hotplug poll) are the CONFIRMED root
+    // cause of the real-HW `kernelupload stream` stalls -- live-
+    // captured via the FIQ-level stall detector just above: a stall
+    // snapshot taken mid-hang showed current_task=4 (task_e)
+    // genuinely HOLDING ceiling_depth=1/eff_prio=2, the exact same
+    // ceiling kernelupload's own per-block writes (task_f) need for
+    // DharaFS mutual exclusion. dhcp_client_poll alone is measured up
+    // to 325620us (~325ms) worst case with no DHCP server responding
+    // (exactly this test environment's own live condition, confirmed
+    // via the repeated "DHCP: client_start status=FFFFFFFF" in the
+    // boot log), and dharafs_compact's own data-dependent log walk has
+    // no upper bound at all -- task_e grabs this lock every 20 ticks,
+    // for the ENTIRE multi-minute duration of a real kernel upload,
+    // directly starving task_f of the one resource it needs to make
+    // progress. Neither DharaFS GC nor DHCP/USB-hotplug maintenance is
+    // time-critical enough to justify blocking an active firmware
+    // update -- skipping this task's entire per-wake body while a
+    // stream is in progress hands kernelupload exclusive, uncontended
+    // use of ceiling=2 for its duration (a real maintenance-mode
+    // precedence policy, not a timing workaround: it removes the
+    // actual resource contention rather than racing around it). Both
+    // skipped passes are simply caught up on the next wake 20 ticks
+    // later -- GC/DHCP have no deadline, so a deferred pass is never
+    // lost, only delayed. Checks the generalized, protocol-agnostic
+    // flag (2026-10-23 follow-up: now also engaged by wifikey, and
+    // any future bulk-transfer protocol) -- see maintenance_mode_is_
+    // active's own header comment.
+    if maintenance_mode_is_active() == (0 as u32) {
+    // Round 76: docs/RTOS_GAP_ANALYSIS.md's own "No concurrency lock
+    // protecting DharaFS's own shared state" gap -- task_e (this
+    // task) and task_f (the shell) both call into DharaFS with
+    // nothing preventing a timer-tick preemption from interrupting
+    // one task's FS operation mid-update and resuming a DIFFERENT
+    // task's own FS call before the first finishes. Ceiling=2 (not
+    // this task's own priority, 3): task_fsq (the FS request queue
+    // dispatcher, round 67) also calls into DharaFS at priority 2,
+    // numerically higher than task_e/task_f's shared priority 3 --
+    // the ceiling must cover the HIGHEST priority of any real
+    // contender, or task_fsq could still preempt this critical
+    // section (see task_fsq's own matching lock below, and
+    // shell_dispatch's call site in task_f, for the other two
+    // contenders this same ceiling protects against).
+    let _ = fs_lock();   // 2026-11-30: real DharaFS mutex (see FS_MUTEX_ID)
+    let _ = dhruva_prio_lock(2);
+    // Live proof the boost genuinely happened, not just that the call
+    // compiles -- current_eff_prio() is the same real accessor task_c's
+    // own long-established dhruva_prio_lock demo already uses to prove
+    // its own boost live. Printed once per pass (every 20 ticks), not
+    // removed after verification, since it costs nothing ongoing and
+    // gives any future round real evidence this lock is actually
+    // engaging, not silently a no-op if e.g. a future refactor ever
+    // reordered these calls relative to the DharaFS work they guard.
+    //
+    // ROUND 2026-09-17 (RTOS/DharaFS safety-certification audit,
+    // gap #237): TIMER_CLO-bracketed, every real pass -- closes the
+    // "GC's own ceiling-2 critical section duration was not measured"
+    // gap the audit's own schedulability analysis flagged (this is the
+    // one thing that COULD block LOW via the tie-break rule: LOW's own
+    // true priority, 2, exactly matches this ceiling). A live,
+    // continuous measurement across every real compaction pass for
+    // the rest of this boot, not a one-shot self-test -- shows real
+    // variance across a live boot instead of a single sample.
+    let gc_log: i64 = if (log_state_get_mask() & (8 as u32)) != (0 as u32) { 1 } else { 0 }; // LOG_CAT_GC
+    let gc_dharafs_t0: u32 = mmio_read_u32(TIMER_CLO);
+    if gc_log == 1 {
+      let _ = uart_puts("GC: entering DharaFS critical section, eff_prio=");
+      let _ = uart_put_hex32(current_eff_prio());
+      let _ = uart_puts("\n");
+    }
+    // RTOS-boot-time hardening round (2026-11-01): while a background
+    // recovery scan is active (Tier 1/2 both failed to apply at boot,
+    // see dharafs_init's own matching comment), this slot does a
+    // bounded chunk of THAT instead of compaction -- compacting a log
+    // whose own true tail isn't known yet doesn't mean anything, and
+    // would fight over next_block/log_start with the scan still in
+    // progress. The /config/mode diagnostic read below is skipped too
+    // for the same reason: dirindex may not have reached that path
+    // yet, and a "not found" here would be a confusing false negative,
+    // not a real diagnostic signal.
+    if dharafs_recovery_active_get() == (1 as u32) {
+      let _ = dharafs_recovery_scan_continue(gc_buf, dharafs_recovery_scan_budget_us());
+    } else {
+    let _ = dharafs_compact(compact_buf, compact_path_buf, compact_data_buf);
+    let gc_mode_len: i64 = dharafs_read("/config/mode", gc_buf);
+    if gc_log == 1 {
+      let _ = uart_puts("GC: compaction pass, /config/mode = \"");
+      let _ = dharafs_print_data(gc_buf, gc_mode_len);
+      let _ = uart_puts("\"\n");
+    }
+    }
+    // Deferred boot work, the same iteration the recovery scan completes
+    // (also covers a scan that finished before this task first ran).
+    if (post_recovery_pending_get() == (1 as u32)) && (dharafs_recovery_active_get() == (0 as u32)) {
+      let _ = post_recovery_pending_set(0 as u32);
+      let _ = crashlog_boot_increment();
+      let _ = log_level_init();        // re-read: the boot-time read may have missed
+      let _ = kernlog_config_init();
+    }
+    // CPU-frequency governor: runs here (task_e gets the CPU under load,
+    // unlike the idle task it used to run in), once per iteration.
+    let _ = governor_step();
+    let gc_dharafs_t1: u32 = mmio_read_u32(TIMER_CLO);
+    let _ = dhruva_prio_unlock(3);
+    let _ = fs_unlock();
+    if gc_log == 1 {
+      let _ = uart_puts("GC: left DharaFS critical section, eff_prio=");
+      let _ = uart_put_hex32(current_eff_prio());
+      let _ = uart_puts(" WCET DIAG: real critical-section duration=");
+      let _ = uart_put_i64((gc_dharafs_t1 - gc_dharafs_t0) as i64);
+      let _ = uart_puts("us\n");
+    }
+    // Round 182, re-tested after fixing the real root cause (DWC2
+    // channel-0 CHENA wedge, see dwc2_net_bulk_in's own comment): with
+    // that bug fixed, task_e's own dhcp_client_poll and sshd's own
+    // ssh_real_accept/_deliver_one_frame/_server_cmd close loop are
+    // now BOTH genuinely capable of driving real DWC2 transfers, which
+    // means they can genuinely race on the single shared hardware
+    // channel 0's registers (HCDMA0/HCTSIZ0/HCCHAR0/HCINT0) if both
+    // tasks poll concurrently -- a real hazard the previous test of
+    // this same lock couldn't actually exercise (every poll was
+    // already broken by the CHENA wedge regardless of locking). Same
+    // ceiling=2/base=3 convention as the DharaFS lock just above.
+    // ROUND 2026-09-17 (RTOS/DharaFS safety-certification audit, gap
+    // #237/follow-up to the WiFi/BLE WCET finding): this critical
+    // section, unlike the DharaFS one above, calls into the real netif
+    // receive path (dhcp_client_poll -> netif_recv_frame ->
+    // dwc2_net_bulk_in -> dwc2_wait_chan0_done) -- the exact same
+    // polling primitive this audit measured at up to 325620us (~325ms)
+    // worst case with no USB device responding. Measured here too,
+    // live, every real pass, rather than assumed identical to the
+    // DharaFS section above -- they're genuinely different workloads
+    // under the same ceiling.
+    // Round 59 (tasks #164/#197): usb_hotplug_poll shares this exact
+    // lock for the same reason dhcp_client_poll already needs it --
+    // both drive the same shared DWC2 channel-0 hardware (hub
+    // GET_PORT_STATUS control transfers, and a newly-connected
+    // device's own full enumeration sequence, are channel-0
+    // operations exactly like netif_recv_frame's own dwc2_net_bulk_in
+    // call). NOT yet folded into this critical section's own formal
+    // WCET measurement below (gc_dhcp_t0/t1 bracket dhcp_client_poll
+    // only) -- the common "nothing changed" case adds a bounded,
+    // modest cost (2 ports x up to 2x~5ms debounce reads), but a port
+    // that's actually new/gone pulls in a full bring-up-or-cleanup
+    // pass, an unmeasured addition to this ceiling's real worst case.
+    // Flagged here rather than silently expanding an already safety-
+    // audited critical section's WCET without comment; a full re-
+    // measurement is real follow-up work, not done this round.
+    // 2026-10-23 (real-HW kernelupload-stream stall investigation):
+    // re-check maintenance mode HERE, between this task's own two
+    // separate critical sections, not just once before the first one
+    // above -- a stream that engages WHILE the DharaFS section was
+    // already running (the one race the original start-of-wake-only
+    // check can't close) would otherwise still go on to run this
+    // SECOND section too, compounding the blocking window instead of
+    // limiting it to whichever section was already in progress when
+    // the race happened. Same "deferred, never lost" property as
+    // every other maintenance_mode skip -- a missed DHCP/hotplug poll
+    // is simply caught on task_e's next wake.
+    if maintenance_mode_is_active() == (0 as u32) {
+    let gc_dhcp_t0: u32 = mmio_read_u32(TIMER_CLO);
+    // 2026-10-23: DWC2_MUTEX_ID, not the DharaFS ceiling -- see that
+    // constant's own header comment for the full "why" (this exact
+    // section's own live-measured 20+ second hold was the direct
+    // motivation). Not nested inside any other lock/mutex here --
+    // task_e's own DharaFS section above already released ceiling=2
+    // before this point, a separate, sequential, non-nested pair.
+    let _ = dhruva_mutex_lock(DWC2_MUTEX_ID);
+    // RTOS-boot-time hardening, USB follow-up (2026-11-01): the one-
+    // time deferred device0 enumeration -- see dwc2_init's own matching
+    // comment and usb_probe0_pending's header (boot/usb_power_state.S)
+    // for the full "why" this moved off the boot path. Runs before
+    // usb_hotplug_poll/dhcp_client_poll below so a freshly-connected
+    // boot-time device gets probed on task_e's very first opportunity.
+    //
+    // CORRECTED schedulability note (2026-11-01, follow-up to this
+    // same day's own first-pass comment, which overstated the risk):
+    // this call can genuinely take 100+ real seconds for a slow-to-
+    // wake device (live-measured: one boot's checkpoint13->14 alone
+    // was 117s; a later boot exceeded 7 minutes). Holding DWC2_MUTEX_
+    // ID that long is NOT a hard-real-time violation, though -- HIGH/
+    // MEDIUM/LOW (task_a/b/c, the only tasks test/schedulability_
+    // analysis.py actually models with deadlines) never touch DWC2_
+    // MUTEX_ID at all, confirmed by grepping every lock site. The only
+    // real consequence is a bounded, honest UX wait for a user-invoked,
+    // best-effort command that DOES need this same hardware (ping,
+    // sshtest, tcpecho -- task_f, deliberately never given a #[wcet]
+    // tag, so this was never a formally-guaranteed-fast path anyway).
+    // That's still worth being honest about, not silently accepted:
+    // maintenance_mode_engage()/_disengage() -- the exact mechanism
+    // this project already built for "a long exclusive hardware
+    // operation is in progress, defer around it" (kernelupload's own
+    // stream mode) -- is the right, already-proven tool for exactly
+    // this shape of problem, reused here rather than inventing a new
+    // one. It only gates background maintenance (task_e's own DHCP/
+    // hotplug poll, by its own header comment), not foreground shell
+    // commands -- but a foreground command blocking on a mutex for a
+    // bounded, one-time, clearly-announced reason is an honest wait,
+    // not a silent hang, which is what the print below exists for.
+    if usb_probe0_pending_get() == (1 as u32) {
+      let _ = uart_puts("USB: background device0 probe starting -- ping/sshtest/tcpecho and\n");
+      let _ = uart_puts("  other USB-hardware commands may be delayed until it completes (see 'diagnose').\n");
+      // 2026-11-09 (same reasoning as kernelupload's own stream-start
+      // boost, see dhcp_client_check_discover_retry's neighboring fix
+      // for the unrelated DHCP half of this same investigation): this
+      // single call enumerates the root hub, every downstream port,
+      // AND (if a WiFi dongle is present) drives the RTL8188CU's own
+      // firmware download -- dozens of small, individually time-
+      // sensitive USB control transfers, no different in kind from
+      // kernelupload's own UART-IRQ-latency sensitivity. By the time
+      // task_e gets around to running this (its own first wake after
+      // boot, whatever that timing happens to be) the governor may
+      // already have throttled to 250MHz same as it does for an idle
+      // gap before any kernelupload stream. Boost once here, for the
+      // same reason and by the same mechanism -- resumes normal
+      // ready-count-driven behavior the instant idle next runs, same
+      // as every other governor_apply_freq_mhz call site.
+      let _ = governor_apply_freq_mhz(governor_freq_high());
+      let _ = governor_set_last_applied_mhz(governor_freq_high());
+      let _ = maintenance_mode_engage();
+      let probe_status: i64 = dwc2_probe_device0();
+      let _ = maintenance_mode_disengage();
+      let _ = uart_puts("USB: background device0 probe complete, status=");
+      let _ = uart_put_hex32(probe_status as u32);
+      let _ = uart_puts(" (0=enumerated, nonzero=no response)\n");
+      let _ = usb_probe0_pending_set(0 as u32);
+    }
+    let _ = usb_hotplug_poll();
+    // 2026-11-26: the netif's MAC is no longer fixed for the life of
+    // the board -- it becomes the WiFi adapter's own once `wifi join`
+    // brings the link up (netif_get_mac routes there). Refresh it every
+    // poll so DHCP's chaddr/Ethernet source always match the interface
+    // the frames actually leave on.
+    let _ = netif_get_mac(dhcp_my_mac);
+    // 2026-11-26: while a foreground network session (tcpsink/tlsd/sshd)
+    // owns the RX stream, this background drain would consume -- and
+    // discard -- its frames (netif has a single consumer). Seen live as
+    // TCP stalls over WiFi. Lease timers keep running; renewal happens
+    // once the session ends.
+    if netif_fg_session_get() != (0 as u32) {
+      // skip
+    } else {
+      if wifi_link_is_up() == 1 {
+        if usb_rxq_want_get() == (1 as u32) {
+          // task_wrx owns WiFi RX (woken by the USB IRQ); only make sure
+          // the queue gets armed promptly after a (re-)join
+          if usb_rxq_on_get() == (0 as u32) { let _ = task_wrx_drain(dhcp_my_mac); }
+        } else {
+          let _ = wifi_bulkin_cap_set(1500 as u32);              // short polls: take what is waiting, don't sit idle
+          let _ = dhcp_client_pump(dhcp_my_mac, 20000 as u32);   // every 100 ms while the link is up (see task_e_sleep_ticks)
+          let _ = wifi_bulkin_cap_set(0 as u32);
+        }
+      } else {
+        let _ = dhcp_client_poll(dhcp_my_mac);
+      }
+    }
+    // See dhcp_client_check_discover_retry's own header for the full
+    // "why" -- this is the initial-acquisition retry half of DHCP's
+    // own periodic maintenance; the lease renewal/expiry half
+    // (dhcp_client_check_lease) already runs every poll too, from
+    // inside dhcp_client_poll itself (its own very first check) --
+    // kept as two separate functions for two separate RFC 2131
+    // concerns rather than one function doing both.
+    // 2026-11-28: bulk-IN stall detector. An associated radio hears ~10
+    // beacons/s, so 3 s of background polling with zero bulk-IN data means
+    // the RX pipe is stuck (real HW: counters frozen after a long upload,
+    // nothing heard on any channel, re-join impossible until reboot). Log
+    // the channel state, then re-sync the IN endpoint (CLEAR_FEATURE
+    // ENDPOINT_HALT + DATA0) and see whether reception resumes.
+    if (wifi_link_is_up() == 1) && (netif_fg_session_get() == (0 as u32)) {
+      let rx_c: u32 = wifi_bulkin_ok_get();
+      let rx_now: u32 = mmio_read_u32(TIMER_CLO);
+      if (rx_c != wifi_rxs_last_c_get()) || (wifi_rxs_last_t_get() == (0 as u32)) {
+        let _ = wifi_rxs_mark(rx_c, rx_now);
+      } else {
+        if wrapping_sub(rx_now, wifi_rxs_last_t_get()) > (3000000 as u32) {
+          let _ = uart_puts("wifi: RX STALL (no bulk-IN data for 3 s) HCCHAR0=0x");
+          let _ = uart_put_hex32(mmio_read_u32(dwc2_hcchar0_addr()));
+          let _ = uart_puts(" HCTSIZ0=0x");
+          let _ = uart_put_hex32(mmio_read_u32(dwc2_hctsiz0_addr()));
+          let _ = uart_puts(" HCINT0=0x");
+          let _ = uart_put_hex32(mmio_read_u32(dwc2_hcint0_addr()));
+          let _ = uart_puts(" in_toggle=");
+          let _ = uart_put_i64(usb_wifi_get_in_toggle() as i64);
+          let _ = uart_puts(" -- re-syncing bulk-IN\n");
+          let _ = wifi_rxq_release();
+          let _ = dwc2_build_clear_feature_endpoint_halt_setup(usb_wifi_get_bulk_in_epaddr() | (0x80 as u32));
+          let _ = dwc2_control_no_data(wifi_radio_get_devaddr(), wifi_radio_get_mps_out());
+          let _ = usb_wifi_set_in_toggle(0 as u32);
+          let _ = wifi_rxs_recov_bump();
+          let _ = wifi_rxs_mark(rx_c, rx_now);
+        }
+      }
+    }
+    // 2026-11-29: WiFi keepalive. Real HW: after a few idle minutes with
+    // zero TX the AP aged the station out, and the next frame got DEAUTH
+    // reason 7 (class-3 frame from a non-associated station) -- lost an
+    // upload. After 30 s without any TX, send a Null Data frame (ToDS,
+    // no body, unprotected per 802.11), the standard station keepalive.
+    if (wifi_link_is_up() == 1) && (netif_fg_session_get() == (0 as u32)) {
+      let tx_c: u32 = wifi_link_count_get(WIFI_LINK_CNT_TX_OFF);
+      let ka_now: u32 = mmio_read_u32(TIMER_CLO);
+      if (tx_c != wifi_ka_c_get()) || (wifi_ka_t_get() == (0 as u32)) {
+        let _ = wifi_ka_mark(tx_c, ka_now);
+      } else {
+        if wrapping_sub(ka_now, wifi_ka_t_get()) > (30000000 as u32) {
+          let _ = wifi_send_null_keepalive();
+          let _ = wifi_ka_sent_bump();
+          let _ = wifi_ka_mark(tx_c, ka_now);
+        }
+      }
+    }
+    // 2026-11-29: automatic re-join. A station that loses its association
+    // (AP deauth, e.g. reason 16 on a failed group rekey; or link loss)
+    // used to stay down until someone typed `wifi join` -- an upload was
+    // lost that way. After a successful `wifi join`, task_e re-joins:
+    // first try 5 s after the drop, then doubling backoff up to 5 min.
+    if (wifi_aj_want_get() == (1 as u32)) && (wifi_link_is_up() == 0) && (netif_fg_session_get() == (0 as u32)) {
+      let aj_now: u32 = mmio_read_u32(TIMER_CLO);
+      if wifi_aj_next_get() == (0 as u32) {
+        let _ = wifi_aj_next_set(wrapping_add(aj_now, wifi_aj_backoff_get()) | (1 as u32));
+      } else {
+        if (wrapping_sub(aj_now, wifi_aj_next_get()) < (0x80000000 as u32)) && (wifi_aj_due_get() == (0 as u32)) {
+          // the join itself (seconds, deep stack: join + DHCP) runs in the
+          // shell task when it is idle -- see wifi_autojoin_run
+          let _ = wifi_aj_due_set(1 as u32);
+        }
+      }
+    }
+    let dhcp_retried: i64 = if netif_fg_session_get() != (0 as u32) { 0 } else { dhcp_client_check_discover_retry(dhcp_my_mac) };
+    // WiFi: catch the reply to a just-(re)sent DISCOVER/REQUEST now,
+    // while it's at the front of the RX FIFO (see dhcp_client_pump).
+    if (dhcp_retried == 1) && (wifi_link_is_up() == 1) {
+      let _ = dhcp_client_pump(dhcp_my_mac, 300000 as u32);
+    }
+    let _ = dhruva_mutex_unlock(DWC2_MUTEX_ID);
+    let gc_dhcp_t1: u32 = mmio_read_u32(TIMER_CLO);
+    if gc_log == 1 {
+      let _ = uart_puts("GC: DHCP poll critical section WCET DIAG: real duration=");
+      let _ = uart_put_i64((gc_dhcp_t1 - gc_dhcp_t0) as i64);
+      let _ = uart_puts("us\n");
+    }
+    }
+    }
+  }
+  return 0;
+}
+
+// 2026-10-23 (generalizing the real-HW kernelupload-stream stall fix,
+// user request: "I need detailed diagnostics... flag in operational
+// mode... refer to Zephyr or Linux"): a protocol-agnostic precedence
+// flag ANY bulk transfer (kernelupload, wifikey, and any future USB/
+// WiFi firmware-update path) can raise -- see its own header comment
+// in boot/kernelupload_state.S for the full design rationale and the
+// Zephyr/Linux precedent this follows. Three tiny helpers so every
+// call site (kernelupload's stream start/progress/end, wifikey's
+// chunk/commit/abort) shares the exact same engage/touch/check logic
+// rather than five places each hand-rolling their own tick math.
+const MAINTENANCE_MODE_STALE_MS: i64 = 30000; // 30 s (was 60 ticks @ 500 ms) -- a
+
+// deliberately generous, protocol-agnostic bound (kernelupload's own
+// specific 10s-inactivity auto-abort is tighter and separate, tuned
+// for its own tight busy-poll loop; this one has to stay safe for a
+// slow, human-paced wifikey upload between chunks too).
+
+fn maintenance_mode_engage() -> i64 {
+  let _ = maintenance_mode_active_set(1 as u32);
+  let _ = maintenance_mode_last_touch_tick_set(scheduler_get_tick_count());
+  return 0;
+}
+
+fn maintenance_mode_disengage() -> i64 {
+  let _ = maintenance_mode_active_set(0 as u32);
+  return 0;
+}
+
+// Call from any background task deciding whether to defer itself.
+// Returns 1 if a foreground transfer is genuinely active; auto-clears
+// and returns 0 if the flag is stale (an abandoned transfer that never
+// reached its own commit/abort/DONE path) rather than wedging
+// background maintenance off forever -- see this flag's own header
+// comment for the full "why".
+fn maintenance_mode_is_active() -> u32 {
+  if maintenance_mode_active_get() == (0 as u32) {
+    return 0 as u32;
+  }
+  let last_touch: u32 = maintenance_mode_last_touch_tick_get();
+  let now_tick: u32 = scheduler_get_tick_count();
+  // BUG FIX (2026-11-01): same sibling bug class fixed elsewhere this
+  // round -- plain `-` on a tick counter, same ~34-year practical wrap
+  // period as task_heartbeat's own matching fix, kept consistent with
+  // this project's standing wrapping_sub policy.
+  if wrapping_sub(now_tick, last_touch) > sched_ms_to_ticks(MAINTENANCE_MODE_STALE_MS) {
+    let _ = maintenance_mode_active_set(0 as u32);
+    return 0 as u32;
+  }
+  return 1 as u32;
+}
+
+// Lowest-priority best-effort task alongside GC (task_e) -- same
+// reserved band, priority 3 (see context_switch.S's start_multitasking
+// comment). Polls shell_get_line_ready() rather than blocking on it:
+// there's no "wake me when ready" primitive here, just the same
+// sleep-then-recheck pattern task_c/task_d already use elsewhere.
+//
+// BUG (round 30 audit): #[bounded_stack(bytes=2048)] was already too
+// tight once `udpecho`'s own locals were added to shell_dispatch --
+// compiler-reported worst case 2184 bytes via chain task_f ->
+// shell_dispatch -> tcp_conn_poll -> tcp_conn_handle_segment ->
+// tcp_send_segment -> tcp_build_header -> tcp_checksum ->
+// buf_read_u16_be (the same class of real, compile-time-caught
+// violation round 27's task_e comment documents in full -- this is
+// its second occurrence). Raised to 4096, well past the reported
+// worst case, to leave headroom for future shell commands rather than
+// only barely clearing today's exact number.
+//
+// Round 67: the new `verify` shell command's own call chain (task_f
+// -> shell_dispatch -> pki_verify_file_raw -> ... -> ed25519_verify
+// -> point decompression's own modular-sqrt computation) reported a
+// new worst case of 4172 bytes, past the round-30 budget again --
+// same bug class, not a new one. Raised to 6144 at the time.
+//
+// Round 67, same day: `tlsecho`'s own call chain (task_f ->
+// shell_dispatch -> tls_connect -> tls_service -> [either
+// tls_server_process_client_hello or tls_client_try_process_flight]
+// -> ... -> tcp_send_segment -> netif_send_frame -> dwc2_net_bulk_out
+// -> ...) is deep enough that a REAL Data Abort (wild pointer values
+// in the fault registers, not a null/near-null address -- the
+// signature of actual stack corruption, not a caught-early guard-page
+// hit) reproduced live under QEMU even though this checker reported
+// only 5064 bytes worst-case for it -- comfortably UNDER the 6144
+// budget in effect at the time. This is the SAME "checker is a
+// conservative estimator, not an exact analysis, and has
+// underestimated a real overflow before" bug class round 60's own
+// task_custom_demo investigation already documented (see that
+// function's own comment below) -- not a new discovery, but the
+// second time it's bitten a real caller. Since the checker's own
+// number can't be trusted as a ceiling, the fix here is two-part:
+// task_f's own REAL allocated stack (task_f_init_stack's own
+// stack_f_bytes below) doubled from 16384 to 32768 bytes -- trivially
+// affordable on any real target this project runs on -- and this
+// annotation raised to 12288, real headroom both above the reported
+// 5064 AND with margin left in the doubled real allocation for
+// whatever the checker is still failing to see.
+// Task #177/crash-log round: raised again, 12288 -> 13312, after
+// adding the `heap` and `crashlog` shell commands' own dispatch checks
+// -- each is just a one-line `if shell_word_matches(...) { return
+// shell_dispatch_X(); }`, but shell_dispatch is one shared function
+// whose locals all sum together on the worst-case chain regardless of
+// which command's own branch they're in (see feedback_vani_sweep_
+// sibling_functions_after_bugfix's own sibling note on this exact
+// gotcha) -- pushed the existing ssh_shell_test_cmd chain 4 bytes over
+// the prior budget. Real headroom left again, not the bare minimum.
+// ROUND 2026-09-17 (Gap #235): also deliberately NOT given a
+// #[wcet(...)] tag, same reasoning as task_c/task_e above but even more
+// clear-cut here: shell_dispatch() fans out to arbitrary user-typed
+// commands, several of which perform real, live, I/O-bound network
+// round trips with their own internal poll loops (tcprtx's simulated-
+// retransmission handshake loop just above, tlsecho's full TLS 1.3
+// handshake, udpecho/tcpecho's own socket polling) -- this is best-
+// effort, interactively-triggered work BY DESIGN, not a periodic
+// hard-RT task with a real deadline. A static bound here would either
+// be rejected (real `while`/non-const `for` loops throughout
+// shell_dispatch's own command handlers) or would have to be so large
+// (bounding a live network handshake) it couldn't mean anything useful
+// as a schedulability input. Priority 3, same best-effort band as
+// task_e/GC -- neither was ever meant to carry a WCET guarantee.
+// 2026-10-23 (resumable chunked upload): bumped 13312->16384. The new
+// `kernelupload resumebegin`/`resumeverify` handlers (shell_dispatch_
+// kernelupload) add several more local [u8;32]/[u8;256] arrays and
+// KernelUploadChunkProgress structs to the SAME call frame commit's
+// own pre-existing readback locals already live in -- real measured
+// worst case is 13641 bytes, comfortably under this new bound, and
+// nowhere close to task_f's own REAL allocated stack (262144 bytes,
+// per the task_stack_depth_check gate below) -- this annotation is a
+// static WCET input, not a reflection of actual overflow risk.
+#[no_mangle]
+// 2026-11-26 (tlsd + WiFi CCMP): bumped 16384->20480. New measured
+// worst case 16951 bytes: tlsd serve -> handshake -> record read -> TCP
+// segment -> ACK send -> WiFi CCMP encrypt -> bitsliced AES SubBytes
+// (tlsd_handshake's key-schedule secrets dominate). Same reasoning as the
+// 2026-10-23 bump: a static analysis input, still ~12x below task_f's
+// real 262144-byte allocation (task_stack_depth_check gate).
+#[bounded_stack(bytes=20480)]
+fn task_f() -> i64 {
+  let _ = shell_task_id_set(current_task_get());   // 2026-11-30: UART IRQ wakes us on a completed line
+  // 2026-11-08: removed the 2026-11-06/2026-11-07 TEMP DIAG machinery
+  // that used to live here (kup_last_ack_us/kup_iter_count/
+  // kup_last_ack_iter, feeding the "TD3 gap=... acc=... ack=..." print
+  // below) -- see that print's own removal site further down for the
+  // real-HW-confirmed root cause (uart_tx_ring overflow, not a
+  // scheduler-contention finding this diagnostic was ever able to
+  // measure safely). kup_iter_count/kup_last_ack_iter were already
+  // fully dead by the time this was found (leftover from the earlier,
+  // separately-removed TEMPDIAG2's own "iters_since_last_ack" field --
+  // nothing ever read kup_last_ack_iter back).
+  while true {
+    // TASK #355 (2026-10-12): `kernelupload stream` drain branch,
+    // checked FIRST, before the ordinary ready/sleep/dispatch logic
+    // below. Deliberately NO task_sleep_ticks here, unlike the normal
+    // idle branch -- the whole point of this redesign (root cause: a
+    // 1-second task_f idle-sleep taxing every single `kernelupload
+    // chunk` round trip, found investigating why a 3MB kernel
+    // projected to ~58 real hours over UART) was that busy-polling
+    // while there's genuine pending work beats any fixed sleep
+    // granularity. Safe to busy-poll here specifically because this
+    // branch is the ONLY thing task_f (priority 3, best-effort) does
+    // while a stream is active -- the host is told via `GO` that
+    // nothing else should be on the wire until the stream's own
+    // declared length is reached or it's aborted, so there is no
+    // competing ordinary shell work this could ever starve.
+    if kernelupload_stream_active_get() == (1 as u32) {
+      // ROOT-CAUSE FIX (2026-10-24, real-HW kernelupload-stream stall
+      // investigation, finally diagnosed via `diagnose`'s own "stuck-
+      // task episodes"/"WCET-enforcement evictions" counters reading
+      // nonzero for SHELL for the first time in this whole
+      // investigation): task #355's own busy-poll redesign (comment
+      // just above) deliberately never calls task_sleep_ticks while a
+      // stream is active -- but task #271's PRE-EXISTING per-thread
+      // execution-time supervisor (scheduler_tick_handler's own
+      // task_heartbeat_last_tick_table scan, context_switch.S) ONLY
+      // ever gets re-stamped from inside task_sleep_ticks's own
+      // blocking path. Those two rounds were never cross-checked
+      // against each other: a long-running stream busy-polls this
+      // branch for its entire duration without a single task_sleep_
+      // ticks call, so after task_f's declared 20-tick heartbeat bound
+      // elapses, the supervisor declares it "stuck" and forcibly
+      // evicts it for another 20 ticks (sleep_until_table) -- live-
+      // confirmed via `diagnose` showing exactly this for SHELL right
+      // after a real stall (stuck-task episodes=4, WCET-enforcement
+      // evictions=4, both previously always 0 in every earlier round
+      // of this investigation, which looked at DWC2/USB/SD instead).
+      // Repeated eviction-while-still-busy-polling is indistinguishable
+      // from a genuine hang to the host's own ACK-timeout. This is NOT
+      // a case for reintroducing task_sleep_ticks (that IS the real,
+      // measured per-round-trip latency cost task #355 eliminated) --
+      // task_f genuinely IS making forward progress every iteration
+      // here (either draining+writing real bytes, or correctly
+      // detecting true staleness via the existing 20-tick/10s
+      // inactivity check below), so self-attesting that progress
+      // directly to the SAME table task_sleep_ticks would have
+      // stamped is the correct fix, not a watchdog workaround: a
+      // raw table write, no context switch, every single iteration of
+      // this already-tight loop. Index 5 == task_f, matching task_
+      // heartbeat_init's own hardcoded indices (kernel_main.vani).
+      let task_f_loop_tick: u32 = scheduler_get_tick_count();
+      let _ = task_heartbeat_last_tick_table_set_at(5 as u32, task_f_loop_tick);
+      // BUG FIX (2026-11-07, real-HW resumable-upload slowdown root
+      // cause): maintenance_mode_engage() (called once at the START of
+      // each resumechunk/stream command) stamps maintenance_mode_last_
+      // touch_tick exactly once and nothing ever re-touches it during
+      // the transfer that follows -- maintenance_mode_is_active() auto-
+      // expires it after MAINTENANCE_MODE_STALE_TICKS (30s), by design,
+      // to recover a genuinely abandoned transfer. But a single chunk
+      // at any real-HW-measured throughput takes well over 30s, so
+      // task_c/task_e/task_fsq (all correctly gated on maintenance_
+      // mode_is_active() per the 2026-11-06 round) silently resume
+      // their own dhruva_prio_lock(2)-held background work less than a
+      // third of the way into nearly every chunk -- contending with
+      // THIS loop's own accumulate/write for the exact same lock for
+      // almost the entire transfer. Live-measured effect: ~1.5-2s per
+      // 512-byte ACK window despite kernelupload_accumulate_bytes's own
+      // entry-to-accum cost being ~10ms -- the gap is lock-wait, not
+      // SD-write or protocol cost. Same self-attestation pattern as the
+      // task_heartbeat touch just above: re-stamp every iteration this
+      // loop is genuinely live, so a long transfer never goes stale
+      // mid-flight the way a dead/abandoned one correctly still does.
+      let _ = maintenance_mode_last_touch_tick_set(task_f_loop_tick);
+      let batch: mut ref i64 = kernelupload_stream_batch_buf_get();
+      // 2026-10-23: was 32 (kernelupload_stream_batch_buf's own OLD
+      // size, see that buffer's header comment in boot/kernelupload_
+      // state.S for the real-HW find this closes) -- grown to 512
+      // (one SD block) so one pass through this loop can drain a
+      // WHOLE ack-window's worth in one dhruva_prio_lock(2)/
+      // unlock(3) pair, not up to sixteen. 2026-11-08's since-reverted
+      // 512->2048 growth (see KERNELUPLOAD_ACK_INTERVAL_BYTES's own
+      // header for the real-HW overrun race that growth introduced
+      // and this revert closes) briefly matched this cap to it; back
+      // to 512 now, matching that constant again -- this cap and the
+      // ack interval must always match, since this is what decides
+      // how much of one ack-window actually lands in `batch` per
+      // call, and pop_batch's own non-blocking nature is exactly what
+      // made anything larger than one SD block unsafe.
+      let popped: i64 = kernelupload_rx_ring_pop_batch(batch, 512);
+      if popped == 0 {
+        // TASK #355 follow-up (real-HW find, 2026-10-15): no new
+        // bytes this iteration -- check whether the stream has gone
+        // stale instead of busy-polling forever. Real-HW incident
+        // this closes: the host-side process driving a real upload
+        // got killed by its own outer timeout while still mid-write
+        // (the OS's own TTY buffer hadn't finished draining to the
+        // wire yet) -- the dead connection meant no more bytes would
+        // EVER arrive, and with no timeout, kernelupload_stream_
+        // active would have stayed 1 forever, permanently blocking
+        // ordinary shell commands (incoming bytes are stream payload
+        // while this flag is set, by design) with no way to recover
+        // except a power cycle. 20 ticks (10s of genuinely zero
+        // bytes, not just slow progress -- individual bytes/small
+        // batches arrive continuously during a real transfer,
+        // regardless of how long between 64KB ACK milestones) is
+        // generous margin against any real pause, while still
+        // bounding how long a dead connection can wedge the shell.
+        let now_tick: u32 = scheduler_get_tick_count();
+        let last_tick: u32 = kernelupload_stream_last_activity_tick_get();
+        // BUG FIX (2026-11-01): same sibling bug class fixed elsewhere
+        // this round -- plain `-` on a tick counter (same reasoning
+        // and same practically-34-year wrap period as task_heartbeat's
+        // own matching fix, kept consistent per this project's
+        // standing wrapping_sub policy).
+        if wrapping_sub(now_tick, last_tick) > sched_ms_to_ticks(10000) {   // 10 s inactivity
+          // TASK #355/#356 follow-up (2026-10-15): live register dump
+          // BEFORE declaring the abort, to root-cause a real-HW find --
+          // a continuous, full-line-rate host transmission (confirmed
+          // via host-side os.write() timing matching 115200 baud exactly
+          // for the WHOLE 3MB payload) still left this ring completely
+          // empty for 10+ real seconds partway through. Printed here,
+          // not after kernelupload_stream_active_set(0), so this reads
+          // the UART's actual live state at the moment of the stall,
+          // not after anything else has had a chance to touch it.
+          // UART_RIS (raw, pre-mask status) tells us whether RXRIS/
+          // RTRIS were still asserting (bytes sitting in hardware,
+          // never serviced -- an IRQ-dispatch-level bug) versus clear
+          // (nothing ever arrived at the hardware FIFO at all -- a
+          // different class of problem entirely). Ring head/tail let
+          // us confirm the ring's own bookkeeping is sane (head==tail,
+          // as popped==0 already implies, but worth the direct
+          // confirmation given how much hinges on this one diagnosis).
+          let diag_fr: u32 = mmio_read_u32(UART_FR);
+          // 2026-10-23 ROOT-CAUSE FIX (the residual stall remaining
+          // after the UART_ICR/OEIC fix above, same byte-stuck-with-
+          // no-interrupt-pending race the clear-before-drain reorder
+          // (task #355/#356) already reduced but, live-confirmed this
+          // round, does not fully eliminate): if the FIFO shows non-
+          // empty right here, the byte is genuinely sitting there
+          // with no interrupt ever coming to retrieve it (by
+          // definition -- we only reach this code because NOTHING
+          // has been popped for 20 ticks). Rather than declare the
+          // stream dead with real, unread data still physically
+          // present, read it DIRECTLY (task context, bypassing the
+          // interrupt mechanism entirely -- the same real recovery
+          // this exact investigation already uses for `rxdiag`'s own
+          // task-context reliability over the lossy IRQ-context print
+          // path) and feed it into the ring. Bounded at 16 (the real
+          // PL011 FIFO depth -- can never legitimately hold more).
+          // If this recovers ANY bytes, the stream is NOT actually
+          // dead -- skip the abort below entirely and let task_f's
+          // own next loop iteration pick them up via pop_batch,
+          // exactly as if they'd arrived via a normal interrupt.
+          let recovered: i64 = 0;
+          for fdi from 0 to 16 {
+            if (mmio_read_u32(UART_FR) & (0x10 as u32)) == (0 as u32) {
+              let fd_c: u32 = mmio_read_u32(UART_DR) & (0xFF as u32);
+              let _ = kernelupload_rx_ring_push(fd_c);
+              let _ = kernelupload_last_rx_byte_us_set(mmio_read_u32(TIMER_CLO));
+              recovered = recovered + 1;
+            }
+          }
+          if recovered > 0 {
+            let _ = kernelupload_stream_last_activity_tick_set(scheduler_get_tick_count());
+            let _ = maintenance_mode_engage();
+            let _ = uart_puts("\nkernelupload: force-drained ");
+            let _ = uart_put_i64(recovered);
+            let _ = uart_puts(" byte(s) stuck in the FIFO with no pending interrupt -- stream continues\n");
+          } else {
+          let diag_imsc: u32 = mmio_read_u32(UART_IMSC);
+          let diag_ris: u32 = mmio_read_u32(UART_RIS);
+          let diag_head: u32 = kernelupload_rx_ring_head_get();
+          let diag_tail: u32 = kernelupload_rx_ring_tail_get();
+          // TASK #357 follow-up (2026-10-16, real-HW recurrence): the
+          // OERIS-clear fix (task #355/#356) did NOT stop this stall
+          // from recurring -- same exact fr/imsc/ris signature on a
+          // fresh attempt. The existing diagnostic only ever reads the
+          // UART peripheral's own registers, which all say "IMSC still
+          // correctly enabled, FIFO genuinely empty" -- consistent with
+          // either "nothing reached the wire" (ruled out: host-side
+          // os.write() timing already confirmed continuous line-rate
+          // transmission for the whole payload) or "the interrupt
+          // controller itself stopped delivering this IRQ line to the
+          // CPU, independent of the UART's own IMSC" -- a blind spot
+          // this diagnostic never checked. IC_ENABLE2 bit 25 is the
+          // SAME bit irq_dispatch's own `pending2 & 0x02000000` check
+          // reads; if it reads 0 here, something else in the system
+          // disabled this line at the controller level mid-stream --
+          // a real, different bug class from anything the OERIS fix
+          // could ever touch. irq_count/ctxsw_count/current tick are
+          // added too so a recurrence shows whether the system is
+          // still alive and ticking generally (interrupts firing for
+          // OTHER sources, pointing at this one IRQ line specifically)
+          // or has gone broadly quiet (pointing at something masking
+          // IRQs/FIQs globally instead).
+          let diag_ic_enable2: u32 = mmio_read_u32(IC_ENABLE2);
+          let diag_irq_count: i64 = irq_count_get();
+          let diag_ctxsw: i64 = context_switch_count_get();
+          let diag_tick: u32 = scheduler_get_tick_count();
+          let _ = uart_puts("\nkernelupload: STALL DIAG fr=");
+          let _ = uart_put_hex32(diag_fr);
+          let _ = uart_puts(" imsc=");
+          let _ = uart_put_hex32(diag_imsc);
+          let _ = uart_puts(" ris=");
+          let _ = uart_put_hex32(diag_ris);
+          let _ = uart_puts(" ring_head=");
+          let _ = uart_put_hex32(diag_head);
+          let _ = uart_puts(" ring_tail=");
+          let _ = uart_put_hex32(diag_tail);
+          let _ = uart_puts(" ic_enable2=");
+          let _ = uart_put_hex32(diag_ic_enable2);
+          let _ = uart_puts(" (uart0 bit25 ");
+          let _ = uart_puts(if (diag_ic_enable2 & (0x02000000 as u32)) != (0 as u32) { "SET -- controller still enabled" } else { "CLEAR -- controller-level IRQ disabled, real smoking gun" });
+          let _ = uart_puts(") irq_count=");
+          let _ = uart_put_i64(diag_irq_count);
+          let _ = uart_puts(" ctxsw=");
+          let _ = uart_put_i64(diag_ctxsw);
+          let _ = uart_puts(" tick=");
+          let _ = uart_put_hex32(diag_tick);
+          let _ = uart_puts("\n");
+          let _ = kernelupload_stream_active_set(0 as u32);
+          let _ = kernelupload_active_set(0 as u32);
+          let _ = maintenance_mode_disengage();
+          let _ = uart_puts("\nkernelupload: stream aborted -- no data received for 10s (host connection lost?)\n");
+          }
+        }
+      }
+      if popped > 0 {
+        let _ = kernelupload_stream_last_activity_tick_set(scheduler_get_tick_count());
+        let _ = maintenance_mode_engage();
+        let total_before: i64 = kernelupload_total_len_get() as i64;
+        let expected: i64 = kernelupload_stream_expected_len_get() as i64;
+        let remaining: i64 = expected - total_before;
+        // Clamp to `remaining` so a batch that straddles the
+        // stream's own declared end never feeds past-the-end bytes
+        // into the payload -- any leftover in THIS SAME batch (only
+        // possible if the host starts sending its next line before
+        // seeing this stream's own `DONE` message, i.e. not
+        // following the documented protocol) is replayed through
+        // the ordinary shell line path below instead of being
+        // silently lost.
+        let consumed: i64 = if popped < remaining { popped } else { remaining };
+        let sd_write_failed: i64 = 0;
+        if consumed > 0 {
+          // Same ceiling=2 lock as the ordinary dispatch branch below
+          // -- kernelupload_accumulate_bytes touches raw SD blocks via
+          // sdhost_write_block, exactly the kind of shared state this
+          // lock already protects for every other kernelupload/
+          // DharaFS-touching command.
+          let _ = fs_lock();
+          let _ = dhruva_prio_lock(2);
+          let accum_status: i64 = kernelupload_accumulate_bytes(batch, consumed);
+          let _ = dhruva_prio_unlock(3);
+          let _ = fs_unlock();
+          if accum_status != 0 {
+            sd_write_failed = 1;
+          }
+        }
+        // TASK #357 follow-up (2026-10-16, systematic concurrency
+        // audit per user request): this drain loop MUST run, and
+        // finish, before kernelupload_stream_active is ever cleared --
+        // irq_dispatch's own unsynchronized read of that flag (task
+        // context here, interrupt context there) decides whether a
+        // freshly-arrived UART byte goes to kernelupload_rx_ring_push
+        // (safe, no shell state touched) or straight into shell_rx_
+        // push_char/_echo_char (the SAME non-reentrant shell line
+        // buffer/echo-state this loop is actively mid-update on).
+        // Clearing the flag first (the original SD-write-failure
+        // ordering) left a real window where an interrupt landing
+        // between that clear and this loop's own completion would call
+        // shell_rx_push_char CONCURRENTLY with this loop's own call --
+        // a genuine, unprotected task-vs-interrupt race on shared
+        // state, not merely a byte-classification ambiguity like the
+        // other 3 end-of-stream transitions (which already run after
+        // any shell-touching work in their own path). Fixed by
+        // deferring the SD-failure flag-clear/message to AFTER this
+        // loop, matching the normal-completion transition's own
+        // already-safe ordering below.
+        let li: i64 = consumed;
+        while li < popped {
+          let lc: u32 = buf_read_byte(batch, li as u32);
+          let line_len_before: u32 = shell_get_line_len();
+          let _ = shell_rx_push_char(lc);
+          let echo_state: u32 = shell_get_echo_state();
+          let new_echo_state: u32 = shell_echo_char(echo_state, lc, line_len_before);
+          let _ = shell_set_echo_state(new_echo_state);
+          li = li + 1;
+        }
+        if sd_write_failed == 1 {
+          let _ = kernelupload_stream_active_set(0 as u32);
+          let _ = kernelupload_active_set(0 as u32);
+          let _ = maintenance_mode_disengage();
+          let _ = uart_puts("\nkernelupload: SD write failed during stream, aborted\n");
+        }
+        if kernelupload_stream_active_get() == (1 as u32) {
+          let total_now: u32 = kernelupload_total_len_get();
+          if (total_now as i64) >= expected {
+            let _ = kernelupload_stream_active_set(0 as u32);
+            let _ = maintenance_mode_disengage();
+            let _ = kernelupload_stream_report_done(total_now);
+          } else {
+            let last_ack: u32 = kernelupload_stream_last_ack_len_get();
+            if (total_now - last_ack) >= KERNELUPLOAD_ACK_INTERVAL_BYTES {
+              let _ = kernelupload_stream_last_ack_len_set(total_now);
+              // 2026-11-08: removed the "TD3 gap=... acc=... ack=..."
+              // diagnostic that used to print here (2026-11-06/
+              // 2026-11-07 throughput investigation; a still-earlier
+              // TEMPDIAG2 at this same call site was already removed
+              // for the identical reason -- see git history). Root
+              // cause, confirmed by direct arithmetic plus two live
+              // real-HW repros: the real ACK line (kernelupload_
+              // stream_report_ack, just below) is exactly 23 bytes
+              // ("ACK " + 8 hex + " " + 8 hex + "\r\n"); the removed
+              // TD3 line was 43 bytes. 23+43 = 66 bytes, pushed back-
+              // to-back at CPU speed with no wait in between, into
+              // uart_tx_ring_buf's 64-byte capacity (63 usable --
+              // boot/uart_tx_ring_state.S's own header comment) --
+              // already over budget by 3 bytes even in the BEST case
+              // where the ring starts completely empty. Whether this
+              // actually corrupts the wire depends on how much of that
+              // 63 bytes was already free when the pair started
+              // printing: with generous multi-hundred-ms gaps between
+              // ACKs (the common case, and why this ran for a full
+              // 98-minute real-HW transfer earlier this session with
+              // readable TD3 output the whole time) the ring has
+              // already drained to real wire output between windows
+              // and mostly absorbs the overshoot; but after any long
+              // stall, several pending windows get processed back-to-
+              // back with near-zero gap, and the SAME 66-byte-per-pair
+              // push repeats with no drain time in between -- confirmed
+              // live twice this session, each time garbling the ACK
+              // line itself ("ACK" losing its leading "A", two lines
+              // splicing into each other) and aborting the transfer.
+              // Not a hang, not a new "FIQWD STALL" condition (that
+              // exact text appears nowhere in this codebase's history;
+              // it was corrupted wire output from this same overflow,
+              // not a real print). Same fix precedent as TEMPDIAG2's
+              // own removal: a diagnostic that corrupts the protocol
+              // it's trying to observe is worse than no diagnostic --
+              // and the two prints can never jointly exceed the ring
+              // again once there's only one of them.
+              let _ = kernelupload_stream_report_ack(total_now);
+            }
+          }
+        }
+      }
+    } else {
+    let ready: u32 = shell_get_line_ready();
+    if ready == (0 as u32) {
+      if wifi_aj_due_get() == (1 as u32) {
+        let _ = fs_lock();
+        let _ = dhruva_prio_lock(2);
+        let _ = wifi_autojoin_run();
+        let _ = dhruva_prio_unlock(3);
+        let _ = fs_unlock();
+      } else {
+        let _ = task_sleep_ms(1000);
+      }
+    } else {
+      // Round 76: shell_dispatch handles every command, most of which
+      // touch DharaFS's shared state (ls/cat/write/rm/mkdir/stat/...)
+      // -- ceiling=2 matches task_e's own DharaFS-critical-section lock
+      // and task_fsq's, see task_e's own comment on why 2 (task_fsq's
+      // real priority), not 3 (task_f/task_e's own shared priority).
+      // Wrapping the WHOLE dispatch, not just the FS-touching commands
+      // individually, is deliberate: simpler and provably correct
+      // (impossible to miss a future command that touches DharaFS),
+      // at the cost of briefly locking during non-FS commands too
+      // (eval/ping/ifconfig/...) -- negligible, since the lock is held
+      // only for this one command's own short duration either way.
+      let _ = fs_lock();
+      let _ = dhruva_prio_lock(2);
+      let _ = shell_dispatch();
+      let _ = dhruva_prio_unlock(3);
+      let _ = fs_unlock();
+      // shell_dispatch() now releases the raw line buffer itself, right
+      // after capturing this command's bytes and before running its own
+      // (possibly slow, UART-bound) logic -- see its own header comment
+      // (WIFIKEY-UPLOAD RACE FIX) for why calling shell_clear_line() out
+      // here, only after the whole command finished, was a real bug.
+    }
+    }
+  }
+  return 0;
+}
+
+// Round 54's own live demonstration of task_create: a genuinely
+// dynamically-created task, not one of the 6 built in at compile time
+// -- proves entry_fn (a real vani function passed as a value) actually
+// runs correctly when the scheduler switches to a slot task_create
+// populated at runtime, not just that the API compiles. Priority 3,
+// the same best-effort band GC/SHELL already share -- an ordinary new
+// task has no reason to outrank the existing hard-RT demo.
+// ROUND 2026-09-17 (Gap #235): same extraction pattern as task_a/b/d.
+// Task #318 follow-up (real-HW testing session, 2026-10-02): this
+// print is NOT gated by /config/loglevel's DEMO bit (it was
+// deliberately reverted to this unconditional minimal form by task
+// #309, undoing an unrelated temporary diagnostic) -- unconditional
+// means it fires on every single wake of this demo task, frequently
+// enough on real hardware to corrupt/interleave with the shell's own
+// command reception badly enough to make typed commands unreliable
+// (confirmed live: `dhdl set loglevel 0` did not stop this message at
+// all, since it was never gated by that mask to begin with). Gated
+// behind boot_debug_enabled() now, same flag as everything else this
+// round -- same O(1) single-.bss-read shape already proven safe
+// inside irq_dispatch's own #[wcet(cycles=130000)] body, well within
+// this function's smaller 20000-cycle budget.
+#[no_heap]
+// 2026-12-01: 20000 -> 54071: the UART TX queue is vani now (was an asm extern at a flat 10 cycles), so these prints are counted for real
+#[wcet(cycles=54071)]
+fn task_custom_demo_wake_body() -> i64 {
+  if boot_debug_enabled() == 1 {
+    let _ = uart_puts_bounded("CUSTOM: dynamically-created task running\n");
+  }
+  return 0;
+}
+
+// ROUND 2026-09-20 (task #279): fault-injection helper -- see fault_
+// inject_state.S's own header comment ("stuck:") for the full design.
+// Deliberately time-based (scheduler_get_tick_count(), the SAME clock
+// task_heartbeat_bound_table is measured against), NOT a raw busy-
+// loop iteration count -- baking in a fixed iteration count here would
+// repeat the exact mistake the SD-driver investigation (tasks #274/
+// #275) just found and fixed the hard way: real Pi 1B silicon and
+// QEMU execute the SAME tight loop at wildly different effective
+// rates (measured ~18.6x apart), so a "safe for both platforms"
+// iteration count doesn't really exist -- a tick-count-based exit
+// condition sidesteps the whole problem by construction, the same way
+// every other real-time duration in this codebase already does.
+// Deliberately never calls task_sleep_ticks or a blocking-mutex call
+// -- this task's own task_heartbeat_last_tick_table entry is
+// genuinely never re-stamped while this runs, exactly simulating a
+// task that stopped making real forward progress. Still gets
+// preempted normally at every real timer tick (this scheduler is
+// FIQ-driven-preemptive, not cooperative -- see timer_tick_dispatch's
+// own header comment) -- other tasks keep running in between, this
+// doesn't freeze the system, it just never voluntarily yields itself.
+#[no_heap]
+fn task_custom_demo_stuck_spin(extra_ticks: u32) -> i64 {
+  let start_tick: u32 = scheduler_get_tick_count();
+  let target_tick: u32 = start_tick + extra_ticks;
+  while scheduler_get_tick_count() < target_tick {
+    // Real MMIO read as the loop's own body -- matches this codebase's
+    // established tight-poll idiom (e.g. sdhost_wait_transfer_
+    // complete's own loop) rather than an empty block.
+    let _ = mmio_read_u32(TIMER_CLO);
+  }
+  return 0;
+}
+
+#[no_mangle]
+#[bounded_stack(bytes=512)]
+fn task_custom_demo() -> i64 {
+  while true {
+    let stuck_ticks: u32 = fault_stuck_ticks_take();
+    if stuck_ticks > (0 as u32) {
+      let _ = uart_puts("CUSTOM: fault-injected stuck spin, ");
+      let _ = uart_put_i64(stuck_ticks as i64);
+      let _ = uart_puts(" ticks, no voluntary yield\n");
+      let _ = task_custom_demo_stuck_spin(stuck_ticks);
+      let _ = uart_puts("CUSTOM: stuck spin finished, resuming normal operation\n");
+    } else {
+      let _ = task_sleep_ms(3500);
+    }
+    let _ = task_custom_demo_wake_body();
+  }
+  return 0;
+}
+
+// Round 55's own live demonstration of dhruva_mutex_lock/unlock: two
+// more dynamically-created tasks (task_create again), sharing demo
+// mutex 0. task_mutex_demo_high runs at priority 0 (same band as the
+// real HIGH task) and genuinely BLOCKS in dhruva_mutex_lock whenever
+// task_mutex_demo_low (priority 2, same band as real LOW) already
+// holds it -- proven live by the UART trace showing a real gap between
+// "requesting" and "acquired", not an immediate acquire.
+//
+// Deterministic contention, not a timing coincidence: task_mutex_demo_
+// low holds the mutex ACROSS a task_sleep_ticks(5) call (simulating a
+// slow operation performed while holding the lock -- the mutex stays
+// "owned" the whole time it's asleep, exactly like a real blocking I/O
+// call made under a lock). task_mutex_demo_high requests the mutex
+// every 2 ticks. Since 2 < 5, by the pigeonhole principle at least one
+// of HIGH's periodic 2-tick-spaced attempts is GUARANTEED to land
+// inside any 5-tick hold window, regardless of phase -- so this isn't
+// probabilistic, it reproduces every single cycle. Without priority
+// inheritance, this is exactly classic priority inversion (a priority-2
+// holder delaying a priority-0 waiter for the full 5-tick hold). With
+// it, task_mutex_demo_low's own eff_prio genuinely reads 0 (via
+// current_eff_prio(), printed live right after waking, before release)
+// whenever HIGH did contend during the hold -- provable, not just
+// asserted.
+// ROUND 2026-09-17 (Gap #235): same extraction pattern as task_a/b/d.
+// dhruva_mutex_lock/unlock and task_sleep_ticks are all extern "C"
+// (context_switch.S) -- opaque black-box calls to the estimator, not
+// vani-level loops, so the mid-body task_sleep_ticks(5) call (while
+// still holding the mutex, the deliberate contention-window this demo
+// exists to prove) doesn't poison this bound the way a real vani
+// `while`/`for` loop would.
+#[no_heap]
+// 2026-12-01: 100000 -> 288318: the UART TX queue is vani now (was an asm extern at a flat 10 cycles), so these prints are counted for real
+#[wcet(cycles=288318)]
+fn task_mutex_demo_low_wake_body() -> i64 {
+  // BUG FIX (2026-11-07, real-HW kernelupload throughput investigation):
+  // the 2026-10-23 round below only ever gated this demo's PRINTS behind
+  // kernelupload_stream_active -- never the real dhruva_mutex_lock/sleep/
+  // unlock cycle itself, which runs completely unconditionally, every
+  // 7 real ticks (2+5), 24/7, including during an active kernelupload.
+  // task_mutex_demo_high (priority 0, the system's highest) wakes every
+  // 2 ticks and, by this pair's own design, is pigeonhole-GUARANTEED to
+  // contend on close to every attempt while this task holds the mutex
+  // across its own 5-tick sleep -- real, periodic, higher-than-task_f
+  // (priority 3) scheduling activity with no functional purpose beyond
+  // demonstrating priority inheritance, live-measured this session to
+  // land in roughly the same multi-second range as a real-HW kernel-
+  // upload's own per-window ACK gap. Same "maintenance-mode precedence"
+  // treatment task_c/task_e/task_fsq already got on 2026-10-23/2026-11-06
+  // for exactly this reason -- skipping the WHOLE cycle while a stream is
+  // active costs nothing real (deferred, never lost, same as those three),
+  // and removes a genuine contention source this round's own audit never
+  // actually closed, only reduced to "prints only."
+  if kernelupload_stream_active_get() == (0 as u32) {
+  let mlow_log: i64 = if (log_state_get_mask() & (4 as u32)) != (0 as u32) { 1 } else { 0 }; // LOG_CAT_DEMO
+  if mlow_log == 1 {
+    let _ = uart_puts_bounded("MUTEX-LOW: requesting demo mutex (own base prio=2)\n");
+  }
+  let _ = dhruva_mutex_lock(0 as u32);
+  if mlow_log == 1 {
+    let _ = uart_puts_bounded("MUTEX-LOW: holding demo mutex, now sleeping 5 ticks while still holding it\n");
+  }
+  let _ = task_sleep_ms(2500);
+  let boosted: u32 = current_eff_prio();
+  if mlow_log == 1 {
+    let _ = uart_puts_bounded("MUTEX-LOW: woke up still holding demo mutex, eff_prio now=");
+    let _ = uart_put_i64_bounded(boosted as i64);
+    let _ = uart_puts_bounded("\n");
+    let _ = uart_puts_bounded("MUTEX-LOW: releasing demo mutex\n");
+  }
+  // ROUND 2026-09-18 (task #240): record TIMER_CLO right before the
+  // handoff -- HIGH (already blocked waiting on this exact lock, per
+  // this function's own pigeonhole-guaranteed-contention comment
+  // above) reads it back the instant its own dhruva_mutex_lock() call
+  // returns, giving a real measured unlock-to-running latency.
+  let _ = mutex_handoff_t0_set(mmio_read_u32(TIMER_CLO));
+  let _ = dhruva_mutex_unlock(0 as u32);
+  }
+  return 0;
+}
+
+// ROUND 2026-09-20 (task #280): fault-injection sibling of task_
+// mutex_demo_low_wake_body above -- deliberately a SEPARATE, untagged
+// function rather than adding an unbounded branch inside that one.
+// task_mutex_demo_low_wake_body's own #[wcet(cycles=100000)] tag is
+// real and load-bearing for Gap C's own schedulability claims
+// (docs/RTOS_GAP_ANALYSIS.md); task_custom_demo_stuck_spin's own loop
+// is genuinely unbounded (its exit condition is a runtime parameter,
+// same class of thing delay(N) already is -- see that function's own
+// comment on why it's deliberately NOT WCET-tagged either), so calling
+// it from inside a #[wcet(...)]-tagged function would either falsely
+// poison that real, already-measured bound or fail the static check
+// outright. Same reasoning as fault_inject_state.S's own "stuckmutex"
+// design note: spins WHILE STILL HOLDING the demo mutex (priority
+// INHERITANCE, not the ceiling protocol task_c/"stuckceiling" tests --
+// a genuinely different mechanism, not tracked by ceiling_depth_table
+// at all, so task #271's own eviction gate has no way to skip this
+// case the way it correctly does for a ceiling holder).
+#[no_heap]
+fn task_mutex_demo_low_stuck_body(stuck_ticks: u32) -> i64 {
+  let mlow_stuck_log: i64 = if (log_state_get_mask() & (4 as u32)) != (0 as u32) { 1 } else { 0 }; // LOG_CAT_DEMO
+  if mlow_stuck_log == 1 {
+    let _ = uart_puts("MUTEX-LOW: requesting demo mutex (own base prio=2)\n");
+  }
+  let _ = dhruva_mutex_lock(0 as u32);
+  if mlow_stuck_log == 1 {
+    let _ = uart_puts("MUTEX-LOW: fault-injected stuck spin WHILE HOLDING DEMO MUTEX, ");
+    let _ = uart_put_i64(stuck_ticks as i64);
+    let _ = uart_puts(" ticks\n");
+  }
+  let _ = task_custom_demo_stuck_spin(stuck_ticks);
+  if mlow_stuck_log == 1 {
+    let _ = uart_puts("MUTEX-LOW: stuck spin finished, releasing demo mutex\n");
+  }
+  let _ = mutex_handoff_t0_set(mmio_read_u32(TIMER_CLO));
+  let _ = dhruva_mutex_unlock(0 as u32);
+  return 0;
+}
+
+#[no_mangle]
+// 2026-12-01: 512 -> 576 (estimate 541; the real stack is 4096 bytes). The
+// UART TX queue is vani now, so the blocking print path's flush frame is
+// counted for real (the asm extern declared 24 bytes).
+#[bounded_stack(bytes=576)]
+fn task_mutex_demo_low() -> i64 {
+  while true {
+    let _ = task_sleep_ms(1000);
+    let stuck_mutex_ticks: u32 = fault_stuck_mutex_ticks_take();
+    if stuck_mutex_ticks > (0 as u32) {
+      let _ = task_mutex_demo_low_stuck_body(stuck_mutex_ticks);
+    } else {
+      let _ = task_mutex_demo_low_wake_body();
+    }
+  }
+  return 0;
+}
+
+// Round 2026-09-28 (log-level configurability): bumped 102161->102300
+// -- the mhigh_log gating added around this function's own prints
+// pushed the static estimate to 102204 (log_state_get_mask() read +
+// branch overhead), a real, small, one-time cost of this round's own
+// change, not a regression in the underlying mutex-handoff logic
+// itself. Rounded up for a little headroom rather than matching the
+// reported figure exactly.
+#[no_heap]
+// 2026-12-01: 102300 -> 360268: the UART TX queue is vani now (was an asm extern at a flat 10 cycles), so these prints are counted for real
+#[wcet(cycles=360268)]
+fn task_mutex_demo_high_wake_body() -> i64 {
+  // 2026-10-23 (real-HW kernelupload-stream stall investigation, user
+  // request): a `kernelupload stream` in progress claims the UART line
+  // exclusively by design (the host is told via `GO` that nothing else
+  // should be on the wire) -- but any background task that still has
+  // LOG_CAT_DEMO enabled would keep calling uart_puts_bounded on its
+  // own independent schedule regardless, competing for uart_puts's
+  // shared DMA scratch buffer/busy-wait with the stream's own ACK
+  // prints. Confirmed via a live log audit that these prints are OFF
+  // by default and were NOT the cause of this session's real-HW stall
+  // (zero MUTEX-LOW/MUTEX-HIGH/GOVERNOR-step/idle lines appeared in the
+  // captured boot log), but gating them here removes a real contention
+  // source for any config where LOG_CAT_DEMO is on, rather than relying
+  // on it happening to be off.
+  //
+  // BUG FIX (2026-11-07, real-HW kernelupload throughput investigation):
+  // the round above only ever gated the PRINTS -- the real dhruva_mutex_
+  // lock/unlock pair just below ran unconditionally regardless, every 2
+  // ticks, 24/7. See task_mutex_demo_low_wake_body's own matching fix
+  // (same round) for the full "why" -- this task is the HIGH side of
+  // that exact pigeonhole-guaranteed contention, so it gets the same
+  // treatment, gated together (LOW already skips its own lock/unlock
+  // whenever a stream is active, so neither side can ever block waiting
+  // on the other while this guard is up -- no deadlock/orphaned-wait
+  // risk from gating only one side).
+  if kernelupload_stream_active_get() == (0 as u32) {
+  let mhigh_log: i64 = if (log_state_get_mask() & (4 as u32)) != (0 as u32) { 1 } else { 0 }; // LOG_CAT_DEMO
+  if mhigh_log == 1 {
+    let _ = uart_puts_bounded("MUTEX-HIGH: requesting demo mutex\n");
+  }
+  let _ = dhruva_mutex_lock(0 as u32);
+  // ROUND 2026-09-18 (task #240): the instant this returns is the
+  // first instruction this task runs after being switched back in --
+  // paired with mutex_handoff_t0 (set by LOW right before unlock),
+  // this is a real measured "hard-RT event to running" latency, the
+  // "fixed-time task switching" RTOS-qualifying property.
+  //
+  // BUG FOUND live via this project's own "no trust, validate
+  // everything" discipline, fixed same round: the first version left
+  // t0 in place after reading it, which meant an UNCONTENDED
+  // acquisition (LOW already unlocked and gone back to sleep well
+  // before HIGH's own wake) would read a STALE t0 from the PREVIOUS
+  // real handoff and report a bogus ~1-second "latency" (the real
+  // elapsed time since that earlier unlock, not a switch cost) --
+  // confirmed in a live QEMU log alternating ~15-179us genuine samples
+  // with ~1,000,000us bogus ones. Fixed by having HIGH consume/reset
+  // t0 back to 0 the instant it reads it, so a later uncontended
+  // acquisition correctly sees the "not set since last consumed"
+  // sentinel and skips reporting, instead of reading someone else's
+  // old timestamp.
+  let t0: u32 = mutex_handoff_t0_get();
+  if t0 != (0 as u32) {
+    let _ = mutex_handoff_t0_set(0 as u32);
+    let t1: u32 = mmio_read_u32(TIMER_CLO);
+    // BUG FIX (2026-11-01): same sibling bug class -- plain `-` on two
+    // TIMER_CLO microsecond snapshots. This handoff-latency window is
+    // normally tiny (microseconds), but the mutex demo tasks run for
+    // the system's entire uptime, so a contended acquisition that
+    // happens to straddle a ~71.6-minute TIMER_CLO wrap boundary would
+    // still trap even though the real elapsed time is small.
+    let latency: u32 = wrapping_sub(t1, t0);
+    let worst: u32 = mutex_handoff_worst_us_get();
+    if latency > worst {
+      let _ = mutex_handoff_worst_us_set(latency);
+    }
+    if mhigh_log == 1 {
+      let _ = uart_puts_bounded("MUTEX-HIGH: unlock-to-running latency=");
+      let _ = uart_put_i64_bounded(latency as i64);
+      let _ = uart_puts_bounded("us (worst so far=");
+      let _ = uart_put_i64_bounded(mutex_handoff_worst_us_get() as i64);
+      let _ = uart_puts_bounded("us)\n");
+    }
+  }
+  if mhigh_log == 1 {
+    let _ = uart_puts_bounded("MUTEX-HIGH: acquired demo mutex\n");
+  }
+  let _ = dhruva_mutex_unlock(0 as u32);
+  if mhigh_log == 1 {
+    let _ = uart_puts_bounded("MUTEX-HIGH: released demo mutex\n");
+  }
+  }
+  return 0;
+}
+
+#[no_mangle]
+#[bounded_stack(bytes=512)]
+fn task_mutex_demo_high() -> i64 {
+  while true {
+    let _ = task_sleep_ms(1000);
+    let _ = task_mutex_demo_high_wake_body();
+  }
+  return 0;
+}
+

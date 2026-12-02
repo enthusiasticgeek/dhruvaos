@@ -1,0 +1,242 @@
+// kernel/arch/armv6/kernel_asm.vani -- declarations of the assembly entry points (context switch, SWI, IRQ, MMU) -- the arch boundary
+// (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
+
+// Context-switch mechanics (boot/context_switch.S) and the tiny amount
+// of raw memory allocation they need (boot/rpi1/runtime_stubs.c) are
+// necessarily outside vani: a task-to-task context switch needs to save/
+// restore raw CPU registers and swap the live stack pointer mid-function,
+// which no high-level language's normal control flow can express.
+//
+// Every address crossing this boundary is `mut ref i64`, not a bare
+// `i64` -- corrected 2026-08-25 after finding this was never actually a
+// vani limitation. Initial versions of this file used plain `i64`
+// because of two wrong assumptions, both disproven by testing the real
+// LLVM IR/ARM codegen directly rather than guessing from the first error
+// message: (1) that raw pointer types can't cross extern "C" at all --
+// false, `ref T`/`mut ref T` cross cleanly as single-register pointers
+// (confirmed: `mut ref i64` params/returns lower to plain `i64*` in LLVM
+// IR, always exactly one register on this 32-bit target); (2) that a
+// second-class reference can't be stored in a `let` and reused across
+// several later calls within the same function -- also false, only
+// escaping the *enclosing function's* scope is disallowed, and nothing
+// here needs that.
+//
+// This isn't just cleaner -- it fixes a real bug class. vani's `i64` is
+// a genuine 64-bit value, and AAPCS passes a 64-bit *scalar* argument as
+// a register PAIR (with alignment padding that can silently shift a
+// later argument by a register). A pointer never has that problem: it's
+// always exactly one register, on any 32-bit target, regardless of how
+// many other arguments precede it. Using `mut ref i64` for every
+// address here removes the entire "which register is this actually in"
+// risk class the earlier plain-i64 version had to work around by hand.
+// Round 76: per-task stack guard pages (docs/RTOS_GAP_ANALYSIS.md's
+// "No per-task memory or stack protection" gap) -- see boot/rpi1/
+// runtime_stubs.c's own comment for the full design. Used ONLY for
+// the 10 real task-stack allocations below, never for ordinary
+// scratch buffers.
+// Round 192: true cross-task memory isolation (ARMv6 domains) on top
+// of dhruva_alloc_stack_guarded's own same-task guard pages above --
+// see boot/mmu_init.S's mmu_l2_table_task_domains comment for the full
+// design. task_index MUST be the exact same index the caller passes
+// to stack_canary_set_base for the same task (0-14 get a real,
+// dedicated isolated domain; 15 falls back to the old shared,
+// unprotected allocation -- see dhruva_alloc_stack_domain's own
+// comment in runtime_stubs.c for why).
+// BUG caught live (round 192): both parameters are u32, NOT i64 --
+// see the C implementation's own comment (runtime_stubs.c) for the
+// full AAPCS register-pairing story. A first version used i64 for
+// both, which silently made every call compute task_index=0
+// regardless of what was actually passed.
+// Task #253 (RTOS true-compliance pass, 2026-09-18): same u32/u32
+// AAPCS-pairing discipline as dhruva_alloc_stack_domain above, same
+// reason -- see that function's own comment.
+// Round 51: total dhruva_alloc_bytes call count (distinct from bytes
+// used above) + fault-injection arming -- see runtime_stubs.c's own
+// comment on dhruva_fault_inject_alloc_arm.
+
+// Shared, persistent scratch buffers -- see scratch_state.S's own doc
+// comment for why these exist (dharafs_compact wasn't the only place a
+// dhruva_alloc_bytes call was hiding inside something called every GC
+// wake or every shell command instead of once at boot).
+// TASK #357 follow-up (2026-10-18/19): dedicated scratch for the SD
+// wedge-retry checkpoint -- see sd_wedge_checkpoint's own header
+// comment (further down this file) and scratch_state.S's own comment
+// on sd_wedge_ckpt_scratch_addr for why this can't share dharafs_sd_
+// scratch above.
+// BUG FOUND 2026-11-16 (real-HW board hang during "wifi listen 11") --
+// see scratch_state.S's own comment on rtl_rx_raw_scratch_addr for the
+// full story. rtl8188cu_rx_frame's own persistent RX scratch, replacing
+// a fresh dhruva_alloc_bytes call on every poll.
+// Same bug class, TX side -- see scratch_state.S's own comment on
+// rtl_tx_buf_scratch_addr. rtl8188cu_tx_frame's persistent TX buffer.
+// 2026-11-16 full heap-leak audit -- see scratch_state.S's own comment
+// on icmp_poll_src_mac_scratch_addr for the full severity-tiered list.
+
+// 2026-11-26: WiFi STA data path scratch (boot/scratch_state.S).
+// 2026-11-26: kernel image signing scratch (boot/scratch_state.S).
+// 2026-11-26: tlsd working memory (boot/scratch_state.S).
+// 2026-11-27: option B -- data cache for task-stack pages (boot/rpi1/runtime_stubs.c).
+extern "C" fn dhruva_stack_cache_set(on: u32) -> u32;   // C long = 32-bit
+
+// Per-task stack overflow canary (boot/stack_canary.S) -- see that
+// file's own header comment for the full "why" (four historical
+// silent-stack-overflow incidents, no MMU guard page possible at this
+// project's current 1MB section granularity). set_base is called once
+// per task, at boot, right after that task's stack is allocated;
+// check_all runs once per real timer tick from irq_dispatch below.
+#[stack_cost(bytes=1)]
+extern "C" fn task_a_init_stack(stack_base: mut ref i64, stack_bytes: i64) -> mut ref i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn task_b_init_stack(stack_base: mut ref i64, stack_bytes: i64) -> mut ref i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn task_c_init_stack(stack_base: mut ref i64, stack_bytes: i64) -> mut ref i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn task_d_init_stack(stack_base: mut ref i64, stack_bytes: i64) -> mut ref i64;
+
+// Task #253 (RTOS true-compliance pass, 2026-09-18): task_d/IDLE's own
+// real USR-mode launch path -- see is_usr_mode_task's own header
+// comment in context_switch.S for the full design.
+#[stack_cost(bytes=1)]
+extern "C" fn task_d_init_stack_usr(stack_base: mut ref i64, stack_bytes: i64) -> mut ref i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn usr_sp_table_set_at(task_index: u32, value: mut ref i64) -> i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn usr_sp_table_get_at(task_index: u32) -> mut ref i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn is_usr_mode_task_get_at(task_index: u32) -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn stack_region_top(base: mut ref i64, bytes: i64) -> mut ref i64;
+
+// Task #253 Phase 3 (2026-09-18): the remaining 5 fixed tasks' own
+// USR-mode launch paths -- see context_switch.S's own comment above
+// task_a_init_stack_usr for the full design.
+#[stack_cost(bytes=1)]
+extern "C" fn task_a_init_stack_usr(stack_base: mut ref i64, stack_bytes: i64) -> mut ref i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn task_b_init_stack_usr(stack_base: mut ref i64, stack_bytes: i64) -> mut ref i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn task_c_init_stack_usr(stack_base: mut ref i64, stack_bytes: i64) -> mut ref i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn task_e_init_stack_usr(stack_base: mut ref i64, stack_bytes: i64) -> mut ref i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn task_f_init_stack_usr(stack_base: mut ref i64, stack_bytes: i64) -> mut ref i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn task_e_init_stack(stack_base: mut ref i64, stack_bytes: i64) -> mut ref i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn task_f_init_stack(stack_base: mut ref i64, stack_bytes: i64) -> mut ref i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn start_multitasking(sp_a: mut ref i64, sp_b: mut ref i64, sp_c: mut ref i64, sp_d: mut ref i64, sp_e: mut ref i64, sp_f: mut ref i64) -> i64;
+
+// User-requested (2026-10-17): masks IRQ+FIQ and spins forever --
+// see boot/context_switch.S's own header comment. Never returns;
+// bytes=1 is the attribute's own minimum (0 is rejected as invalid),
+// not a real claim about stack usage -- this function's actual body
+// has no push/pop at all.
+#[stack_cost(bytes=1)]
+extern "C" fn shutdown_halt_forever() -> i64;
+
+// Round 53: real, workload-independent scheduler/interrupt event
+// counters (boot/context_switch.S) -- see docs/TODO.md's own note on
+// why these are built now while a deadline/priority-inversion model
+// is deliberately deferred until a real timing-constrained workload
+// exists to attach it to.
+#[stack_cost(bytes=1)]
+extern "C" fn context_switch_count_get() -> i64;
+
+// TASK #352 SCHED SHADOW MISMATCH fix (2026-10-12): counts scheduler_
+// pick_next calls made OUTSIDE the IRQ/FIQ path (task_sleep_ticks_impl,
+// dhruva_mutex_lock_impl's block path) -- see its own .bss comment in
+// context_switch.S for the full race this closes.
+#[stack_cost(bytes=1)]
+extern "C" fn syscall_reschedule_count_get() -> i64;
+
+// Round 192: opens every ARMv6 domain (kernel-context escape hatch) --
+// see dacr_open_all's own comment in context_switch.S for why
+// irq_dispatch needs this (stack_canary_check_all's own cross-task
+// reads) and why it's safe (scheduler_pick_next always re-restricts
+// before any task-level code runs again).
+#[stack_cost(bytes=1)]
+extern "C" fn dacr_open_all() -> i64;
+
+extern "C" fn sp_table_get_at(index: u32) -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn irq_count_increment() -> i64;
+
+#[stack_cost(bytes=1)]
+extern "C" fn irq_count_get() -> i64;
+
+// Phase 5: cpu_wfi/scheduler_ready_count -- context_switch.S.
+#[stack_cost(bytes=1)]
+extern "C" fn cpu_wfi() -> i64;
+
+// Round 16 audit -- context_switch.S's own comment on mem_barrier has
+// the full story: a real-hardware memory-ordering gap this project's
+// only test environment (QEMU) can't reveal.
+#[stack_cost(bytes=1)]
+extern "C" fn mem_barrier() -> i64;
+
+// 2026-10-23: lighter DMB-only variant for high-frequency hot paths --
+// see its own header comment (boot/context_switch.S) for the full
+// "why" vs. mem_barrier()'s DSB.
+extern "C" fn mem_barrier_dmb() -> i64;
+
+// ROUND 2026-09-18 (task #243): real measured full-timer-tick IRQ
+// dispatch cost -- see irq_tick_worst_us's own header comment in
+// context_switch.S.
+#[stack_cost(bytes=1)]
+extern "C" fn irq_tick_worst_us_get() -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn irq_tick_worst_us_set(v: u32) -> i64;
+
+// ROUND 2026-09-19 (task #253 Phase 3 instrumentation): real measured
+// cost of the SWI trap's own FAST (never-blocking) round trip -- see
+// context_switch.S's own swi_fast_worst_us/total_us/count header
+// comment for the full design and the real-reference (seL4) check
+// behind it.
+#[stack_cost(bytes=1)]
+extern "C" fn swi_fast_worst_us_get() -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn swi_fast_total_us_get() -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn swi_fast_count_get() -> u32;
+
+// ROUND 2026-09-20: worst-case interrupt latency -- see context_
+// switch.S's own irq_mask_worst_us/total_us/count header comment for
+// the full design.
+#[stack_cost(bytes=1)]
+extern "C" fn irq_mask_worst_us_get() -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn irq_mask_total_us_get() -> u32;
+
+#[stack_cost(bytes=1)]
+extern "C" fn irq_mask_count_get() -> u32;
+
+// Phase 2 -- BCM2835 system timer (base 0x20003000) + interrupt
+// controller (base 0x2000B000). Timer channel 1 (C1) is free for ARM
+// use on real hardware (channels 0 and 2 are reserved for the GPU
+// firmware); its compare-match interrupt is IRQ line 1, i.e. bit 1 of
+// the IC's "pending 1" / "enable 1" registers. The timer free-runs at
+// 1MHz (1 tick = 1 microsecond) -- a fixed property of this peripheral,
+// not something Dhruva configures.
+#[stack_cost(bytes=1)]
+extern "C" fn enable_irqs() -> i64;
+
