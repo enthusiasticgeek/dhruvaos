@@ -89,6 +89,16 @@ def main():
             continue
         for m in re.finditer(r'\b0x(20[0-9A-Fa-f]{6}|7[Ee][0-9A-Fa-f]{6}|[Ff][Ee][0-9A-Fa-f]{6})\b', strip(open(f).read())):
             raw[lay][os.path.relpath(f, K)] += 1
+    # an `extern "C" fn` declared in a portable layer binds that layer
+    # straight to an asm symbol: declarations of arch/board asm belong in
+    # arch/<arch>/ or board/<board>/ (and the names in a hal/ contract)
+    for f in files:
+        lay = layer_of(f)
+        if lay not in PORTABLE:
+            continue
+        for m in re.finditer(r'^(?:pure )?extern "C" fn ([A-Za-z_]\w*)', open(f).read(), re.M):
+            bad_contract.append(f'{os.path.relpath(f, K)}: extern "C" fn {m.group(1)} declared in a portable layer (move it to arch/ or board/)')
+            print('LAYER VIOLATION', bad_contract[-1])
     total = 0
     for lay in PORTABLE:
         if raw[lay]:

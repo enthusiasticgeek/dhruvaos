@@ -48,7 +48,45 @@ const VC_MBOX_READ: i64 = 0x2000B880;
 const VC_MBOX_STATUS: i64 = 0x2000B898;
 const VC_MBOX_WRITE: i64 = 0x2000B8A0;
 const VC_MBOX_POLL_CAP: i64 = 100000;
+// 2026-12-02: one property-mailbox transaction at a time. The reply
+// FIFO is shared: a caller that reads another caller's reply word drops
+// it, and that caller then times out (found while adding the power
+// report). The lock word is tested and set inside a few-instruction
+// critical section; the transaction itself runs with interrupts on. A
+// task waits 1 ms per retry (up to ~2 s); outside task context (boot,
+// before the scheduler) there is no holder to wait for, so a busy lock
+// there is reported as a failure after a short bounded spin.
+static VC_MBOX_LOCK: [u8; 16];
+fn vc_mbox_lock() -> i64 {
+  for k from 0 to 2000 {
+    let t: u32 = dhruva_crit_enter();
+    let got: bool = mmio_read_u32(VC_MBOX_LOCK) == (0 as u32);
+    if got {
+      let _ = mmio_write_u32(VC_MBOX_LOCK, 1 as u32);
+    }
+    let _ = dhruva_crit_exit(t);
+    if got { return 0; }
+    if (cpu_cpsr_get() & (0x1F as u32)) == (0x10 as u32) {
+      let _ = task_sleep_ms(1);
+    } else {
+      if k >= 10 { return 0 - 1; }
+    }
+  }
+  return 0 - 1;
+}
+fn vc_mbox_unlock() -> i64 {
+  let _ = memory_barrier();
+  return mmio_write_u32(VC_MBOX_LOCK, 0 as u32);
+}
+
 fn vc_mbox_call(buf: i64) -> i64 {
+  if vc_mbox_lock() != 0 { return 3; }
+  let r: i64 = vc_mbox_call_locked(buf);
+  let _ = vc_mbox_unlock();
+  return r;
+}
+
+fn vc_mbox_call_locked(buf: i64) -> i64 {
   // the GPU must see the request words before it sees the message
   let _ = memory_barrier();
   let msg: u32 = ((buf as u32) & (0xFFFFFFF0 as u32)) | (8 as u32);
@@ -64,7 +102,11 @@ fn vc_mbox_call(buf: i64) -> i64 {
   let j: i64 = 0;
   while j < VC_MBOX_POLL_CAP {
     if (mmio_read_u32(VC_MBOX_STATUS) & (0x40000000 as u32)) == (0 as u32) {   // not EMPTY
-      if mmio_read_u32(VC_MBOX_READ) == msg { return 0; }   // else someone else's: drop it
+      if mmio_read_u32(VC_MBOX_READ) == msg {
+        let _ = memory_barrier();   // the GPU's reply words before the caller reads them
+        return 0;
+      }
+      // else a stale reply to an earlier call that timed out: drop it
     }
     j = j + 1;
   }

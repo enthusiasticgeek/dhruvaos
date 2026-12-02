@@ -19,9 +19,10 @@ R = L.K + '/'
 files = [f for f in glob.glob(R + '**/*.vani', recursive=True) if 'rpi4' not in os.path.basename(f)]
 defs, sig = {}, {}
 for f in files:
-    for m in re.finditer(r'^(?:pure )?(fn|const|static) ([A-Za-z_]\w*)([^\n{]*)', open(f).read(), re.M):
+    for m in re.finditer(r'^(?:pure )?(fn|const|static|extern "C" fn) ([A-Za-z_]\w*)([^\n{]*)', open(f).read(), re.M):
+        kind = 'fn' if m.group(1).endswith('fn') else m.group(1)
         defs.setdefault(m.group(2), f)
-        sig.setdefault(m.group(2), (m.group(1), m.group(3).strip()))
+        sig.setdefault(m.group(2), (kind, m.group(3).strip().rstrip(';').strip()))
 if sys.argv[2] == '--add':
     hal = sys.argv[1]
     text = open(hal).read()

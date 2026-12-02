@@ -253,66 +253,6 @@ rr_last_picked:
  * above for the full design. Plain scalar state, same shape as
  * everything else in this file; 0xFFFFFFFF is the sentinel "no
  * prediction made yet" (never a real task index, MAX_TASKS=16). */
-spn_shadow_predicted_task:
-    .word 0
-spn_shadow_ctxsw_baseline:
-    .word 0
-spn_shadow_tick_baseline:
-    .word 0             /* ROUND 2026-09-20 (task #273): fixes a real,
-                         * live-observed false-positive mismatch report
-                         * -- see scheduling_decision_prelude's own
-                         * updated comment (kernel_main.vani) for the
-                         * full root cause (a genuine timer FIQ nesting
-                         * inside an in-progress irq_dispatch's own
-                         * UART RX drain loop, invalidating an already-
-                         * stashed prediction while still passing the
-                         * pre-existing ctxsw-delta<=1 guard). Stamped
-                         * alongside spn_shadow_ctxsw_baseline at
-                         * prediction time; the mismatch check now also
-                         * requires THIS to still match tick_count,
-                         * since a nested FIQ always advances tick_count
-                         * by construction (it's the timer tick) while
-                         * an ordinary UART RX IRQ never does. */
-spn_shadow_syscall_baseline:
-    .word 0             /* TASK #352 SCHED SHADOW MISMATCH fix (2026-
-                         * 10-12): stamped alongside spn_shadow_ctxsw_
-                         * baseline/spn_shadow_tick_baseline at
-                         * prediction time, from syscall_reschedule_
-                         * count_get() -- see that counter's own header
-                         * comment above for the race this closes (a
-                         * syscall-triggered reschedule, outside the IRQ/
-                         * FIQ path this shadow model actually predicts,
-                         * can give ctxsw_delta==1 on its own while the
-                         * IRQ path's own predicted switch ties). The
-                         * mismatch check now also requires THIS to
-                         * still match its own baseline. */
-spn_shadow_fingerprint_baseline:
-    .word 0             /* TASK #356 (2026-10-15): holistic replacement
-                         * for adding a fourth narrow counter -- see
-                         * spn_shadow_compute_fingerprint's own header
-                         * comment (kernel_main.vani) for the full
-                         * reasoning. A real, live-observed mismatch
-                         * (dhruva_prio_lock/_unlock mutating eff_prio_
-                         * table/ceiling_depth_table without ever
-                         * calling scheduler_pick_next, so neither
-                         * context_switch_count nor syscall_reschedule_
-                         * count change when they run) that task #354's
-                         * own fix could not see. Stamped alongside the
-                         * other baselines above at prediction time. */
-spn_shadow_mismatch_count:
-    .word 0
-spn_shadow_prediction_valid:
-    .word 0             /* .bss can only zero-init (a real assembler
-                         * error caught this: "attempt to store non-
-                         * zero value in section .bss" on an earlier
-                         * attempt to use a 0xFFFFFFFF sentinel
-                         * directly in spn_shadow_predicted_task
-                         * instead) -- 0 = no prediction made yet
-                         * (correctly true before the very first IRQ
-                         * ever completes this logic), 1 = pending.
-                         * Task index 0 (a real, valid prediction) is
-                         * no longer ambiguous with "no prediction"
-                         * this way. */
 
 /* Round 55: a real, second synchronization primitive (dhruva_mutex_
  * lock/unlock, below) alongside the existing priority-CEILING protocol
@@ -410,26 +350,6 @@ mutex_wait_worst_ticks:
                          * it's even measurable, since blocking and
                          * resuming can't happen within the same tick
                          * this driver can distinguish). */
-mutex_handoff_t0:
-    .word 0             /* ROUND 2026-09-18 (RTOS true-compliance pass,
-                         * task #240): TIMER_CLO value the LOW-priority
-                         * mutex demo task records right before calling
-                         * dhruva_mutex_unlock() -- read back by the
-                         * HIGH-priority waiter immediately after its own
-                         * dhruva_mutex_lock() call returns, giving a
-                         * real measured unlock-to-running latency
-                         * (context switch + mutex handoff combined),
-                         * not an estimate. Treating 0 as "not yet set"
-                         * is a safe sentinel here (unlike a task-index
-                         * value elsewhere in this file) -- TIMER_CLO is
-                         * never genuinely 0 by the time any task first
-                         * runs. */
-mutex_handoff_worst_us:
-    .word 0             /* longest observed unlock-to-resumed-execution
-                         * latency seen so far, in microseconds -- feeds
-                         * schedulability_analysis.py's own context-
-                         * switch/handoff overhead term once a real
-                         * value has been captured from a live run. */
 
 /* ROUND 2026-09-18 (RTOS true-compliance pass, task #243): real
  * measured cost of one full timer-tick IRQ dispatch under QEMU --
@@ -695,20 +615,6 @@ task_run_ticks_table:
  * claimed as one. */
 task_deadline_ticks_table:
     .word 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-task_deadline_worst_wait_table:
-    .word 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-                        /* longest ready_wait_ticks_table value ever
-                         * observed for task[i] while it had a declared
-                         * deadline -- a real worst-case-wait watermark,
-                         * not an estimate. */
-task_deadline_miss_count_table:
-    .word 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-                        /* incremented exactly once per overrun episode
-                         * (edge-triggered on ready_wait_ticks_table[i]
-                         * == task_deadline_ticks_table[i], not >=,
-                         * since the counter increments by exactly 1
-                         * per decision -- see irq_dispatch's own call
-                         * site for the exact check). */
 
 /* ROUND 2026-09-20 (RTOS true-compliance follow-up): per-thread
  * execution-time supervision -- a real, still-open gap the audit's own
@@ -788,12 +694,6 @@ task_deadline_miss_count_table:
  * the mutex everyone else was waiting on. See task_holds_any_mutex_
  * get_at's own header comment above for the accessor this adds. */
 task_heartbeat_last_tick_table:
-    .word 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-task_heartbeat_bound_table:
-    .word 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-task_heartbeat_stuck_count_table:
-    .word 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-task_wcet_enforce_evicted_count_table:
     .word 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 
 /* ROUND 2026-09-18 (task #253, RTOS true-compliance pass): real USR-
@@ -941,38 +841,6 @@ task_deadline_ticks_table_set_at:
  * automatic placement to stay in range on its own. */
 .ltorg
 
-.global task_deadline_worst_wait_table_get_at
-task_deadline_worst_wait_table_get_at:
-    ldr r1, =task_deadline_worst_wait_table
-    ldr r0, [r1, r0, lsl #2]
-    mov r1, #0
-    bx lr
-
-.global task_deadline_worst_wait_table_set_at
-task_deadline_worst_wait_table_set_at:
-    ldr r2, =task_deadline_worst_wait_table
-    str r1, [r2, r0, lsl #2]
-    mov r0, #0
-    mov r1, #0
-    bx lr
-
-.global task_deadline_miss_count_table_get_at
-task_deadline_miss_count_table_get_at:
-    ldr r1, =task_deadline_miss_count_table
-    ldr r0, [r1, r0, lsl #2]
-    mov r1, #0
-    bx lr
-
-.global task_deadline_miss_count_table_increment_at
-task_deadline_miss_count_table_increment_at:
-    ldr r1, =task_deadline_miss_count_table
-    ldr r2, [r1, r0, lsl #2]
-    add r2, r2, #1
-    str r2, [r1, r0, lsl #2]
-    mov r0, #0
-    mov r1, #0
-    bx lr
-
 /* Accessors for task_heartbeat_last_tick_table/task_heartbeat_bound_
  * table/task_heartbeat_stuck_count_table -- see those tables' own
  * header comment above for the full design. Same shape as every other
@@ -988,55 +856,6 @@ task_heartbeat_last_tick_table_get_at:
 task_heartbeat_last_tick_table_set_at:
     ldr r2, =task_heartbeat_last_tick_table
     str r1, [r2, r0, lsl #2]
-    mov r0, #0
-    mov r1, #0
-    bx lr
-
-.global task_heartbeat_bound_table_get_at
-task_heartbeat_bound_table_get_at:
-    ldr r1, =task_heartbeat_bound_table
-    ldr r0, [r1, r0, lsl #2]
-    mov r1, #0
-    bx lr
-
-.global task_heartbeat_bound_table_set_at
-task_heartbeat_bound_table_set_at:
-    ldr r2, =task_heartbeat_bound_table
-    str r1, [r2, r0, lsl #2]
-    mov r0, #0
-    mov r1, #0
-    bx lr
-
-.global task_heartbeat_stuck_count_table_get_at
-task_heartbeat_stuck_count_table_get_at:
-    ldr r1, =task_heartbeat_stuck_count_table
-    ldr r0, [r1, r0, lsl #2]
-    mov r1, #0
-    bx lr
-
-.global task_heartbeat_stuck_count_table_increment_at
-task_heartbeat_stuck_count_table_increment_at:
-    ldr r1, =task_heartbeat_stuck_count_table
-    ldr r2, [r1, r0, lsl #2]
-    add r2, r2, #1
-    str r2, [r1, r0, lsl #2]
-    mov r0, #0
-    mov r1, #0
-    bx lr
-
-.global task_wcet_enforce_evicted_count_table_get_at
-task_wcet_enforce_evicted_count_table_get_at:
-    ldr r1, =task_wcet_enforce_evicted_count_table
-    ldr r0, [r1, r0, lsl #2]
-    mov r1, #0
-    bx lr
-
-.global task_wcet_enforce_evicted_count_table_increment_at
-task_wcet_enforce_evicted_count_table_increment_at:
-    ldr r1, =task_wcet_enforce_evicted_count_table
-    ldr r2, [r1, r0, lsl #2]
-    add r2, r2, #1
-    str r2, [r1, r0, lsl #2]
     mov r0, #0
     mov r1, #0
     bx lr
@@ -1224,107 +1043,6 @@ rr_last_picked_get:
 .global rr_last_picked_set
 rr_last_picked_set:
     ldr r1, =rr_last_picked
-    str r0, [r1]
-    mov r1, #0
-    bx lr
-
-.global spn_shadow_predicted_task_get
-spn_shadow_predicted_task_get:
-    ldr r0, =spn_shadow_predicted_task
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
-
-.global spn_shadow_predicted_task_set
-spn_shadow_predicted_task_set:
-    ldr r1, =spn_shadow_predicted_task
-    str r0, [r1]
-    mov r1, #0
-    bx lr
-
-.global spn_shadow_ctxsw_baseline_get
-spn_shadow_ctxsw_baseline_get:
-    ldr r0, =spn_shadow_ctxsw_baseline
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
-
-.global spn_shadow_ctxsw_baseline_set
-spn_shadow_ctxsw_baseline_set:
-    ldr r1, =spn_shadow_ctxsw_baseline
-    str r0, [r1]
-    mov r1, #0
-    bx lr
-
-.global spn_shadow_tick_baseline_get
-spn_shadow_tick_baseline_get:
-    ldr r0, =spn_shadow_tick_baseline
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
-
-.global spn_shadow_tick_baseline_set
-spn_shadow_tick_baseline_set:
-    ldr r1, =spn_shadow_tick_baseline
-    str r0, [r1]
-    mov r1, #0
-    bx lr
-
-.global spn_shadow_syscall_baseline_get
-spn_shadow_syscall_baseline_get:
-    ldr r0, =spn_shadow_syscall_baseline
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
-
-.global spn_shadow_syscall_baseline_set
-spn_shadow_syscall_baseline_set:
-    ldr r1, =spn_shadow_syscall_baseline
-    str r0, [r1]
-    mov r1, #0
-    bx lr
-
-.global spn_shadow_fingerprint_baseline_get
-spn_shadow_fingerprint_baseline_get:
-    ldr r0, =spn_shadow_fingerprint_baseline
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
-
-.global spn_shadow_fingerprint_baseline_set
-spn_shadow_fingerprint_baseline_set:
-    ldr r1, =spn_shadow_fingerprint_baseline
-    str r0, [r1]
-    mov r1, #0
-    bx lr
-
-.global spn_shadow_mismatch_count_get
-spn_shadow_mismatch_count_get:
-    ldr r0, =spn_shadow_mismatch_count
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
-
-.global spn_shadow_mismatch_count_increment
-spn_shadow_mismatch_count_increment:
-    ldr r0, =spn_shadow_mismatch_count
-    ldr r1, [r0]
-    add r1, r1, #1
-    str r1, [r0]
-    mov r0, r1
-    mov r1, #0
-    bx lr
-
-.global spn_shadow_prediction_valid_get
-spn_shadow_prediction_valid_get:
-    ldr r0, =spn_shadow_prediction_valid
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
-
-.global spn_shadow_prediction_valid_set
-spn_shadow_prediction_valid_set:
-    ldr r1, =spn_shadow_prediction_valid
     str r0, [r1]
     mov r1, #0
     bx lr
@@ -3484,34 +3202,6 @@ mutex_contention_count_get:
 mutex_wait_worst_ticks_get:
     ldr r0, =mutex_wait_worst_ticks
     ldr r0, [r0]
-    mov r1, #0
-    bx lr
-
-.global mutex_handoff_t0_get
-mutex_handoff_t0_get:
-    ldr r0, =mutex_handoff_t0
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
-
-.global mutex_handoff_t0_set
-mutex_handoff_t0_set:
-    ldr r1, =mutex_handoff_t0
-    str r0, [r1]
-    mov r1, #0
-    bx lr
-
-.global mutex_handoff_worst_us_get
-mutex_handoff_worst_us_get:
-    ldr r0, =mutex_handoff_worst_us
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
-
-.global mutex_handoff_worst_us_set
-mutex_handoff_worst_us_set:
-    ldr r1, =mutex_handoff_worst_us
-    str r0, [r1]
     mov r1, #0
     bx lr
 

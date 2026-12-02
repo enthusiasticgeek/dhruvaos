@@ -99,6 +99,9 @@ if:
   0x7Exxxxxx, 0xFExxxxxx);
 - a contract name has no implementation in drivers/board/arch;
 - a contract line's signature differs from the implementation's.
+- a portable layer declares an `extern "C" fn` (an asm symbol): such
+  declarations live in `arch/<arch>/` or `board/<board>/`, and the names
+  portable code uses are contract names.
 
 `tools/gen_hal_contract.py` regenerates a contract's name list from what
 the portable layers actually use of a driver directory, and refuses
@@ -113,6 +116,7 @@ real signatures.
 | timer | `timer_now_us`, `timer_tick_program`, one-shot `timer_oneshot_{init,arm,ack}`, `delay*` | board/rpi1 (system timer C1/C3) |
 | platform | watchdog, real-HW detection, boot diagnostics, hardware RNG, OTP/serial, board shell commands, DHDL describe hooks | board/rpi1, drivers/videocore |
 | cpu | barriers, WFI, halt, context-switch/IRQ statistics | arch/armv6 |
+| sched_prims | scheduler primitives still in asm: sleep, mutex and priority-ceiling SWIs, current task, tick count, per-task state tables (priorities, deadlines, heartbeats, run ticks, SPN predictor), MMU domain helpers | arch/armv6 (context_switch.S, swi_entry.S, rt_prim.S) |
 | console | UART TX queue, RX helpers, polled panic output, diagnostics | drivers/uart (PL011) |
 | blockdev | `blockdev_{read,write}[_once]`, batch, optional USB storage | drivers/sd (SDHOST), drivers/usb (MSD) |
 | usb | host-stack calls class code needs: bulk/interrupt transfers, HCI command/event/ACL, hub, HID queue, WiFi RX queue, controller lock `USB_HC_MUTEX_ID` | drivers/usb (DWC2) |
@@ -172,7 +176,11 @@ Verification for every mechanical step:
 2. **Introduce the HAL contracts.** Make every cross-layer call go through
    a contract name. Example: DharaFS calls `blockdev_read`, not
    `sdhost_read_block`. Done 2026-12-02: 723 portable->hardware references
-   to 0, gated by `layer_deps.py --check`.
+   to 0, gated by `layer_deps.py --check`; the 82 asm `extern`
+   declarations core/app carried moved to arch/armv6 the same day
+   (`hal/sched_prims`). Moving the scheduler's state tables from asm into
+   portable vani would shrink that contract and is the main remaining
+   porting cost.
 3. **Kernel config.** Add `config/rpi1.conf`, generate
    `config_gen.vani`, and have build.sh pick drivers from the config.
    Done, with feature gates (see Kernel configuration).

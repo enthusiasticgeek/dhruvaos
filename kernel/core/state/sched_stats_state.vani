@@ -1,0 +1,101 @@
+// kernel/core/state/sched_stats_state.vani -- scheduler bookkeeping that is
+// plain data (2026-12-02: ported from kernel/arch/armv6/context_switch.S,
+// where each was a .word / 16-word table with get/set/increment stubs and
+// no asm code of its own reading it). Same names and signatures as the old
+// externs, so callers are unchanged. Unlike the asm stubs, every per-task
+// accessor bounds-checks its index: an out-of-range index used to read or
+// write past the table; now a read returns 0 and a write is ignored.
+//
+// Contents:
+//  - SPN shadow model (core/sched.vani's scheduler self-check): the task
+//    the shadow scheduler predicted and the counters it snapshotted when
+//    it predicted (context switches, ticks, syscalls, fingerprint),
+//    whether a prediction is outstanding, and the mismatch count.
+//  - mutex handoff latency: when the LOW demo task unlocked (CLO) and the
+//    worst unlock-to-running latency seen.
+//  - per-task deadline watermark and miss count, heartbeat bound and
+//    stuck count, WCET-enforcement eviction count.
+
+const SCHED_MAX_TASKS: u32 = 16;
+
+// scalars, word offsets in SCHED_STATS
+const SS_SPN_PREDICTED: i64 = 0;
+const SS_SPN_CTXSW: i64 = 4;
+const SS_SPN_TICK: i64 = 8;
+const SS_SPN_SYSCALL: i64 = 12;
+const SS_SPN_FINGERPRINT: i64 = 16;
+const SS_SPN_MISMATCH: i64 = 20;
+const SS_SPN_VALID: i64 = 24;
+const SS_HANDOFF_T0: i64 = 28;
+const SS_HANDOFF_WORST: i64 = 32;
+static SCHED_STATS: [u8; 64];
+
+// per-task tables, 16 words each
+static TASK_DEADLINE_WORST_WAIT: [u8; 64];
+static TASK_DEADLINE_MISS_COUNT: [u8; 64];
+static TASK_HEARTBEAT_BOUND: [u8; 64];
+static TASK_HEARTBEAT_STUCK_COUNT: [u8; 64];
+static TASK_WCET_ENFORCE_EVICTED: [u8; 64];
+
+#[inline]
+fn ss_get(off: i64) -> u32 { return mmio_read_u32(SCHED_STATS + off); }
+#[inline]
+fn ss_set(off: i64, v: u32) -> i64 {
+  let _ = mmio_write_u32(SCHED_STATS + off, v);
+  return 0;
+}
+#[inline]
+fn tt_get(table: i64, index: u32) -> u32 {
+  if index >= SCHED_MAX_TASKS { return 0 as u32; }
+  return mmio_read_u32(table + (index as i64) * 4);
+}
+#[inline]
+fn tt_set(table: i64, index: u32, v: u32) -> i64 {
+  if index < SCHED_MAX_TASKS {
+    let _ = mmio_write_u32(table + (index as i64) * 4, v);
+  }
+  return 0;
+}
+#[inline]
+fn tt_inc(table: i64, index: u32) -> u32 {
+  if index < SCHED_MAX_TASKS {
+    let a: i64 = table + (index as i64) * 4;
+    let _ = mmio_write_u32(a, wrapping_add(mmio_read_u32(a), 1 as u32));
+  }
+  return 0 as u32;   // as the asm stub: increment_at returned 0
+}
+
+fn spn_shadow_predicted_task_get() -> u32 { return ss_get(SS_SPN_PREDICTED); }
+fn spn_shadow_predicted_task_set(v: u32) -> i64 { return ss_set(SS_SPN_PREDICTED, v); }
+fn spn_shadow_ctxsw_baseline_get() -> u32 { return ss_get(SS_SPN_CTXSW); }
+fn spn_shadow_ctxsw_baseline_set(v: u32) -> i64 { return ss_set(SS_SPN_CTXSW, v); }
+fn spn_shadow_tick_baseline_get() -> u32 { return ss_get(SS_SPN_TICK); }
+fn spn_shadow_tick_baseline_set(v: u32) -> i64 { return ss_set(SS_SPN_TICK, v); }
+fn spn_shadow_syscall_baseline_get() -> u32 { return ss_get(SS_SPN_SYSCALL); }
+fn spn_shadow_syscall_baseline_set(v: u32) -> i64 { return ss_set(SS_SPN_SYSCALL, v); }
+fn spn_shadow_fingerprint_baseline_get() -> u32 { return ss_get(SS_SPN_FINGERPRINT); }
+fn spn_shadow_fingerprint_baseline_set(v: u32) -> i64 { return ss_set(SS_SPN_FINGERPRINT, v); }
+fn spn_shadow_mismatch_count_get() -> u32 { return ss_get(SS_SPN_MISMATCH); }
+// returns the new count (as the asm stub did)
+fn spn_shadow_mismatch_count_increment() -> u32 {
+  let n: u32 = wrapping_add(ss_get(SS_SPN_MISMATCH), 1 as u32);
+  let _ = ss_set(SS_SPN_MISMATCH, n);
+  return n;
+}
+fn spn_shadow_prediction_valid_get() -> u32 { return ss_get(SS_SPN_VALID); }
+fn spn_shadow_prediction_valid_set(v: u32) -> i64 { return ss_set(SS_SPN_VALID, v); }
+fn mutex_handoff_t0_get() -> u32 { return ss_get(SS_HANDOFF_T0); }
+fn mutex_handoff_t0_set(v: u32) -> i64 { return ss_set(SS_HANDOFF_T0, v); }
+fn mutex_handoff_worst_us_get() -> u32 { return ss_get(SS_HANDOFF_WORST); }
+fn mutex_handoff_worst_us_set(v: u32) -> i64 { return ss_set(SS_HANDOFF_WORST, v); }
+
+fn task_deadline_worst_wait_table_get_at(index: u32) -> u32 { return tt_get(TASK_DEADLINE_WORST_WAIT, index); }
+fn task_deadline_worst_wait_table_set_at(index: u32, v: u32) -> i64 { return tt_set(TASK_DEADLINE_WORST_WAIT, index, v); }
+fn task_deadline_miss_count_table_get_at(index: u32) -> u32 { return tt_get(TASK_DEADLINE_MISS_COUNT, index); }
+fn task_deadline_miss_count_table_increment_at(index: u32) -> u32 { return tt_inc(TASK_DEADLINE_MISS_COUNT, index); }
+fn task_heartbeat_bound_table_get_at(index: u32) -> u32 { return tt_get(TASK_HEARTBEAT_BOUND, index); }
+fn task_heartbeat_bound_table_set_at(index: u32, v: u32) -> i64 { return tt_set(TASK_HEARTBEAT_BOUND, index, v); }
+fn task_heartbeat_stuck_count_table_get_at(index: u32) -> u32 { return tt_get(TASK_HEARTBEAT_STUCK_COUNT, index); }
+fn task_heartbeat_stuck_count_table_increment_at(index: u32) -> u32 { return tt_inc(TASK_HEARTBEAT_STUCK_COUNT, index); }
+fn task_wcet_enforce_evicted_count_table_get_at(index: u32) -> u32 { return tt_get(TASK_WCET_ENFORCE_EVICTED, index); }
+fn task_wcet_enforce_evicted_count_table_increment_at(index: u32) -> u32 { return tt_inc(TASK_WCET_ENFORCE_EVICTED, index); }
