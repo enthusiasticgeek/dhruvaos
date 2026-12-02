@@ -1,0 +1,377 @@
+// kernel/net/udp.vani -- UDP sockets and datagrams
+// (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
+
+// Round 106d: UDP's own checksum/header-codec ALGORITHM now lives in
+// the shared `netstack` package (`netstack_udp_*`/`UdpChecksumCtx`),
+// streaming rather than assuming a bounded frame -- Pi 1's own real
+// UDP payloads run up to ~1472 bytes (netif_get_mtu() minus IP/UDP
+// headers), well past any small fixed array the package could
+// otherwise commit to. See `vani-netstack`'s own header comment for
+// the full reasoning (mirrors `chacha20_poly1305`'s own streaming
+// `Poly1305Ctx`).
+fn udp_checksum(src_ip: u32, dst_ip: u32, frame: mut ref i64, udp_offset: i64, udp_len: i64) -> u32 {
+  let ctx: UdpChecksumCtx = netstack_udp_checksum_init(src_ip, dst_ip, udp_len);
+  let pos: i64 = 0;
+  while pos < udp_len {
+    let remaining: i64 = udp_len - pos;
+    let take: i64 = if remaining < 256 { remaining } else { 256 };
+    let chunk: [u8; 256] = netstack_zero256_bytes();
+    let i: i64 = 0;
+    while i < take {
+      chunk[i] = buf_read_byte(frame, (udp_offset + pos + i) as u32) as u8;
+      i = i + 1;
+    }
+    ctx = netstack_udp_checksum_update(ctx, ref chunk, take);
+    pos = pos + take;
+  }
+  return netstack_udp_checksum_finalize(ref ctx);
+}
+
+// BUG (round 8 audit, 2026-08-27): no udp_verify_checksum existed at
+// all, and socket_udp_recv (the live UDP receive path) never checked
+// an incoming datagram's checksum against anything -- despite every
+// other layer in this stack having a working, self-tested verify
+// function (ipv4_verify_checksum, tcp_verify_checksum) sitting right
+// next to its own build/checksum function. A corrupted UDP datagram
+// (bit-flipped in transit -- the exact threat model this project's
+// own FS layer takes seriously enough to checksum every record for)
+// would be silently accepted and handed to the caller as valid data.
+//
+// The verify criterion here is NOT the same as tcp_verify_checksum's
+// `== 0` -- confirmed by working through the arithmetic (and checked
+// against a standalone vani test): udp_checksum has an extra step
+// tcp_checksum doesn't (RFC 768's "never transmit a literal 0, send
+// 0xFFFF instead" substitution). Re-summing a valid, as-transmitted
+// datagram (checksum field included) always folds to exactly 0xFFFF,
+// which udp_checksum's own zero-substitution rule then maps back to
+// 0xFFFF again (not 0) -- so a valid datagram makes udp_checksum
+// return 0xFFFF, matching ipv4_verify_checksum's convention, not
+// tcp_verify_checksum's.
+fn udp_verify_checksum(src_ip: u32, dst_ip: u32, frame: mut ref i64, udp_offset: i64, udp_len: i64) -> i64 {
+  if udp_checksum(src_ip, dst_ip, frame, udp_offset, udp_len) == (0xFFFF as u32) {
+    return 1;
+  }
+  return 0;
+}
+
+// Writes the UDP header+payload at frame[udp_offset..), returning the
+// UDP length (header+payload). Caller still has to build the IP
+// header around this afterward (see udp_send below) -- kept separate
+// so a self-test can exercise header construction without needing a
+// full send/recv round trip too.
+fn udp_build(frame: mut ref i64, udp_offset: i64, src_port: u32, dst_port: u32, payload: mut ref i64, payload_len: i64, src_ip: u32, dst_ip: u32) -> i64 {
+  let udp_len: i64 = 8 + payload_len;
+  let hdr: [u8; 8] = netstack_udp_header_only(src_port, dst_port, udp_len);
+  let hi: i64 = 0;
+  while hi < 8 {
+    let _ = buf_write_byte(frame, (udp_offset + hi) as u32, hdr[hi] as u32);
+    hi = hi + 1;
+  }
+  let i: i64 = 0;
+  while i < payload_len {
+    let b: u32 = buf_read_byte(payload, i as u32);
+    let _ = buf_write_byte(frame, (udp_offset + 8 + i) as u32, b);
+    i = i + 1;
+  }
+  let checksum: u32 = udp_checksum(src_ip, dst_ip, frame, udp_offset, udp_len);
+  let _ = buf_write_u16_be(frame, udp_offset + 6, checksum);
+  return udp_len;
+}
+
+fn udp_get_src_port(frame: mut ref i64, udp_offset: i64) -> u32 {
+  let hdr: [u8; 8] = [
+    buf_read_byte(frame, udp_offset as u32) as u8, buf_read_byte(frame, (udp_offset + 1) as u32) as u8,
+    buf_read_byte(frame, (udp_offset + 2) as u32) as u8, buf_read_byte(frame, (udp_offset + 3) as u32) as u8,
+    buf_read_byte(frame, (udp_offset + 4) as u32) as u8, buf_read_byte(frame, (udp_offset + 5) as u32) as u8,
+    buf_read_byte(frame, (udp_offset + 6) as u32) as u8, buf_read_byte(frame, (udp_offset + 7) as u32) as u8
+  ];
+  return netstack_udp_get_src_port(ref hdr);
+}
+
+fn udp_get_dst_port(frame: mut ref i64, udp_offset: i64) -> u32 {
+  let hdr: [u8; 8] = [
+    buf_read_byte(frame, udp_offset as u32) as u8, buf_read_byte(frame, (udp_offset + 1) as u32) as u8,
+    buf_read_byte(frame, (udp_offset + 2) as u32) as u8, buf_read_byte(frame, (udp_offset + 3) as u32) as u8,
+    buf_read_byte(frame, (udp_offset + 4) as u32) as u8, buf_read_byte(frame, (udp_offset + 5) as u32) as u8,
+    buf_read_byte(frame, (udp_offset + 6) as u32) as u8, buf_read_byte(frame, (udp_offset + 7) as u32) as u8
+  ];
+  return netstack_udp_get_dst_port(ref hdr);
+}
+
+fn udp_get_length(frame: mut ref i64, udp_offset: i64) -> u32 {
+  let hdr: [u8; 8] = [
+    buf_read_byte(frame, udp_offset as u32) as u8, buf_read_byte(frame, (udp_offset + 1) as u32) as u8,
+    buf_read_byte(frame, (udp_offset + 2) as u32) as u8, buf_read_byte(frame, (udp_offset + 3) as u32) as u8,
+    buf_read_byte(frame, (udp_offset + 4) as u32) as u8, buf_read_byte(frame, (udp_offset + 5) as u32) as u8,
+    buf_read_byte(frame, (udp_offset + 6) as u32) as u8, buf_read_byte(frame, (udp_offset + 7) as u32) as u8
+  ];
+  return netstack_udp_get_length(ref hdr);
+}
+
+// Builds and sends a full Ethernet+IPv4+UDP frame. Offsets are fixed
+// (14 for IP, 34 for UDP) since this stack never sends IP options.
+// `frame` is net_send_scratch -- see ipv4_send's own comment above.
+//
+// BUG (round 9 audit, 2026-08-27): same send-side missing-bounds-check
+// shape as ipv4_send's own fix above, one layer higher -- payload_len
+// fed udp_build's copy loop with nothing checking it against net_send_
+// scratch's real capacity (netif_frame_slot_size() bytes, round 66;
+// originally a hardcoded 512) first.
+//
+// BUG (round 11 audit, 2026-08-27): same "derive from netif_get_mtu(),
+// don't hardcode a number that merely matches it today" fix as
+// ipv4_send's own comment explains in full.
+fn udp_send(my_mac: mut ref i64, dst_mac: mut ref i64, src_ip: u32, dst_ip: u32, src_port: u32, dst_port: u32, payload: mut ref i64, payload_len: i64) -> i64 {
+  let udp_max_payload: i64 = netif_get_mtu() - 20 - 8; // minus IP header, minus UDP header
+  if (payload_len < 0) || (payload_len > udp_max_payload) {
+    return 0 - 1;
+  }
+  let frame: mut ref i64 = net_send_scratch_get();
+  let i: i64 = 0;
+  while i < 6 {
+    let db: u32 = buf_read_byte(dst_mac, i as u32);
+    let _ = buf_write_byte(frame, i as u32, db);
+    i = i + 1;
+  }
+  let j: i64 = 0;
+  while j < 6 {
+    let sb: u32 = buf_read_byte(my_mac, j as u32);
+    let _ = buf_write_byte(frame, (6 + j) as u32, sb);
+    j = j + 1;
+  }
+  let _ = buf_write_u16_be(frame, 12, 0x0800 as u32); // ethertype: IPv4
+  let udp_len: i64 = udp_build(frame, 34, src_port, dst_port, payload, payload_len, src_ip, dst_ip);
+  let total_len: i64 = 20 + udp_len;
+  let _ = ipv4_build_header(frame, 14, total_len, 17 as u32, src_ip, dst_ip);
+  return netif_send_frame(frame, 14 + total_len);
+}
+
+// Boot-time self-test: send a UDP datagram over the loopback netif,
+// receive it back through the socket API, and verify the payload,
+// port/address metadata, and the empty-queue case afterward.
+//
+// BUG (round 21 audit, 2026-08-28): socket_udp_send now requires
+// remote_ip to already be ARP-resolved (see its own comment for the
+// full story) rather than silently sending to itself -- so this test
+// pre-populates the cache with arp_cache_insert(remote_ip, my_mac)
+// before calling it, standing in for "ARP already happened" the same
+// way DHCP's own self-test manually builds a synthetic server reply
+// instead of needing a real second host. This tests UDP header
+// build/parse/checksum round-tripping specifically; arp_self_test
+// already independently covers the ARP mechanics themselves. Depends
+// on arp_self_test having already run this boot (it's the one place
+// arp_cache_init actually gets called) -- see kernel_main's own call
+// order.
+fn udp_self_test() -> i64 {
+  let ok: i64 = 1;
+  let my_mac: mut ref i64 = dhruva_alloc_bytes(8);
+  let _ = netif_get_mac(my_mac);
+  let local_ip: u32 = 0xC0A80101 as u32;
+  let remote_ip: u32 = 0xC0A80102 as u32;
+  let local_port: u32 = 12345 as u32;
+  let remote_port: u32 = 7 as u32;
+
+  let payload: mut ref i64 = dhruva_alloc_bytes(16);
+  let _ = buf_write_byte(payload, 0 as u32, 104 as u32); // "hello"
+  let _ = buf_write_byte(payload, 1 as u32, 101 as u32);
+  let _ = buf_write_byte(payload, 2 as u32, 108 as u32);
+  let _ = buf_write_byte(payload, 3 as u32, 108 as u32);
+  let _ = buf_write_byte(payload, 4 as u32, 111 as u32);
+
+  let _ = arp_cache_insert(remote_ip, my_mac);
+  let send_status: i64 = socket_udp_send(my_mac, local_ip, remote_ip, local_port, remote_port, payload, 5);
+  if send_status != 0 {
+    ok = 0;
+  }
+
+  let recv_payload: mut ref i64 = dhruva_alloc_bytes(16);
+  let recv_meta: mut ref i64 = dhruva_alloc_bytes(8);
+  let recv_len: i64 = socket_udp_recv(recv_payload, recv_meta, 16);
+  if recv_len != 5 {
+    ok = 0;
+  }
+  let i: i64 = 0;
+  while i < 5 {
+    let a: u32 = buf_read_byte(payload, i as u32);
+    let b: u32 = buf_read_byte(recv_payload, i as u32);
+    if a != b {
+      ok = 0;
+    }
+    i = i + 1;
+  }
+
+  let got_src_ip: u32 = buf_read_u32_be(recv_meta, 0);
+  let got_src_port: u32 = buf_read_u16_be(recv_meta, 4);
+  let got_dst_port: u32 = buf_read_u16_be(recv_meta, 6);
+  if got_src_ip != local_ip {
+    ok = 0;
+  }
+  if got_src_port != local_port {
+    ok = 0;
+  }
+  if got_dst_port != remote_port {
+    ok = 0;
+  }
+
+  let empty_status: i64 = socket_udp_recv(recv_payload, recv_meta, 16);
+  if empty_status != (0 - 1) {
+    ok = 0;
+  }
+
+  let _ = uart_puts("UDP: socket send/recv over loopback + checksum");
+  if ok == 1 {
+    let _ = uart_puts(" (PASS)\n");
+  } else {
+    let _ = uart_puts(" (FAIL)\n");
+  }
+  return 0;
+}
+
+// Regression test for round 21's fix (see socket_udp_send's own
+// comment): sending to an IP that was never ARP-resolved must be
+// rejected outright, not silently sent to whatever MAC happens to be
+// convenient (this project's own MAC, the loopback-only shortcut that
+// used to sit here unconditionally). Deliberately uses an IP no
+// earlier self-test this boot has ever called arp_cache_insert for.
+fn udp_send_unresolved_self_test() -> i64 {
+  let ok: i64 = 1;
+  let my_mac: mut ref i64 = dhruva_alloc_bytes(8);
+  let _ = netif_get_mac(my_mac);
+  let local_ip: u32 = 0xC0A80101 as u32;
+  let never_resolved_ip: u32 = 0xC0A80103 as u32; // .3, never cached
+  let payload: mut ref i64 = dhruva_alloc_bytes(4);
+  let _ = buf_write_byte(payload, 0 as u32, 65 as u32);
+
+  let send_status: i64 = socket_udp_send(my_mac, local_ip, never_resolved_ip, 12345 as u32, 7 as u32, payload, 1);
+  if send_status != (0 - 1) {
+    ok = 0;
+  }
+  // Confirm the rejection didn't leak a phantom frame onto the queue
+  // either -- a caller retrying after resolving the address must see
+  // an empty queue, not a stale, wrongly-addressed one from the
+  // rejected attempt.
+  let drain: mut ref i64 = dhruva_alloc_bytes(16);
+  let drain_status: i64 = netif_recv_frame(drain, 16);
+  if drain_status != (0 - 1) {
+    ok = 0;
+  }
+
+  let _ = uart_puts("UDP: socket_udp_send rejects an unresolved destination");
+  if ok == 1 {
+    let _ = uart_puts(" (PASS)\n");
+  } else {
+    let _ = uart_puts(" (FAIL)\n");
+  }
+  return 0;
+}
+
+// Regression test for the length-validation fix found by audit
+// (2026-08-27, see socket_udp_recv's own comment): a UDP segment
+// whose header claims a length far beyond what was actually received
+// must be rejected outright, not trusted as a copy-loop bound. Builds
+// a real, small, correctly-queued frame (so netif_recv_frame reports
+// its true, small length), then corrupts only the UDP header's own
+// length field to claim far more data than that -- exactly the shape
+// a corrupted-on-the-wire or hostile segment would have on any real
+// (non-loopback) link.
+fn udp_recv_bounds_self_test() -> i64 {
+  let ok: i64 = 1;
+  let my_mac: mut ref i64 = dhruva_alloc_bytes(8);
+  let _ = netif_get_mac(my_mac);
+  let local_ip: u32 = 0xC0A80101 as u32;
+  let remote_ip: u32 = 0xC0A80102 as u32;
+
+  let frame: mut ref i64 = dhruva_alloc_bytes(64);
+  let i: i64 = 0;
+  while i < 12 {
+    let _ = buf_write_byte(frame, i as u32, 0 as u32); // dst/src MAC, don't care
+    i = i + 1;
+  }
+  let _ = buf_write_u16_be(frame, 12, 0x0800 as u32); // ethertype: IPv4
+  let payload: mut ref i64 = dhruva_alloc_bytes(4);
+  let _ = buf_write_byte(payload, 0 as u32, 65 as u32);
+  let real_udp_len: i64 = udp_build(frame, 34, 1 as u32, 2 as u32, payload, 1, local_ip, remote_ip);
+  let real_total_len: i64 = 20 + real_udp_len;
+  let _ = ipv4_build_header(frame, 14, real_total_len, 17 as u32, local_ip, remote_ip);
+  let real_frame_len: i64 = 14 + real_total_len; // 14+20+9 = 43 bytes, actually queued
+
+  // Corrupt ONLY the UDP header's own length field (checksum is left
+  // stale/mismatched on purpose -- this test targets the length
+  // bounds check specifically, not checksum validation; the too-large
+  // length is rejected by the bounds check below before checksum
+  // verification is even reached. See udp_checksum_reject_self_test
+  // right after this function for the checksum-specific case).
+  let _ = buf_write_u16_be(frame, 34 + 4, 60000 as u32);
+
+  let send_status: i64 = netif_send_frame(frame, real_frame_len);
+  if send_status != 0 {
+    ok = 0;
+  }
+
+  let recv_payload: mut ref i64 = dhruva_alloc_bytes(4);
+  let recv_meta: mut ref i64 = dhruva_alloc_bytes(8);
+  let status: i64 = socket_udp_recv(recv_payload, recv_meta, 4);
+  if status != (0 - 1) {
+    ok = 0;
+  }
+
+  let _ = uart_puts("UDP: recv rejects a length field past what was actually received");
+  if ok == 1 {
+    let _ = uart_puts(" (PASS)\n");
+  } else {
+    let _ = uart_puts(" (FAIL)\n");
+  }
+  return 0;
+}
+
+// Regression test for round 8's checksum-verification fix (see
+// udp_verify_checksum's own comment): a UDP datagram with a perfectly
+// valid length but corrupted PAYLOAD bytes must now be rejected too --
+// before this fix, socket_udp_recv never checked the checksum at all,
+// so this exact corruption would have been silently accepted and
+// handed to the caller as if it were valid data.
+fn udp_checksum_reject_self_test() -> i64 {
+  let ok: i64 = 1;
+  let local_ip: u32 = 0xC0A80101 as u32;
+  let remote_ip: u32 = 0xC0A80102 as u32;
+
+  let frame: mut ref i64 = dhruva_alloc_bytes(64);
+  let i: i64 = 0;
+  while i < 12 {
+    let _ = buf_write_byte(frame, i as u32, 0 as u32); // dst/src MAC, don't care
+    i = i + 1;
+  }
+  let _ = buf_write_u16_be(frame, 12, 0x0800 as u32); // ethertype: IPv4
+  let payload: mut ref i64 = dhruva_alloc_bytes(4);
+  let _ = buf_write_byte(payload, 0 as u32, 65 as u32); // 'A'
+  let real_udp_len: i64 = udp_build(frame, 34, 1 as u32, 2 as u32, payload, 1, local_ip, remote_ip);
+  let real_total_len: i64 = 20 + real_udp_len;
+  let _ = ipv4_build_header(frame, 14, real_total_len, 17 as u32, local_ip, remote_ip);
+  let real_frame_len: i64 = 14 + real_total_len;
+
+  // Corrupt ONLY the payload byte -- length fields (both IPv4 and UDP)
+  // stay correct, so this must pass every bounds check and be rejected
+  // by checksum verification specifically.
+  let _ = buf_write_byte(frame, 42 as u32, 66 as u32); // 'A' -> 'B', 14+20+8=42
+
+  let send_status: i64 = netif_send_frame(frame, real_frame_len);
+  if send_status != 0 {
+    ok = 0;
+  }
+
+  let recv_payload: mut ref i64 = dhruva_alloc_bytes(4);
+  let recv_meta: mut ref i64 = dhruva_alloc_bytes(8);
+  let status: i64 = socket_udp_recv(recv_payload, recv_meta, 4);
+  if status != (0 - 1) {
+    ok = 0;
+  }
+
+  let _ = uart_puts("UDP: recv rejects a datagram with a corrupted checksum");
+  if ok == 1 {
+    let _ = uart_puts(" (PASS)\n");
+  } else {
+    let _ = uart_puts(" (FAIL)\n");
+  }
+  return 0;
+}
+

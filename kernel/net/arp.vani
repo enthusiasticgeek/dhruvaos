@@ -1,0 +1,396 @@
+// kernel/net/arp.vani -- ARP cache and resolution
+// (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
+
+// Round 106b: ARP's own build/parse/cache ALGORITHM now lives in the
+// shared `netstack` package (`netstack_arp_*`/`ArpCache`), confirmed
+// a direct port of this file's own former body (and of Pi 4/5's own
+// `arp_*_rpi4`, already a direct port of THIS file per that side's
+// own header comment) before extraction. This file's own heap
+// buffers (`out_frame`/`my_mac`/etc, `mut ref i64`) get copied into
+// fixed `[u8;N]` arrays before calling the package and copied back
+// after -- same `_heap`-adapter shape every other migration in this
+// project uses. `arp_cache_get_macs_buf`/`set_macs_buf` (this file's
+// own heap-pointer MAC storage, `boot/arp_state.S`) is untouched;
+// only `arp_cache_lookup`/`insert`'s own algorithm moved.
+fn arp_copy_frame_to_local(frame: mut ref i64) -> [u8; 512] {
+  let local: [u8; 512] = netstack_zero_frame();
+  let i: i64 = 0;
+  while i < 42 {
+    local[i] = buf_read_byte(frame, i as u32) as u8;
+    i = i + 1;
+  }
+  return local;
+}
+
+fn arp_build_request(out_frame: mut ref i64, my_mac: mut ref i64, my_ip: u32, target_ip: u32) -> i64 {
+  let my_mac_arr: [u8; 6] = [
+    buf_read_byte(my_mac, 0 as u32) as u8, buf_read_byte(my_mac, 1 as u32) as u8, buf_read_byte(my_mac, 2 as u32) as u8,
+    buf_read_byte(my_mac, 3 as u32) as u8, buf_read_byte(my_mac, 4 as u32) as u8, buf_read_byte(my_mac, 5 as u32) as u8
+  ];
+  let frame: [u8; 512] = netstack_zero_frame();
+  let built_len: i64 = netstack_arp_build_request(mut ref frame, ref my_mac_arr, my_ip, target_ip);
+  let i: i64 = 0;
+  while i < built_len {
+    let _ = buf_write_byte(out_frame, i as u32, frame[i] as u32);
+    i = i + 1;
+  }
+  return built_len;
+}
+
+fn arp_build_reply(out_frame: mut ref i64, my_mac: mut ref i64, my_ip: u32, requester_mac: mut ref i64, requester_ip: u32) -> i64 {
+  let my_mac_arr: [u8; 6] = [
+    buf_read_byte(my_mac, 0 as u32) as u8, buf_read_byte(my_mac, 1 as u32) as u8, buf_read_byte(my_mac, 2 as u32) as u8,
+    buf_read_byte(my_mac, 3 as u32) as u8, buf_read_byte(my_mac, 4 as u32) as u8, buf_read_byte(my_mac, 5 as u32) as u8
+  ];
+  let requester_mac_arr: [u8; 6] = [
+    buf_read_byte(requester_mac, 0 as u32) as u8, buf_read_byte(requester_mac, 1 as u32) as u8, buf_read_byte(requester_mac, 2 as u32) as u8,
+    buf_read_byte(requester_mac, 3 as u32) as u8, buf_read_byte(requester_mac, 4 as u32) as u8, buf_read_byte(requester_mac, 5 as u32) as u8
+  ];
+  let frame: [u8; 512] = netstack_zero_frame();
+  let built_len: i64 = netstack_arp_build_reply(mut ref frame, ref my_mac_arr, my_ip, ref requester_mac_arr, requester_ip);
+  let i: i64 = 0;
+  while i < built_len {
+    let _ = buf_write_byte(out_frame, i as u32, frame[i] as u32);
+    i = i + 1;
+  }
+  return built_len;
+}
+
+fn arp_get_ethertype(frame: mut ref i64) -> u32 {
+  let local: [u8; 512] = arp_copy_frame_to_local(frame);
+  return netstack_arp_get_ethertype(ref local);
+}
+
+fn arp_is_arp_frame(frame: mut ref i64) -> i64 {
+  let local: [u8; 512] = arp_copy_frame_to_local(frame);
+  return netstack_arp_is_arp_frame(ref local);
+}
+
+fn arp_get_operation(frame: mut ref i64) -> u32 {
+  let local: [u8; 512] = arp_copy_frame_to_local(frame);
+  return netstack_arp_get_operation(ref local);
+}
+
+fn arp_get_sender_ip(frame: mut ref i64) -> u32 {
+  let local: [u8; 512] = arp_copy_frame_to_local(frame);
+  return netstack_arp_get_sender_ip(ref local);
+}
+
+fn arp_get_target_ip(frame: mut ref i64) -> u32 {
+  let local: [u8; 512] = arp_copy_frame_to_local(frame);
+  return netstack_arp_get_target_ip(ref local);
+}
+
+fn arp_get_sender_mac(frame: mut ref i64, out_mac: mut ref i64) -> i64 {
+  let local: [u8; 512] = arp_copy_frame_to_local(frame);
+  let mac: [u8; 6] = [0 as u8; 6];
+  let _ = netstack_arp_get_sender_mac(ref local, mut ref mac);
+  let i: i64 = 0;
+  while i < 6 {
+    let _ = buf_write_byte(out_mac, i as u32, mac[i] as u32);
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn arp_cache_init() -> i64 {
+  let buf: mut ref i64 = dhruva_alloc_bytes(48);
+  let _ = arp_cache_set_macs_buf(buf);
+  return 0;
+}
+
+fn arp_cache_from_state() -> ArpCache {
+  let count: u32 = arp_cache_get_count();
+  let ip: [u32; 8] = [0 as u32; 8];
+  let mac_bytes: [u8; 48] = [0 as u8; 48];
+  let macs: mut ref i64 = arp_cache_get_macs_buf();
+  let i: u32 = 0 as u32;
+  while i < count {
+    ip[i as i64] = arp_cache_get_ip(i);
+    let j: u32 = 0 as u32;
+    while j < (6 as u32) {
+      mac_bytes[(i * (6 as u32) + j) as i64] = buf_read_byte(macs, i * (6 as u32) + j) as u8;
+      j = j + (1 as u32);
+    }
+    i = i + (1 as u32);
+  }
+  return ArpCache { count: count as i64, next_slot: arp_cache_get_next_slot() as i64, ip: ip, mac_bytes: mac_bytes };
+}
+
+// Looks up ip in the cache; if found, copies its MAC into out_mac and
+// returns 1; if not found, returns 0 (out_mac left untouched).
+fn arp_cache_lookup(ip: u32, out_mac: mut ref i64) -> i64 {
+  let cache: ArpCache = arp_cache_from_state();
+  let result: ArpLookupResult = netstack_arp_cache_lookup(ref cache, ip);
+  if result.found == 1 {
+    let i: i64 = 0;
+    while i < 6 {
+      let _ = buf_write_byte(out_mac, i as u32, result.mac[i] as u32);
+      i = i + 1;
+    }
+  }
+  return result.found;
+}
+
+// Inserts/updates an IP -> MAC mapping. Updates in place if the IP is
+// already cached; otherwise appends while there's room, or overwrites
+// the oldest entry round-robin once full -- a demo-scoped cache, not
+// a production one with real aging/timeouts.
+fn arp_cache_insert(ip: u32, mac: mut ref i64) -> i64 {
+  let mac_arr: [u8; 6] = [
+    buf_read_byte(mac, 0 as u32) as u8, buf_read_byte(mac, 1 as u32) as u8, buf_read_byte(mac, 2 as u32) as u8,
+    buf_read_byte(mac, 3 as u32) as u8, buf_read_byte(mac, 4 as u32) as u8, buf_read_byte(mac, 5 as u32) as u8
+  ];
+  let cache: ArpCache = arp_cache_from_state();
+  let new_cache: ArpCache = netstack_arp_cache_insert(cache, ip, ref mac_arr);
+  let _ = arp_cache_set_count(new_cache.count as u32);
+  let _ = arp_cache_set_next_slot(new_cache.next_slot as u32);
+  let macs: mut ref i64 = arp_cache_get_macs_buf();
+  let i: i64 = 0;
+  while i < new_cache.count {
+    let _ = arp_cache_set_ip(i as u32, new_cache.ip[i]);
+    let j: i64 = 0;
+    while j < 6 {
+      let _ = buf_write_byte(macs, (i * 6 + j) as u32, new_cache.mac_bytes[i * 6 + j] as u32);
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// Boot-time self-test: build+parse a request and a reply (round-
+// tripping every field), then exercise the cache (insert, lookup,
+// lookup-miss, and update-in-place -- re-inserting the same IP with a
+// different MAC must overwrite, not append a second entry).
+fn arp_self_test() -> i64 {
+  let ok: i64 = 1;
+  let my_mac: mut ref i64 = dhruva_alloc_bytes(8);
+  let _ = netif_get_mac(my_mac);
+  let my_ip: u32 = 0xC0A80101 as u32;     // 192.168.1.1
+  let target_ip: u32 = 0xC0A80102 as u32; // 192.168.1.2
+
+  let req_frame: mut ref i64 = dhruva_alloc_bytes(64);
+  let req_len: i64 = arp_build_request(req_frame, my_mac, my_ip, target_ip);
+  if req_len != 42 {
+    ok = 0;
+  }
+  if arp_is_arp_frame(req_frame) != 1 {
+    ok = 0;
+  }
+  if arp_get_operation(req_frame) != (1 as u32) {
+    ok = 0;
+  }
+  if arp_get_sender_ip(req_frame) != my_ip {
+    ok = 0;
+  }
+  if arp_get_target_ip(req_frame) != target_ip {
+    ok = 0;
+  }
+  let parsed_sender_mac: mut ref i64 = dhruva_alloc_bytes(8);
+  let _ = arp_get_sender_mac(req_frame, parsed_sender_mac);
+  let mi: i64 = 0;
+  while mi < 6 {
+    let a: u32 = buf_read_byte(my_mac, mi as u32);
+    let b: u32 = buf_read_byte(parsed_sender_mac, mi as u32);
+    if a != b {
+      ok = 0;
+    }
+    mi = mi + 1;
+  }
+
+  // A peer (192.168.1.2) replying to our request.
+  let peer_mac: mut ref i64 = dhruva_alloc_bytes(8);
+  let _ = buf_write_byte(peer_mac, 0 as u32, 0x02 as u32);
+  let _ = buf_write_byte(peer_mac, 1 as u32, 0 as u32);
+  let _ = buf_write_byte(peer_mac, 2 as u32, 0 as u32);
+  let _ = buf_write_byte(peer_mac, 3 as u32, 0 as u32);
+  let _ = buf_write_byte(peer_mac, 4 as u32, 0 as u32);
+  let _ = buf_write_byte(peer_mac, 5 as u32, 0x02 as u32);
+  let reply_frame: mut ref i64 = dhruva_alloc_bytes(64);
+  let reply_len: i64 = arp_build_reply(reply_frame, peer_mac, target_ip, my_mac, my_ip);
+  if reply_len != 42 {
+    ok = 0;
+  }
+  if arp_get_operation(reply_frame) != (2 as u32) {
+    ok = 0;
+  }
+  if arp_get_sender_ip(reply_frame) != target_ip {
+    ok = 0;
+  }
+
+  let _ = arp_cache_init();
+  let _ = arp_cache_insert(target_ip, peer_mac);
+  let looked_up: mut ref i64 = dhruva_alloc_bytes(8);
+  let found: i64 = arp_cache_lookup(target_ip, looked_up);
+  if found != 1 {
+    ok = 0;
+  }
+  let ci: i64 = 0;
+  while ci < 6 {
+    let a2: u32 = buf_read_byte(peer_mac, ci as u32);
+    let b2: u32 = buf_read_byte(looked_up, ci as u32);
+    if a2 != b2 {
+      ok = 0;
+    }
+    ci = ci + 1;
+  }
+  let not_found: i64 = arp_cache_lookup(0xDEADBEEF as u32, looked_up);
+  if not_found != 0 {
+    ok = 0;
+  }
+
+  // Re-insert the same IP with a different MAC: must overwrite the
+  // existing entry, not grow the cache.
+  let peer_mac2: mut ref i64 = dhruva_alloc_bytes(8);
+  let _ = buf_write_byte(peer_mac2, 0 as u32, 0x02 as u32);
+  let _ = buf_write_byte(peer_mac2, 1 as u32, 0 as u32);
+  let _ = buf_write_byte(peer_mac2, 2 as u32, 0 as u32);
+  let _ = buf_write_byte(peer_mac2, 3 as u32, 0 as u32);
+  let _ = buf_write_byte(peer_mac2, 4 as u32, 0 as u32);
+  let _ = buf_write_byte(peer_mac2, 5 as u32, 0x03 as u32);
+  let _ = arp_cache_insert(target_ip, peer_mac2);
+  let count_after: u32 = arp_cache_get_count();
+  if count_after != (1 as u32) {
+    ok = 0;
+  }
+  let looked_up2: mut ref i64 = dhruva_alloc_bytes(8);
+  let _ = arp_cache_lookup(target_ip, looked_up2);
+  let last_byte: u32 = buf_read_byte(looked_up2, 5 as u32);
+  if last_byte != (0x03 as u32) {
+    ok = 0;
+  }
+
+  let _ = uart_puts("ARP: build/parse + cache insert/lookup/update");
+  if ok == 1 {
+    let _ = uart_puts(" (PASS)\n");
+  } else {
+    let _ = uart_puts(" (FAIL)\n");
+  }
+  return 0;
+}
+
+// Round 22 audit, 2026-08-28: the live ARP resolution round trip
+// round 21 explicitly deferred rather than building unboundedly --
+// see socket_udp_send's own comment for why a cache MISS there is
+// reported as a real failure rather than triggering a live
+// resolution attempt mid-call. Built here as its own small,
+// poll-based capability instead, matching every other stateful
+// protocol in this project's design (DHCP, TCP): a single synchronous
+// call structurally cannot wait for a live reply, so resolution is
+// split into "send the request" (arp_resolve_start) and a separate
+// "check whether a reply has arrived yet" (arp_resolve_poll) the
+// caller invokes on its own later poll(s) -- exactly dhcp_client_
+// start/dhcp_client_poll's own shape. Not wired into any live caller
+// this round; this is the general capability itself, proven on its
+// own merits by arp_resolve_self_test below. DHCP's own new lease-
+// renewal code (dhcp_client_check_lease) doesn't use this either --
+// it learns the server's MAC for free from the ACK frame it already
+// received, sidestepping the need for a live round trip for that
+// specific, narrower case.
+fn arp_resolve_start(my_mac: mut ref i64, my_ip: u32, target_ip: u32) -> i64 {
+  let req_frame: mut ref i64 = arp_resolve_scratch_get();
+  let req_len: i64 = arp_build_request(req_frame, my_mac, my_ip, target_ip);
+  return netif_send_frame(req_frame, req_len);
+}
+
+// Dequeues the next queued frame and checks whether it's an ARP
+// reply resolving target_ip -- if so, caches it (arp_cache_insert)
+// and returns 1. Returns 0 otherwise, whether because nothing was
+// queued, the frame wasn't ARP, wasn't a reply, or resolved a
+// different address -- same "not every queued frame is mine, drop it
+// and move on" tolerance dhcp_client_poll/socket_udp_recv already
+// have. This project's netif has one shared FIFO queue with no
+// selective peek, so any consumer that finds a frame isn't for it
+// has already consumed it regardless of what this function decides
+// -- an accepted, pre-existing tradeoff (see socket_udp_recv's own
+// comment: "no per-port binding/filtering table exists yet"), not a
+// new limitation introduced here.
+fn arp_resolve_poll(target_ip: u32) -> i64 {
+  let frame: mut ref i64 = arp_resolve_scratch_get();
+  let frame_len: i64 = netif_recv_frame(frame, 64);
+  if frame_len < 0 {
+    return 0;
+  }
+  if arp_is_arp_frame(frame) != 1 {
+    return 0;
+  }
+  if arp_get_operation(frame) != (2 as u32) {
+    return 0;
+  }
+  if arp_get_sender_ip(frame) != target_ip {
+    return 0;
+  }
+  let sender_mac: mut ref i64 = arp_resolve_mac_scratch_get();
+  let _ = arp_get_sender_mac(frame, sender_mac);
+  let _ = arp_cache_insert(target_ip, sender_mac);
+  return 1;
+}
+
+// Boot-time self-test: no real second host exists in this loopback-
+// only environment (same reasoning DHCP's own self-test already
+// establishes), so this drains the request arp_resolve_start queues
+// on the real netif and sanity-checks it, then manually builds a
+// synthetic reply exactly as a real peer would and queues it via the
+// real netif, proving arp_resolve_poll picks it up and updates the
+// cache correctly -- plus the "nothing arrived yet" and "queued
+// frame doesn't match" cases, both real conditions a live caller
+// would hit.
+fn arp_resolve_self_test() -> i64 {
+  let ok: i64 = 1;
+  let my_mac: mut ref i64 = dhruva_alloc_bytes(8);
+  let _ = netif_get_mac(my_mac);
+  let my_ip: u32 = 0xC0A80101 as u32;
+  let target_ip: u32 = 0xC0A80105 as u32; // .5, not touched by any earlier self-test
+
+  // Nothing queued yet -- must report "not resolved," not a false
+  // positive.
+  let none_yet: i64 = arp_resolve_poll(target_ip);
+  if none_yet != 0 {
+    ok = 0;
+  }
+
+  let start_status: i64 = arp_resolve_start(my_mac, my_ip, target_ip);
+  if start_status != 0 {
+    ok = 0;
+  }
+
+  // Drain and sanity-check the request itself before injecting the
+  // synthetic reply below, the same "verify what actually went out"
+  // discipline dhcp_self_test already uses for its own DISCOVER.
+  let req_check: mut ref i64 = dhruva_alloc_bytes(64);
+  let req_check_len: i64 = netif_recv_frame(req_check, 64);
+  if req_check_len < 0 { ok = 0; }
+  if arp_is_arp_frame(req_check) != 1 { ok = 0; }
+  if arp_get_operation(req_check) != (1 as u32) { ok = 0; }
+  if arp_get_target_ip(req_check) != target_ip { ok = 0; }
+
+  // A peer (192.168.1.5) replying to our request.
+  let peer_mac: mut ref i64 = dhruva_alloc_bytes(8);
+  let _ = buf_write_byte(peer_mac, 0 as u32, 0x02 as u32);
+  let _ = buf_write_byte(peer_mac, 1 as u32, 0 as u32);
+  let _ = buf_write_byte(peer_mac, 2 as u32, 0 as u32);
+  let _ = buf_write_byte(peer_mac, 3 as u32, 0 as u32);
+  let _ = buf_write_byte(peer_mac, 4 as u32, 0 as u32);
+  let _ = buf_write_byte(peer_mac, 5 as u32, 0x05 as u32);
+  let reply_frame: mut ref i64 = dhruva_alloc_bytes(64);
+  let reply_len: i64 = arp_build_reply(reply_frame, peer_mac, target_ip, my_mac, my_ip);
+  let send_status: i64 = netif_send_frame(reply_frame, reply_len);
+  if send_status != 0 { ok = 0; }
+
+  let resolved: i64 = arp_resolve_poll(target_ip);
+  if resolved != 1 { ok = 0; }
+  let looked_up: mut ref i64 = dhruva_alloc_bytes(8);
+  let found: i64 = arp_cache_lookup(target_ip, looked_up);
+  if found != 1 { ok = 0; }
+  if buf_read_byte(looked_up, 5 as u32) != (0x05 as u32) { ok = 0; }
+
+  let _ = uart_puts("ARP: arp_resolve_start/poll live round trip");
+  if ok == 1 {
+    let _ = uart_puts(" (PASS)\n");
+  } else {
+    let _ = uart_puts(" (FAIL)\n");
+  }
+  return 0;
+}
+
