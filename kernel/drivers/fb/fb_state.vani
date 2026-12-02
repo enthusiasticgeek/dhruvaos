@@ -57,6 +57,18 @@ const VC_MBOX_POLL_CAP: i64 = 100000;
 // before the scheduler) there is no holder to wait for, so a busy lock
 // there is reported as a failure after a short bounded spin.
 static VC_MBOX_LOCK: [u8; 16];
+
+// 2026-12-02: the GPU must be given the buffer's *bus* address through the
+// direct, uncached alias (0xC0000000 | phys), not the plain physical
+// address. Bus alias 0x0 goes through the VideoCore's own L1/L2 caches, so
+// part of a reply could stay in the GPU cache: every boot since the C era
+// read USB power-on as failed -- reply taglen=0x80000008 (processed) but
+// code and state still the request's own words. Kernel RAM is mapped
+// Non-cacheable on the ARM side, so the uncached GPU alias makes the
+// buffer coherent both ways.
+fn vc_mbox_bus_addr(phys: u32) -> u32 {
+  return (phys & (0x3FFFFFF0 as u32)) | (0xC0000000 as u32);
+}
 fn vc_mbox_lock() -> i64 {
   for k from 0 to 2000 {
     let t: u32 = dhruva_crit_enter();
@@ -89,28 +101,46 @@ fn vc_mbox_call(buf: i64) -> i64 {
 fn vc_mbox_call_locked(buf: i64) -> i64 {
   // the GPU must see the request words before it sees the message
   let _ = memory_barrier();
-  let msg: u32 = ((buf as u32) & (0xFFFFFFF0 as u32)) | (8 as u32);
+  let msg: u32 = vc_mbox_bus_addr(buf as u32) | (8 as u32);
   let i: i64 = 0;
   while (mmio_read_u32(VC_MBOX_STATUS) & (0x80000000 as u32)) != (0 as u32) {   // FULL
     i = i + 1;
-    if i >= VC_MBOX_POLL_CAP { return 1; }
+    if i >= VC_MBOX_POLL_CAP {
+      let _ = mmio_write_u32(VC_MBOX_LOCK + 4, 1 as u32);
+      return 1;
+    }
   }
   let _ = mmio_write_u32(VC_MBOX_WRITE, msg);
   // Shareable Device memory, not Strongly Ordered: order this write
   // against the STATUS reads that follow (2026-10-23 audit)
   let _ = memory_barrier();
-  let j: i64 = 0;
-  while j < VC_MBOX_POLL_CAP {
+  // 2026-12-02: wait for the reply by time, up to 1 s (Linux's firmware
+  // call timeout), not by a loop count: some requests (SET_POWER_STATE
+  // with the WAIT bit) legitimately take longer than the old 100000-poll
+  // cap, and a reply that arrives after we gave up lands in the next
+  // caller's read.
+  let t0: u32 = timer_now_us();
+  let rc: i64 = 2;
+  for j from 0 to 50000000 {   // bound only; the 1 s check ends it first
     if (mmio_read_u32(VC_MBOX_STATUS) & (0x40000000 as u32)) == (0 as u32) {   // not EMPTY
       if mmio_read_u32(VC_MBOX_READ) == msg {
         let _ = memory_barrier();   // the GPU's reply words before the caller reads them
-        return 0;
+        rc = 0;
+        break;
       }
       // else a stale reply to an earlier call that timed out: drop it
     }
-    j = j + 1;
+    if wrapping_sub(timer_now_us(), t0) > (1000000 as u32) { break; }
   }
-  return 2;
+  let _ = mmio_write_u32(VC_MBOX_LOCK + 4, rc as u32);
+  let _ = mmio_write_u32(VC_MBOX_LOCK + 8, wrapping_sub(timer_now_us(), t0));
+  return rc;
+}
+
+// last call's result (0 ok, 1 send timeout, 2 reply timeout) and its reply
+// wait in microseconds -- diagnostics
+fn vc_mbox_last(i: u32) -> u32 {
+  return mmio_read_u32(VC_MBOX_LOCK + 4 + (if i == (0 as u32) { 0 } else { 4 }));
 }
 // buf[1] == 0x80000000: the VideoCore processed the whole request
 fn vc_mbox_ok(buf: i64) -> bool { return mmio_read_u32(buf + 4) == (0x80000000 as u32); }
