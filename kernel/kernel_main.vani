@@ -1083,6 +1083,7 @@ use "rtprobe.vani";
 // 2026-12-01: microsecond task wake-ups on system-timer compare C3
 use "hrtimer.vani";
 use "rt/runtime.vani";   // 2026-12-01: the kernel runtime (was boot/rpi1/runtime_stubs.c)
+use "ble/central.vani";
 use "state/dma_uart_state.vani";
 use "state/uart_txq.vani";
 use "state/dhdl_state.vani";
@@ -34824,6 +34825,13 @@ fn dwc2_bt_bulk_in(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len: i64) 
 fn hci_acl_pb_flag_first() -> u32 {
   return 0x02 as u32;
 }
+// 2026-12-01: what the HOST must put in PB when it sends on an LE link --
+// 00b, "first non-automatically-flushable" (Core 5.x Vol 4 Part E 5.4.2).
+// 10b (above) is what the controller sends us; a strict controller drops
+// host LE packets carrying it, so our ATT requests never left the radio.
+fn hci_acl_pb_flag_le_host_first() -> u32 {
+  return 0x00 as u32;
+}
 
 fn hci_acl_bc_flag_point_to_point() -> u32 {
   return 0x00 as u32;
@@ -35467,7 +35475,7 @@ fn gatt_uuid_char_aggregate_format() -> u32 { return 0x2905 as u32; }
 fn gatt_att_send(devaddr: u32, mps: u32, conn_handle: u32, att_pdu: mut ref i64, att_pdu_len: i64) -> i64 {
   let buf: mut ref i64 = gatt_send_scratch_get();
   let l2cap_total_len: u32 = (4 + att_pdu_len) as u32;
-  let _ = hci_acl_build_header(buf, conn_handle, hci_acl_pb_flag_first(), hci_acl_bc_flag_point_to_point(), l2cap_total_len);
+  let _ = hci_acl_build_header(buf, conn_handle, hci_acl_pb_flag_le_host_first(), hci_acl_bc_flag_point_to_point(), l2cap_total_len);
   let _ = buf_write_u16_le(buf, 4, att_pdu_len as u32);
   let _ = buf_write_u16_le(buf, 6, l2cap_att_channel_id());
   let i: i64 = 0;
@@ -35490,7 +35498,79 @@ fn gatt_att_send(devaddr: u32, mps: u32, conn_handle: u32, att_pdu: mut ref i64,
 // what was actually delivered is rejected outright -- same "reject,
 // don't guess" posture as every other wire-format boundary check in
 // this project.
+// 2026-12-01: client-side receive. Waits (up to 3 s -- several connection
+// intervals) for an ATT response / notification / indication, and services
+// everything else that arrives meanwhile instead of failing on it:
+//  - ATT requests from the peer (phones open with an MTU Exchange, and
+//    may read our GATT database) are answered by our GATT server;
+//  - L2CAP connection-parameter updates are accepted;
+//  - SMP pairing / security requests get "Pairing Not Supported" (until
+//    the SMP layer exists -- docs/BLE.md phase 3), so the peer stops
+//    waiting.
 fn gatt_att_recv(devaddr: u32, mps: u32, out_att_pdu: mut ref i64) -> i64 {
+  let buf: mut ref i64 = gatt_recv_scratch_get();
+  let req: mut ref i64 = dhruva_scratch_slot(88, 256);
+  let rsp: mut ref i64 = dhruva_scratch_slot(89, 256);
+  let t0: u32 = mmio_read_u32(TIMER_CLO);
+  while wrapping_sub(mmio_read_u32(TIMER_CLO), t0) < (3000000 as u32) {
+    if hardware_is_real_hw_get() == (1 as u32) { let _ = watchdog_kick(); }
+    let n: i64 = dwc2_bt_bulk_in(devaddr, mps, buf, mps as i64);
+    if n >= 9 {
+      let handle: u32 = buf_read_u16_le(buf, 0) & (0x0FFF as u32);
+      let plen: i64 = buf_read_u16_le(buf, 4) as i64;
+      let cid: u32 = buf_read_u16_le(buf, 6);
+      let op: u32 = buf_read_byte(buf, 8 as u32);
+      if (8 + plen) <= n {
+        if cid == l2cap_att_channel_id() {
+          let is_req: bool = (op == (0x02 as u32)) || (op == (0x04 as u32)) || (op == (0x06 as u32)) || (op == (0x08 as u32))
+                             || (op == (0x0A as u32)) || (op == (0x0C as u32)) || (op == (0x0E as u32)) || (op == (0x10 as u32))
+                             || (op == (0x12 as u32)) || (op == (0x16 as u32)) || (op == (0x18 as u32)) || (op == (0x20 as u32));
+          if is_req || (op == (0x52 as u32)) {
+            for i from 0 to 256 {
+              if (i as i64) < plen { let _ = buf_write_byte(req, i as u32, buf_read_byte(buf, (8 + i) as u32)); }
+            }
+            if is_req {
+              let rl: i64 = gatt_server_handle_request(req, plen, rsp);
+              if rl > 0 { let _ = gatt_att_send(devaddr, mps, handle, rsp, rl); }
+            }
+          } else {
+            for i from 0 to 256 {
+              if (i as i64) < plen { let _ = buf_write_byte(out_att_pdu, i as u32, buf_read_byte(buf, (8 + i) as u32)); }
+            }
+            return plen;
+          }
+        } else if (cid == l2cap_signaling_channel_id()) && (op == l2cap_sig_code_connection_parameter_update_request()) {
+          let r: mut ref i64 = dhruva_scratch_slot(13, 6);
+          let rl: i64 = l2cap_build_conn_param_update_response(r, buf_read_byte(buf, 9 as u32), l2cap_conn_param_update_result_accepted());
+          let _ = l2cap_sig_send(devaddr, mps, handle, r, rl);
+        } else if (cid == (0x0006 as u32)) && ((op == (0x01 as u32)) || (op == (0x0B as u32))) {
+          // SMP Pairing Request / Security Request -> Pairing Failed (0x05),
+          // reason 0x05 Pairing Not Supported
+          let r: mut ref i64 = dhruva_scratch_slot(13, 6);
+          let _ = buf_write_byte(r, 0 as u32, 0x05 as u32);
+          let _ = buf_write_byte(r, 1 as u32, 0x05 as u32);
+          let _ = l2cap_send_cid(devaddr, mps, handle, 0x0006 as u32, r, 2);
+        }
+      }
+    }
+  }
+  return 0 - 1;
+}
+
+// one L2CAP basic frame on a fixed channel (ATT 4, signalling 5, SMP 6)
+fn l2cap_send_cid(devaddr: u32, mps: u32, conn_handle: u32, cid: u32, pdu: mut ref i64, pdu_len: i64) -> i64 {
+  let buf: mut ref i64 = gatt_send_scratch_get();
+  let _ = hci_acl_build_header(buf, conn_handle, hci_acl_pb_flag_le_host_first(), hci_acl_bc_flag_point_to_point(), (4 + pdu_len) as u32);
+  let _ = buf_write_u16_le(buf, 4, pdu_len as u32);
+  let _ = buf_write_u16_le(buf, 6, cid);
+  for i from 0 to 64 {
+    if (i as i64) < pdu_len { let _ = buf_write_byte(buf, (8 + i) as u32, buf_read_byte(pdu, i as u32)); }
+  }
+  return dwc2_bt_bulk_out(devaddr, mps, buf, 8 + pdu_len);
+}
+
+// single non-waiting read (server and notification polls): the old behaviour
+fn gatt_att_recv_once(devaddr: u32, mps: u32, out_att_pdu: mut ref i64) -> i64 {
   let buf: mut ref i64 = gatt_recv_scratch_get();
   let recv_len: i64 = dwc2_bt_bulk_in(devaddr, mps, buf, mps as i64);
   if recv_len < 8 {
@@ -35524,7 +35604,7 @@ fn gatt_att_recv(devaddr: u32, mps: u32, out_att_pdu: mut ref i64) -> i64 {
 fn l2cap_sig_send(devaddr: u32, mps: u32, conn_handle: u32, sig_pdu: mut ref i64, sig_pdu_len: i64) -> i64 {
   let buf: mut ref i64 = gatt_send_scratch_get();
   let l2cap_total_len: u32 = (4 + sig_pdu_len) as u32;
-  let _ = hci_acl_build_header(buf, conn_handle, hci_acl_pb_flag_first(), hci_acl_bc_flag_point_to_point(), l2cap_total_len);
+  let _ = hci_acl_build_header(buf, conn_handle, hci_acl_pb_flag_le_host_first(), hci_acl_bc_flag_point_to_point(), l2cap_total_len);
   let _ = buf_write_u16_le(buf, 4, sig_pdu_len as u32);
   let _ = buf_write_u16_le(buf, 6, l2cap_signaling_channel_id());
   let i: i64 = 0;
@@ -36041,7 +36121,7 @@ fn gatt_client_find_char_index_for_value_handle(handle: u32) -> i64 {
 // Notification/Indication.
 fn gatt_client_poll_notifications(devaddr: u32, mps: u32, conn_handle: u32, out_value: mut ref i64) -> i64 {
   let pdu: mut ref i64 = dhruva_scratch_slot(14, 256)   ;  // persistent slot 14 (was a per-call leak)
-  let pdu_len: i64 = gatt_att_recv(devaddr, mps, pdu);
+  let pdu_len: i64 = gatt_att_recv_once(devaddr, mps, pdu);
   if pdu_len < 0 {
     return 0 - 1;
   }
@@ -36421,7 +36501,7 @@ fn gatt_server_handle_request(req: mut ref i64, req_len: i64, out_rsp: mut ref i
 // project's own other poll-style drivers (usb_bt_poll, ...).
 fn gatt_server_poll(devaddr: u32, mps: u32, conn_handle: u32) -> i64 {
   let req: mut ref i64 = dhruva_scratch_slot(16, 256)   ;  // persistent slot 16 (was a per-call leak)
-  let req_len: i64 = gatt_att_recv(devaddr, mps, req);
+  let req_len: i64 = gatt_att_recv_once(devaddr, mps, req);
   if req_len < 0 {
     return 0 - 1;
   }
@@ -47116,12 +47196,21 @@ fn shell_dispatch() -> i64 {
   // still untested against a real peripheral as of this commit.
   if shell_word_matches(line_buf, 0, cmd_end, "ble") == 1 {
     if cmd_end >= line_len {
-      let _ = uart_puts("usage: ble connect | ble scan [seconds]\n");
+      let _ = uart_puts("usage: ble scan [seconds] | ble connect <AA:BB:CC:DD:EE:FF> [public|random] | ble connect (configured target)\n");
       return 0;
     }
     let sub_start: i64 = cmd_end + 1;
     let sub_end: i64 = shell_find_space(line_buf, sub_start, line_len);
     if shell_word_matches(line_buf, sub_start, sub_end, "connect") == 1 {
+      let a1: i64 = sub_end + 1;
+      if a1 < line_len {
+        // `ble connect <addr> [public|random]` -- kernel/ble/central.vani
+        let a1_end: i64 = shell_find_space(line_buf, a1, line_len);
+        let t1: i64 = a1_end + 1;
+        let t1_end: i64 = if t1 < line_len { shell_find_space(line_buf, t1, line_len) } else { t1 };
+        let _ = ble_connect_cmd(line_buf, a1, a1_end, t1, t1_end);
+        return 0;
+      }
       let _ = ble_real_connect();
       return 0;
     }
@@ -47131,7 +47220,7 @@ fn shell_dispatch() -> i64 {
       let secs: i64 = if (secs0 >= 1) && (secs0 <= 60) { secs0 } else { 5 };
       return ble_scan_cmd(secs);
     }
-    let _ = uart_puts("usage: ble connect | ble scan [seconds]\n");
+    let _ = uart_puts("usage: ble scan [seconds] | ble connect <AA:BB:CC:DD:EE:FF> [public|random] | ble connect (configured target)\n");
     return 0;
   }
 
@@ -57479,12 +57568,17 @@ fn ble_scan_cmd(secs: i64) -> i64 {
         let known: i64 = 0;
         let k: i64 = 0;
         while k < seen {
-          if (mmio_read_u32(BLE_SCAN_SEEN + k * 8) == lo) && (mmio_read_u32(BLE_SCAN_SEEN + k * 8 + 4) == hi) { known = 1; }
+          if (mmio_read_u32(BLE_SCAN_SEEN + k * 8) == lo) && ((mmio_read_u32(BLE_SCAN_SEEN + k * 8 + 4) & (0xFFFF as u32)) == hi) { known = 1; }
           k = k + 1;
         }
         if (known == 0) && (seen < 32) {
           let _ = mmio_write_u32(BLE_SCAN_SEEN + seen * 8, lo);
-          let _ = mmio_write_u32(BLE_SCAN_SEEN + seen * 8 + 4, hi);
+          // 2026-12-01: hi word also records the address type and whether
+          // the advertising is connectable (ADV_IND / ADV_DIRECT_IND), for
+          // `ble connect <addr>` (kernel/ble/central.vani)
+          let evt_type: u32 = buf_read_byte(ev, 4 as u32);
+          let conn_ok: bool = (evt_type == (0 as u32)) || (evt_type == (1 as u32));
+          let _ = mmio_write_u32(BLE_SCAN_SEEN + seen * 8 + 4, hi | (if hci_le_adv_report_addr_type(ev) != (0 as u32) { BLE_SCAN_TYPE_BIT } else { 0 as u32 }) | (if conn_ok { BLE_SCAN_CONN_BIT } else { 0 as u32 }));
           seen = seen + 1;
           let _ = uart_puts("  ");
           let b: i64 = 11;
@@ -57494,6 +57588,7 @@ fn ble_scan_cmd(secs: i64) -> i64 {
             b = b - 1;
           }
           let _ = uart_puts(if hci_le_adv_report_addr_type(ev) == (0 as u32) { " public" } else { " random" });
+          let _ = uart_puts(if conn_ok { " connectable" } else { "" });
           let dl: u32 = hci_le_adv_report_data_len(ev);
           if (13 + (dl as i64)) < n {
             let r: u32 = buf_read_byte(ev, (13 as u32) + dl);

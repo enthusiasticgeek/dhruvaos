@@ -1,0 +1,258 @@
+// kernel/ble/central.vani -- BLE central role: connect to any device by
+// address, dump its GATT database, disconnect. (2026-12-01, first step of
+// the full-stack work; see the phase plan in docs/BLE.md.)
+//
+//   ble connect AA:BB:CC:DD:EE:FF [public|random]
+//
+// The address is the one `ble scan` prints (most-significant byte first).
+// Without an explicit type, the type recorded by the last `ble scan` is
+// used (public if the device was never seen).
+
+const BLE_SCAN_TYPE_BIT: u32 = 0x00010000;     // in BLE_SCAN_SEEN's hi word: 1 = random
+const BLE_SCAN_CONN_BIT: u32 = 0x00020000;     // 1 = connectable advertising seen
+const HCI_EVT_DISCONNECTION_COMPLETE: u32 = 0x05;
+
+// hex digit value, or 16 for a non-hex byte
+fn ble_hex_val(c: u32) -> u32 {
+  if (c >= (48 as u32)) && (c <= (57 as u32)) { return c - (48 as u32); }
+  if (c >= (65 as u32)) && (c <= (70 as u32)) { return c - (55 as u32); }
+  if (c >= (97 as u32)) && (c <= (102 as u32)) { return c - (87 as u32); }
+  return 16 as u32;
+}
+
+// "AA:BB:CC:DD:EE:FF" (17 chars at line[start..end)) -> out[0..6) in HCI
+// order (least-significant byte first). 0 = ok, -1 = malformed.
+fn ble_parse_addr(line: mut ref i64, start: i64, end: i64, out: mut ref i64) -> i64 {
+  if (end - start) != 17 { return 0 - 1; }
+  for i from 0 to 6 {
+    let p: i64 = start + i * 3;
+    let h: u32 = ble_hex_val(buf_read_byte(line, p as u32));
+    let l: u32 = ble_hex_val(buf_read_byte(line, (p + 1) as u32));
+    if (h > (15 as u32)) || (l > (15 as u32)) { return 0 - 1; }
+    if (i < 5) && (buf_read_byte(line, (p + 2) as u32) != (58 as u32)) { return 0 - 1; }   // ':'
+    let _ = buf_write_byte(out, (5 - i) as u32, (h << (4 as u32)) | l);
+  }
+  return 0;
+}
+
+// address type the last scan recorded for this address: 0 public, 1 random,
+// -1 never seen
+fn ble_scan_lookup_type(addr: mut ref i64) -> i64 {
+  let lo: u32 = buf_read_byte(addr, 0 as u32) | (buf_read_byte(addr, 1 as u32) << (8 as u32)) | (buf_read_byte(addr, 2 as u32) << (16 as u32)) | (buf_read_byte(addr, 3 as u32) << (24 as u32));
+  let hi: u32 = buf_read_byte(addr, 4 as u32) | (buf_read_byte(addr, 5 as u32) << (8 as u32));
+  for k from 0 to 32 {
+    let shi: u32 = mmio_read_u32(BLE_SCAN_SEEN + (k as i64) * 8 + 4);
+    if (mmio_read_u32(BLE_SCAN_SEEN + (k as i64) * 8) == lo) && ((shi & (0xFFFF as u32)) == hi) {
+      return if (shi & BLE_SCAN_TYPE_BIT) != (0 as u32) { 1 } else { 0 };
+    }
+  }
+  return 0 - 1;
+}
+
+fn ble_put_addr(addr: mut ref i64) -> i64 {
+  let b: i64 = 5;
+  while b >= 0 {
+    let _ = ble_put_hex2(buf_read_byte(addr, b as u32));
+    if b > 0 { let _ = uart_puts(":"); }
+    b = b - 1;
+  }
+  return 0;
+}
+
+// LE_Create_Connection to addr[0..6) (type 0 public / 1 random) and wait for
+// LE Connection Complete. The connection handle, or -1.
+fn ble_connect_addr(devaddr: u32, mps_ctrl: u32, mps_intr: u32, addr: mut ref i64, addr_type: u32) -> i64 {
+  let _ = ble_scan_set(0 as u32, 0 as u32);    // scanning must be off for LE_Create_Connection
+  let cmd: mut ref i64 = dhruva_scratch_slot(84, 64);
+  // scan interval/window 10 ms, no white list, own address public,
+  // connection interval 30-50 ms, latency 0, supervision timeout 5 s
+  let n: i64 = hci_build_le_create_connection_command(cmd, 0x0010 as u32, 0x0010 as u32, 0x00 as u32, addr_type, addr, 0x00 as u32, 0x0018 as u32, 0x0028 as u32, 0x0000 as u32, 0x01F4 as u32);
+  let op: u32 = hci_build_opcode(0x08 as u32, 0x000D as u32);
+  if hci_send_command_and_wait_status_via_radio(devaddr, mps_ctrl, mps_intr, cmd, n as u32, op) != (0 as u32) {
+    let _ = uart_puts("ble connect: LE_Create_Connection refused by the controller\n");
+    return 0 - 1;
+  }
+  let ev: mut ref i64 = dhruva_scratch_slot(85, 256);
+  let t0: u32 = mmio_read_u32(TIMER_CLO);
+  while wrapping_sub(mmio_read_u32(TIMER_CLO), t0) < (6000000 as u32) {
+    if hardware_is_real_hw_get() == (1 as u32) { let _ = watchdog_kick(); }
+    let len: i64 = ble_radio_poll_event(devaddr, mps_intr, ev, HCI_EVENT_READ_MAX);
+    if (len > 0) && (hci_event_is_le_meta(ev) == (1 as u32)) && (hci_le_meta_subevent_code(ev) == (0x01 as u32)) {
+      if hci_le_conn_complete_status(ev) != (0 as u32) {
+        let _ = uart_puts("ble connect: connection failed, status 0x");
+        let _ = ble_put_hex2(hci_le_conn_complete_status(ev));
+        let _ = uart_puts("\n");
+        return 0 - 1;
+      }
+      return hci_le_conn_complete_handle(ev) as i64;
+    }
+  }
+  let cancel: mut ref i64 = dhruva_scratch_slot(84, 64);
+  let cn: i64 = hci_build_le_create_connection_cancel_command(cancel);
+  let _ = hci_send_command_and_wait_complete_via_radio(devaddr, mps_ctrl, mps_intr, cancel, cn as u32, hci_build_opcode(0x08 as u32, 0x000E as u32));
+  let _ = uart_puts("ble connect: no connection within 6 s (device out of range, not connectable, or busy) -- cancelled\n");
+  return 0 - 1;
+}
+
+// HCI_Disconnect (reason 0x13, remote user terminated) and wait for
+// Disconnection Complete. 0 = disconnected, -1 = no confirmation.
+fn ble_disconnect(devaddr: u32, mps_ctrl: u32, mps_intr: u32, conn: u32) -> i64 {
+  let cmd: mut ref i64 = dhruva_scratch_slot(84, 64);
+  let op: u32 = hci_build_opcode(0x01 as u32, 0x0006 as u32);
+  let _ = buf_write_byte(cmd, 0 as u32, op & (0xFF as u32));
+  let _ = buf_write_byte(cmd, 1 as u32, op >> (8 as u32));
+  let _ = buf_write_byte(cmd, 2 as u32, 3 as u32);
+  let _ = buf_write_byte(cmd, 3 as u32, conn & (0xFF as u32));
+  let _ = buf_write_byte(cmd, 4 as u32, (conn >> (8 as u32)) & (0x0F as u32));
+  let _ = buf_write_byte(cmd, 5 as u32, 0x13 as u32);
+  if hci_send_command_and_wait_status_via_radio(devaddr, mps_ctrl, mps_intr, cmd, 6 as u32, op) != (0 as u32) {
+    return 0 - 1;
+  }
+  let ev: mut ref i64 = dhruva_scratch_slot(85, 256);
+  let t0: u32 = mmio_read_u32(TIMER_CLO);
+  while wrapping_sub(mmio_read_u32(TIMER_CLO), t0) < (3000000 as u32) {
+    if hardware_is_real_hw_get() == (1 as u32) { let _ = watchdog_kick(); }
+    let len: i64 = ble_radio_poll_event(devaddr, mps_intr, ev, HCI_EVENT_READ_MAX);
+    if (len >= 6) && (hci_event_code(ev) == HCI_EVT_DISCONNECTION_COMPLETE) {
+      return 0;
+    }
+  }
+  return 0 - 1;
+}
+
+// print a GATT UUID: 16-bit as 0xNNNN, 128-bit as its canonical form
+fn ble_put_uuid(is128: i64, uuid16: i64, idx: i64, is_service: bool) -> i64 {
+  if is128 == 0 {
+    let _ = uart_puts("0x");
+    let _ = ble_put_hex2(((uuid16 >> 8) & 0xFF) as u32);
+    let _ = ble_put_hex2((uuid16 & 0xFF) as u32);
+    return 0;
+  }
+  // stored little-endian; print big-endian with the 8-4-4-4-12 dashes
+  let b: i64 = 15;
+  while b >= 0 {
+    let v: i64 = if is_service { gatt_service_get_uuid128_byte((idx * 16 + b) as u32) } else { gatt_char_get_uuid128_byte((idx * 16 + b) as u32) };
+    let _ = ble_put_hex2(v as u32);
+    if (b == 12) || (b == 10) || (b == 8) || (b == 6) { let _ = uart_puts("-"); }
+    b = b - 1;
+  }
+  return 0;
+}
+
+fn ble_service_name(u: i64) -> Str {
+  if u == 0x1800 { return " (Generic Access)"; }
+  if u == 0x1801 { return " (Generic Attribute)"; }
+  if u == 0x180A { return " (Device Information)"; }
+  if u == 0x180F { return " (Battery)"; }
+  if u == 0x1812 { return " (Human Interface Device)"; }
+  if u == 0x180D { return " (Heart Rate)"; }
+  if u == 0xFE9F { return " (Google)"; }
+  if u == 0xFD6F { return " (Exposure Notification)"; }
+  return "";
+}
+
+// GATT discovery + print; reads Device Name (0x2A00) and Battery Level
+// (0x2A19) when present and readable.
+fn ble_gatt_dump(devaddr: u32, mps_ctrl: u32, conn: u32) -> i64 {
+  let nchars: i64 = gatt_discover_all(devaddr, mps_ctrl, conn);
+  if nchars < 0 {
+    let _ = uart_puts("ble connect: GATT discovery failed\n");
+    return 0 - 1;
+  }
+  let nsvc: i64 = gatt_service_get_count();
+  let _ = uart_puts("ble connect: ");
+  let _ = uart_put_i64(nsvc);
+  let _ = uart_puts(" service(s), ");
+  let _ = uart_put_i64(nchars);
+  let _ = uart_puts(" characteristic(s)\n");
+  let val: mut ref i64 = dhruva_scratch_slot(86, 256);
+  for s from 0 to 8 {
+    if (s as i64) < nsvc {
+      let su: i64 = gatt_service_get_uuid16_at(s as u32);
+      let s128: i64 = gatt_service_get_is_uuid128_at(s as u32);
+      let _ = uart_puts("  service ");
+      let _ = ble_put_uuid(s128, su, s as i64, true);
+      let _ = uart_puts(if s128 == 0 { ble_service_name(su) } else { "" });
+      let _ = uart_puts("  handles ");
+      let _ = uart_put_i64(gatt_service_get_start_handle_at(s as u32));
+      let _ = uart_puts("-");
+      let _ = uart_put_i64(gatt_service_get_end_handle_at(s as u32));
+      let _ = uart_puts("\n");
+      for c from 0 to 32 {
+        if ((c as i64) < nchars) && (gatt_char_get_service_index_at(c as u32) == (s as i64)) {
+          let cu: i64 = gatt_char_get_uuid16_at(c as u32);
+          let c128: i64 = gatt_char_get_is_uuid128_at(c as u32);
+          let props: i64 = gatt_char_get_properties_at(c as u32);
+          let _ = uart_puts("    char ");
+          let _ = ble_put_uuid(c128, cu, c as i64, false);
+          let _ = uart_puts(" handle ");
+          let _ = uart_put_i64(gatt_char_get_value_handle_at(c as u32));
+          let _ = uart_puts(" props");
+          if (props & 0x02) != 0 { let _ = uart_puts(" read"); }
+          if (props & 0x04) != 0 { let _ = uart_puts(" write-nr"); }
+          if (props & 0x08) != 0 { let _ = uart_puts(" write"); }
+          if (props & 0x10) != 0 { let _ = uart_puts(" notify"); }
+          if (props & 0x20) != 0 { let _ = uart_puts(" indicate"); }
+          if (c128 == 0) && ((cu == 0x2A00) || (cu == 0x2A19) || (cu == 0x2A29) || (cu == 0x2A24)) && ((props & 0x02) != 0) {
+            let n: i64 = gatt_read_characteristic_value(devaddr, mps_ctrl, conn, c as i64, val);
+            if n > 0 {
+              if cu == 0x2A19 {
+                let _ = uart_puts("  = ");
+                let _ = uart_put_i64(buf_read_byte(val, 0 as u32) as i64);
+                let _ = uart_puts("%");
+              } else {
+                let _ = uart_puts("  = \"");
+                for k from 0 to 64 {
+                  if (k as i64) < n {
+                    let ch: u32 = buf_read_byte(val, k as u32);
+                    let _ = uart_putc(if (ch >= (32 as u32)) && (ch < (127 as u32)) { ch as i64 } else { 46 });
+                  }
+                }
+                let _ = uart_puts("\"");
+              }
+            } else {
+              let _ = uart_puts("  (read refused -- may need pairing)");
+            }
+          }
+          let _ = uart_puts("\n");
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+// `ble connect <addr> [public|random]`
+fn ble_connect_cmd(line: mut ref i64, a_start: i64, a_end: i64, t_start: i64, t_end: i64) -> i64 {
+  let addr: mut ref i64 = dhruva_scratch_slot(87, 16);
+  if ble_parse_addr(line, a_start, a_end, addr) != 0 {
+    let _ = uart_puts("usage: ble connect AA:BB:CC:DD:EE:FF [public|random]  (address as `ble scan` prints it)\n");
+    return 0 - 1;
+  }
+  let atype: i64 = if (t_end > t_start) && (shell_word_matches(line, t_start, t_end, "random") == 1) { 1 }
+                   else if (t_end > t_start) && (shell_word_matches(line, t_start, t_end, "public") == 1) { 0 }
+                   else { ble_scan_lookup_type(addr) };
+  let t: u32 = if atype == 1 { 1 as u32 } else { 0 as u32 };
+  if ble_radio_init_generic_hci() == 0 {
+    let _ = uart_puts("ble connect: no USB Bluetooth device enumerated\n");
+    return 0 - 1;
+  }
+  let devaddr: u32 = ble_radio_get_devaddr();
+  let mps_ctrl: u32 = ble_radio_get_mps_ctrl();
+  let mps_intr: u32 = ble_radio_get_mps_intr_in();
+  let _ = uart_puts("ble connect: ");
+  let _ = ble_put_addr(addr);
+  let _ = uart_puts(if t == (1 as u32) { " (random)" } else { " (public)" });
+  let _ = uart_puts(if atype < 0 { ", type not seen in the last scan -- assuming public\n" } else { "\n" });
+  let conn: i64 = ble_connect_addr(devaddr, mps_ctrl, mps_intr, addr, t);
+  if conn < 0 {
+    return 0 - 1;
+  }
+  let _ = uart_puts("ble connect: CONNECTED, handle 0x");
+  let _ = uart_put_hex32(conn as u32);
+  let _ = uart_puts("\n");
+  let _ = ble_gatt_dump(devaddr, mps_ctrl, conn as u32);
+  let d: i64 = ble_disconnect(devaddr, mps_ctrl, mps_intr, conn as u32);
+  let _ = uart_puts(if d == 0 { "ble connect: disconnected\n" } else { "ble connect: disconnect not confirmed\n" });
+  return 0;
+}
