@@ -106,8 +106,17 @@ def scan_items(lines):
 
 
 def main():
+    global KM
     args = sys.argv[1:]
-    lines = open(KM).read().split('\n')
+    if '--src' in args:
+        # move items out of another kernel file (default kernel_main.vani);
+        # the `use` lines still go into kernel_main.vani
+        i = args.index('--src')
+        src_path = os.path.join(ROOT, 'kernel', args[i + 1])
+        del args[i:i + 2]
+    else:
+        src_path = KM
+    lines = open(src_path).read().split('\n')
     items = scan_items(lines)
     if args and args[0] == '--list':
         for s, e, k, nme in items:
@@ -162,10 +171,12 @@ def main():
     keep = [l for j, l in enumerate(lines) if j not in dead]
     src = '\n'.join(keep)
     src = re.sub(r'\n{4,}', '\n\n\n', src)
-    anchor = re.search(r'^use "rt/runtime\.vani";[^\n]*\n', src, re.M)
-    uses = ''.join(f'use "{t}";\n' for t in sorted(moved) if f'use "{t}";' not in src)
-    src = src[:anchor.end()] + uses + src[anchor.end():]
-    open(KM, 'w').write(src)
+    open(src_path, 'w').write(src)
+    km = open(KM).read()
+    anchor = re.search(r'^use "(?:rt|core)/runtime\.vani";[^\n]*\n', km, re.M)
+    uses = ''.join(f'use "{t}";\n' for t in sorted(moved) if f'use "{t}";' not in km)
+    km = km[:anchor.end()] + uses + km[anchor.end():]
+    open(KM, 'w').write(km)
     return 0
 
 
