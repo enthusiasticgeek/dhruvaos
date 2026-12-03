@@ -787,7 +787,8 @@ usr_sp_lr_restore_scratch:
  * it reproduces this same failure mode again -- do not assume a
  * simple r4-r11 save/restore wrapper alone is sufficient without
  * re-verifying live under QEMU first. */
-scheduler_pick_next:
+.global sched_pick_reference_asm
+sched_pick_reference_asm:
     /* Round 65 hardening: this function freely uses r8-r11 as scratch
      * below (tentative-best index, loop counter, context_switch_count
      * bookkeeping) without ever saving/restoring them, on the theory
@@ -814,7 +815,7 @@ scheduler_pick_next:
      * way this project's own scheduler_switch_from_irq (which tail-
      * calls straight into this function) and irq_entry.S's own save/
      * restore already treat every other register. */
-    push {r8, r9, r10, r11}
+    push {r4, r5, r6, r7, r8, r9, r10, r11}
     ldr r0, =tick_count
     ldr r1, [r0]                  /* r1 = tick_count */
     ldr r2, =current_task
@@ -1074,94 +1075,46 @@ aging_update_next:
     add r9, r9, #1
     b aging_update_loop
 aging_update_done:
+    /* 2026-12-03 (scheduler port phase 2): this copy of the picker is the
+     * REFERENCE for sched_pick_selftest (core/sched_pick.vani) and the
+     * fallback if that test fails. Logic unchanged; it saves r4-r11 (the
+     * original clobbered r4-r7) and returns the chosen INDEX without the
+     * DACR switch -- scheduler_pick_next below does that, last. */
+    mov r0, r8
+    pop {r4, r5, r6, r7, r8, r9, r10, r11}
+    bx lr
 
-    /* Round 192: ARMv6 domain-based cross-task memory isolation --
-     * write the DACR that makes r8 (the task just picked) the only
-     * one whose own private stack domain is actually reachable this
-     * tick, closing docs/RTOS_GAP_ANALYSIS.md's "no fault containment
-     * between tasks" gap. See kernel/arch/armv6/mmu_init.S's own
-     * mmu_l2_table_task_domains comment for the full design; this is
-     * the ONE place that design's "restriction starts at the first
-     * real scheduling decision" promise is actually kept. Domain 0
-     * (bit0:1 of DACR) is unconditionally granted Client on every
-     * write, matching mmu_init's own permanent choice for it (kernel/
-     * shared memory -- code, globals, the heap, mutex/FS-queue state
-     * -- must always stay reachable from every task, isolation only
-     * targets each task's own PRIVATE stack). r8 (final pick) is
-     * read-only here, still needed unmodified for the sp_table read
-     * just below -- r6/r7/r9/r10/r11 are free scratch (aging loop
-     * above is done with them). Runs unconditionally, whether or not
-     * the pick actually changed from current -- an idempotent MCR
-     * write is cheap, and always recomputing avoids any subtlety from
-     * trying to skip it on a no-switch tick.
-     *
-     * Round 2026-09-17 (RTOS audit follow-up): a "skip this write when
-     * r8==r3 (no real switch)" version was drafted here and then
-     * REVERTED before it ever built, after tracing the actual call
-     * pattern: irq_dispatch (kernel_main.vani) calls dacr_open_all()
-     * UNCONDITIONALLY at the very top of EVERY IRQ, before even
-     * checking timer-vs-UART-RX, setting DACR to "everything open"
-     * (0x55555555). scheduler_switch_from_irq/scheduler_pick_next run
-     * right after, on every single IRQ, no exceptions. That means DACR
-     * is ALREADY dirtied by the time this function is entered on
-     * essentially every real invocation -- a "skip when no switch"
-     * version would have left DACR wide open (isolation silently
-     * defeated) on precisely the common no-switch-tick case it was
-     * meant to speed up, not a performance miss but a real correctness
-     * regression. The genuine fix for task #191's own DACR-trap finding
-     * has to start at dacr_open_all's OWN call site instead -- it's
-     * unconditional for every IRQ even though the cross-task read it
-     * exists for (stack_canary_check_all) only actually runs inside
-     * irq_dispatch's own `was_timer_tick == 1` branch -- not here. Not
-     * attempted this round; recorded as the real next step, not
-     * silently dropped. */
-    cmp r8, #MAX_DOMAIN_TASK_INDEX
-    bgt dacr_no_domain          /* index 15 -- no 16th domain available,
-                                 * fall back to domain-0-only (see
-                                 * MAX_DOMAIN_TASK_INDEX's own comment) */
-    add r9, r8, #1              /* r9 = this task's own domain (1-15) */
-    mov r10, #1
-    mov r11, r9, lsl #1         /* r11 = bit position = domain*2 */
-    mov r10, r10, lsl r11       /* r10 = Client bit for this domain */
-    orr r10, r10, #1            /* + domain 0 = Client, always */
-    b dacr_stash
-dacr_no_domain:
-    mov r10, #1                 /* domain 0 Client only */
-dacr_stash:
-    /* BUG caught live (round 192's own first real-multitasking test):
-     * the DACR write must NOT happen here. This function's own entry
-     * pushed {r8-r11} onto "sp" -- at that point, and still right now,
-     * "sp" is the OUTGOING task's own sp_svc; the ACTUAL stack-pointer
-     * SWITCH to the newly-picked task's own stack only happens in the
-     * CALLER, after this function returns. Writing the restricted DACR
-     * here, before the matching `pop` below, closes the OUTGOING
-     * task's own domain while "sp" is STILL pointing into it -- the
-     * pop then tries to read from now-forbidden memory and takes a
-     * genuine Domain Fault on this function's own epilogue. Confirmed
-     * live: the very first real scheduling decision after boot faulted
-     * on exactly this pop, address matching where THIS function's own
-     * entry-push had just written, current_task already updated to the
-     * newly-picked task despite the fault occurring on the OUTGOING
-     * task's own memory. Fix: stash the computed value in r1 (dead by
-     * this point -- tick_count's own copy, this function's last use of
-     * it was the aging-update loop above) and defer the actual MCR
-     * write until AFTER the pop, when "sp" no longer matters to this
-     * function at all. */
-    mov r1, r10
-
-    ldr r6, =sp_table
-    ldr r0, [r6, r8, lsl #2]      /* r0 = sp_table[best] -- must read
-                                    * this before the pop below touches
-                                    * r8, but r0 itself is untouched by
-                                    * that pop either way */
-    pop {r8, r9, r10, r11}         /* restore the caller's own values --
-                                    * safe: still the OUTGOING task's own
-                                    * domain, unchanged since this
-                                    * function's own entry push used it */
-    mcr p15, 0, r1, c3, c0, 0      /* NOW switch DACR -- nothing after
-                                    * this point touches memory via "sp"
-                                    * until the caller performs its own
-                                    * stack-pointer switch */
+/* scheduler_pick_next() -- the decision is vani (sched_pick_next,
+ * core/sched_pick.vani) once sched_pick_selftest has proven it identical to
+ * the reference above; until then (or if it failed) the reference decides.
+ * Contract unchanged for the asm callers: r0 = sp_table[best], r1 = the new
+ * DACR value, r8-r11 preserved (r4-r7 too now), current_task updated. The
+ * DACR write stays the very LAST instruction before bx lr: once it runs,
+ * the previous task's stack may be in a domain we can no longer touch. */
+.global scheduler_pick_next
+scheduler_pick_next:
+    push {r4, lr}
+    ldr r1, =sched_pick_use_vani
+    ldr r1, [r1]
+    cmp r1, #0
+    beq 1f
+    bl sched_pick_next
+    b 2f
+1:  bl sched_pick_reference_asm
+2:  mov r4, r0                     /* r4 = best (callee-saved here) */
+    cmp r4, #MAX_DOMAIN_TASK_INDEX
+    bgt 3f
+    add r2, r4, #1                 /* this task's own domain (1-15) */
+    mov r2, r2, lsl #1
+    mov r1, #1
+    mov r1, r1, lsl r2             /* Client bit for that domain */
+    orr r1, r1, #1                 /* + domain 0 = Client, always */
+    b 4f
+3:  mov r1, #1                     /* index 15: domain 0 only */
+4:  ldr r3, =sp_table
+    ldr r0, [r3, r4, lsl #2]       /* r0 = sp_table[best] */
+    pop {r4, lr}
+    mcr p15, 0, r1, c3, c0, 0      /* NOW switch DACR -- nothing after */
     bx lr
 
 /* i64 dacr_open_all() -- round 192's own escape hatch from the domain

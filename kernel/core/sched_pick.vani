@@ -1,0 +1,322 @@
+// kernel/core/sched_pick.vani -- choosing the next task to run (scheduler
+// port phase 2, docs/SCHEDULER_VANI_PORT.md).
+//
+// A line-for-line port of scheduler_pick_next from
+// kernel/arch/armv6/context_switch.S (kept there as
+// sched_pick_reference_asm for the boot-time differential test below). The
+// asm `scheduler_pick_next` is now a thin wrapper: it calls sched_pick_next
+// for the decision, then loads the chosen task's saved SP and switches the
+// MMU domain register (DACR) as its very last instruction -- those two stay
+// CPU primitives.
+//
+// Policy (unchanged):
+//  - The running task is charged one run tick.
+//  - If it is ready and holds a priority-ceiling lock (ceiling depth > 0),
+//    ties favour it (the "old" algorithm): the protocol depends on a
+//    ceiling holder never being preempted by an equal effective priority.
+//  - Otherwise the lowest *aged* priority wins: a ready task at priority p
+//    >= 3 gains one level per 2^AGING_SHIFT ticks of waiting, never above
+//    priority 3 (hard real-time bands 0-2 never age). The incumbent keeps
+//    the CPU while tied for best and inside its round-robin quantum;
+//    otherwise the next tied task after rr_last_picked runs.
+//  - Every ready task's wait counter then advances (saturating at
+//    AGING_CAP); the picked one restarts at 0; the idle task never ages.
+//
+// Comparisons mirror the asm exactly, including its signed compares
+// (`bgt`/`movlt`): "ready" means (i32)sleep_until <= (i32)tick.
+//
+// Runs from the IRQ and SWI paths with IRQ+FIQ masked, on the SVC stack.
+
+const SCHED_TASKS: u32 = 16;
+const SCHED_IDLE_TASK: u32 = 3;
+const SCHED_AGING_SHIFT: u32 = 13;
+const SCHED_AGING_CAP: u32 = 524288;          // 64 << AGING_SHIFT, as context_switch.S
+const SCHED_AGING_FLOOR: u32 = 3;             // bands 0-2 never age
+
+// Hot-path table reads. Indices come from `for t from 0 to 16` loops (or
+// the current task, range-checked once on entry), so they are in range by
+// construction; reading directly avoids a bounds check per access (the
+// accessors in core/state/sched_state.vani keep theirs for everyone else).
+// (address arithmetic wraps like the asm's: t < 16, so it cannot overflow,
+// and no overflow-check code is generated in the loops)
+#[inline]
+fn sp_addr(table: i64, t: u32) -> i64 { return wrapping_add(table, ((t & (15 as u32)) as i64) << 2); }
+#[inline]
+fn sp_word(table: i64, t: u32) -> u32 { return mmio_read_u32(sp_addr(table, t)); }
+
+// the asm's signed 32-bit view of a table word (`bgt`, `movlt`, `bge`)
+#[inline]
+fn sp_ready(t: u32, tick: i32) -> bool {
+  return (sp_word(sleep_until_table, t) as i32) <= tick;
+}
+
+// eff_prio minus the aging bonus (the asm's 71/72/73 blocks); 32-bit
+// wrapping arithmetic, as the asm's `sub`
+#[inline]
+fn sp_aged_prio(t: u32) -> i32 {
+  let eff: i32 = sp_word(eff_prio_table, t) as i32;
+  if eff < (SCHED_AGING_FLOOR as i32) { return eff; }
+  let bonus: i32 = (sp_word(ready_wait_ticks_table, t) >> SCHED_AGING_SHIFT) as i32;
+  let cap: i32 = wrapping_sub(eff, SCHED_AGING_FLOOR as i32);
+  return wrapping_sub(eff, if bonus > cap { cap } else { bonus });
+}
+
+// 1 once sched_pick_selftest has proven sched_pick_next identical to the asm
+// reference; the asm scheduler_pick_next wrapper reads it on every pick
+#[no_mangle]
+static sched_pick_use_vani: [u8; 16];
+
+#[no_mangle]
+#[no_heap]
+#[bounded_stack(bytes = 256)]
+#[wcet(cycles = 30000)]
+fn sched_pick_next() -> u32 {
+  let tick_u: u32 = mmio_read_u32(tick_count);
+  let tick: i32 = tick_u as i32;
+  let cur: u32 = mmio_read_u32(current_task) & (15 as u32);   // always < 16; the mask makes it provable
+  let _ = mmio_write_u32(sp_addr(task_run_ticks_table, cur),
+                         wrapping_add(sp_word(task_run_ticks_table, cur), 1 as u32));
+
+  let best: u32 = cur;
+  let decided: bool = false;
+  let cur_ready: bool = sp_ready(cur, tick);
+
+  if cur_ready && (sp_word(ceiling_depth_table, cur) != (0 as u32)) {
+    // old algorithm: strictly lower effective priority than the holder
+    let seed: i32 = sp_word(eff_prio_table, cur) as i32;
+    for i from 0 to 16 {
+      let t: u32 = i as u32;
+      if (t != cur) && sp_ready(t, tick) {
+        let e: i32 = sp_word(eff_prio_table, t) as i32;
+        if e < seed {
+          seed = e;
+          best = t;
+        }
+      }
+    }
+    decided = true;
+  }
+
+  if !decided {
+    // pass 1: the lowest aged priority among ready tasks
+    let min_aged: i32 = 255;
+    for i from 0 to 16 {
+      let t: u32 = i as u32;
+      if sp_ready(t, tick) {
+        let a: i32 = sp_aged_prio(t);
+        if a < min_aged { min_aged = a; }
+      }
+    }
+    // the incumbent keeps the CPU while tied for best and inside its quantum
+    if cur_ready && (sp_aged_prio(cur) == min_aged)
+        && (wrapping_sub(tick_u, mmio_read_u32(rr_slice_start_tick)) < mmio_read_u32(rr_quantum_ticks)) {
+      best = cur;
+    } else {
+      // pass 2: the next tied task after the last round-robin pick
+      let last: u32 = mmio_read_u32(rr_last_picked);
+      best = SCHED_IDLE_TASK;            // unreachable in practice: idle is always ready
+      for k from 1 to 17 {
+        let cand: u32 = wrapping_add(last, k as u32) & (15 as u32);
+        if sp_ready(cand, tick) && (sp_aged_prio(cand) == min_aged) {
+          best = cand;
+          break;
+        }
+      }
+      let _ = mmio_write_u32(rr_last_picked, best);
+    }
+  }
+
+  // finish (both algorithms)
+  if best != cur {
+    let _ = mmio_write_u32(rr_slice_start_tick, tick_u);    // its quantum starts now
+    let _ = mmio_write_u32(context_switch_count, wrapping_add(mmio_read_u32(context_switch_count), 1 as u32));
+  }
+  let _ = mmio_write_u32(current_task, best);
+
+  // aging: every ready task waits one more tick, the picked one restarts
+  for i from 0 to 16 {
+    let t: u32 = i as u32;
+    if (t != SCHED_IDLE_TASK) && sp_ready(t, tick) {
+      let a: i64 = sp_addr(ready_wait_ticks_table, t);
+      if t == best {
+        let _ = mmio_write_u32(a, 0 as u32);
+      } else {
+        let w: u32 = mmio_read_u32(a);
+        if (w as i32) < (SCHED_AGING_CAP as i32) {
+          let _ = mmio_write_u32(a, wrapping_add(w, 1 as u32));
+        }
+      }
+    }
+  }
+  return best;
+}
+
+// ---------------------------------------------------------------------
+// Boot-time differential test: the vani picker against the asm reference
+// ---------------------------------------------------------------------
+// Each case loads a random scheduler state, runs one picker, records the
+// choice and every table it may write, reloads the same state, runs the
+// other, and compares. The live state is saved first and restored last;
+// interrupts are masked throughout so no real tick interleaves. Cases lean
+// on the edges: ticks around the signed 32-bit boundary, sleep_until of 0,
+// 0x80000000 and 0xFFFFFFFF, unused slots (priority 255), wait counters at
+// and around AGING_CAP, ceiling holders.
+//
+// State blob (u32 words): 0-15 eff_prio, 16-31 sleep_until, 32-47 ceiling
+// depth, 48-63 ready_wait, 64-79 run ticks, 80 tick, 81 current, 82
+// rr_last_picked, 83 rr_slice_start, 84 rr_quantum, 85 context switches.
+const SPT_WORDS: i64 = 86;
+static SPT_LIVE: [u8; 352];
+static SPT_INPUT: [u8; 352];
+static SPT_REF: [u8; 352];
+static SPT_NEW: [u8; 352];
+static SPT_RNG: [u8; 16];
+
+fn spt_copy16(dst: i64, src: i64) -> i64 {
+  for i from 0 to 16 { let _ = mmio_write_u32(dst + i * 4, mmio_read_u32(src + i * 4)); }
+  return 0;
+}
+fn spt_save(buf: i64) -> i64 {
+  let _ = spt_copy16(buf, eff_prio_table);
+  let _ = spt_copy16(buf + 64, sleep_until_table);
+  let _ = spt_copy16(buf + 128, ceiling_depth_table);
+  let _ = spt_copy16(buf + 192, ready_wait_ticks_table);
+  let _ = spt_copy16(buf + 256, task_run_ticks_table);
+  let _ = mmio_write_u32(buf + 320, mmio_read_u32(tick_count));
+  let _ = mmio_write_u32(buf + 324, mmio_read_u32(current_task));
+  let _ = mmio_write_u32(buf + 328, mmio_read_u32(rr_last_picked));
+  let _ = mmio_write_u32(buf + 332, mmio_read_u32(rr_slice_start_tick));
+  let _ = mmio_write_u32(buf + 336, mmio_read_u32(rr_quantum_ticks));
+  return mmio_write_u32(buf + 340, mmio_read_u32(context_switch_count));
+}
+fn spt_load(buf: i64) -> i64 {
+  let _ = spt_copy16(eff_prio_table, buf);
+  let _ = spt_copy16(sleep_until_table, buf + 64);
+  let _ = spt_copy16(ceiling_depth_table, buf + 128);
+  let _ = spt_copy16(ready_wait_ticks_table, buf + 192);
+  let _ = spt_copy16(task_run_ticks_table, buf + 256);
+  let _ = mmio_write_u32(tick_count, mmio_read_u32(buf + 320));
+  let _ = mmio_write_u32(current_task, mmio_read_u32(buf + 324));
+  let _ = mmio_write_u32(rr_last_picked, mmio_read_u32(buf + 328));
+  let _ = mmio_write_u32(rr_slice_start_tick, mmio_read_u32(buf + 332));
+  let _ = mmio_write_u32(rr_quantum_ticks, mmio_read_u32(buf + 336));
+  return mmio_write_u32(context_switch_count, mmio_read_u32(buf + 340));
+}
+// first differing word, or -1
+fn spt_diff(a: i64, b: i64) -> i64 {
+  for w from 0 to 86 {
+    if mmio_read_u32(a + w * 4) != mmio_read_u32(b + w * 4) { return w; }
+  }
+  return 0 - 1;
+}
+fn spt_rand() -> u32 {   // xorshift32
+  let x: u32 = mmio_read_u32(SPT_RNG);
+  x = x ^ (x << (13 as u32));
+  x = x ^ (x >> (17 as u32));
+  x = x ^ (x << (5 as u32));
+  let _ = mmio_write_u32(SPT_RNG, x);
+  return x;
+}
+fn spt_pick(choices: u32) -> u32 { return spt_rand() % choices; }
+fn spt_random_state(buf: i64) -> i64 {
+  let k: u32 = spt_pick(3 as u32);
+  let tick: u32 = if k == (0 as u32) { spt_rand() & (0xFFFF as u32) }
+                  else if k == (1 as u32) { wrapping_add(0x7FFFFFF0 as u32, spt_rand() & (31 as u32)) }
+                  else { spt_rand() };
+  for i from 0 to 16 {
+    let e: u32 = spt_pick(17 as u32);
+    let _ = mmio_write_u32(buf + i * 4, if e == (16 as u32) { 255 as u32 } else { e });
+    let sk: u32 = spt_pick(7 as u32);
+    let su: u32 = if sk == (0 as u32) { wrapping_sub(tick, spt_rand() & (3 as u32)) }
+                  else if sk == (1 as u32) { tick }
+                  else if sk == (2 as u32) { wrapping_add(tick, (1 as u32) + (spt_rand() & (3 as u32))) }
+                  else if sk == (3 as u32) { 0 as u32 }
+                  else if sk == (4 as u32) { 0xFFFFFFFF as u32 }
+                  else if sk == (5 as u32) { wrapping_add(0x80000000 as u32, spt_rand() & (3 as u32)) }
+                  else { spt_rand() };
+    let _ = mmio_write_u32(buf + 64 + i * 4, su);
+    let _ = mmio_write_u32(buf + 128 + i * 4, if spt_pick(4 as u32) == (0 as u32) { (1 as u32) + spt_pick(2 as u32) } else { 0 as u32 });
+    let wk: u32 = spt_pick(7 as u32);
+    let wt: u32 = if wk == (0 as u32) { 0 as u32 }
+                  else if wk == (1 as u32) { spt_rand() & (0xFFFF as u32) }
+                  else if wk == (2 as u32) { spt_rand() & (0x7FFFF as u32) }
+                  else if wk == (3 as u32) { SCHED_AGING_CAP - (1 as u32) }
+                  else if wk == (4 as u32) { SCHED_AGING_CAP }
+                  else if wk == (5 as u32) { SCHED_AGING_CAP + (spt_rand() & (7 as u32)) }
+                  else { spt_rand() };
+    let _ = mmio_write_u32(buf + 192 + i * 4, wt);
+    let _ = mmio_write_u32(buf + 256 + i * 4, spt_rand());
+  }
+  let _ = mmio_write_u32(buf + 320, tick);
+  let _ = mmio_write_u32(buf + 324, spt_pick(16 as u32));
+  let _ = mmio_write_u32(buf + 328, spt_pick(16 as u32));
+  let _ = mmio_write_u32(buf + 332, wrapping_sub(tick, spt_pick(8 as u32)));
+  let _ = mmio_write_u32(buf + 336, (1 as u32) + spt_pick(5 as u32));
+  return mmio_write_u32(buf + 340, spt_rand());
+}
+
+// Runs `cases` random states through both pickers. Sets sched_pick_use_vani
+// to 1 only if every choice and every table matched. Returns mismatches.
+fn sched_pick_selftest(cases: i64) -> i64 {
+  let tok: u32 = dhruva_crit_enter();
+  let _ = spt_save(SPT_LIVE);
+  let _ = mmio_write_u32(SPT_RNG, 0x2545F491 as u32);
+  let bad: i64 = 0;
+  let first_case: i64 = 0 - 1;
+  let first_word: i64 = 0 - 1;
+  let first_ref: u32 = 0 as u32;
+  let first_new: u32 = 0 as u32;
+  let us_ref: i64 = 0;
+  let us_new: i64 = 0;
+  for c from 0 to 100000 {
+    if c >= cases { break; }
+    let _ = spt_random_state(SPT_INPUT);
+    let _ = spt_load(SPT_INPUT);
+    let ta: u32 = timer_now_us();
+    let r_ref: u32 = sched_pick_reference_asm();
+    let tb: u32 = timer_now_us();
+    let _ = spt_save(SPT_REF);
+    let _ = spt_load(SPT_INPUT);
+    let tc: u32 = timer_now_us();
+    let r_new: u32 = sched_pick_next();
+    let td: u32 = timer_now_us();
+    let _ = spt_save(SPT_NEW);
+    us_ref = us_ref + (wrapping_sub(tb, ta) as i64);
+    us_new = us_new + (wrapping_sub(td, tc) as i64);
+    let w: i64 = spt_diff(SPT_REF, SPT_NEW);
+    if (r_ref != r_new) || (w >= 0) {
+      if bad == 0 {
+        first_case = c;
+        first_word = w;
+        first_ref = r_ref;
+        first_new = r_new;
+      }
+      bad = bad + 1;
+    }
+  }
+  let _ = spt_load(SPT_LIVE);
+  let _ = mmio_write_u32(sched_pick_use_vani, if bad == 0 { 1 as u32 } else { 0 as u32 });
+  let _ = dhruva_crit_exit(tok);
+  let _ = uart_puts("SCHED: vani picker vs asm reference: ");
+  let _ = uart_put_i64(cases);
+  let _ = uart_puts(" random states (total us: asm ");
+  let _ = uart_put_i64(us_ref);
+  let _ = uart_puts(", vani ");
+  let _ = uart_put_i64(us_new);
+  let _ = uart_puts("), ");
+  let _ = uart_put_i64(bad);
+  if bad == 0 {
+    let _ = uart_puts(" mismatches -- vani picker ACTIVE\n");
+  } else {
+    let _ = uart_puts(" mismatches -- keeping the asm picker (first: case ");
+    let _ = uart_put_i64(first_case);
+    let _ = uart_puts(", asm picked ");
+    let _ = uart_put_i64(first_ref as i64);
+    let _ = uart_puts(", vani picked ");
+    let _ = uart_put_i64(first_new as i64);
+    let _ = uart_puts(", first differing state word ");
+    let _ = uart_put_i64(first_word);
+    let _ = uart_puts(")\n");
+  }
+  return bad;
+}

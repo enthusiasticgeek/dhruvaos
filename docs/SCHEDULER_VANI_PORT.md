@@ -1,6 +1,6 @@
 # Plan: move the scheduler from ARMv6 asm into vani
 
-Status: Phase 1 done (2026-12-03); Phases 2-7 planned. It follows
+Status: Phases 1-2 done (2026-12-03); Phases 3-7 planned. It follows
 the standing rule that all DhruvaOS logic is vani, with asm only for true
 CPU primitives.
 
@@ -79,7 +79,53 @@ Each phase ships on its own and is verified before the next one starts.
 - Verify: QEMU suite; disassembly of every asm routine unchanged except
   literal-pool addresses; board run.
 
-**Phase 2: vani picks the task; asm becomes the shadow.**
+**Phase 2: vani picks the task; asm becomes the shadow.** DONE 2026-12-03 (as below).
+
+As built:
+
+- **The vani picker.** `core/sched_pick.vani` holds `sched_pick_next`, a
+  line-for-line port that includes every side effect: run ticks,
+  round-robin state, the context-switch count, `current_task` and aging.
+- **The asm wrapper.** `scheduler_pick_next` is now a thin wrapper. It
+  calls the vani picker, loads `sp_table[best]` and writes DACR last,
+  keeping its old register contract.
+- **The reference.** The original asm is kept as
+  `sched_pick_reference_asm`. Its logic is unchanged; it saves r4-r11
+  and has no DACR tail.
+- **The boot self-test.** On every boot, `sched_pick_selftest(3000)`
+  runs both pickers on 3,000 random states (signed-boundary ticks,
+  0/0x80000000/0xFFFFFFFF sleep values, priority 255, wait counters
+  around `AGING_CAP`, ceiling holders). It compares the choice and every
+  table, and activates the vani picker only on 0 mismatches. Otherwise
+  the wrapper keeps the reference.
+- **Mutation-checked.** An aging-floor change produced 250/3000
+  mismatches and a `< AGING_CAP` → `<=` change produced 2299/3000; both
+  booted on the asm fallback. Real hardware: 0 mismatches on every boot
+  (net49-net53).
+- **Speed.** The first port was 2.6x slower per call on the board (15.1
+  vs 5.9 µs). Root cause: vanic emitted the induction-variable alloca of
+  a `for` inside an `if` in the middle of the function, so it was a
+  dynamic stack allocation that mem2reg could not promote. Every
+  iteration loaded and stored a 64-bit counter in non-cacheable RAM.
+  Fixed in the compiler (all `for` inductions are hoisted, as scalar
+  `let`s are). Hot-path reads now skip redundant per-access bounds checks
+  (indices are masked to 0-15). Result: 6.7 vs 5.9 µs per call, 170
+  instructions against the asm's ~200.
+- **Board (net53) against the baseline.** The compiler fix sped up every
+  such loop in the kernel:
+
+  | Measure | Baseline | net53 |
+  |---|---|---|
+  | mutex handoff | 20-23 µs | 23 µs |
+  | tick average | 23-24 µs | 17 µs |
+  | IRQ dispatch, worst | 67-88 µs | 42 µs |
+  | IRQ prelude | 41-52 µs | 31 µs |
+  | wake average | 39 µs | 36 µs |
+
+- **Still to do after a soak period.** Delete `sched_pick_reference_asm`,
+  the self-test and the old shadow predictor
+  (`scheduler_pick_next_shadow_predict` and its per-switch check), and
+  drop the `sched_pick_use_vani` switch.
 - The validated `scheduler_pick_next_shadow_predict` becomes
   `sched_pick_next`, the real decision.
 - The asm `scheduler_pick_next` keeps running as the shadow for a soak
