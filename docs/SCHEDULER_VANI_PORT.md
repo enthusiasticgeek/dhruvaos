@@ -1,6 +1,6 @@
 # Plan: move the scheduler from ARMv6 asm into vani
 
-Status: plan (2026-12-02). Nothing below is implemented yet. It follows
+Status: Phase 1 done (2026-12-03); Phases 2-7 planned. It follows
 the standing rule that all DhruvaOS logic is vani, with asm only for true
 CPU primitives.
 
@@ -57,7 +57,19 @@ task id that function returns.
 
 Each phase ships on its own and is verified before the next one starts.
 
-**Phase 1: state ownership moves to vani (data only, no logic change).**
+**Phase 1: state ownership moves to vani (data only, no logic change).** DONE 2026-12-03.
+- Done: 36 tables and counters are `#[no_mangle]` statics in
+  `core/state/sched_state.vani`, and 43 accessors are vani (inline,
+  bounds-checked).
+- Asm-private scratch stays in asm: the LR capture ring, the restore
+  scratch and the mask-start timestamp.
+- All 97 remaining asm functions in `context_switch.S` are
+  instruction-identical, with literal-pool symbols resolved and checked.
+- `sched_prims` shrank from 49 to 23 names. QEMU passed 14/14.
+- Board (net48): IRQ dispatch worst 67 µs, prelude 41 µs, tick average
+  23 µs, mutex handoff 20 µs. That is no regression; the WCET budget
+  raises reflect the model's cost for bounds checks, not real time.
+- `current_eff_prio` stays asm, because the SD driver's asm calls it.
 - These tables become `#[no_mangle] static` arrays in
   `core/state/sched_state.vani`. asm keeps referencing the same symbols,
   so every asm instruction is unchanged. This is the pattern

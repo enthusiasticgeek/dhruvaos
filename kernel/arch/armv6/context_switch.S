@@ -81,36 +81,6 @@
  * uninitialized stack pointer before any real task_create() call. */
 .section ".bss"
 .align 4
-sp_table:
-    .word 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0  /* saved/
-                          * current sp per task; index 3 = idle, index
-                          * 4 = GC/compaction (Phase 3 task #5), index
-                          * 5 = shell (Phase 4), 6-15 = task_create's
-                          * own free slots */
-eff_prio_table:
-    .word 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0  /* effective
-                          * (possibly ceiling-boosted) priority;
-                          * initialized to each fixed task's true
-                          * priority by start_multitasking (.bss is
-                          * merely zeroed at boot, not set to
-                          * {0,1,2,3,4,3,...}), and to the 255 "unused"
-                          * sentinel for indices 6-15 until task_create
-                          * populates one */
-sleep_until_table:
-    .word 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0  /* tick_count
-                          * value at which a task becomes ready again;
-                          * 0 (the zeroed .bss default) means "never
-                          * slept, always ready" since 0 <= any
-                          * tick_count trivially holds -- true of idle
-                          * (index 3) forever, since it never calls
-                          * task_sleep_ticks, and harmless for an
-                          * unused slot 6-15 too (eff_prio's own 255
-                          * sentinel is what actually keeps
-                          * scheduler_pick_next from ever picking it,
-                          * regardless of this table's own value there) */
-.global tick_count
-tick_count:
-    .word 0
 /* DIAGNOSTIC (2026-10-22, true_lr=0 corruption investigation, round 2):
  * ring buffer recording EVERY true_lr-capture decision, for EVERY task
  * (no current_task gate -- round 1 gated this to task 3/IDLE only and
@@ -163,90 +133,6 @@ lr_capture_ring:
  * (cross-file) -- every OTHER reference to this label is same-file,
  * within context_switch.S itself, which never needed .global before
  * this round. */
-.global current_task
-current_task:
-    .word 0
-.global syscall_reschedule_count
-syscall_reschedule_count:
-    .word 0             /* TASK #352 SCHED SHADOW MISMATCH fix (2026-
-                         * 10-12): counts every call to scheduler_pick_
-                         * next made OUTSIDE the IRQ/FIQ path -- today
-                         * that's exactly task_sleep_ticks_impl's own
-                         * call site and dhruva_mutex_lock_impl's block
-                         * path (see both sites' own comments below) --
-                         * as opposed to scheduler_switch_from_irq's tail
-                         * call, which is the ONLY one scheduling_
-                         * decision_prelude's shadow model (kernel_main.
-                         * vani) actually predicts. context_switch_count
-                         * alone can't distinguish "the IRQ path's own
-                         * predicted switch happened" from "a syscall-
-                         * triggered switch happened instead, AND the
-                         * IRQ path's own predicted switch tied (no
-                         * actual current_task change, so spn_finish
-                         * below never incremented it)" -- both give
-                         * ctxsw_delta==1, satisfying the old guard,
-                         * while actually comparing the stale prediction
-                         * against a decision it never modeled at all.
-                         * Live-observed on real HW: a rapid UART RX IRQ
-                         * burst (kernelupload) gave GC (task_e) more
-                         * chances to hit its own ceiling-2 section's
-                         * mutex-block/sleep calls between consecutive
-                         * shadow checks, firing "SCHED SHADOW MISMATCH
-                         * p=00000002 a=00000004" repeatedly -- both
-                         * p(task_c) and a(task_e) were each correct
-                         * decisions from two different, uncoordinated
-                         * call paths, not a real scheduler bug. This
-                         * counter lets the shadow check require ITS
-                         * delta to be exactly 0 (not just ctxsw_delta
-                         * <=1) before trusting the comparison -- see
-                         * scheduling_decision_prelude's own updated
-                         * comment. */
-.global sched_svc_preempt_deferred_count
-sched_svc_preempt_deferred_count:
-    .word 0
-.global context_switch_count
-context_switch_count:
-    .word 0             /* Round 53: total number of times scheduler_
-                         * pick_next actually changed current_task to a
-                         * DIFFERENT task -- not just how many times it
-                         * ran (which happens every tick regardless of
-                         * whether anything changed). A real,
-                         * workload-independent metric: this counts
-                         * genuine scheduling activity no matter what
-                         * the running tasks actually do, unlike a
-                         * deadline/budget model (which needs a real
-                         * timing-constrained task to mean anything --
-                         * see docs/TODO.md's own note on why that's
-                         * deferred). */
-prio_lock_count:
-    .word 0             /* Round 53: total number of dhruva_prio_lock
-                         * calls -- how many times any task entered a
-                         * ceiling-protected critical section. */
-irq_count:
-    .word 0             /* Round 53: total number of IRQs serviced
-                         * (both the 500ms timer tick and UART RX) --
-                         * incremented from kernel_main.vani's own
-                         * irq_dispatch, which runs on every one. */
-rr_quantum_ticks: .word 0          /* 2026-11-30: set at boot, sched_ms_to_ticks(10); 0 = rotate every tick (.bss) */
-rr_slice_start_tick: .word 0       /* tick the current task was switched in */
-.global rr_quantum_ticks_get
-.global rr_quantum_ticks_set
-.global rr_slice_start_tick_get
-rr_last_picked:
-    .word 0             /* Round 75: round-robin cursor for fairness
-                         * among equal-priority ready tasks -- see
-                         * scheduler_pick_next's own updated header
-                         * comment. The index most recently chosen by
-                         * the NEW (non-ceiling-protected) tie-breaking
-                         * path; the next tie starts its scan just past
-                         * this index, so repeated ties rotate through
-                         * every ready contender instead of always
-                         * landing on the same one. .bss's zero-init
-                         * start is harmless -- worst case, the very
-                         * first tie ever broken starts its scan at
-                         * index 1 instead of some other arbitrary
-                         * index, no different in kind from any other
-                         * starting point. */
 
 /* ROUND 2026-09-18 (Gap B): bookkeeping for kernel_main.vani's shadow-
  * model self-test -- see the eff_prio_table_get_at group's own comment
@@ -261,21 +147,6 @@ rr_last_picked:
  * a higher-priority waiter and that delay is recovered from dynamically
  * (unlike ceiling protocol, which prevents the delay from ever
  * happening by construction). See dhruva_mutex_lock's own comment. */
-base_prio_table:
-    .word 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0  /* each task's
-                          * TRUE, uninherited priority. Needed because
-                          * inheritance can boost a task's eff_prio_
-                          * table entry on behalf of a waiter the
-                          * boosted task never itself knows about -- so
-                          * there must be a separate place to restore
-                          * from on unlock, unlike dhruva_prio_lock/
-                          * unlock's ceiling protocol, where the caller
-                          * always already knows its own base priority
-                          * statically and passes it back explicitly.
-                          * Populated by start_multitasking for the 6
-                          * fixed tasks and by task_create for dynamic
-                          * ones, exactly mirroring eff_prio_table's own
-                          * seeding. */
 /* Task #253 architectural fix (2026-09-19): explicit ceiling-critical-
  * section DEPTH per task, replacing scheduler_pick_next's own former
  * "eff_prio[current] < base_prio[current]" proxy for "is current_task
@@ -306,24 +177,8 @@ base_prio_table:
  * while the outer lock is still logically held. Populated by dhruva_
  * prio_lock_impl/dhruva_prio_unlock_impl below; consulted by scheduler_
  * pick_next's own gate in place of the old eff_prio/base_prio compare. */
-ceiling_depth_table:
-    .word 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 
 .equ MAX_MUTEXES, 4
-mutex_owner_table:
-    .word 0, 0, 0, 0    /* owning task index per mutex, or 255
-                         * ("unlocked") -- task_table_init seeds this to
-                         * 255 for all MAX_MUTEXES slots before anything
-                         * can call dhruva_mutex_lock, same sentinel
-                         * convention as eff_prio_table's free-slot
-                         * marker. */
-mutex_waiters_table:
-    .word 0, 0, 0, 0    /* one bit per task index (0-15) currently
-                         * blocked in dhruva_mutex_lock on this mutex.
-                         * .bss's own zero-init is already the correct
-                         * "nobody waiting" default -- no seeding
-                         * needed, unlike mutex_owner_table's 255
-                         * sentinel. */
 
 /* Round 59: priority-inversion instrumentation -- the "remaining, not
  * done" note on the blocking mutex's own docs/TODO.md entry. A real
@@ -331,25 +186,6 @@ mutex_waiters_table:
  * observable at all (the priority-CEILING protocol prevents inversion
  * by construction, producing no scheduling-visible signal to measure
  * -- see that TODO.md entry's own history). */
-mutex_contention_count:
-    .word 0             /* total number of times dhruva_mutex_lock
-                         * actually had to block a caller (mutex already
-                         * held) -- NOT how many times it was called;
-                         * an uncontended lock/unlock pair increments
-                         * nothing here, matching context_switch_count's
-                         * own "count real events, not call volume"
-                         * convention (round 53). */
-mutex_wait_worst_ticks:
-    .word 0             /* the longest observed gap, in ticks, between
-                         * a task blocking in dhruva_mutex_lock and
-                         * dhruva_mutex_unlock actually handing it
-                         * ownership -- a real worst-case wait, not an
-                         * estimate. .bss's zero-init is the correct
-                         * "no contention observed yet" starting value
-                         * (a real wait is always >= 1 tick by the time
-                         * it's even measurable, since blocking and
-                         * resuming can't happen within the same tick
-                         * this driver can distinguish). */
 
 /* ROUND 2026-09-18 (RTOS true-compliance pass, task #243): real
  * measured cost of one full timer-tick IRQ dispatch under QEMU --
@@ -365,8 +201,6 @@ mutex_wait_worst_ticks:
  * fix -- still the real, necessary cost this measures). Pure vani-code
  * MMIO reads, no assembly changed here -- this file only adds the
  * scalar + accessors. */
-irq_tick_worst_us:
-    .word 0
 /* Task #253 Phase 3 instrumentation round (2026-09-19, user request:
  * "add more instrumentation... check other established reputed OS
  * source code as a guide"). Real, hardware-measured cost of the SWI
@@ -403,15 +237,6 @@ irq_tick_worst_us:
  * right lever is reducing HOW OFTEN a hot path traps at all -- exactly
  * what this instrumentation is measuring the real cost of, to make
  * that argument with hardware numbers instead of just this comment. */
-.global swi_fast_worst_us
-swi_fast_worst_us:
-    .word 0
-.global swi_fast_total_us
-swi_fast_total_us:
-    .word 0
-.global swi_fast_count
-swi_fast_count:
-    .word 0
 
 /* ROUND 2026-09-20 (RTOS true-compliance follow-up): worst-case
  * interrupt latency -- a real, still-open gap RTOS_GAP_ANALYSIS.md
@@ -447,15 +272,6 @@ swi_fast_count:
  * case-interrupt-latency claim should cite, feeding test/
  * schedulability_analysis.py the same way swi_fast_worst_us/measured_
  * ctxsw_handoff_ms already do. */
-.global irq_mask_worst_us
-irq_mask_worst_us:
-    .word 0
-.global irq_mask_total_us
-irq_mask_total_us:
-    .word 0
-.global irq_mask_count
-irq_mask_count:
-    .word 0
 irq_mask_start_us:
     .word 0
 
@@ -474,11 +290,6 @@ sleep_ticks_diag_last_outgoing:
  * diagnostic (investigating whether task_a's SECOND, tick-driven
  * resume ever reaches that restore path at all) can share the same
  * cap rather than doubling the cumulative print cost. */
-.global sleep_ticks_diag_fire_count
-sleep_ticks_diag_fire_count:
-    .word 0
-mutex_block_start_tick_table:
-    .word 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
                         /* tick_count at the moment task[i] most
                          * recently blocked in dhruva_mutex_lock --
                          * parallel to sleep_until_table (MAX_TASKS=16
@@ -560,8 +371,6 @@ mutex_block_start_tick_table:
                             * own comment in kernel/arch/armv6/mmu_init.S for the full
                             * design and why this is an honest, currently
                             * -inert limitation, not a bug. */
-ready_wait_ticks_table:
-    .word 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 
 /* Round 189 (2026-09-12): per-task CPU-time accounting, real and
  * always-on regardless of whether any task has a declared deadline/
@@ -577,8 +386,6 @@ ready_wait_ticks_table:
  * breaking algorithms below actually runs, or whether the pick
  * changes at all (a task re-picked repeatedly just keeps accruing,
  * correctly). */
-task_run_ticks_table:
-    .word 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 
 /* ROUND 2026-09-18 (RTOS true-compliance pass, task #241): the
  * measurement primitive round 189's own comment above said this would
@@ -613,8 +420,6 @@ task_run_ticks_table:
  * exceeded, never after, since decisions can only happen MORE often
  * than once per tick, never less) -- not an exact tick count, and not
  * claimed as one. */
-task_deadline_ticks_table:
-    .word 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 
 /* ROUND 2026-09-20 (RTOS true-compliance follow-up): per-thread
  * execution-time supervision -- a real, still-open gap the audit's own
@@ -693,8 +498,6 @@ task_deadline_ticks_table:
  * holder), which could only delay its own progress toward releasing
  * the mutex everyone else was waiting on. See task_holds_any_mutex_
  * get_at's own header comment above for the accessor this adds. */
-task_heartbeat_last_tick_table:
-    .word 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 
 /* ROUND 2026-09-18 (task #253, RTOS true-compliance pass): real USR-
  * mode task execution needs its own per-task state, separate from
@@ -745,12 +548,6 @@ task_heartbeat_last_tick_table:
  * entry to 1 explicitly at boot time instead, the same "set it
  * explicitly rather than rely on .bss's own zero-init" discipline
  * task_create's own sleep_until_table comment already uses. */
-.global is_usr_mode_task
-.global usr_sp_table
-is_usr_mode_task:
-    .word 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-usr_sp_table:
-    .word 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 
 /* Task #253 redesign attempt 4 (2026-09-20): 2-word scratch for
  * scheduler_restore_usr_sp's own combined sp_usr+lr_usr restore below --
@@ -783,50 +580,16 @@ usr_sp_lr_restore_scratch:
  * much later), keyed on current_task so it's correct regardless of
  * which task is ACTUALLY resuming by the time that final restore
  * runs. */
-.global usr_resume_spsr_table
-.global usr_resume_pc_table
-usr_resume_spsr_table:
-    .word 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-usr_resume_pc_table:
-    .word 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 
 .section ".text"
 
-.global task_run_ticks_get_at
-task_run_ticks_get_at:
-    ldr r1, =task_run_ticks_table
-    ldr r0, [r1, r0, lsl #2]
-    mov r1, #0
-    bx lr
 
 /* 2026-12-01: task_run_ticks_table[r0] += r1 -- tickless idle credits the
  * ticks it skipped to the idle task (kernel_main.vani), so CPU-load and
  * per-task run accounting stay right. Caller has interrupts masked
  * (FIQ / IRQ context). */
-.global task_run_ticks_add_at
-task_run_ticks_add_at:
-    ldr r2, =task_run_ticks_table
-    ldr r3, [r2, r0, lsl #2]
-    add r3, r3, r1
-    str r3, [r2, r0, lsl #2]
-    mov r0, #0
-    mov r1, #0
-    bx lr
 
-.global task_deadline_ticks_table_get_at
-task_deadline_ticks_table_get_at:
-    ldr r1, =task_deadline_ticks_table
-    ldr r0, [r1, r0, lsl #2]
-    mov r1, #0
-    bx lr
 
-.global task_deadline_ticks_table_set_at
-task_deadline_ticks_table_set_at:
-    ldr r2, =task_deadline_ticks_table
-    str r1, [r2, r0, lsl #2]
-    mov r0, #0
-    mov r1, #0
-    bx lr
 
 /* TASK #356 (2026-10-15): the new spn_shadow_fingerprint_baseline
  * state/accessors added further down this file pushed this section's
@@ -845,20 +608,7 @@ task_deadline_ticks_table_set_at:
  * table/task_heartbeat_stuck_count_table -- see those tables' own
  * header comment above for the full design. Same shape as every other
  * accessor in this file. */
-.global task_heartbeat_last_tick_table_get_at
-task_heartbeat_last_tick_table_get_at:
-    ldr r1, =task_heartbeat_last_tick_table
-    ldr r0, [r1, r0, lsl #2]
-    mov r1, #0
-    bx lr
 
-.global task_heartbeat_last_tick_table_set_at
-task_heartbeat_last_tick_table_set_at:
-    ldr r2, =task_heartbeat_last_tick_table
-    str r1, [r2, r0, lsl #2]
-    mov r0, #0
-    mov r1, #0
-    bx lr
 
 /* TASK #357 follow-up (2026-10-16): second .ltorg this file has ever
  * needed -- adding resume_pc_sentinel_check (further down this same
@@ -884,12 +634,6 @@ task_heartbeat_last_tick_table_set_at:
  * writing the exact table scheduler_pick_next's own "ready" gate
  * already reads on every decision -- no new control-flow path in the
  * scheduler itself, just feeding its existing, already-trusted input. */
-.global ceiling_depth_table_get_at
-ceiling_depth_table_get_at:
-    ldr r1, =ceiling_depth_table
-    ldr r0, [r1, r0, lsl #2]
-    mov r1, #0
-    bx lr
 
 /* ROUND 2026-09-20 (task #280 follow-up): mutex-holder analogue of
  * ceiling_depth_table_get_at above -- task #280's own live QEMU
@@ -909,29 +653,6 @@ ceiling_depth_table_get_at:
  * are always < 16; mutex_owner_table's own "unlocked" sentinel is 255
  * (task_table_init's own seed value), so no valid task index can ever
  * collide with it. */
-.global task_holds_any_mutex_get_at
-task_holds_any_mutex_get_at:
-    push {r4, r5, r6}
-    mov r4, r0
-    ldr r5, =mutex_owner_table
-    mov r6, #0
-.Ltask_holds_mutex_loop:
-    cmp r6, #MAX_MUTEXES
-    bge .Ltask_holds_mutex_not_found
-    ldr r1, [r5, r6, lsl #2]
-    cmp r1, r4
-    beq .Ltask_holds_mutex_found
-    add r6, r6, #1
-    b .Ltask_holds_mutex_loop
-.Ltask_holds_mutex_not_found:
-    mov r0, #0
-    b .Ltask_holds_mutex_done
-.Ltask_holds_mutex_found:
-    mov r0, #1
-.Ltask_holds_mutex_done:
-    pop {r4, r5, r6}
-    mov r1, #0
-    bx lr
 
 /* Third .ltorg this file has needed (task #357 follow-up, 2026-10-18):
  * same "pool needs to be closer" reason as the first two (see their
@@ -941,13 +662,6 @@ task_holds_any_mutex_get_at:
  * mutex_owner_table, etc.) out of GNU as's PC-relative range. */
 .ltorg
 
-.global sleep_until_table_set_at
-sleep_until_table_set_at:
-    ldr r2, =sleep_until_table
-    str r1, [r2, r0, lsl #2]
-    mov r0, #0
-    mov r1, #0
-    bx lr
 
 /* ROUND 2026-09-18 (RTOS/DharaFS safety-certification audit, Gap B):
  * read-only accessors for scheduler_pick_next's own input tables --
@@ -969,12 +683,6 @@ sleep_until_table_set_at:
  * switch_count_get's own comment on why r1 must be explicitly zeroed,
  * not left as whatever garbage happened to be in it -- a real bug
  * found and fixed here once already). */
-.global eff_prio_table_get_at
-eff_prio_table_get_at:
-    ldr r1, =eff_prio_table
-    ldr r0, [r1, r0, lsl #2]
-    mov r1, #0
-    bx lr
 
 /* Task #286 (2026-09-25): write counterparts for eff_prio_table/
  * ready_wait_ticks_table/rr_last_picked, same shape as sleep_until_
@@ -993,59 +701,15 @@ eff_prio_table_get_at:
  * test sequence, strictly before start_multitasking ever hands off, so
  * nothing else reads or depends on these tables while the injection is
  * live. */
-.global eff_prio_table_set_at
-eff_prio_table_set_at:
-    ldr r2, =eff_prio_table
-    str r1, [r2, r0, lsl #2]
-    mov r0, #0
-    mov r1, #0
-    bx lr
 
-.global base_prio_table_get_at
-base_prio_table_get_at:
-    ldr r1, =base_prio_table
-    ldr r0, [r1, r0, lsl #2]
-    mov r1, #0
-    bx lr
 
-.global sleep_until_table_get_at
-sleep_until_table_get_at:
-    ldr r1, =sleep_until_table
-    ldr r0, [r1, r0, lsl #2]
-    mov r1, #0
-    bx lr
 
-.global ready_wait_ticks_table_get_at
-ready_wait_ticks_table_get_at:
-    ldr r1, =ready_wait_ticks_table
-    ldr r0, [r1, r0, lsl #2]
-    mov r1, #0
-    bx lr
 
 /* Task #286 -- see eff_prio_table_set_at's own header comment above
  * for the full "why" (scheduler_16_levels_self_test, kernel_
  * main.vani). Same shape as every other _set_at here. */
-.global ready_wait_ticks_table_set_at
-ready_wait_ticks_table_set_at:
-    ldr r2, =ready_wait_ticks_table
-    str r1, [r2, r0, lsl #2]
-    mov r0, #0
-    mov r1, #0
-    bx lr
 
-.global rr_last_picked_get
-rr_last_picked_get:
-    ldr r0, =rr_last_picked
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
 
-.global rr_last_picked_set
-rr_last_picked_set:
-    ldr r1, =rr_last_picked
-    str r0, [r1]
-    mov r1, #0
-    bx lr
 
 /* Shared "who runs next" policy: the lowest eff_prio_table value among
  * tasks whose sleep_until_table <= tick_count (i.e. ready). Returns
@@ -1605,12 +1269,6 @@ scheduler_switch_from_irq_if_usr:
 scheduler_switch_from_irq_if_usr_stay:
     bx lr                       /* r0 unchanged: resume the same context */
 
-.global sched_svc_preempt_deferred_count_get
-sched_svc_preempt_deferred_count_get:
-    ldr r0, =sched_svc_preempt_deferred_count
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
 
 .global scheduler_switch_from_irq
 scheduler_switch_from_irq:
@@ -3137,22 +2795,12 @@ shutdown_halt_forever:
  * introspection, same safety argument as scheduler_ready_count right
  * below: no state changes, no scheduling decision made here, safe to
  * call from any context including an ISR. */
-.global scheduler_get_tick_count
-scheduler_get_tick_count:
-    ldr r0, =tick_count
-    ldr r0, [r0]
-    bx lr
 
 /* Round 60 crash investigation: diagnostic-only accessor, read from
  * the Data Abort handler to report which task was running at fault
  * time (a fault handler must never assume the corruption it's
  * reporting hasn't also hit heap/stack state, but current_task is a
  * plain, always-valid .bss word -- safe to read unconditionally). */
-.global current_task_get
-current_task_get:
-    ldr r0, =current_task
-    ldr r0, [r0]
-    bx lr
 
 /* BUG (round 71 audit, 2026-09-05): all five *_get functions below
  * are declared `-> i64` in kernel_main.vani (genuine 64-bit AAPCS
@@ -3170,107 +2818,23 @@ current_task_get:
  * only ever reads r0). Fixed by explicitly zeroing r1: every one of
  * these counters is a genuine non-negative 32-bit count, so
  * zero-extension is always the correct 64-bit value. */
-.global context_switch_count_get
-context_switch_count_get:
-    ldr r0, =context_switch_count
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
 
-.global syscall_reschedule_count_get
-syscall_reschedule_count_get:
-    ldr r0, =syscall_reschedule_count
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
 
-.global prio_lock_count_get
-prio_lock_count_get:
-    ldr r0, =prio_lock_count
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
 
-.global mutex_contention_count_get
-mutex_contention_count_get:
-    ldr r0, =mutex_contention_count
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
 
-.global mutex_wait_worst_ticks_get
-mutex_wait_worst_ticks_get:
-    ldr r0, =mutex_wait_worst_ticks
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
 
-.global irq_tick_worst_us_get
-irq_tick_worst_us_get:
-    ldr r0, =irq_tick_worst_us
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
 
-.global swi_fast_worst_us_get
-swi_fast_worst_us_get:
-    ldr r0, =swi_fast_worst_us
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
 
-.global swi_fast_total_us_get
-swi_fast_total_us_get:
-    ldr r0, =swi_fast_total_us
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
 
-.global swi_fast_count_get
-swi_fast_count_get:
-    ldr r0, =swi_fast_count
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
 
 /* Accessors for irq_mask_worst_us/total_us/count -- see that table's
  * own header comment for the full design. */
-.global irq_mask_worst_us_get
-irq_mask_worst_us_get:
-    ldr r0, =irq_mask_worst_us
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
 
-.global irq_mask_total_us_get
-irq_mask_total_us_get:
-    ldr r0, =irq_mask_total_us
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
 
-.global irq_mask_count_get
-irq_mask_count_get:
-    ldr r0, =irq_mask_count
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
 
-.global irq_tick_worst_us_set
-irq_tick_worst_us_set:
-    ldr r1, =irq_tick_worst_us
-    str r0, [r1]
-    mov r1, #0
-    bx lr
 
 /* u32 is_usr_mode_task_get_at(u32 task_index) -- see is_usr_mode_task's
  * own header comment above for the full design. */
-.global is_usr_mode_task_get_at
-is_usr_mode_task_get_at:
-    ldr r1, =is_usr_mode_task
-    ldr r0, [r1, r0, lsl #2]
-    mov r1, #0
-    bx lr
 
 /* void scheduler_restore_usr_sp() -- called immediately before EVERY
  * final `ldmia sp!,{r0,r1};msr spsr_cxsf,r0;ldmia sp!,{r0-12,lr,pc}^`
@@ -3400,21 +2964,7 @@ scheduler_restore_usr_sp_done:
     pop {r0-r3}
     bx lr
 
-.global irq_count_increment
-irq_count_increment:
-    ldr r0, =irq_count
-    ldr r1, [r0]
-    add r1, r1, #1
-    str r1, [r0]
-    mov r0, r1
-    bx lr
 
-.global irq_count_get
-irq_count_get:
-    ldr r0, =irq_count
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
 
 /* u32 sp_table_get_at(u32 index) -- read-only accessor for sp_table
  * (this file's own, local -- never `.global` before now -- per-task
@@ -3424,12 +2974,6 @@ irq_count_get:
  * actually implemented anywhere -- a stale declaration, not
  * previously a real caller -- until task #357's own abort-handler
  * stack-dump diagnostic (2026-10-15) became the first real use. */
-.global sp_table_get_at
-sp_table_get_at:
-    ldr r1, =sp_table
-    ldr r0, [r1, r0, lsl #2]
-    mov r1, #0
-    bx lr
 
 /* u32 usr_sp_table_get_at(u32 task_index) / i64 usr_sp_table_set_at(
  *   u32 task_index, mut ref i64 value) -- see usr_sp_table's own
@@ -3439,20 +2983,7 @@ sp_table_get_at:
  * every LATER update happens automatically, via irq_entry.S/
  * fiq_entry.S's own new mode-aware capture logic, never through this
  * setter again. */
-.global usr_sp_table_get_at
-usr_sp_table_get_at:
-    ldr r1, =usr_sp_table
-    ldr r0, [r1, r0, lsl #2]
-    mov r1, #0
-    bx lr
 
-.global usr_sp_table_set_at
-usr_sp_table_set_at:
-    ldr r2, =usr_sp_table
-    str r1, [r2, r0, lsl #2]
-    mov r0, #0
-    mov r1, #0
-    bx lr
 
 /* mut ref i64 prepare_stack_common_usr(mut ref i64 stack_top,
  *                                        fn() -> i64 entry_addr)
@@ -3630,12 +3161,6 @@ stack_region_top:
  * sleep_until_table entry is meaningful yet, and no real timer IRQ
  * can fire concurrently to race this write, so there is no scheduling
  * side effect to worry about. */
-.global scheduler_set_tick_count_test_only
-scheduler_set_tick_count_test_only:
-    ldr r1, =tick_count
-    str r0, [r1]
-    mov r0, #0
-    bx lr
 
 /* i64 scheduler_ready_count() -- Phase 5's run-queue-depth signal for
  * the governor: how many tasks have sleep_until_table[i] <= the
@@ -4139,21 +3664,3 @@ start_multitasking:
                                      * the old {lr} + subs pc,lr,#0 */
 
 .section ".text"
-rr_quantum_ticks_get:
-    ldr r0, =rr_quantum_ticks
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr
-rr_quantum_ticks_set:
-    cmp r0, #1
-    movlo r0, #1
-    ldr r1, =rr_quantum_ticks
-    str r0, [r1]
-    mov r0, #0
-    mov r1, #0
-    bx lr
-rr_slice_start_tick_get:
-    ldr r0, =rr_slice_start_tick
-    ldr r0, [r0]
-    mov r1, #0
-    bx lr

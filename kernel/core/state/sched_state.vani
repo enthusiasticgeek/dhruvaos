@@ -1,0 +1,287 @@
+// kernel/core/state/sched_state.vani -- the scheduler's state, owned by vani
+// (2026-12-02, scheduler port phase 1: docs/SCHEDULER_VANI_PORT.md).
+//
+// These were .bss words/tables in kernel/arch/armv6/context_switch.S. They
+// are `#[no_mangle]` statics now, under exactly the same symbol names, so
+// every asm instruction that reads or writes them (`ldr rX, =eff_prio_table`
+// ...) is unchanged. Only the accessor stubs moved: they are vani below,
+// with the same names and signatures as the old externs, and every per-task
+// accessor bounds-checks its index (an out-of-range index now reads 0 and
+// writes nothing; the asm stubs indexed blindly).
+//
+// Tables are one u32 per task (MAX_TASKS = 16) unless noted; mutex tables
+// one u32 per mutex (MAX_MUTEXES = 4). usr_sp_table holds each task's user
+// stack pointer; usr_resume_pc/spsr_table the resume state SWI entry saves.
+
+#[no_mangle]
+static sp_table: [u8; 64];
+#[no_mangle]
+static eff_prio_table: [u8; 64];
+#[no_mangle]
+static sleep_until_table: [u8; 64];
+#[no_mangle]
+static tick_count: [u8; 4];
+#[no_mangle]
+static current_task: [u8; 4];
+#[no_mangle]
+static syscall_reschedule_count: [u8; 4];
+#[no_mangle]
+static sched_svc_preempt_deferred_count: [u8; 4];
+#[no_mangle]
+static context_switch_count: [u8; 4];
+#[no_mangle]
+static prio_lock_count: [u8; 4];
+#[no_mangle]
+static irq_count: [u8; 4];
+#[no_mangle]
+static rr_quantum_ticks: [u8; 4];
+#[no_mangle]
+static rr_slice_start_tick: [u8; 4];
+#[no_mangle]
+static rr_last_picked: [u8; 4];
+#[no_mangle]
+static base_prio_table: [u8; 64];
+#[no_mangle]
+static ceiling_depth_table: [u8; 64];
+#[no_mangle]
+static mutex_owner_table: [u8; 16];
+#[no_mangle]
+static mutex_waiters_table: [u8; 16];
+#[no_mangle]
+static mutex_contention_count: [u8; 4];
+#[no_mangle]
+static mutex_wait_worst_ticks: [u8; 4];
+#[no_mangle]
+static irq_tick_worst_us: [u8; 4];
+#[no_mangle]
+static swi_fast_worst_us: [u8; 4];
+#[no_mangle]
+static swi_fast_total_us: [u8; 4];
+#[no_mangle]
+static swi_fast_count: [u8; 4];
+#[no_mangle]
+static irq_mask_worst_us: [u8; 4];
+#[no_mangle]
+static irq_mask_total_us: [u8; 4];
+#[no_mangle]
+static irq_mask_count: [u8; 4];
+#[no_mangle]
+static sleep_ticks_diag_fire_count: [u8; 4];
+#[no_mangle]
+static mutex_block_start_tick_table: [u8; 64];
+#[no_mangle]
+static ready_wait_ticks_table: [u8; 64];
+#[no_mangle]
+static task_run_ticks_table: [u8; 64];
+#[no_mangle]
+static task_deadline_ticks_table: [u8; 64];
+#[no_mangle]
+static task_heartbeat_last_tick_table: [u8; 64];
+#[no_mangle]
+static is_usr_mode_task: [u8; 64];
+#[no_mangle]
+static usr_sp_table: [u8; 64];
+#[no_mangle]
+static usr_resume_spsr_table: [u8; 64];
+#[no_mangle]
+static usr_resume_pc_table: [u8; 64];
+
+#[inline]
+fn ss_word(a: i64) -> u32 { return mmio_read_u32(a); }
+#[inline]
+fn ss_word_set(a: i64, v: u32) -> i64 {
+  let _ = mmio_write_u32(a, v);
+  return 0;
+}
+// table[index] (n entries), 0 if out of range
+#[inline]
+fn ss_at(table: i64, n: u32, index: u32) -> u32 {
+  if index >= n { return 0 as u32; }
+  return mmio_read_u32(table + (index as i64) * 4);
+}
+#[inline]
+fn ss_set_at(table: i64, n: u32, index: u32, v: u32) -> i64 {
+  if index < n {
+    let _ = mmio_write_u32(table + (index as i64) * 4, v);
+  }
+  return 0;
+}
+
+#[inline]
+fn base_prio_table_get_at(index: u32) -> u32 {
+  return ss_at(base_prio_table, 16 as u32, index);
+}
+#[inline]
+fn ceiling_depth_table_get_at(index: u32) -> u32 {
+  return ss_at(ceiling_depth_table, 16 as u32, index);
+}
+#[inline]
+fn context_switch_count_get() -> i64 {
+  return (ss_word(context_switch_count)) as i64;
+}
+#[inline]
+fn current_task_get() -> u32 {
+  return ss_word(current_task);
+}
+#[inline]
+fn eff_prio_table_get_at(index: u32) -> u32 {
+  return ss_at(eff_prio_table, 16 as u32, index);
+}
+#[inline]
+fn eff_prio_table_set_at(index: u32, v: u32) -> i64 {
+  return ss_set_at(eff_prio_table, 16 as u32, index, v);
+}
+#[inline]
+fn irq_count_get() -> i64 {
+  return (ss_word(irq_count)) as i64;
+}
+#[inline]
+fn irq_count_increment() -> i64 {
+  let n: u32 = wrapping_add(ss_word(irq_count), 1 as u32);
+  let _ = ss_word_set(irq_count, n);
+  return n as i64;   // the new count (the asm stub left r1 undefined)
+}
+#[inline]
+fn irq_mask_count_get() -> u32 {
+  return ss_word(irq_mask_count);
+}
+#[inline]
+fn irq_mask_total_us_get() -> u32 {
+  return ss_word(irq_mask_total_us);
+}
+#[inline]
+fn irq_mask_worst_us_get() -> u32 {
+  return ss_word(irq_mask_worst_us);
+}
+#[inline]
+fn irq_tick_worst_us_get() -> u32 {
+  return ss_word(irq_tick_worst_us);
+}
+#[inline]
+fn irq_tick_worst_us_set(v: u32) -> i64 {
+  return ss_word_set(irq_tick_worst_us, v);
+}
+#[inline]
+fn is_usr_mode_task_get_at(task_index: u32) -> u32 {
+  return ss_at(is_usr_mode_task, 16 as u32, task_index);
+}
+#[inline]
+fn mutex_contention_count_get() -> i64 {
+  return (ss_word(mutex_contention_count)) as i64;
+}
+#[inline]
+fn mutex_wait_worst_ticks_get() -> i64 {
+  return (ss_word(mutex_wait_worst_ticks)) as i64;
+}
+#[inline]
+fn prio_lock_count_get() -> i64 {
+  return (ss_word(prio_lock_count)) as i64;
+}
+#[inline]
+fn ready_wait_ticks_table_get_at(index: u32) -> u32 {
+  return ss_at(ready_wait_ticks_table, 16 as u32, index);
+}
+#[inline]
+fn ready_wait_ticks_table_set_at(index: u32, v: u32) -> i64 {
+  return ss_set_at(ready_wait_ticks_table, 16 as u32, index, v);
+}
+#[inline]
+fn rr_last_picked_get() -> u32 {
+  return ss_word(rr_last_picked);
+}
+#[inline]
+fn rr_last_picked_set(v: u32) -> i64 {
+  return ss_word_set(rr_last_picked, v);
+}
+#[inline]
+fn rr_quantum_ticks_get() -> u32 {
+  return ss_word(rr_quantum_ticks);
+}
+#[inline]
+fn rr_quantum_ticks_set(v: u32) -> i64 {
+  let q: u32 = if v < (1 as u32) { 1 as u32 } else { v };   // as the asm stub: at least 1
+  return ss_word_set(rr_quantum_ticks, q);
+}
+#[inline]
+fn rr_slice_start_tick_get() -> u32 {
+  return ss_word(rr_slice_start_tick);
+}
+#[inline]
+fn sched_svc_preempt_deferred_count_get() -> u32 {
+  return ss_word(sched_svc_preempt_deferred_count);
+}
+#[inline]
+fn sleep_until_table_get_at(index: u32) -> u32 {
+  return ss_at(sleep_until_table, 16 as u32, index);
+}
+#[inline]
+fn sleep_until_table_set_at(index: u32, v: u32) -> i64 {
+  return ss_set_at(sleep_until_table, 16 as u32, index, v);
+}
+#[inline]
+fn sp_table_get_at(index: u32) -> u32 {
+  return ss_at(sp_table, 16 as u32, index);
+}
+#[inline]
+fn swi_fast_count_get() -> u32 {
+  return ss_word(swi_fast_count);
+}
+#[inline]
+fn swi_fast_total_us_get() -> u32 {
+  return ss_word(swi_fast_total_us);
+}
+#[inline]
+fn swi_fast_worst_us_get() -> u32 {
+  return ss_word(swi_fast_worst_us);
+}
+#[inline]
+fn syscall_reschedule_count_get() -> i64 {
+  return (ss_word(syscall_reschedule_count)) as i64;
+}
+#[inline]
+fn task_deadline_ticks_table_get_at(index: u32) -> u32 {
+  return ss_at(task_deadline_ticks_table, 16 as u32, index);
+}
+#[inline]
+fn task_deadline_ticks_table_set_at(index: u32, v: u32) -> i64 {
+  return ss_set_at(task_deadline_ticks_table, 16 as u32, index, v);
+}
+#[inline]
+fn task_heartbeat_last_tick_table_get_at(index: u32) -> u32 {
+  return ss_at(task_heartbeat_last_tick_table, 16 as u32, index);
+}
+#[inline]
+fn task_heartbeat_last_tick_table_set_at(index: u32, v: u32) -> i64 {
+  return ss_set_at(task_heartbeat_last_tick_table, 16 as u32, index, v);
+}
+#[inline]
+fn usr_sp_table_get_at(task_index: u32) -> mut ref i64 {
+  return addr_ref(ss_at(usr_sp_table, 16 as u32, task_index) as i64);
+}
+#[inline]
+fn usr_sp_table_set_at(task_index: u32, value: mut ref i64) -> i64 {
+  return ss_set_at(usr_sp_table, 16 as u32, task_index, ref_addr(value) as u32);
+}
+#[inline]
+fn task_run_ticks_get_at(index: u32) -> u32 {
+  return ss_at(task_run_ticks_table, 16 as u32, index);
+}
+#[inline]
+fn task_run_ticks_add_at(index: u32, delta: u32) -> i64 {
+  return ss_set_at(task_run_ticks_table, 16 as u32, index, wrapping_add(ss_at(task_run_ticks_table, 16 as u32, index), delta));
+}
+#[inline]
+fn scheduler_get_tick_count() -> u32 {
+  return ss_word(tick_count);
+}
+#[inline]
+fn scheduler_set_tick_count_test_only(value: u32) -> i64 {
+  return ss_word_set(tick_count, value);
+}
+#[inline]
+fn task_holds_any_mutex_get_at(index: u32) -> u32 {
+  for m from 0 to 4 {
+    if ss_at(mutex_owner_table, 4 as u32, m as u32) == index { return 1 as u32; }
+  }
+  return 0 as u32;
+}
