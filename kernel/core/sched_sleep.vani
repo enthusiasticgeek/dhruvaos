@@ -1,0 +1,64 @@
+// kernel/core/sched_sleep.vani -- the logic of the sleep syscall (scheduler
+// port phase 3, docs/SCHEDULER_VANI_PORT.md).
+//
+// task_sleep_ticks_impl (kernel/arch/armv6/context_switch.S) keeps the CPU
+// mechanics: it saves the caller's register frame on the SVC stack with
+// IRQ+FIQ masked, calls these functions around the scheduler pick,
+// switches stacks, restores the user SP/SPSR and returns with `ldmia ... ^`.
+// The bookkeeping in between is here, statement for statement as the asm
+// did it.
+
+// written here, read by the masked-time accounting below and by the mutex
+// paths' asm until phase 5
+#[no_mangle]
+static irq_mask_start_us: [u8; 16];
+// which task went to sleep last (for the sleep diagnostic print)
+#[no_mangle]
+static sleep_ticks_diag_last_outgoing: [u8; 16];
+
+// Before the pick: the sleeping task's wake time, its saved frame, a
+// heartbeat stamp; count the reschedule; start the masked-time clock.
+#[no_mangle]
+#[no_heap]
+#[bounded_stack(bytes = 128)]
+fn sched_sleep_prepare(ticks: u32, frame_sp: u32) -> i64 {
+  let cur: u32 = mmio_read_u32(current_task) & (15 as u32);   // always < 16
+  let tick: u32 = mmio_read_u32(tick_count);
+  let slot: i64 = ((cur as i64) << 2);
+  let _ = mmio_write_u32(wrapping_add(sleep_until_table, slot), wrapping_add(tick, ticks));
+  let _ = mmio_write_u32(wrapping_add(sp_table, slot), frame_sp);
+  // proof-of-life for the heartbeat supervisor: this task is not stuck
+  let _ = mmio_write_u32(wrapping_add(task_heartbeat_last_tick_table, slot), tick);
+  let _ = mmio_write_u32(sleep_ticks_diag_last_outgoing, cur);
+  let _ = mmio_write_u32(irq_mask_start_us, timer_now_us());
+  // tags this switch as syscall-driven for the shadow model
+  return mmio_write_u32(syscall_reschedule_count, wrapping_add(mmio_read_u32(syscall_reschedule_count), 1 as u32));
+}
+
+// After the pick (on the new task's stack): the opt-in sleep diagnostic,
+// at most 8 times per boot, only when task 0 resumes.
+#[no_mangle]
+#[no_heap]
+#[bounded_stack(bytes = 256)]
+fn sched_sleep_diag() -> i64 {
+  if (log_state_get_mask() & (16 as u32)) == (0 as u32) { return 0; }
+  if mmio_read_u32(current_task) != (0 as u32) { return 0; }
+  let fired: u32 = mmio_read_u32(sleep_ticks_diag_fire_count);
+  if (fired as i32) >= 8 { return 0; }
+  let _ = mmio_write_u32(sleep_ticks_diag_fire_count, wrapping_add(fired, 1 as u32));
+  return sleep_ticks_diag_print(mmio_read_u32(sleep_ticks_diag_last_outgoing));
+}
+
+// After the SPSR restore: how long interrupts were masked across the switch
+// (worst, total, count -- `diagnose`'s worst-case interrupt latency line).
+#[no_mangle]
+#[no_heap]
+#[bounded_stack(bytes = 128)]
+fn sched_mask_account() -> i64 {
+  let elapsed: u32 = wrapping_sub(timer_now_us(), mmio_read_u32(irq_mask_start_us));
+  if (elapsed as i32) > (mmio_read_u32(irq_mask_worst_us) as i32) {
+    let _ = mmio_write_u32(irq_mask_worst_us, elapsed);
+  }
+  let _ = mmio_write_u32(irq_mask_total_us, wrapping_add(mmio_read_u32(irq_mask_total_us), elapsed));
+  return mmio_write_u32(irq_mask_count, wrapping_add(mmio_read_u32(irq_mask_count), 1 as u32));
+}

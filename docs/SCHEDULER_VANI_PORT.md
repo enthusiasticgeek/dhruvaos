@@ -1,6 +1,6 @@
 # Plan: move the scheduler from ARMv6 asm into vani
 
-Status: Phases 1-2 done (2026-12-03); Phases 3-7 planned. It follows
+Status: Phases 1-4 done (2026-12-03); Phases 5-7 planned. It follows
 the standing rule that all DhruvaOS logic is vani, with asm only for true
 CPU primitives.
 
@@ -139,13 +139,28 @@ As built:
   must not regress: wake lateness ≤ 100 µs outside ceiling blocking, and
   `latency show` must not report kernel-mode IRQs.
 
-**Phase 3: sleep.**
+**Phase 3: sleep.** DONE 2026-12-03.
+- `core/sched_sleep.vani` has three functions: `sched_sleep_prepare`
+  (sleep_until, sp_table, heartbeat, last-outgoing, the mask-start stamp,
+  the reschedule count), `sched_sleep_diag` (the gated print) and
+  `sched_mask_account` (masked-time statistics).
+- `irq_mask_start_us` and `sleep_ticks_diag_last_outgoing` moved to vani
+  statics. The frame save, pick, restore and return stay asm.
 - `task_sleep_ticks_impl` shrinks to: save context, call
   `sched_sleep(ticks)` (vani: `sleep_until`, heartbeat stamps, the
   watchdog-eviction check, diagnostics, then pick), restore.
 - `sleep_ticks_diag_print` and the other prints move to vani.
 
-**Phase 4: priority ceiling.** `dhruva_prio_lock/unlock` logic to vani
+**Phase 4: priority ceiling.** DONE 2026-12-03.
+- `core/sched_prio.vani` holds `dhruva_prio_lock_impl` and
+  `dhruva_prio_unlock_impl`. They use the same names and contract
+  (called from swi_do_prio_*), statement for statement, with IRQ+FIQ
+  masked.
+- Board (net54, phases 3+4):
+  - deadline misses 0, stuck tasks 0;
+  - mutex handoff 24 µs, masked worst 17 µs;
+  - SWI fast path worst 3 µs, average 1 µs;
+  - tick average 17 µs, IRQ dispatch worst 37 µs. `dhruva_prio_lock/unlock` logic to vani
 (`eff_prio`, `ceiling_depth`, re-pick on unlock).
 
 **Phase 5: mutexes with priority inheritance.** This is the riskiest

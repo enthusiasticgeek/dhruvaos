@@ -1,0 +1,48 @@
+// kernel/core/sched_prio.vani -- the priority-ceiling lock (immediate
+// priority ceiling protocol), scheduler port phase 4
+// (docs/SCHEDULER_VANI_PORT.md).
+//
+// The SWI handlers swi_do_prio_lock / swi_do_prio_unlock
+// (kernel/arch/armv6/swi_entry.S) call these with the caller's argument in
+// r0, time them (swi_fast_measure_*) and return to user mode. Same names and
+// AAPCS contract as the asm they replace; statement for statement the same
+// effect, with IRQ+FIQ masked across the update (restored to the caller's
+// prior state, as the asm's mrs/cpsid/msr did).
+//
+// Lock: the running task's effective priority becomes the lock's ceiling
+// and its ceiling depth grows by one (nesting). No reschedule: holding a
+// ceiling can only raise the running task's priority.
+// Unlock: the depth shrinks by one (never below 0); only when the outermost
+// ceiling is released does the effective priority return to `base`, which
+// the caller passes (the task knows its own base priority statically).
+
+#[no_mangle]
+#[no_heap]
+#[bounded_stack(bytes = 128)]
+fn dhruva_prio_lock_impl(ceiling: u32) -> i64 {
+  let tok: u32 = cpu_mask_if();
+  let _ = mmio_write_u32(prio_lock_count, wrapping_add(mmio_read_u32(prio_lock_count), 1 as u32));
+  let slot: i64 = ((mmio_read_u32(current_task) & (15 as u32)) as i64) << 2;
+  let _ = mmio_write_u32(wrapping_add(eff_prio_table, slot), ceiling);
+  let d: i64 = wrapping_add(ceiling_depth_table, slot);
+  let _ = mmio_write_u32(d, wrapping_add(mmio_read_u32(d), 1 as u32));
+  let _ = cpu_restore_if(tok);
+  return 0;
+}
+
+#[no_mangle]
+#[no_heap]
+#[bounded_stack(bytes = 128)]
+fn dhruva_prio_unlock_impl(base: u32) -> i64 {
+  let tok: u32 = cpu_mask_if();
+  let slot: i64 = ((mmio_read_u32(current_task) & (15 as u32)) as i64) << 2;
+  let d: i64 = wrapping_add(ceiling_depth_table, slot);
+  let depth: i32 = wrapping_sub(mmio_read_u32(d) as i32, 1 as i32);
+  let nd: u32 = if depth < (0 as i32) { 0 as u32 } else { depth as u32 };   // `subs; movmi #0`
+  let _ = mmio_write_u32(d, nd);
+  if nd == (0 as u32) {
+    let _ = mmio_write_u32(wrapping_add(eff_prio_table, slot), base);
+  }
+  let _ = cpu_restore_if(tok);
+  return 0;
+}

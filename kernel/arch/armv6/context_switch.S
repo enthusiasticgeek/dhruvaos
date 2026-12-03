@@ -272,8 +272,6 @@ lr_capture_ring:
  * case-interrupt-latency claim should cite, feeding test/
  * schedulability_analysis.py the same way swi_fast_worst_us/measured_
  * ctxsw_handoff_ms already do. */
-irq_mask_start_us:
-    .word 0
 
 /* Task #253 Phase 3 bug-B investigation (2026-09-19) -- see task_sleep_
  * ticks_impl's own comment at its diagnostic insertion site. .bss's
@@ -282,8 +280,6 @@ irq_mask_start_us:
  * store happens unconditionally right before `bl scheduler_pick_next`;
  * the gated read happens right after, on the same straight-line path),
  * so the initial value is never actually observed either way. */
-sleep_ticks_diag_last_outgoing:
-    .word 0
 /* Task #253 Phase 3 bug-B investigation (2026-09-19) -- caps sleep_
  * ticks_diag_print at 8 total firings, see that print's own call site
  * for the full "why". .global so kernel/arch/armv6/fiq_entry.S's own matching
@@ -1381,77 +1377,13 @@ task_sleep_ticks_impl:
     str r3, [sp, #4]                 /* pad */
     mov r3, #0
 
-    mov r4, sp                      /* r4 = this context's sp */
-    ldr r5, =current_task
-    ldr r6, [r5]
-    ldr r7, =tick_count
-    ldr r8, [r7]
-    add r8, r8, r0                  /* wake_time = tick_count + ticks;
-                                     * r0 is still the original arg --
-                                     * untouched by the explicit stores
-                                     * above, same as stmdb's own
-                                     * read-only-source-list behavior */
-    ldr r9, =sleep_until_table
-    str r8, [r9, r6, lsl #2]
-
-    ldr r9, =sp_table
-    str r4, [r9, r6, lsl #2]        /* sp_table[current] = our saved sp */
-
-    /* ROUND 2026-09-20 (RTOS true-compliance follow-up): proof-of-life
-     * stamp for the new per-thread execution-time supervision check --
-     * see task_heartbeat_last_tick_table's own header comment above for
-     * the full design. task_sleep_ticks always reaches this point (no
-     * fast/no-op path, unlike dhruva_mutex_lock below), so this stamp
-     * is unconditional. r7 still points at tick_count's own address
-     * (loaded above, never overwritten); r8 was consumed into wake_time
-     * (tick_count+ticks) already stored to sleep_until_table two lines
-     * up, so it's free to reuse -- reload the RAW tick_count fresh
-     * rather than trying to reconstruct it by subtracting r0 back out
-     * of the now-mixed wake_time value. */
-    ldr r8, [r7]
-    ldr r9, =task_heartbeat_last_tick_table
-    str r8, [r9, r6, lsl #2]
-
-    /* Task #253 Phase 3 bug-B investigation (2026-09-19, live A/B
-     * re-attempt froze solid -- HIGH/MEDIUM/IDLE all stopped advancing,
-     * not just the shell -- with task_a converted to USR mode, matching
-     * this file's own long-documented open question: this exact block-
-     * then-much-later-resume cycle "had literally never been exercised
-     * by a genuinely USR-mode-originated call before task_a's or task_
-     * b's own conversion attempts," per kernel_main.vani's own task_a
-     * setup comment). Record the OUTGOING task index into memory
-     * (cheap, unconditional, one store -- not gated, since this alone
-     * can't corrupt anything or cost meaningfully more than the
-     * existing sp_table store two lines above) so the gated print below
-     * can report it without needing r6 to survive the upcoming `bl
-     * scheduler_pick_next` (AAPCS says it should, as a callee-saved
-     * register, but this exact file has hit that assumption being wrong
-     * before -- not worth risking on a diagnostic meant to be trustworthy
-     * evidence). */
-    ldr r9, =sleep_ticks_diag_last_outgoing
-    str r6, [r9]
-
-    /* ROUND 2026-09-20: worst-case interrupt latency measurement start
-     * -- see irq_mask_worst_us's own header comment above for the full
-     * design. r0-r3/r9 are all free scratch here (r9's own last real
-     * use, the diag store, is done; `bl scheduler_pick_next` below
-     * clobbers r0-r3 anyway, its own return value arriving in r0). */
-    ldr r0, =0x20003004               /* TIMER_CLO */
-    ldr r0, [r0]
-    ldr r1, =irq_mask_start_us
-    str r0, [r1]
-
-    /* TASK #352 SCHED SHADOW MISMATCH fix: tag this as a syscall-
-     * triggered reschedule BEFORE the call -- see syscall_reschedule_
-     * count's own header comment above. r2/r3 free here (r0/r1 just
-     * loaded for the irq_mask_start_us stamp above, both already
-     * written to memory, not needed again until scheduler_pick_next's
-     * own return value lands in r0). */
-    ldr r2, =syscall_reschedule_count
-    ldr r3, [r2]
-    add r3, r3, #1
-    str r3, [r2]
-
+    /* 2026-12-03 (scheduler port phase 3): the bookkeeping is vani --
+     * sched_sleep_prepare (core/sched_sleep.vani): sleep_until, sp_table,
+     * heartbeat, last-outgoing, the masked-time start stamp and the
+     * syscall reschedule count. r0 = ticks (the SWI argument, untouched
+     * since entry), r1 = this frame's sp. */
+    mov r1, sp
+    bl sched_sleep_prepare
     bl scheduler_pick_next
     mov sp, r0
     /* DIAG continued: moved to AFTER the `mov sp, r0` stack-pointer
@@ -1492,35 +1424,7 @@ task_sleep_ticks_impl:
      * checks in kernel_main.vani. `bl` safe here: lr was already
      * clobbered by `bl scheduler_pick_next` a few lines above and
      * nothing below this block depends on it. */
-    bl log_state_get_mask
-    tst r0, #16
-    beq sleep_ticks_diag_skip
-    ldr r1, =current_task
-    ldr r1, [r1]
-    cmp r1, #0
-    bne sleep_ticks_diag_skip
-    /* Capped at 8 firings total (2026-09-19, self-caught via phase4_
-     * milestone.py): this print already delivered its verdict (task_a's
-     * own involuntary resume works; the real remaining bug is elsewhere
-     * -- see kernel_main.vani's own task_a setup comment). Left
-     * uncapped, it fires on every task_a wake cycle project-wide
-     * (~24/run measured), and its own cumulative blocking-UART cost
-     * was enough to occasionally tip tlsecho past its blind SETTLE_S
-     * budget (same class of regression as this session's own SD
-     * force_data_mode_settle finding) -- confirmed via two otherwise-
-     * identical regression runs, one clean and one with tlsecho newly
-     * failing. Capping keeps the diagnostic available (first 8 real
-     * events is ample evidence for a future investigation) without an
-     * ongoing per-run cost. */
-    ldr r2, =sleep_ticks_diag_fire_count
-    ldr r3, [r2]
-    cmp r3, #8
-    bge sleep_ticks_diag_skip
-    add r3, r3, #1
-    str r3, [r2]
-    ldr r0, =sleep_ticks_diag_last_outgoing
-    ldr r0, [r0]
-    bl sleep_ticks_diag_print
+    bl sched_sleep_diag               /* phase 3: vani (core/sched_sleep.vani) */
 sleep_ticks_diag_skip:
     bl scheduler_restore_usr_sp     /* task #253: no-op unless the task
                                      * about to resume (current_task, set
@@ -1538,26 +1442,8 @@ sleep_ticks_diag_skip:
      * r0-r12 data for the restore immediately below); and every one of
      * r0-r12 is about to be unconditionally overwritten by that same
      * restore regardless of what this code leaves in them. */
-    ldr r0, =0x20003004               /* TIMER_CLO */
-    ldr r0, [r0]
-    ldr r1, =irq_mask_start_us
-    ldr r1, [r1]
-    sub r0, r0, r1                    /* r0 = elapsed us */
-    ldr r2, =irq_mask_worst_us
-    ldr r3, [r2]
-    cmp r0, r3
-    strgt r0, [r2]
-    ldr r2, =irq_mask_total_us
-    ldr r3, [r2]
-    add r3, r3, r0
-    str r3, [r2]
-    ldr r2, =irq_mask_count
-    ldr r3, [r2]
-    add r3, r3, #1
-    str r3, [r2]
-    /* TASK #357 follow-up (2026-10-16): sentinel check -- see this
-     * file's own resume_pc_sentinel_check header comment. sp already
-     * points at r0's slot here (same as every other restore site). */
+    bl sched_mask_account             /* phase 3: vani; r0-r3/lr are scratch
+                                       * here (the final ldmia reloads all) */
     ldr r0, [sp, #56]
     ldr r1, [sp, #52]
     bl resume_pc_sentinel_check
@@ -2037,6 +1923,7 @@ resume_pc_sentinel_msg_ring:
  * "SLEEP: task_a resumed, outgoing=<hex>\n". Called only from task_
  * sleep_ticks_impl's own gated diagnostic above (current_task==0 at
  * that exact point), so the "resumed" framing is always accurate. */
+.global sleep_ticks_diag_print
 sleep_ticks_diag_print:
     push {r0, lr}
     ldr r0, =sleep_ticks_diag_msg
@@ -2092,103 +1979,7 @@ sleep_ticks_diag_msg:
  * mutex_lock/_unlock -- see kernel/arch/armv6/swi_entry.S's own trampolines
  * (syscalls #3/#4) and dhruva_prio_lock_impl/dhruva_prio_unlock_impl
  * below, which now do mask interrupts (legal there -- SVC mode). */
-.global dhruva_prio_lock_impl
-dhruva_prio_lock_impl:
-    // BUG (found live, round 53, via a genuinely corrupted UART byte
-    // stream under QEMU -- caught by power_yank.py itself failing to
-    // even decode the output, not a subtle test assertion): this used
-    // r4/r5 as scratch for the new counter increment. dhruva_prio_lock
-    // is called directly from vani-COMPILED C code (not just other
-    // hand-written asm in this file), and r4-r11 are CALLEE-SAVED
-    // under AAPCS -- the compiler is free to keep a live variable in
-    // r4 or r5 across this call, and clobbering them without saving/
-    // restoring silently corrupts whatever the caller had there. r1/r2
-    // below are safe (caller-saved scratch registers, and r2 is
-    // already reassigned by the pre-existing code right after, same
-    // pattern this function already used for r2/r3 before this fix).
-    mrs r12, cpsr
-    cpsid if
-    ldr r1, =prio_lock_count
-    ldr r2, [r1]
-    add r2, r2, #1
-    str r2, [r1]
-    ldr r2, =current_task
-    ldr r3, [r2]
-    ldr r2, =eff_prio_table
-    str r0, [r2, r3, lsl #2]
-    /* Task #253 architectural fix (2026-09-19): bump this task's own
-     * ceiling-critical-section depth -- see ceiling_depth_table's own
-     * header comment for the full "why" (scheduler_pick_next's own
-     * "ties favor incumbent" gate now reads this directly, instead of
-     * inferring "am I in a critical section" from whether eff_prio
-     * changed, which silently never worked for a task whose base_prio
-     * is already the system ceiling). A COUNTER, not a flag -- this
-     * project's own dhruva_prio_lock/unlock calls nest for real
-     * (uart_puts_bounded's own internal lock, called from inside
-     * task_a_wake_body's own explicit lock/unlock section). */
-    ldr r2, =ceiling_depth_table
-    ldr r1, [r2, r3, lsl #2]
-    add r1, r1, #1
-    str r1, [r2, r3, lsl #2]
-    msr cpsr_c, r12
-    mov r0, #0              /* return value: 0 (unused by every caller
-                              * today, but see test_compare_buffers'
-                              * comment in sdcard_state.S for why a
-                              * garbage-high-word i64 return is a real,
-                              * not just theoretical, bug class here) */
-    mov r1, #0
-    bx lr
 
-.global dhruva_prio_unlock_impl
-dhruva_prio_unlock_impl:
-    mrs r12, cpsr
-    cpsid if
-    ldr r2, =current_task
-    ldr r3, [r2]
-    /* Matching decrement -- see dhruva_prio_lock_impl's own comment
-     * above. Floored at 0 defensively (`movmi`, taken only if the
-     * subtract goes negative): should never actually happen if every
-     * lock is paired with its own unlock, but a stray extra unlock
-     * must not leave this task permanently "protected" forever instead
-     * of silently doing nothing, the way an unmatched dhruva_prio_lock
-     * call already silently does nothing harmful today. */
-    ldr r2, =ceiling_depth_table
-    ldr r1, [r2, r3, lsl #2]
-    subs r1, r1, #1
-    movmi r1, #0
-    str r1, [r2, r3, lsl #2]
-    /* RTOS audit fix (2026-10-17, networking-stack audit fork): this
-     * used to write eff_prio_table[current] = base_priority
-     * UNCONDITIONALLY, every call -- correct for a non-nested lock/
-     * unlock pair, but wrong the instant a call nests (confirmed real:
-     * ssh_real_accept/_deliver_one_frame/_server_cmd each take their
-     * OWN inner dhruva_prio_lock(2)/_unlock(3) pair around a netif_
-     * recv_frame call, while shell_dispatch()'s OUTER dhruva_prio_
-     * lock(2)/_unlock(3) wrap is still active around the whole ssh
-     * command -- kernel/kernel_main.vani:35040-35058). The inner
-     * unlock's blind write reset eff_prio_table to 3 (base) even
-     * though ceiling_depth_table[current] still correctly said "depth
-     * 1, still inside the outer section" -- silently defeating the
-     * outer lock's own mutual-exclusion guarantee for however long
-     * remained until the NEXT inner lock call or the outer unlock.
-     * Fix: only an unlock that brings depth back to 0 (i.e. the
-     * OUTERMOST one) actually restores eff_prio_table -- any unlock
-     * that still leaves depth > 0 leaves eff_prio_table exactly as
-     * the still-active enclosing lock set it, which is always correct
-     * for this project's real nesting pattern (every observed inner
-     * lock re-requests the SAME ceiling the outer one already holds).
-     * The pre-existing stray-extra-unlock defensive floor above is
-     * unaffected: that case already had depth==0 going in, so it still
-     * takes the write-eff_prio branch below exactly as before. */
-    cmp r1, #0
-    bne dhruva_prio_unlock_still_nested
-    ldr r2, =eff_prio_table
-    str r0, [r2, r3, lsl #2]
-dhruva_prio_unlock_still_nested:
-    msr cpsr_c, r12
-    mov r0, #0
-    mov r1, #0
-    bx lr
 
 /* u32 current_eff_prio() -- reads eff_prio_table[current_task]. Lets a
  * task observe its OWN effective priority live (e.g. to prove a
