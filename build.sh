@@ -221,7 +221,16 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/kernel/arch/armv6/rt_prim.S" -o "${BUILD_DIR}/rt_prim.o"
 # 2026-11-30: display/input primitives (the logic itself is vani:
 # kernel/drivers/usb/hidq.vani, kernel/app/ui/ui.vani)
-opt -passes=always-inline,mem2reg "${BUILD_DIR}/kernel_main.ll" -S -o "${BUILD_DIR}/kernel_main.inl.ll"
+# 2026-12-03: -mtriple gives opt the target datalayout (vanic's IR carries
+# none, so opt assumed 64-bit pointers and could not prove that
+# `ptrtoint ptr to i64` fits in 32 bits). With it, function-local cleanup
+# (instcombine/simplifycfg/early-cse) folds vanic's provably-dead i64
+# overflow checks on address arithmetic: buf_read_byte 12 -> 2 instructions,
+# kernel text -119 KB. Deliberately no IPO inlining, loop transforms or
+# vectorizing; MMIO stays `volatile`, so no hardware access is merged.
+opt -mtriple="${TRIPLE}" \
+  -passes='always-inline,mem2reg,instcombine<no-verify-fixpoint>,simplifycfg,early-cse' \
+  "${BUILD_DIR}/kernel_main.ll" -S -o "${BUILD_DIR}/kernel_main.inl.ll"
 llc -mtriple="${TRIPLE}" -mcpu="${CPU}" -filetype=obj -O1 \
   -function-sections -data-sections \
   "${BUILD_DIR}/kernel_main.inl.ll" -o "${BUILD_DIR}/kernel_main.o"
