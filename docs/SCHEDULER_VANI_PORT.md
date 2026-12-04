@@ -1,6 +1,6 @@
 # Plan: move the scheduler from ARMv6 asm into vani
 
-Status: Phases 1-4 done (2026-12-03); Phases 5-7 planned. It follows
+Status: Phases 1-5 done (2026-12-03); Phases 6-7 planned. It follows
 the standing rule that all DhruvaOS logic is vani, with asm only for true
 CPU primitives.
 
@@ -163,7 +163,21 @@ As built:
   - tick average 17 µs, IRQ dispatch worst 37 µs. `dhruva_prio_lock/unlock` logic to vani
 (`eff_prio`, `ceiling_depth`, re-pick on unlock).
 
-**Phase 5: mutexes with priority inheritance.** This is the riskiest
+**Phase 5: mutexes with priority inheritance.** DONE 2026-12-03.
+- `core/sched_mutex.vani` holds `sched_mutex_try_lock` (the fast path),
+  `sched_mutex_block` (the blocking bookkeeping) and `sched_mutex_unlock`.
+  The asm keeps the blocking path's frame, the pick and the return.
+- The planned host model test was replaced by the stronger Phase 2
+  pattern. Verbatim asm reference copies (`mutex_unlock_reference_asm`,
+  `mutex_block_reference_asm`) and a boot test
+  (`sched_mutex_selftest(2000)`: random valid states, unlock and block
+  compared over 125 state words) gate `sched_mutex_use_vani`.
+- Mutation-checked: an unlock tie-break change produced 321/2000
+  mismatches and fell back to asm. (A `<`→`<=` change in the inheritance
+  compare is behaviourally equivalent and correctly not flagged.)
+- Ids ≥ 4 are now refused; the asm indexed past the tables.
+- Board (net55): 29 real contentions, mutex handoff 25 µs, masked worst
+  13 µs, DharaFS commits normal, 0 stuck tasks, 0 deadline misses. This is the riskiest
 phase: the contended path blocks the caller, inheritance boosts the
 owner, and unlock hands off and restores base priority.
 - Before porting, write a host-side model test: drive random

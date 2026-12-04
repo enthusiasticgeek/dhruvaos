@@ -2044,6 +2044,26 @@ current_eff_prio:
 dhruva_mutex_lock_impl:
     mrs r1, cpsr
     cpsid if
+    /* 2026-12-03 (scheduler port phase 5): vani decides
+     * (sched_mutex_try_lock / sched_mutex_block, core/sched_mutex.vani)
+     * once sched_mutex_selftest has proven it identical to the asm
+     * reference; otherwise the original asm below runs unchanged. */
+    ldr r2, =sched_mutex_use_vani
+    ldr r2, [r2]
+    cmp r2, #0
+    beq dml_asm_fast
+    push {r0, r1, r4, lr}
+    bl sched_mutex_try_lock          /* 0 acquired, 1 contended, 2 bad id */
+    mov r2, r0
+    pop {r0, r1, r4, lr}
+    cmp r2, #1
+    beq dml_contended
+    msr cpsr_c, r1
+    cmp r2, #0
+    moveq r0, #0
+    mvnne r0, #0                     /* -1: mutex id out of range */
+    bx lr
+dml_asm_fast:
 
     ldr r2, =mutex_owner_table
     ldr r3, [r2, r0, lsl #2]
@@ -2100,6 +2120,60 @@ dml_contended:
                                        * still live in the r0 register
                                        * below) */
 
+    /* phase 5: the bookkeeping (sp_table, inheritance, waiter bit,
+     * counters, block/heartbeat stamps, sleep "forever", mask start,
+     * reschedule count) -- vani, or the verbatim asm reference */
+    mov r1, r4                       /* frame */
+    ldr r2, =sched_mutex_use_vani
+    ldr r2, [r2]
+    cmp r2, #0
+    beq 1f
+    bl sched_mutex_block             /* r0 = id, r1 = frame */
+    b 2f
+1:  ldr r2, =mutex_owner_table
+    ldr r1, [r2, r0, lsl #2]         /* owner */
+    mov r2, r4                       /* frame */
+    bl mutex_block_reference_asm     /* r0 = id, r1 = owner, r2 = frame */
+2:
+    bl scheduler_pick_next            /* IRQs stay masked straight
+                                        * through the switch -- the
+                                        * resumed frame's own spsr=0x13
+                                        * re-enables them, same as
+                                        * scheduler_switch_from_irq's
+                                        * own tail-call, which never
+                                        * explicitly re-enables either */
+    mov sp, r0
+    bl scheduler_restore_usr_sp     /* task #253: see task_sleep_ticks's
+                                     * own call site above */
+    ldmia sp!, {r0, r1}
+    msr spsr_cxsf, r0
+    /* ROUND 2026-09-20: worst-case interrupt latency measurement end --
+     * see task_sleep_ticks_impl's own matching end-stamp comment above
+     * for the full design (identical reasoning: r0-r3 free, sp/SPSR
+     * untouched). */
+    bl sched_mask_account             /* phase 3/5: vani; r0-r3/lr scratch here */
+    ldr r0, [sp, #56]
+    ldr r1, [sp, #52]
+    bl resume_pc_sentinel_check
+    ldmia sp!, {r0-r12, lr, pc}^     /* see irq_entry.S's own restore
+                                     * comment for why {lr,pc}^ replaces
+                                     * the old {lr} + subs pc,lr,#0 */
+
+/* u32 dhruva_mutex_unlock(u32 mutex_id)
+ * Always returns normally (never suspends the caller) -- push/pop
+ * r4-r9 around the whole body per AAPCS (round 53's lesson: called
+ * directly from vani-compiled C, r4-r11 are callee-saved). */
+/* Task #253 Phase 3 (2026-09-19): re-wired to dhruva_mutex_unlock_impl
+ * -- see task_sleep_ticks_impl's own comment above for the full
+ * story. */
+/* phase 5 reference for sched_mutex_selftest: the contended-lock
+ * bookkeeping exactly as dhruva_mutex_lock_impl ran it (r0 = id, r3 =
+ * owner, r4 = frame), wrapped as a callable function. */
+.global mutex_block_reference_asm
+mutex_block_reference_asm:
+    push {r4, r5, r6, r7, r8, r9, r10, lr}
+    mov r3, r1
+    mov r4, r2
     ldr r5, =current_task
     ldr r5, [r5]                     /* r5 = current_task index */
     ldr r6, =sp_table
@@ -2174,57 +2248,22 @@ dml_contended:
     add r3, r3, #1
     str r3, [r2]
 
-    bl scheduler_pick_next            /* IRQs stay masked straight
-                                        * through the switch -- the
-                                        * resumed frame's own spsr=0x13
-                                        * re-enables them, same as
-                                        * scheduler_switch_from_irq's
-                                        * own tail-call, which never
-                                        * explicitly re-enables either */
-    mov sp, r0
-    bl scheduler_restore_usr_sp     /* task #253: see task_sleep_ticks's
-                                     * own call site above */
-    ldmia sp!, {r0, r1}
-    msr spsr_cxsf, r0
-    /* ROUND 2026-09-20: worst-case interrupt latency measurement end --
-     * see task_sleep_ticks_impl's own matching end-stamp comment above
-     * for the full design (identical reasoning: r0-r3 free, sp/SPSR
-     * untouched). */
-    ldr r0, =0x20003004               /* TIMER_CLO */
-    ldr r0, [r0]
-    ldr r1, =irq_mask_start_us
-    ldr r1, [r1]
-    sub r0, r0, r1
-    ldr r2, =irq_mask_worst_us
-    ldr r3, [r2]
-    cmp r0, r3
-    strgt r0, [r2]
-    ldr r2, =irq_mask_total_us
-    ldr r3, [r2]
-    add r3, r3, r0
-    str r3, [r2]
-    ldr r2, =irq_mask_count
-    ldr r3, [r2]
-    add r3, r3, #1
-    str r3, [r2]
-    /* TASK #357 follow-up (2026-10-16): sentinel check -- see this
-     * file's own resume_pc_sentinel_check header comment. */
-    ldr r0, [sp, #56]
-    ldr r1, [sp, #52]
-    bl resume_pc_sentinel_check
-    ldmia sp!, {r0-r12, lr, pc}^     /* see irq_entry.S's own restore
-                                     * comment for why {lr,pc}^ replaces
-                                     * the old {lr} + subs pc,lr,#0 */
+    pop {r4, r5, r6, r7, r8, r9, r10, lr}
+    bx lr
 
-/* u32 dhruva_mutex_unlock(u32 mutex_id)
- * Always returns normally (never suspends the caller) -- push/pop
- * r4-r9 around the whole body per AAPCS (round 53's lesson: called
- * directly from vani-compiled C, r4-r11 are callee-saved). */
-/* Task #253 Phase 3 (2026-09-19): re-wired to dhruva_mutex_unlock_impl
- * -- see task_sleep_ticks_impl's own comment above for the full
- * story. */
+/* phase 5 dispatcher: vani (sched_mutex_unlock) once the boot self-test
+ * passed, else the original asm (now mutex_unlock_reference_asm). Tail calls:
+ * r0 = mutex id passes straight through. */
 .global dhruva_mutex_unlock_impl
 dhruva_mutex_unlock_impl:
+    ldr r12, =sched_mutex_use_vani
+    ldr r12, [r12]
+    cmp r12, #0
+    beq mutex_unlock_reference_asm
+    b sched_mutex_unlock
+
+.global mutex_unlock_reference_asm
+mutex_unlock_reference_asm:
     stmdb sp!, {r4-r9, lr}
     mrs r1, cpsr
     cpsid if
