@@ -1418,7 +1418,7 @@ fn shell_dispatch_sshkey(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> 
     return 0;
   }
   if cmd_end >= line_len {
-    let _ = uart_puts("usage: sshkey add <uid> <64-hex-char-ed25519-pubkey> | sshkey rm <uid> | sshkey list\n");
+    let _ = uart_puts("usage: sshkey add <uid> <ssh-ed25519 AAAA...|64-hex-key> | sshkey rm <uid> | sshkey list\n");
     return 0;
   }
   let sub_start: i64 = cmd_end + 1;
@@ -1500,9 +1500,23 @@ fn shell_dispatch_sshkey(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> 
       return 0;
     }
     let key_ptr: mut ref i64 = ssh_auth_key_ptr(slot as u32);
-    let parse_status: i64 = shell_parse_hex_bytes(line_buf, key_start, key_end, key_ptr, 32);
+    let parse_status: i64 = 0 - 1;
+    if shell_word_matches(line_buf, key_start, key_end, "ssh-ed25519") == 1 {
+      // 2026-12-04: an OpenSSH public key line (ssh-ed25519 AAAA... [comment]):
+      // blob = string "ssh-ed25519", string key(32)
+      let b_start: i64 = key_end + 1;
+      let b_end: i64 = shell_find_space(line_buf, b_start, line_len);
+      let blob: mut ref i64 = dhruva_scratch_slot(90, 64);   // 90: sshkey OpenSSH blob
+      let bl: i64 = if b_start < line_len { ssh_b64_decode(line_buf, b_start, b_end - b_start, blob, 64) } else { 0 - 1 };
+      if (bl == 51) && (ssh_read_u32(blob, 0) == (11 as u32)) && (ssh_read_u32(blob, 15) == (32 as u32)) {
+        let _ = ssh_copy(key_ptr, 0, blob, 19, 32);
+        parse_status = 0;
+      }
+    } else {
+      parse_status = shell_parse_hex_bytes(line_buf, key_start, key_end, key_ptr, 32);
+    }
     if parse_status != 0 {
-      let _ = uart_puts("sshkey: key must be exactly 64 hex characters (32-byte raw Ed25519 public key)\n");
+      let _ = uart_puts("sshkey: give the key as `ssh-ed25519 AAAA...` (from id_ed25519.pub) or 64 hex characters\n");
       return 0;
     }
     let _ = ssh_auth_set_uid(slot as u32, uid as u32);
@@ -1511,7 +1525,7 @@ fn shell_dispatch_sshkey(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> 
     return 0;
   }
 
-  let _ = uart_puts("usage: sshkey add <uid> <64-hex-char-ed25519-pubkey> | sshkey rm <uid> | sshkey list\n");
+  let _ = uart_puts("usage: sshkey add <uid> <ssh-ed25519 AAAA...|64-hex-key> | sshkey rm <uid> | sshkey list\n");
   return 0;
 }
 
@@ -3805,7 +3819,7 @@ fn shell_cmd_required_cap(line_buf: mut ref i64, cmd_end: i64, line_len: i64) ->
   if shell_cmd_is(line_buf, cmd_end, "critconfig") || shell_cmd_is(line_buf, cmd_end, "wificreds") { return CAP_KEYS; }
   if (shell_cmd_is(line_buf, cmd_end, "devkey") || shell_cmd_is(line_buf, cmd_end, "crypto")) && (!ro) { return CAP_KEYS; }
   if shell_cmd_is(line_buf, cmd_end, "tlsd") && (!ro) { return CAP_KEYS | CAP_NET_ADMIN; }
-  if shell_cmd_is(line_buf, cmd_end, "sshd") || shell_cmd_is(line_buf, cmd_end, "sshtest") || shell_cmd_is(line_buf, cmd_end, "tcpsink")
+  if (shell_cmd_is(line_buf, cmd_end, "sshd") && (!ro)) || shell_cmd_is(line_buf, cmd_end, "sshtest") || shell_cmd_is(line_buf, cmd_end, "tcpsink")
      || shell_cmd_is(line_buf, cmd_end, "tcpecho") || shell_cmd_is(line_buf, cmd_end, "tlsecho") || shell_cmd_is(line_buf, cmd_end, "httpecho")
      || shell_cmd_is(line_buf, cmd_end, "mqttecho") || shell_cmd_is(line_buf, cmd_end, "udpecho") || shell_cmd_is(line_buf, cmd_end, "tcprtx") { return CAP_NET_ADMIN; }
   if (shell_cmd_is(line_buf, cmd_end, "fw") || shell_cmd_is(line_buf, cmd_end, "wifi") || shell_cmd_is(line_buf, cmd_end, "ble")) && (!ro) { return CAP_NET_ADMIN; }
@@ -3816,7 +3830,19 @@ fn shell_cmd_required_cap(line_buf: mut ref i64, cmd_end: i64, line_len: i64) ->
 fn shell_lowest_cap(caps: u32) -> u32 { return caps & wrapping_sub(0 as u32, caps); }
 
 // One command line, from the UART shell or an SSH session (2026-12-04).
+// ping/nslookup read frames themselves: they take the network for their
+// duration (net owner token, kernel/core/state/scratch_state.vani) so an
+// idle sshd listener does not swallow their replies.
 fn shell_exec_line(line_buf: mut ref i64, line_len: i64) -> i64 {
+  let ce: i64 = shell_find_space(line_buf, 0, line_len);
+  let netcmd: bool = (shell_word_matches(line_buf, 0, ce, "ping") == 1) || (shell_word_matches(line_buf, 0, ce, "nslookup") == 1);
+  let had: bool = netif_owner_is_me();
+  if netcmd && (!had) { let _ = netif_fg_session_set(1 as u32); }
+  let r: i64 = shell_exec_line_body(line_buf, line_len);
+  if netcmd && (!had) { let _ = netif_fg_session_set(0 as u32); }
+  return r;
+}
+fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
   let cmd_end: i64 = shell_find_space(line_buf, 0, line_len);
   let need_cap: u32 = shell_cmd_required_cap(line_buf, cmd_end, line_len);
   if (need_cap != (0 as u32)) && (!cred_has_cap(need_cap)) {
@@ -6327,7 +6353,15 @@ fn shell_exec_line(line_buf: mut ref i64, line_len: i64) -> i64 {
     if CONFIG_SSH == 0 {
       return shell_feature_off("sshd", "CONFIG_SSH");
     }
-    return ssh_real_server_cmd();
+    // 2026-12-04: the SSH daemon (net/sshd.vani): start | stop | status | fingerprint
+    if cmd_end < line_len {
+      let ss: i64 = cmd_end + 1;
+      let se: i64 = shell_find_space(line_buf, ss, line_len);
+      if shell_word_matches(line_buf, ss, se, "start") == 1 { let _ = sshd_set_enabled(1); let _ = seclog_event(SEC_CONFIG_CHANGE, 9 as u32, 1 as u32); }
+      if shell_word_matches(line_buf, ss, se, "stop") == 1 { let _ = sshd_set_enabled(0); let _ = seclog_event(SEC_CONFIG_CHANGE, 9 as u32, 0 as u32); }
+      if shell_word_matches(line_buf, ss, se, "fingerprint") == 1 { let _ = ssh_print_host_fingerprint(); }
+    }
+    return sshd_status_print();
   }
   if shell_word_matches(line_buf, 0, cmd_end, "usbstat") == 1 {
     let _ = uart_puts("usbstat: GUSBCFG/GAHBCFG reverts re-asserted=");

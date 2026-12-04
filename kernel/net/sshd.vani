@@ -1,0 +1,945 @@
+// kernel/net/sshd.vani -- SSH server daemon (2026-12-04).
+//
+// Replaces the scripted one-shot `sshd` (net/ssh.vani ssh_real_*), which
+// expected the client's messages in one fixed order -- a real OpenSSH
+// client sends `none` auth first, EXT_INFO, keepalives... -- and could only
+// answer one `exec` with a fixed line. This is a message-driven server:
+//
+//   transport   SSH-2.0 over net/tlsd.vani's byte stream (reliable MSS
+//               segments with retransmission, out-of-order reassembly)
+//   key exch.   mlkem768x25519-sha256 (hybrid post-quantum, OpenSSH 9.9+
+//               default) or curve25519-sha256; host key ssh-ed25519 from
+//               the device key; strict KEX (kex-strict-s-v00@openssh.com,
+//               the Terrapin countermeasure: sequence numbers reset at
+//               NEWKEYS, nothing but KEX messages before it)
+//   cipher      chacha20-poly1305@openssh.com (vendor/ssh)
+//   auth        publickey ssh-ed25519 only (keys: `sshkey`, persisted under
+//               the device key); user "root" or a decimal uid; at most
+//               SSHD_MAX_AUTH tries and SSHD_AUTH_GRACE_US to log in
+//   channels    one "session": pty-req, shell (line editor with echo when a
+//               pty was requested), exec, env/window-change ignored;
+//               port forwarding, X11, agent and subsystems refused
+//   commands    run through the shell (shell_exec_line) as the logged-in
+//               user's credentials, output captured per task; commands
+//               that take over the network are refused inside a session
+//   limits      one session at a time, idle timeout, every login/failure
+//               in the security log
+//
+// The daemon task listens only while it owns the network (netif owner
+// token) and steps aside whenever another task wants it, so a console
+// `kernelupload net` always gets through (and `sshd stop` ends a session).
+// All parsing of client data is bounds-checked here; vendor/ssh is used
+// only for its crypto and packet primitives, after the lengths are valid.
+
+const SSHD_PORT: u32 = 22;
+const SSHD_MAX_PKT: i64 = 8192;       // largest packet accepted (KEX init is ~1.2 KB)
+const SSHD_WIN: i64 = 32768;          // our receive window
+const SSHD_MAX_DATA: i64 = 4096;      // largest CHANNEL_DATA we accept / send
+const SSHD_MAX_AUTH: i64 = 6;
+const SSHD_AUTH_GRACE_US: u32 = 60000000;
+const SSHD_IDLE_US: u32 = 600000000;  // 10 min without a packet
+const SSHD_LINE_MAX: i64 = 200;
+const SSHD_CAP_OUT: i64 = 16384;      // captured command output
+
+// heap layout (one allocation, sshd_mem)
+const SM_PIN: i64 = 0;          // received packet, 8192 + 64
+const SM_PAY: i64 = 8256;       // its payload, 8192
+const SM_POUT: i64 = 16448;     // payload being sent, 8192
+const SM_WIRE: i64 = 24640;     // outgoing packet, 8192 + 64
+const SM_IC: i64 = 32896;       // client KEXINIT payload, 4096
+const SM_IS: i64 = 36992;       // our KEXINIT payload, 512
+const SM_VC: i64 = 37504;       // client version, 256
+const SM_VS: i64 = 37760;       // our version, 64
+const SM_EK: i64 = 37824;       // client C_INIT (ek || x25519), 1216
+const SM_SREPLY: i64 = 39040;   // our S_REPLY (ct || x25519) / Q_S, 1120
+const SM_KS: i64 = 40160;       // host key blob, 64
+const SM_SIG: i64 = 40224;      // signature blob, 128
+const SM_KENC: i64 = 40352;     // encoded K (string or mpint), 64
+const SM_KEYS: i64 = 40416;     // c2s 64 @0, s2c 64 @64
+const SM_SID: i64 = 40544;      // session id 32
+const SM_H: i64 = 40576;        // exchange hash 32
+const SM_SMALL: i64 = 40608;    // 16 x 64-byte scratch
+const SM_LINE: i64 = 41632;     // input line, 256
+const SM_CAP: i64 = 41888;      // captured output, 16384
+const SM_CRLF: i64 = 58272;     // output with CRLF, 4096 + 64
+const SM_SIZE: i64 = 62432;
+
+// small slots
+const SS_HOSTPRIV: i64 = 0;
+const SS_HOSTPUB: i64 = 1;
+const SS_XPRIV: i64 = 2;
+const SS_XPUB: i64 = 3;
+const SS_XPEER: i64 = 4;
+const SS_XSS: i64 = 5;
+const SS_KEMM: i64 = 6;
+const SS_KEMSS: i64 = 7;
+const SS_KSRC: i64 = 8;        // kem_ss || x_ss (64)
+const SS_COOKIE: i64 = 9;
+const SS_BASE: i64 = 10;
+const SS_TMP: i64 = 11;
+
+// state words
+const SV_ENC: i64 = 0;          // 1 once keys are active (per direction below)
+const SV_ENC_IN: i64 = 1;
+const SV_ENC_OUT: i64 = 2;
+const SV_SEQ_IN: i64 = 3;
+const SV_SEQ_OUT: i64 = 4;
+const SV_STRICT: i64 = 5;
+const SV_PLEN: i64 = 6;         // received payload length
+const SV_PERR: i64 = 7;         // parse error flag
+const SV_UID: i64 = 8;          // authenticated uid, -1 none
+const SV_PEER_CHAN: i64 = 9;
+const SV_CHAN_OPEN: i64 = 10;
+const SV_RWIN: i64 = 11;        // peer's window for our data
+const SV_RMAX: i64 = 12;        // peer's max packet
+const SV_LWIN: i64 = 13;        // our remaining window
+const SV_PTY: i64 = 14;
+const SV_SHELL: i64 = 15;
+const SV_LINE_LEN: i64 = 16;
+const SV_ESC: i64 = 17;
+const SV_LAST_CR: i64 = 18;
+const SV_DONE: i64 = 19;
+const SV_LAST_RX_US: i64 = 20;
+const SV_KEX_MODE: i64 = 21;    // 1 curve25519, 2 mlkem768x25519
+const SV_AUTH_TRIES: i64 = 22;
+const SV_ENABLED: i64 = 23;
+const SV_SESSIONS: i64 = 24;
+const SV_STOP: i64 = 25;
+const SV_SKIP_GUESS: i64 = 26;
+const SV_KENC_LEN: i64 = 27;
+const SV_IC_LEN: i64 = 28;
+const SV_IS_LEN: i64 = 29;
+const SV_VC_LEN: i64 = 30;
+const SV_VS_LEN: i64 = 31;
+const SV_KS_LEN: i64 = 32;
+const SV_ACTIVE: i64 = 33;
+const SV_TASK: i64 = 34;
+const SV_STARTED_US: i64 = 35;
+
+static SSHD_STATE: [u8; 160];   // 40 words
+static SSHD_MEMP: [u8; 4];
+
+fn sv(i: i64) -> i64 { return mmio_read_u32(SSHD_STATE + i * 4) as i64; }
+fn sv_set(i: i64, v: i64) -> i64 { return mmio_write_u32(SSHD_STATE + i * 4, (v & 0xFFFFFFFF) as u32); }
+fn sm() -> i64 { return mmio_read_u32(SSHD_MEMP) as i64; }
+fn smp(off: i64) -> mut ref i64 { return addr_ref(sm() + off); }
+fn sss(slot: i64) -> mut ref i64 { return addr_ref(sm() + SM_SMALL + slot * 64); }
+
+// ---- bounds-checked payload reads (SM_PAY, length SV_PLEN) -------------
+fn pin_ok(off: i64, n: i64) -> bool {
+  if (off < 0) || (n < 0) || ((off + n) > sv(SV_PLEN)) { let _ = sv_set(SV_PERR, 1); return false; }
+  return true;
+}
+fn pin_u8(off: i64) -> u32 { if !pin_ok(off, 1) { return 0 as u32; } return buf_read_byte(smp(SM_PAY), off as u32); }
+fn pin_u32(off: i64) -> u32 { if !pin_ok(off, 4) { return 0 as u32; } return ssh_read_u32(smp(SM_PAY), off); }
+// a string field at off: its length (checked against the payload), or -1
+fn pin_strlen(off: i64) -> i64 {
+  let n: i64 = pin_u32(off) as i64;
+  if !pin_ok(off + 4, n) { return 0 - 1; }
+  return n;
+}
+fn pin_streq(off: i64, n: i64, s: Str) -> bool {
+  let sl: i64 = str_len_bytes(s);
+  if (n != sl) || (!pin_ok(off, n)) { return false; }
+  let i: i64 = 0;
+  while i < n {
+    if buf_read_byte(smp(SM_PAY), (off + i) as u32) != (str_byte_at(s, i) as u32) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+// does the comma-separated name-list at [off, off+n) contain s?
+fn pin_nl_has(off: i64, n: i64, s: Str) -> bool {
+  let i: i64 = off;
+  let end: i64 = off + n;
+  while i < end {
+    let j: i64 = i;
+    while (j < end) && (buf_read_byte(smp(SM_PAY), j as u32) != (44 as u32)) { j = j + 1; }
+    if pin_streq(i, j - i, s) { return true; }
+    i = j + 1;
+  }
+  return false;
+}
+
+// ---- output payload builder (SM_POUT) ----------------------------------
+fn po_u8(off: i64, v: u32) -> i64 { return ssh_write_u8(smp(SM_POUT), off, v); }
+fn po_u32(off: i64, v: u32) -> i64 { return ssh_write_u32(smp(SM_POUT), off, v); }
+fn po_str(off: i64, s: Str) -> i64 { return ssh_write_namelist_literal(smp(SM_POUT), off, s); }
+fn po_bytes(off: i64, src: mut ref i64, src_off: i64, n: i64) -> i64 {
+  let o: i64 = po_u32(off, n as u32);
+  return ssh_copy(smp(SM_POUT), o, src, src_off, n);
+}
+
+// ---- packets --------------------------------------------------------------
+fn sshd_keys_c2s_main() -> [u8; 32] { return ssh_load32_off(smp(SM_KEYS), 0); }
+fn sshd_keys_c2s_hdr() -> [u8; 32] { return ssh_load32_off(smp(SM_KEYS), 32); }
+fn sshd_keys_s2c_main() -> [u8; 32] { return ssh_load32_off(smp(SM_KEYS), 64); }
+fn sshd_keys_s2c_hdr() -> [u8; 32] { return ssh_load32_off(smp(SM_KEYS), 96); }
+
+fn sshd_send(my_mac: mut ref i64, plen: i64) -> i64 {
+  let seq: u32 = sv(SV_SEQ_OUT) as u32;
+  let n: i64 = 0;
+  if sv(SV_ENC_OUT) == 1 {
+    let mk: [u8; 32] = sshd_keys_s2c_main();
+    let hk: [u8; 32] = sshd_keys_s2c_hdr();
+    n = ssh_build_enc_packet(ref mk, ref hk, seq, smp(SM_POUT), plen, smp(SM_WIRE));
+  } else {
+    n = ssh_build_raw_packet(smp(SM_POUT), plen, smp(SM_WIRE));
+  }
+  let _ = sv_set(SV_SEQ_OUT, wrapping_add(seq, 1 as u32) as i64);
+  return stream_send(my_mac, smp(SM_WIRE), 0, n);
+}
+
+// next packet's payload into SM_PAY (length SV_PLEN): payload length,
+// -1 timeout / closed, -2 protocol or integrity error
+fn sshd_recv(my_mac: mut ref i64, timeout_us: u32) -> i64 {
+  if stream_wait(my_mac, 4, timeout_us) == 0 { return 0 - 1; }
+  let pin: mut ref i64 = smp(SM_PIN);
+  let k: i64 = 0;
+  while k < 4 { let _ = buf_write_byte(pin, k as u32, stream_byte(k)); k = k + 1; }
+  let seq: u32 = sv(SV_SEQ_IN) as u32;
+  let enc: bool = sv(SV_ENC_IN) == 1;
+  let plen: i64 = 0;
+  if enc {
+    let hk: [u8; 32] = sshd_keys_c2s_hdr();
+    plen = ssh_peek_enc_length(ref hk, seq, pin);
+  } else {
+    plen = ssh_read_u32(pin, 0) as i64;
+  }
+  // chacha20-poly1305 aligns the packet length itself to 8 (the length
+  // field is separate); raw packets align length field + packet
+  if (plen < 8) || (plen > (SSHD_MAX_PKT - 20)) { return 0 - 2; }
+  if enc && ((plen % 8) != 0) { return 0 - 2; }
+  if (!enc) && (((plen + 4) % 8) != 0) { return 0 - 2; }
+  let total: i64 = 4 + plen + (if enc { 16 } else { 0 });
+  if stream_wait(my_mac, total, timeout_us) == 0 { return 0 - 1; }
+  let _ = stream_take(pin, 0, total);
+  let paylen: i64 = 0;
+  if enc {
+    let mk: [u8; 32] = sshd_keys_c2s_main();
+    let hk2: [u8; 32] = sshd_keys_c2s_hdr();
+    paylen = ssh_decrypt_enc_packet(ref mk, ref hk2, seq, pin, total, smp(SM_PAY));
+    if paylen < 1 { return 0 - 2; }   // bad MAC, or padding beyond the packet
+  } else {
+    let pad: i64 = buf_read_byte(pin, 4 as u32) as i64;
+    if (pad < 4) || (pad > (plen - 2)) { return 0 - 2; }
+    paylen = plen - 1 - pad;
+    let _ = ssh_copy(smp(SM_PAY), 0, pin, 5, paylen);
+  }
+  let _ = sv_set(SV_SEQ_IN, wrapping_add(seq, 1 as u32) as i64);
+  let _ = sv_set(SV_PLEN, paylen);
+  let _ = sv_set(SV_PERR, 0);
+  let _ = sv_set(SV_LAST_RX_US, timer_now_us() as i64);
+  return paylen;
+}
+
+fn sshd_disconnect(my_mac: mut ref i64, reason: u32, why: Str) -> i64 {
+  let o: i64 = po_u8(0, 1 as u32);
+  o = po_u32(o, reason);
+  o = po_str(o, why);
+  o = po_str(o, "");
+  let _ = sshd_send(my_mac, o);
+  let _ = uart_puts("sshd: disconnect: ");
+  let _ = uart_puts(why);
+  let _ = uart_puts("\n");
+  let _ = sv_set(SV_DONE, 1);
+  return 0 - 1;
+}
+
+// ---- key exchange -----------------------------------------------------
+fn sshd_build_kexinit() -> i64 {
+  let o: i64 = po_u8(0, 20 as u32);
+  o = ssh_copy(smp(SM_POUT), o, sss(SS_COOKIE), 0, 16);
+  o = po_str(o, "mlkem768x25519-sha256,curve25519-sha256,curve25519-sha256@libssh.org,kex-strict-s-v00@openssh.com");
+  o = po_str(o, "ssh-ed25519");
+  o = po_str(o, "chacha20-poly1305@openssh.com");
+  o = po_str(o, "chacha20-poly1305@openssh.com");
+  o = po_str(o, "hmac-sha2-256");
+  o = po_str(o, "hmac-sha2-256");
+  o = po_str(o, "none");
+  o = po_str(o, "none");
+  o = po_str(o, "");
+  o = po_str(o, "");
+  o = po_u8(o, 0 as u32);
+  o = po_u32(o, 0 as u32);
+  let _ = ssh_copy(smp(SM_IS), 0, smp(SM_POUT), 0, o);
+  let _ = sv_set(SV_IS_LEN, o);
+  return o;
+}
+
+// parse the client's KEXINIT (in SM_PAY): pick the KEX, check the rest. 0 ok
+fn sshd_parse_kexinit() -> i64 {
+  let plen: i64 = sv(SV_PLEN);
+  if plen > 4096 { return 0 - 1; }
+  let _ = ssh_copy(smp(SM_IC), 0, smp(SM_PAY), 0, plen);
+  let _ = sv_set(SV_IC_LEN, plen);
+  let off: i64 = 17;
+  let lists: [i64; 10] = [0 as i64; 10];
+  let lens: [i64; 10] = [0 as i64; 10];
+  let i: i64 = 0;
+  while i < 10 {
+    let n: i64 = pin_strlen(off);
+    if n < 0 { return 0 - 2; }
+    lists[i] = off + 4;
+    lens[i] = n;
+    off = off + 4 + n;
+    i = i + 1;
+  }
+  let follows: u32 = pin_u8(off);
+  if sv(SV_PERR) == 1 { return 0 - 2; }
+  // the CLIENT's first supported choice wins (RFC 4253 7.1)
+  let mode: i64 = 0;
+  let p: i64 = lists[0];
+  let end: i64 = lists[0] + lens[0];
+  let first: bool = true;
+  let first_ok: bool = false;
+  while (p < end) && (mode == 0) {
+    let q: i64 = p;
+    while (q < end) && (buf_read_byte(smp(SM_PAY), q as u32) != (44 as u32)) { q = q + 1; }
+    if pin_streq(p, q - p, "mlkem768x25519-sha256") { mode = 2; }
+    if pin_streq(p, q - p, "curve25519-sha256") || pin_streq(p, q - p, "curve25519-sha256@libssh.org") { mode = 1; }
+    if first { first_ok = mode != 0; first = false; }
+    p = q + 1;
+  }
+  if mode == 0 { return 0 - 3; }
+  let _ = sv_set(SV_KEX_MODE, mode);
+  let _ = sv_set(SV_STRICT, if pin_nl_has(lists[0], lens[0], "kex-strict-c-v00@openssh.com") { 1 } else { 0 });
+  if !pin_nl_has(lists[1], lens[1], "ssh-ed25519") { return 0 - 4; }
+  if (!pin_nl_has(lists[2], lens[2], "chacha20-poly1305@openssh.com")) || (!pin_nl_has(lists[3], lens[3], "chacha20-poly1305@openssh.com")) { return 0 - 5; }
+  if (!pin_nl_has(lists[6], lens[6], "none")) || (!pin_nl_has(lists[7], lens[7], "none")) { return 0 - 6; }
+  // a wrong first-KEX guess: its packet must be ignored
+  let _ = sv_set(SV_SKIP_GUESS, if (follows != (0 as u32)) && (!first_ok) { 1 } else { 0 });
+  return 0;
+}
+
+fn sshd_all_zero(b: mut ref i64, n: i64) -> bool {
+  let acc: u32 = 0 as u32;
+  let i: i64 = 0;
+  while i < n { acc = acc | buf_read_byte(b, i as u32); i = i + 1; }
+  return acc == (0 as u32);
+}
+
+// KEX_ECDH_INIT / KEX_HYBRID_INIT (30) in SM_PAY -> reply 31. 0 ok
+fn sshd_kex_reply(my_mac: mut ref i64) -> i64 {
+  let mode: i64 = sv(SV_KEX_MODE);
+  let qlen: i64 = pin_strlen(1);
+  let want: i64 = if mode == 2 { MLKEM3_EK_LEN + 32 } else { 32 };
+  if qlen != want { return 0 - 1; }
+  let _ = ssh_copy(smp(SM_EK), 0, smp(SM_PAY), 5, qlen);
+  // our X25519 share (fresh per connection)
+  let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), sss(SS_XPRIV), 32);
+  let _ = tls_x25519_basepoint_heap(sss(SS_BASE));
+  let _ = x25519_scalarmult_heap(sss(SS_XPRIV), sss(SS_BASE), sss(SS_XPUB));
+  let _ = ssh_copy(sss(SS_XPEER), 0, smp(SM_EK), qlen - 32, 32);
+  let _ = x25519_scalarmult_heap(sss(SS_XPRIV), sss(SS_XPEER), sss(SS_XSS));
+  if sshd_all_zero(sss(SS_XSS), 32) { return 0 - 2; }   // low-order point
+  let reply_len: i64 = 32;
+  let kl: i64 = 0;
+  if mode == 2 {
+    // K = SHA256(ML-KEM shared secret || X25519 shared secret), as a string
+    let _ = mlkem_init();
+    let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), sss(SS_KEMM), 32);
+    if mlkem768_encaps(smp(SM_EK), sss(SS_KEMM), sss(SS_KEMSS), smp(SM_SREPLY)) != 0 { return 0 - 3; }
+    let _ = ssh_copy(smp(SM_SREPLY), MLKEM3_CT_LEN, sss(SS_XPUB), 0, 32);
+    reply_len = MLKEM3_CT_LEN + 32;
+    let _ = ssh_copy(sss(SS_KSRC), 0, sss(SS_KEMSS), 0, 32);
+    let _ = ssh_copy(sss(SS_KSRC), 32, sss(SS_XSS), 0, 32);
+    let _ = sha256_hash(sss(SS_KSRC), 64, sss(SS_TMP));
+    kl = ssh_write_string_heap(smp(SM_KENC), 0, sss(SS_TMP), 32);
+  } else {
+    let _ = ssh_copy(smp(SM_SREPLY), 0, sss(SS_XPUB), 0, 32);
+    kl = ssh_write_mpint_heap(smp(SM_KENC), 0, sss(SS_XSS), 0, 32);
+  }
+  let _ = sv_set(SV_KENC_LEN, kl);
+  // host key + exchange hash H
+  let _ = ssh_host_seed_load(sss(SS_HOSTPRIV));
+  let _ = ed25519_secret_to_public_heap(sss(SS_HOSTPRIV), sss(SS_HOSTPUB));
+  let hp: [u8; 32] = ssh_load32(sss(SS_HOSTPUB));
+  let ksl: i64 = ssh_build_ed25519_hostkey_blob(ref hp, smp(SM_KS));
+  let _ = sv_set(SV_KS_LEN, ksl);
+  let ctx: Sha256Ctx = sha256_init();
+  ctx = ssh_sha256_stream_string(ctx, smp(SM_VC), 0, sv(SV_VC_LEN));
+  ctx = ssh_sha256_stream_string(ctx, smp(SM_VS), 0, sv(SV_VS_LEN));
+  ctx = ssh_sha256_stream_string(ctx, smp(SM_IC), 0, sv(SV_IC_LEN));
+  ctx = ssh_sha256_stream_string(ctx, smp(SM_IS), 0, sv(SV_IS_LEN));
+  ctx = ssh_sha256_stream_string(ctx, smp(SM_KS), 0, ksl);
+  ctx = ssh_sha256_stream_string(ctx, smp(SM_EK), 0, qlen);
+  ctx = ssh_sha256_stream_string(ctx, smp(SM_SREPLY), 0, reply_len);
+  ctx = ssh_sha256_stream_update(ctx, smp(SM_KENC), 0, kl);
+  let h: [u8; 32] = sha256_finalize(ref ctx);
+  let hi: i64 = 0;
+  while hi < 32 { let _ = buf_write_byte(smp(SM_H), hi as u32, h[hi] as u32); hi = hi + 1; }
+  let _ = ssh_copy(smp(SM_SID), 0, smp(SM_H), 0, 32);   // first (only) KEX: session id = H
+  let _ = ed25519_sign_heap(sss(SS_HOSTPRIV), smp(SM_H), 32, sss(SS_TMP));
+  let sig: [u8; 64] = ssh_load64(sss(SS_TMP));
+  let sgl: i64 = ssh_build_ed25519_sigblob(ref sig, smp(SM_SIG));
+  // wipe the secrets we no longer need
+  let z: i64 = 0;
+  while z < 32 { let _ = buf_write_byte(sss(SS_HOSTPRIV), z as u32, 0 as u32); let _ = buf_write_byte(sss(SS_XPRIV), z as u32, 0 as u32); z = z + 1; }
+  let o: i64 = po_u8(0, 31 as u32);
+  o = po_bytes(o, smp(SM_KS), 0, ksl);
+  o = po_bytes(o, smp(SM_SREPLY), 0, reply_len);
+  o = po_bytes(o, smp(SM_SIG), 0, sgl);
+  let _ = sshd_send(my_mac, o);
+  // NEWKEYS out: from here our direction is encrypted
+  let _ = po_u8(0, 21 as u32);
+  let _ = sshd_send(my_mac, 1);
+  let _ = sshd_derive(67 as u32, 0);    // 'C' client -> server
+  let _ = sshd_derive(68 as u32, 64);   // 'D' server -> client
+  let _ = sv_set(SV_ENC_OUT, 1);
+  if sv(SV_STRICT) == 1 { let _ = sv_set(SV_SEQ_OUT, 0); }
+  return 0;
+}
+
+// RFC 4253 7.2: K1 = HASH(K || H || letter || session_id), K2 = HASH(K || H || K1)
+fn sshd_derive(letter: u32, at: i64) -> i64 {
+  let c0: Sha256Ctx = sha256_init();
+  c0 = ssh_sha256_stream_update(c0, smp(SM_KENC), 0, sv(SV_KENC_LEN));
+  c0 = ssh_sha256_stream_update(c0, smp(SM_H), 0, 32);
+  let lb: mut ref i64 = sss(SS_TMP);
+  let _ = buf_write_byte(lb, 0 as u32, letter);
+  c0 = ssh_sha256_stream_update(c0, lb, 0, 1);
+  c0 = ssh_sha256_stream_update(c0, smp(SM_SID), 0, 32);
+  let k1: [u8; 32] = sha256_finalize(ref c0);
+  let i: i64 = 0;
+  while i < 32 { let _ = buf_write_byte(smp(SM_KEYS), (at + i) as u32, k1[i] as u32); i = i + 1; }
+  let c1: Sha256Ctx = sha256_init();
+  c1 = ssh_sha256_stream_update(c1, smp(SM_KENC), 0, sv(SV_KENC_LEN));
+  c1 = ssh_sha256_stream_update(c1, smp(SM_H), 0, 32);
+  c1 = ssh_sha256_stream_update(c1, smp(SM_KEYS), at, 32);
+  let k2: [u8; 32] = sha256_finalize(ref c1);
+  i = 0;
+  while i < 32 { let _ = buf_write_byte(smp(SM_KEYS), (at + 32 + i) as u32, k2[i] as u32); i = i + 1; }
+  return 0;
+}
+
+// version lines, KEXINITs, the KEX reply and both NEWKEYS. 0 ok
+fn sshd_handshake(my_mac: mut ref i64) -> i64 {
+  let vs: Str = "SSH-2.0-DhruvaOS_2.0";
+  let vl: i64 = str_len_bytes(vs);
+  let _ = str_copy_to_buf(vs, smp(SM_VS));
+  let _ = sv_set(SV_VS_LEN, vl);
+  let _ = str_copy_to_buf("SSH-2.0-DhruvaOS_2.0\r\n", smp(SM_WIRE));
+  let _ = stream_send(my_mac, smp(SM_WIRE), 0, vl + 2);
+  // client version: lines before "SSH-" are ignored (RFC 4253 4.2), max 255
+  let got: bool = false;
+  let tries: i64 = 0;
+  while (!got) && (tries < 8) {
+    let n: i64 = 0;
+    let eol: bool = false;
+    while (!eol) && (n < 255) {
+      if stream_wait(my_mac, n + 1, 10000000 as u32) == 0 { return 0 - 1; }
+      if stream_byte(n) == (10 as u32) { eol = true; } else { n = n + 1; }
+    }
+    if !eol { return 0 - 2; }
+    let ll: i64 = if (n > 0) && (stream_byte(n - 1) == (13 as u32)) { n - 1 } else { n };
+    let _ = stream_take(smp(SM_VC), 0, ll);
+    let _ = stream_take(smp(SM_LINE), 0, n + 1 - ll);
+    if (ll >= 8) && (buf_read_byte(smp(SM_VC), 0 as u32) == (83 as u32)) && (buf_read_byte(smp(SM_VC), 1 as u32) == (83 as u32))
+       && (buf_read_byte(smp(SM_VC), 2 as u32) == (72 as u32)) && (buf_read_byte(smp(SM_VC), 3 as u32) == (45 as u32)) {
+      if (buf_read_byte(smp(SM_VC), 4 as u32) != (50 as u32)) || (buf_read_byte(smp(SM_VC), 5 as u32) != (46 as u32)) { return 0 - 3; }   // SSH-2.0 only
+      let _ = sv_set(SV_VC_LEN, ll);
+      got = true;
+    }
+    tries = tries + 1;
+  }
+  if !got { return 0 - 4; }
+  let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), sss(SS_COOKIE), 16);
+  let kl: i64 = sshd_build_kexinit();
+  let _ = sshd_send(my_mac, kl);
+  // strict KEX: the client's FIRST packet must be its KEXINIT
+  if sshd_recv(my_mac, 20000000 as u32) < 1 { return 0 - 5; }
+  if pin_u8(0) != (20 as u32) { let _ = sshd_disconnect(my_mac, 3 as u32, "expected KEXINIT"); return 0 - 6; }
+  let pk: i64 = sshd_parse_kexinit();
+  if pk != 0 { let _ = sshd_disconnect(my_mac, 3 as u32, "no common algorithm (need mlkem768x25519-sha256 or curve25519-sha256, ssh-ed25519, chacha20-poly1305@openssh.com)"); return 0 - 10 + pk; }
+  let r: i64 = sshd_recv(my_mac, 20000000 as u32);
+  if (r >= 1) && (sv(SV_SKIP_GUESS) == 1) { r = sshd_recv(my_mac, 20000000 as u32); }
+  if r < 1 { return 0 - 7; }
+  if pin_u8(0) != (30 as u32) { let _ = sshd_disconnect(my_mac, 3 as u32, "expected the key-exchange init"); return 0 - 8; }
+  if sshd_kex_reply(my_mac) != 0 { let _ = sshd_disconnect(my_mac, 3 as u32, "key exchange failed"); return 0 - 9; }
+  if sshd_recv(my_mac, 20000000 as u32) < 1 { return 0 - 11; }
+  if pin_u8(0) != (21 as u32) { let _ = sshd_disconnect(my_mac, 3 as u32, "expected NEWKEYS"); return 0 - 12; }
+  let _ = sv_set(SV_ENC_IN, 1);
+  if sv(SV_STRICT) == 1 { let _ = sv_set(SV_SEQ_IN, 0); }
+  return 0;
+}
+
+// ---- authentication ------------------------------------------------------
+// "root" or a decimal uid; -1 otherwise
+fn sshd_user_uid(off: i64, n: i64) -> i64 {
+  if pin_streq(off, n, "root") { return 0; }
+  if (n < 1) || (n > 9) { return 0 - 1; }
+  let v: i64 = 0;
+  let i: i64 = 0;
+  while i < n {
+    let c: u32 = pin_u8(off + i);
+    if (c < (48 as u32)) || (c > (57 as u32)) { return 0 - 1; }
+    v = v * 10 + ((c - (48 as u32)) as i64);
+    i = i + 1;
+  }
+  return v;
+}
+
+fn sshd_auth_failure(my_mac: mut ref i64) -> i64 {
+  let o: i64 = po_u8(0, 51 as u32);
+  o = po_str(o, "publickey");
+  o = po_u8(o, 0 as u32);
+  return sshd_send(my_mac, o);
+}
+
+// USERAUTH_REQUEST (50) in SM_PAY. 1 = authenticated, 0 = keep going
+fn sshd_userauth(my_mac: mut ref i64) -> i64 {
+  let ul: i64 = pin_strlen(1);
+  if ul < 0 { return 0; }
+  let uo: i64 = 5;
+  let so: i64 = uo + ul;
+  let sl: i64 = pin_strlen(so);
+  if sl < 0 { return 0; }
+  let mo: i64 = so + 4 + sl;
+  let ml: i64 = pin_strlen(mo);
+  if ml < 0 { return 0; }
+  if !pin_streq(so + 4, sl, "ssh-connection") { let _ = sshd_auth_failure(my_mac); return 0; }
+  if !pin_streq(mo + 4, ml, "publickey") { let _ = sshd_auth_failure(my_mac); return 0; }   // none, password, ...: publickey only
+  let p: i64 = mo + 4 + ml;
+  let has_sig: u32 = pin_u8(p);
+  let al: i64 = pin_strlen(p + 1);
+  if al < 0 { return 0; }
+  let ao: i64 = p + 5;
+  let bo: i64 = ao + al;
+  let bl: i64 = pin_strlen(bo);
+  if bl < 0 { return 0; }
+  // key blob: string "ssh-ed25519", string key(32)
+  let uid: i64 = sshd_user_uid(uo, ul);   // uo = first byte of the user name
+  let ok_alg: bool = pin_streq(ao, al, "ssh-ed25519") && (bl == 51) && (pin_strlen(bo + 4) == 11) && pin_streq(bo + 8, 11, "ssh-ed25519") && (pin_strlen(bo + 19) == 32);
+  if (!ok_alg) || (uid < 0) {
+    let _ = sshd_auth_failure(my_mac);
+    return 0;
+  }
+  let key: mut ref i64 = sss(SS_TMP);
+  let _ = ssh_copy(key, 0, smp(SM_PAY), bo + 23, 32);
+  let authorized: bool = ssh_auth_check(uid, key) == 1;
+  if has_sig == (0 as u32) {
+    if !authorized {
+      let _ = seclog_event(SEC_AUTH_FAIL, 3 as u32, uid as u32);   // an unknown key was offered
+      let _ = sshd_auth_failure(my_mac);
+      return 0;
+    }
+    // PK_OK: the client may sign with this key
+    let o: i64 = po_u8(0, 60 as u32);
+    o = po_bytes(o, smp(SM_PAY), ao, al);
+    o = po_bytes(o, smp(SM_PAY), bo + 4, bl);
+    let _ = sshd_send(my_mac, o);
+    return 0;
+  }
+  let _ = sv_set(SV_AUTH_TRIES, sv(SV_AUTH_TRIES) + 1);
+  // signature: string(string "ssh-ed25519", string sig(64)) over
+  // string(session id) || the request up to (not incl.) the signature
+  let sgo: i64 = bo + 4 + bl;
+  let sgl: i64 = pin_strlen(sgo);
+  let sig_ok: bool = false;
+  if authorized && (sgl == 83) && (pin_strlen(sgo + 4) == 11) && pin_streq(sgo + 8, 11, "ssh-ed25519") && (pin_strlen(sgo + 19) == 64) && (sv(SV_PERR) == 0) {
+    let msg: mut ref i64 = smp(SM_POUT);   // scratch: rebuilt below before sending
+    let ml2: i64 = ssh_write_string_heap(msg, 0, smp(SM_SID), 32);
+    ml2 = ssh_copy(msg, ml2, smp(SM_PAY), 0, sgo);
+    let sg: mut ref i64 = sss(SS_KSRC);
+    let _ = ssh_copy(sg, 0, smp(SM_PAY), sgo + 23, 64);
+    sig_ok = ed25519_verify_heap(key, msg, ml2, sg) == 1;
+  }
+  if sig_ok {
+    let _ = sv_set(SV_UID, uid);
+    let _ = po_u8(0, 52 as u32);
+    let _ = sshd_send(my_mac, 1);
+    let _ = cred_set_current(uid as u32, uid as u32);
+    let _ = seclog_event(SEC_AUTH_OK, 3 as u32, uid as u32);
+    let _ = uart_puts("sshd: user ");
+    let _ = uart_put_i64(uid);
+    let _ = uart_puts(" logged in (publickey ssh-ed25519)\n");
+    return 1;
+  }
+  let _ = seclog_event(SEC_AUTH_FAIL, 3 as u32, uid as u32);
+  let _ = sshd_auth_failure(my_mac);
+  return 0;
+}
+
+// ---- session channel -----------------------------------------------------
+fn sshd_chan_send_data(my_mac: mut ref i64, src: mut ref i64, off: i64, n: i64) -> i64 {
+  let sent: i64 = 0;
+  while sent < n {
+    // respect the peer's window and packet size; wait for WINDOW_ADJUST
+    let t0: u32 = timer_now_us();
+    while (sv(SV_RWIN) <= 0) && (sv(SV_DONE) == 0) {
+      if wrapping_sub(timer_now_us(), t0) > (30000000 as u32) { return 0 - 1; }
+      if sshd_recv(my_mac, 1000000 as u32) >= 1 {
+        if pin_u8(0) == (93 as u32) { let _ = sv_set(SV_RWIN, sv(SV_RWIN) + (pin_u32(5) as i64)); }
+        if pin_u8(0) == (97 as u32) { let _ = sv_set(SV_DONE, 1); }
+      }
+    }
+    if sv(SV_DONE) == 1 { return 0 - 1; }
+    let chunk: i64 = n - sent;
+    if chunk > sv(SV_RWIN) { chunk = sv(SV_RWIN); }
+    if chunk > sv(SV_RMAX) { chunk = sv(SV_RMAX); }
+    if chunk > 2048 { chunk = 2048; }
+    let o: i64 = po_u8(0, 94 as u32);
+    o = po_u32(o, sv(SV_PEER_CHAN) as u32);
+    o = po_bytes(o, src, off + sent, chunk);
+    if sshd_send(my_mac, o) != 0 { return 0 - 1; }
+    let _ = sv_set(SV_RWIN, sv(SV_RWIN) - chunk);
+    sent = sent + chunk;
+  }
+  return 0;
+}
+fn sshd_say(my_mac: mut ref i64, s: Str) -> i64 {
+  let n: i64 = str_len_bytes(s);
+  let _ = str_copy_to_buf(s, smp(SM_CRLF));
+  return sshd_chan_send_data(my_mac, smp(SM_CRLF), 0, n);
+}
+fn sshd_chan_simple(my_mac: mut ref i64, t: u32) -> i64 {
+  let o: i64 = po_u8(0, t);
+  o = po_u32(o, sv(SV_PEER_CHAN) as u32);
+  return sshd_send(my_mac, o);
+}
+fn sshd_prompt(my_mac: mut ref i64) -> i64 {
+  return sshd_say(my_mac, if cred_current_uid() == (0 as u32) { "dhruva# " } else { "dhruva$ " });
+}
+
+// commands that take over the network cannot run inside a session (they
+// would release the network the session is using)
+fn sshd_is(line: mut ref i64, ce: i64, name: Str) -> bool { return shell_word_matches(line, 0, ce, name) == 1; }
+fn sshd_cmd_refused(line: mut ref i64, len: i64) -> bool {
+  let ce: i64 = shell_find_space(line, 0, len);
+  return sshd_is(line, ce, "kernelupload") || sshd_is(line, ce, "stage0") || sshd_is(line, ce, "tlsd") || sshd_is(line, ce, "sshd")
+      || sshd_is(line, ce, "sshtest") || sshd_is(line, ce, "ping") || sshd_is(line, ce, "nslookup") || sshd_is(line, ce, "tcpecho")
+      || sshd_is(line, ce, "tlsecho") || sshd_is(line, ce, "httpecho") || sshd_is(line, ce, "mqttecho") || sshd_is(line, ce, "udpecho")
+      || sshd_is(line, ce, "tcprtx") || sshd_is(line, ce, "tcpsink") || sshd_is(line, ce, "wifi") || sshd_is(line, ce, "usbpowercycle")
+      || sshd_is(line, ce, "usbhubpowercycle") || sshd_is(line, ce, "wificreds");
+}
+
+// run one command line from SM_LINE (len n) as the session's user; send its
+// output (CRLF when a pty was requested); returns 0
+fn sshd_run(my_mac: mut ref i64, n: i64) -> i64 {
+  if n <= 0 { return 0; }
+  if sshd_cmd_refused(smp(SM_LINE), n) {
+    return sshd_say(my_mac, "sshd: that command takes over the network -- run it from the console\r\n");
+  }
+  let _ = uart_capture_begin(smp(SM_CAP), SSHD_CAP_OUT as u32);
+  let _ = fs_lock();
+  let _ = dhruva_prio_lock(2);
+  let _ = shell_exec_line(smp(SM_LINE), n);
+  let _ = dhruva_prio_unlock(3);
+  let _ = fs_unlock();
+  let got: i64 = uart_capture_end();
+  // send, converting \n to \r\n for a terminal
+  let i: i64 = 0;
+  let o: i64 = 0;
+  while i < got {
+    let c: u32 = buf_read_byte(smp(SM_CAP), i as u32);
+    if (c == (10 as u32)) && (sv(SV_PTY) == 1) { let _ = buf_write_byte(smp(SM_CRLF), o as u32, 13 as u32); o = o + 1; }
+    let _ = buf_write_byte(smp(SM_CRLF), o as u32, c);
+    o = o + 1;
+    if o >= 4000 {
+      if sshd_chan_send_data(my_mac, smp(SM_CRLF), 0, o) != 0 { return 0 - 1; }
+      o = 0;
+    }
+    i = i + 1;
+  }
+  if o > 0 { let _ = sshd_chan_send_data(my_mac, smp(SM_CRLF), 0, o); }
+  if got >= SSHD_CAP_OUT { let _ = sshd_say(my_mac, "\r\n[output truncated]\r\n"); }
+  return 0;
+}
+
+fn sshd_echo(my_mac: mut ref i64, c: u32) -> i64 {
+  if sv(SV_PTY) != 1 { return 0; }
+  let _ = buf_write_byte(smp(SM_CRLF), 0 as u32, c);
+  return sshd_chan_send_data(my_mac, smp(SM_CRLF), 0, 1);
+}
+
+// interactive input bytes (line editor)
+fn sshd_shell_input(my_mac: mut ref i64, off: i64, n: i64) -> i64 {
+  // a private copy: sending output can receive packets (window waits),
+  // which reuses SM_PAY. SM_IC (the client KEXINIT) is free after KEX.
+  let _ = ssh_copy(smp(SM_IC), 0, smp(SM_PAY), off, n);
+  let i: i64 = 0;
+  while (i < n) && (sv(SV_DONE) == 0) {
+    let c: u32 = buf_read_byte(smp(SM_IC), i as u32);
+    let esc: i64 = sv(SV_ESC);
+    if esc == 1 { let _ = sv_set(SV_ESC, if c == (91 as u32) { 2 } else { 0 }); }
+    else { if esc == 2 { if (c >= (64 as u32)) && (c <= (126 as u32)) { let _ = sv_set(SV_ESC, 0); } }
+    else {
+      let len: i64 = sv(SV_LINE_LEN);
+      if c == (27 as u32) { let _ = sv_set(SV_ESC, 1); }
+      if (c == (13 as u32)) || ((c == (10 as u32)) && (sv(SV_LAST_CR) == 0)) {
+        let _ = sshd_say(my_mac, if sv(SV_PTY) == 1 { "\r\n" } else { "" });
+        let _ = sv_set(SV_LINE_LEN, 0);
+        if (len == 6) && (buf_read_byte(smp(SM_LINE), 0 as u32) == (108 as u32)) && (shell_word_matches(smp(SM_LINE), 0, 6, "logout") == 1) {
+          let _ = sv_set(SV_DONE, 1);
+        } else {
+          if (len == 4) && (shell_word_matches(smp(SM_LINE), 0, 4, "exit") == 1) && (cred_su_exit() != 0) {
+            let _ = sv_set(SV_DONE, 1);   // not inside su: exit ends the session
+          } else {
+            let _ = sshd_run(my_mac, len);
+          }
+        }
+        if sv(SV_DONE) == 0 { let _ = sshd_prompt(my_mac); }
+      }
+      if (c == (127 as u32)) || (c == (8 as u32)) {
+        if len > 0 {
+          let _ = sv_set(SV_LINE_LEN, len - 1);
+          if sv(SV_PTY) == 1 {
+            let _ = buf_write_byte(smp(SM_CRLF), 0 as u32, 8 as u32);
+            let _ = buf_write_byte(smp(SM_CRLF), 1 as u32, 32 as u32);
+            let _ = buf_write_byte(smp(SM_CRLF), 2 as u32, 8 as u32);
+            let _ = sshd_chan_send_data(my_mac, smp(SM_CRLF), 0, 3);
+          }
+        }
+      }
+      if c == (3 as u32) { let _ = sv_set(SV_LINE_LEN, 0); let _ = sshd_say(my_mac, "^C\r\n"); let _ = sshd_prompt(my_mac); }
+      if c == (21 as u32) { let _ = sv_set(SV_LINE_LEN, 0); let _ = sshd_say(my_mac, "\r\n"); let _ = sshd_prompt(my_mac); }
+      if (c == (4 as u32)) && (len == 0) { let _ = sv_set(SV_DONE, 1); }
+      if (c >= (32 as u32)) && (c <= (126 as u32)) && (len < SSHD_LINE_MAX) {
+        let _ = buf_write_byte(smp(SM_LINE), len as u32, c);
+        let _ = sv_set(SV_LINE_LEN, len + 1);
+        let _ = sshd_echo(my_mac, c);
+      }
+    } }
+    let _ = sv_set(SV_LAST_CR, if c == (13 as u32) { 1 } else { 0 });
+    i = i + 1;
+  }
+  return 0;
+}
+
+// CHANNEL_REQUEST (98)
+fn sshd_chan_request(my_mac: mut ref i64) -> i64 {
+  let tl: i64 = pin_strlen(5);
+  if tl < 0 { return 0; }
+  let tyo: i64 = 9;
+  let want: u32 = pin_u8(tyo + tl);
+  let ok: bool = false;
+  let start_shell: bool = false;
+  let exec_off: i64 = 0 - 1;
+  let exec_len: i64 = 0;
+  if pin_streq(tyo, tl, "pty-req") { let _ = sv_set(SV_PTY, 1); ok = true; }
+  if pin_streq(tyo, tl, "shell") && (sv(SV_SHELL) == 0) { ok = true; start_shell = true; }
+  if pin_streq(tyo, tl, "exec") && (sv(SV_SHELL) == 0) {
+    let cl: i64 = pin_strlen(tyo + tl + 1);
+    if (cl > 0) && (cl <= SSHD_LINE_MAX) { ok = true; exec_off = tyo + tl + 5; exec_len = cl; }
+  }
+  if pin_streq(tyo, tl, "window-change") || pin_streq(tyo, tl, "signal") || pin_streq(tyo, tl, "break") { return 0; }
+  if want != (0 as u32) { let _ = sshd_chan_simple(my_mac, if ok { 99 as u32 } else { 100 as u32 }); }
+  if start_shell {
+    let _ = sv_set(SV_SHELL, 1);
+    let _ = sshd_say(my_mac, "DhruvaOS -- `id` shows your identity, `logout` or Ctrl-D ends the session\r\n");
+    let _ = sshd_prompt(my_mac);
+  }
+  if exec_off >= 0 {
+    let _ = sv_set(SV_SHELL, 2);
+    let _ = ssh_copy(smp(SM_LINE), 0, smp(SM_PAY), exec_off, exec_len);
+    let _ = sshd_run(my_mac, exec_len);
+    // exit-status 0, EOF, CLOSE
+    let o: i64 = po_u8(0, 98 as u32);
+    o = po_u32(o, sv(SV_PEER_CHAN) as u32);
+    o = po_str(o, "exit-status");
+    o = po_u8(o, 0 as u32);
+    o = po_u32(o, 0 as u32);
+    let _ = sshd_send(my_mac, o);
+    let _ = sshd_chan_simple(my_mac, 96 as u32);
+    let _ = sshd_chan_simple(my_mac, 97 as u32);
+    let _ = sv_set(SV_DONE, 1);
+  }
+  return 0;
+}
+
+// one packet after authentication
+fn sshd_connection_packet(my_mac: mut ref i64) -> i64 {
+  let t: u32 = pin_u8(0);
+  if (t == (2 as u32)) || (t == (3 as u32)) || (t == (4 as u32)) { return 0; }        // IGNORE, UNIMPLEMENTED, DEBUG
+  if t == (1 as u32) { let _ = sv_set(SV_DONE, 1); return 0; }                         // DISCONNECT
+  if t == (20 as u32) { return sshd_disconnect(my_mac, 3 as u32, "re-keying is not supported; reconnect"); }
+  if t == (80 as u32) {                                                                 // GLOBAL_REQUEST (keepalive@openssh.com, ...)
+    let gl: i64 = pin_strlen(1);
+    if (gl >= 0) && (pin_u8(5 + gl) != (0 as u32)) { let _ = po_u8(0, 82 as u32); let _ = sshd_send(my_mac, 1); }
+    return 0;
+  }
+  if t == (90 as u32) {                                                                 // CHANNEL_OPEN
+    let tl: i64 = pin_strlen(1);
+    let peer: u32 = pin_u32(5 + tl);
+    let win: u32 = pin_u32(9 + tl);
+    let maxp: u32 = pin_u32(13 + tl);
+    if (tl >= 0) && pin_streq(5, tl, "session") && (sv(SV_CHAN_OPEN) == 0) && (sv(SV_PERR) == 0) {
+      let _ = sv_set(SV_CHAN_OPEN, 1);
+      let _ = sv_set(SV_PEER_CHAN, peer as i64);
+      let _ = sv_set(SV_RWIN, if win > (0x7FFFFFFF as u32) { 0x7FFFFFFF } else { win as i64 });
+      let _ = sv_set(SV_RMAX, if maxp < (64 as u32) { 64 } else { if maxp > (32768 as u32) { 32768 } else { maxp as i64 } });
+      let _ = sv_set(SV_LWIN, SSHD_WIN);
+      let o: i64 = po_u8(0, 91 as u32);
+      o = po_u32(o, peer);
+      o = po_u32(o, 0 as u32);
+      o = po_u32(o, SSHD_WIN as u32);
+      o = po_u32(o, SSHD_MAX_DATA as u32);
+      return sshd_send(my_mac, o);
+    }
+    // port forwarding, X11, agent, a second session: refused
+    let o2: i64 = po_u8(0, 92 as u32);
+    o2 = po_u32(o2, peer);
+    o2 = po_u32(o2, 1 as u32);
+    o2 = po_str(o2, "only one interactive session is allowed");
+    o2 = po_str(o2, "");
+    return sshd_send(my_mac, o2);
+  }
+  if sv(SV_CHAN_OPEN) == 0 { return 0; }
+  if t == (93 as u32) { let _ = sv_set(SV_RWIN, sv(SV_RWIN) + (pin_u32(5) as i64)); return 0; }   // WINDOW_ADJUST
+  if t == (98 as u32) { return sshd_chan_request(my_mac); }
+  if t == (94 as u32) {                                                                 // CHANNEL_DATA
+    let dl: i64 = pin_strlen(5);
+    if (dl < 0) || (dl > SSHD_MAX_DATA) || (dl > sv(SV_LWIN)) { return sshd_disconnect(my_mac, 2 as u32, "channel data exceeds the window"); }
+    let _ = sv_set(SV_LWIN, sv(SV_LWIN) - dl);
+    if sv(SV_SHELL) == 1 { let _ = sshd_shell_input(my_mac, 9, dl); }
+    if sv(SV_LWIN) < (SSHD_WIN / 2) {
+      let o: i64 = po_u8(0, 93 as u32);
+      o = po_u32(o, sv(SV_PEER_CHAN) as u32);
+      o = po_u32(o, (SSHD_WIN - sv(SV_LWIN)) as u32);
+      let _ = sshd_send(my_mac, o);
+      let _ = sv_set(SV_LWIN, SSHD_WIN);
+    }
+    return 0;
+  }
+  if (t == (96 as u32)) || (t == (97 as u32)) {                                         // EOF / CLOSE
+    if t == (97 as u32) { let _ = sshd_chan_simple(my_mac, 97 as u32); }
+    let _ = sv_set(SV_DONE, 1);
+    return 0;
+  }
+  // anything else: UNIMPLEMENTED with its sequence number
+  let o3: i64 = po_u8(0, 3 as u32);
+  o3 = po_u32(o3, wrapping_sub(sv(SV_SEQ_IN) as u32, 1 as u32));
+  return sshd_send(my_mac, o3);
+}
+
+// one connection, start to end
+fn sshd_session(my_mac: mut ref i64) -> i64 {
+  let i: i64 = 0;
+  while i < 36 { if (i != SV_ENABLED) && (i != SV_SESSIONS) && (i != SV_STOP) && (i != SV_TASK) && (i != SV_STARTED_US) { let _ = sv_set(i, 0); } i = i + 1; }
+  let _ = sv_set(SV_UID, 0 - 1);
+  let _ = sv_set(SV_ACTIVE, 1);
+  let _ = sv_set(SV_LAST_RX_US, timer_now_us() as i64);
+  let hs: i64 = sshd_handshake(my_mac);
+  if hs != 0 {
+    let _ = uart_puts("sshd: handshake failed, code=");
+    let _ = uart_put_i64(hs);
+    let _ = uart_puts("\n");
+    return hs;
+  }
+  let _ = uart_puts(if sv(SV_KEX_MODE) == 2 { "sshd: keys agreed (mlkem768x25519-sha256, post-quantum hybrid" } else { "sshd: keys agreed (curve25519-sha256" });
+  let _ = uart_puts(if sv(SV_STRICT) == 1 { ", strict KEX)\n" } else { ")\n" });
+  // SERVICE_REQUEST ssh-userauth, then auth within the grace period
+  let t0: u32 = timer_now_us();
+  let authed: bool = false;
+  while (!authed) && (sv(SV_DONE) == 0) {
+    if wrapping_sub(timer_now_us(), t0) > SSHD_AUTH_GRACE_US { return sshd_disconnect(my_mac, 2 as u32, "login grace time expired"); }
+    if sv(SV_AUTH_TRIES) >= SSHD_MAX_AUTH { return sshd_disconnect(my_mac, 14 as u32, "too many authentication failures"); }
+    if sshd_recv(my_mac, 5000000 as u32) < 1 {
+      if stream_closed() { return 0 - 1; }
+    } else {
+      let t: u32 = pin_u8(0);
+      if t == (5 as u32) {
+        let o: i64 = po_u8(0, 6 as u32);
+        o = po_str(o, "ssh-userauth");
+        let _ = sshd_send(my_mac, o);
+      }
+      if t == (50 as u32) { authed = sshd_userauth(my_mac) == 1; }
+      if t == (1 as u32) { return 0 - 1; }
+    }
+  }
+  if !authed { return 0 - 1; }
+  while sv(SV_DONE) == 0 {
+    if (sv(SV_STOP) == 1) || (!netif_owner_is_me()) { let _ = sshd_disconnect(my_mac, 11 as u32, "server is stopping"); break; }
+    if wrapping_sub(timer_now_us(), sv(SV_LAST_RX_US) as u32) > SSHD_IDLE_US { let _ = sshd_disconnect(my_mac, 11 as u32, "idle timeout"); break; }
+    let r: i64 = sshd_recv(my_mac, 1000000 as u32);
+    if r >= 1 { let _ = sshd_connection_packet(my_mac); }
+    if r == (0 - 2) { let _ = sshd_disconnect(my_mac, 2 as u32, "bad packet"); break; }
+    if (r == (0 - 1)) && stream_closed() { break; }
+    let _ = dhcp_client_check_lease(my_mac);   // keep the lease while we hold the network
+  }
+  if (sv(SV_SHELL) == 1) && (sv(SV_CHAN_OPEN) == 1) && (!stream_closed()) {
+    // the shell ended (logout / Ctrl-D): exit-status 0, EOF, CLOSE
+    let o: i64 = po_u8(0, 98 as u32);
+    o = po_u32(o, sv(SV_PEER_CHAN) as u32);
+    o = po_str(o, "exit-status");
+    o = po_u8(o, 0 as u32);
+    o = po_u32(o, 0 as u32);
+    let _ = sshd_send(my_mac, o);
+    let _ = sshd_chan_simple(my_mac, 96 as u32);
+    let _ = sshd_chan_simple(my_mac, 97 as u32);
+  }
+  return 0;
+}
+
+// ---- the daemon task ---------------------------------------------------
+fn sshd_enabled() -> bool { return sv(SV_ENABLED) == 1; }
+fn sshd_key_count() -> i64 {
+  let n: i64 = 0;
+  let i: u32 = 0 as u32;
+  while i < (8 as u32) { if ssh_auth_get_uid(i) != (0xFFFFFFFF as u32) { n = n + 1; } i = i + (1 as u32); }
+  return n;
+}
+fn sshd_set_enabled(on: i64) -> i64 {
+  let _ = sv_set(SV_ENABLED, on);
+  let _ = sv_set(SV_STOP, if on == 1 { 0 } else { 1 });
+  return 0;
+}
+fn sshd_status_print() -> i64 {
+  let _ = uart_puts("sshd: ");
+  let _ = uart_puts(if sshd_enabled() { "running" } else { "stopped" });
+  let _ = uart_puts(", port 22, ");
+  let _ = uart_put_i64(sv(SV_SESSIONS));
+  let _ = uart_puts(" sessions this boot");
+  if sv(SV_ACTIVE) == 1 {
+    let _ = uart_puts(", session active (uid ");
+    let _ = uart_put_i64(sv(SV_UID));
+    let _ = uart_puts(")");
+  }
+  let _ = uart_puts(" -- usage: sshd start|stop|status\n");
+  return 0;
+}
+
+fn task_sshd() -> i64 {
+  let _ = sv_set(SV_TASK, current_task_get() as i64);
+  if sm() == 0 { let _ = mmio_write_u32(SSHD_MEMP, ptr_to_u32(dhruva_alloc_bytes(SM_SIZE))); }
+  let my_mac: mut ref i64 = dhruva_alloc_bytes(8);
+  // idle identity: root with every capability dropped -- a session gets
+  // the logged-in user's own credentials, and loses them when it ends
+  let _ = cred_set_current(0 as u32, 0 as u32);
+  let _ = cred_drop_caps(CAP_ALL);
+  while true {
+    let link: bool = (wifi_link_is_up() == 1) || (usbnet_present() == (1 as u32));   // WiFi or wired (USB Ethernet)
+    let idle: bool = (!sshd_enabled()) || (!link) || (dhcp_state_get_leased_ip() == (0 as u32));
+    if idle {
+      let _ = task_sleep_ms(500);
+    } else {
+      if netif_owner_wanted() || (!netif_owner_try_acquire()) {
+        let _ = task_sleep_ms(200);
+      } else {
+        let _ = sshd_listen_once(my_mac);
+      }
+    }
+  }
+  return 0;
+}
+
+// own the network for one accept window (and a session, if one arrives)
+fn sshd_listen_once(my_mac: mut ref i64) -> i64 {
+  let _ = netif_get_mac(my_mac);
+  let r: i64 = stream_accept(my_mac, SSHD_PORT, 2000000 as u32);
+  if r == 0 {
+    let _ = sv_set(SV_SESSIONS, sv(SV_SESSIONS) + 1);
+    let _ = uart_puts("sshd: connection accepted\n");
+    let _ = sshd_session(my_mac);
+    let _ = stream_close(my_mac);
+    if sv(SV_UID) >= 0 { let _ = seclog_event(SEC_LOGOUT, 3 as u32, sv(SV_UID) as u32); }
+    let _ = sv_set(SV_ACTIVE, 0);
+    let _ = cred_set_current(0 as u32, 0 as u32);
+    let _ = cred_drop_caps(CAP_ALL);
+    let _ = uart_puts("sshd: session ended\n");
+  }
+  let _ = netif_fg_session_set(0 as u32);
+  let _ = task_sleep_ms(if r == 0 { 50 } else { 300 });
+  return r;
+}

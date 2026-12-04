@@ -106,6 +106,9 @@ python3 "${ROOT}/test/asm_safety_audit.py" \
 # name must have a drivers/board/arch implementation, and a contract's
 # written signature must match it. Fails the build otherwise.
 python3 "${ROOT}/tools/layer_deps.py" --check
+# 2026-12-04: each dhruva_scratch_slot id belongs to one file (shared
+# persistent buffers silently wipe each other)
+python3 "${ROOT}/tools/scratch_slot_check.py"
 
 # Storage-layout gate (2026-12-04): the board's raw block map
 # (kernel/board/<board>/storage_layout.vani) has no overlaps, stays below

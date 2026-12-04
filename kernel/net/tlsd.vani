@@ -156,6 +156,12 @@ fn tlsd_pump_once(my_mac: mut ref i64) -> i64 {
   let _ = kuprof_add(0 as u32, wrapping_sub(pf1, pf0));     // receive time, frame returned
   let _ = kuprof_add(2 as u32, 1 as u32);
   if buf_read_u16_be(frame, 12) != (0x0800 as u32) { return 0; }
+  // 2026-12-04: DHCP replies still reach the client while a stream owns the
+  // network (a long SSH session must not lose its lease)
+  if (ipv4_get_protocol(frame, 14) == (17 as u32)) && (udp_get_dst_port(frame, 34) == dhcp_client_port()) {
+    let _ = dhcp_client_handle_frame(my_mac, frame, flen);
+    return 0;
+  }
   if ipv4_get_protocol(frame, 14) != (6 as u32) { return 0; }
   if tcp_get_dst_port(frame, 34) != port { return 0; }
   if tlsd_rxdrop_tick() == (1 as u32) { return 0; }   // test-only loss injection (`tlsd rxdrop N`)
@@ -877,7 +883,14 @@ fn tlsd_handshake(my_mac: mut ref i64) -> i64 {
 
 // Accept one TCP connection on `port` and complete the TLS handshake.
 // 0 = ready for application data.
-fn tlsd_accept(my_mac: mut ref i64, port: u32, accept_timeout_us: u32) -> i64 {
+// ---- byte-stream transport (2026-12-04) -------------------------------
+// tlsd's TCP layer (reliable MSS-sized sends with retransmission, receive
+// buffer with out-of-order reassembly) as a plain byte stream, for TLS
+// (tlsd_accept below) and SSH (net/sshd.vani). One stream at a time, on
+// TLSD_CONN: the caller owns the network (netif_fg_session_set).
+// stream_accept: 0 = established, -1 = timeout, -2 = another task wants
+// the network (the caller should release it).
+fn stream_accept(my_mac: mut ref i64, port: u32, accept_timeout_us: u32) -> i64 {
   let _ = tlsd_st_set(TST_RX_START, 0);
   let _ = tlsd_st_set(TST_RX_END, 0);
   let _ = tlsd_st_set(TST_CLOSED, 0);
@@ -900,12 +913,55 @@ fn tlsd_accept(my_mac: mut ref i64, port: u32, accept_timeout_us: u32) -> i64 {
     let _ = watchdog_kick();
     let got: i64 = tlsd_pump_once(my_mac);
     if wrapping_sub(timer_now_us(), t0) > accept_timeout_us { timed_out = 1; }
+    if (timed_out == 0) && netif_owner_wanted() && (tcp_conn_get_state(TLSD_CONN) == tcp_state_closed()) { timed_out = 2; }
     if (timed_out == 0) && (got == 0) && (usb_rxq_on_get() == (1 as u32)) && (usb_rxq_pending() == (0 as u32)) {
       let _ = task_sleep_ms(1000);
     }
   }
   let _ = usb_rxq_fg_task_set(0xFF as u32);
-  if timed_out == 1 { return 0 - 1; }
+  if timed_out != 0 {
+    let _ = tcp_conn_set_local_port(TLSD_CONN, 0 as u32);   // no longer listening
+    return 0 - timed_out;
+  }
+  return 0;
+}
+fn stream_avail() -> i64 { return tlsd_rx_avail(); }
+fn stream_wait(my_mac: mut ref i64, need: i64, timeout_us: u32) -> i64 { return tlsd_rx_wait(my_mac, need, timeout_us); }
+fn stream_closed() -> bool { return tlsd_st_get(TST_CLOSED) == 1; }
+fn stream_byte(i: i64) -> u32 { return buf_read_byte(tlsd_p(TLSD_RX_OFF), (tlsd_st_get(TST_RX_START) + i) as u32); }
+// consume n bytes into dst[dst_off..]
+fn stream_take(dst: mut ref i64, dst_off: i64, n: i64) -> i64 {
+  let st: i64 = tlsd_st_get(TST_RX_START);
+  let _ = tlsd_copy(dst, dst_off, tlsd_p(TLSD_RX_OFF), st, n);
+  let _ = tlsd_st_set(TST_RX_START, st + n);
+  return n;
+}
+fn stream_send(my_mac: mut ref i64, src: mut ref i64, src_off: i64, n: i64) -> i64 { return tlsd_tcp_send(my_mac, src, src_off, n); }
+// pump without blocking (keeps ACKs and window updates flowing)
+fn stream_poll(my_mac: mut ref i64) -> i64 { return tlsd_pump_once(my_mac); }
+fn stream_close(my_mac: mut ref i64) -> i64 {
+  let _ = tcp_ooo_en_set(TLSD_CONN, 0 as u32);
+  let _ = tlsd_ooo_reset();
+  let _ = tcp_delack_set(TLSD_CONN, 0 as u32);
+  let _ = tcp_ackpend_set(TLSD_CONN, 0 as u32);
+  let _ = tcp_rcvwin_override_clear(TLSD_CONN);
+  let dmac: mut ref i64 = tlsd_s(TS_DSTMAC);
+  if tcp_conn_get_state(TLSD_CONN) == tcp_state_established() {
+    let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
+    let _ = tcp_conn_close(TLSD_CONN, my_mac, dmac);
+    let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
+    let t0: u32 = timer_now_us();
+    while (tcp_conn_get_state(TLSD_CONN) != tcp_state_closed_final()) && (wrapping_sub(timer_now_us(), t0) < (2000000 as u32)) {
+      let _ = tlsd_pump_once(my_mac);
+    }
+  }
+  let _ = tcp_conn_set_state(TLSD_CONN, tcp_state_closed());
+  let _ = tcp_conn_set_local_port(TLSD_CONN, 0 as u32);
+  return 0;
+}
+
+fn tlsd_accept(my_mac: mut ref i64, port: u32, accept_timeout_us: u32) -> i64 {
+  if stream_accept(my_mac, port, accept_timeout_us) != 0 { return 0 - 1; }
   let ht0: u32 = timer_now_us();
   let r: i64 = tlsd_handshake(my_mac);
   if r == 0 {
