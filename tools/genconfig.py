@@ -42,6 +42,9 @@ KNOWN = {
     'CONFIG_TICKLESS': 'y',
     'CONFIG_CPU_LITTLE_ENDIAN': 'y',   # CPU data byte order (arch fact; n = big-endian)
     'CONFIG_DCACHE': 'y',    # data cache for the board's cacheable RAM (hal/memory.vani)
+    'CONFIG_MEDIA_CRYPTO_DEFAULT': 'y',   # DharaFS media encryption on by default once a device key exists
+    'CONFIG_FW_DEFAULT_DENY': 'y',        # inbound firewall: deny unless established/listening/allowed
+    'CONFIG_CONSOLE_LOGIN': 'n',          # UART console starts logged out (login required)
 }
 REQUIRES = {
     'CONFIG_TLS': ['CONFIG_NET'],
@@ -88,6 +91,9 @@ def main():
         if val is None:
             sys.exit(f'genconfig: {k}={v}: expected y, n or a number')
         out.append(f'const {k}: i64 = {val};')
+    # 2026-12-04: anti-rollback security version (one source: kernel/SECURITY_VERSION)
+    svn = int(open(os.path.join(ROOT, 'kernel', 'SECURITY_VERSION')).read().strip())
+    out.append(f'const KERNEL_SECURITY_VERSION: i64 = {svn};')
     out += ['', f'use "../board/{cfg["BOARD"]}/modules.vani";', '']
     dst = os.path.join(ROOT, 'kernel', 'config', 'config_gen.vani')
     os.makedirs(os.path.dirname(dst), exist_ok=True)

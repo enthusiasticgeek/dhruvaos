@@ -39,7 +39,7 @@ def main() -> int:
     cmd = ev.make_cmd(q, st)
     try:
         cmd("", b"zz", 5)
-        cmd("critconfig set dk_probe topsecret77 --encrypted", b"ok\r\n", 120)
+        cmd("critconfig set dk_probe topsecret77 --encrypted --legacy", b"ok\r\n", 120)   # QEMU-only hook: a legacy entry as an old kernel left it
         cmd("critconfig set wifi_password plainpw123", b"ok\r\n", 120)   # stored PLAIN, as found on the real card
         out = cmd("critconfig get dk_probe", b"topsecret77", 60)
         check("topsecret77" in out, "legacy-encrypted value reads back")

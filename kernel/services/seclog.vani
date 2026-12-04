@@ -1,0 +1,197 @@
+// kernel/services/seclog.vani -- security audit log (2026-12-04).
+//
+// Security-relevant events (logins and failures, credential and key
+// changes, firewall drops and rule changes, update signature/downgrade
+// rejections, slot changes, privilege faults, capability denials) are
+// recorded with seclog_event() from any task. It only appends to a RAM
+// ring under a short critical section -- it never touches the file system,
+// so a caller holding any lock (or running inside the network stack) can
+// log without risking a lock-order inversion. task_e drains the ring into
+// the rotating DharaFS log /logs/security-NNNN.log (owner root, mode 0600)
+// while it already holds the FS lock and ceiling (seclog_flush), and
+// `seclog` prints the recent entries.
+//
+// Events that can arrive in bursts (firewall drops) go through
+// seclog_count(): counted per kind and written as one summary entry at
+// most every SECLOG_SUMMARY_US, so a flood cannot fill the log or the card.
+//
+// Timestamps are boot-relative (no RTC/NTP on this board; see kernlog).
+
+const SECLOG_SLOTS: u32 = 64;
+const SECLOG_STRIDE: i64 = 24;          // us, code|task<<16, uid, a, b, boot-seq
+const SECLOG_SUMMARY_US: u32 = 10000000;
+
+// event codes
+const SEC_BOOT: u32 = 1;             // a = active slot, b = security version
+const SEC_BOOT_CONFIRMED: u32 = 2;   // a = slot
+const SEC_AUTH_OK: u32 = 3;          // a = source (1 console, 2 su, 3 ssh), uid = new uid
+const SEC_AUTH_FAIL: u32 = 4;        // a = source, b = target uid
+const SEC_AUTH_LOCKOUT: u32 = 5;     // a = source, b = target uid
+const SEC_PASSWD_CHANGE: u32 = 6;    // a = target uid
+const SEC_SSHKEY_CHANGE: u32 = 7;    // a = target uid, b = 1 add / 0 remove
+const SEC_FW_DROP: u32 = 8;          // summary: a = dropped since last, b = last source IP
+const SEC_FW_CHANGE: u32 = 9;        // a = 1 rule add, 2 flush, 3 default policy, b = value
+const SEC_UPDATE_SIG_FAIL: u32 = 10; // a = 1 kernel, 2 stage0
+const SEC_UPDATE_DOWNGRADE: u32 = 11;// a = image version, b = minimum
+const SEC_UPDATE_INSTALLED: u32 = 12;// a = 1 kernel, 2 stage0, b = slot or version
+const SEC_SLOT_ACTIVATE: u32 = 13;   // a = slot
+const SEC_PRIV_FAULT: u32 = 14;      // a = fault address, b = pc
+const SEC_CAP_DENIED: u32 = 15;      // a = capability bit, b = command id
+const SEC_CONFIG_CHANGE: u32 = 16;   // a = 1 cache, 2 fault inject, 3 critconfig secret, 4 devkey, 5 media crypto
+const SEC_KEY_REFUSED: u32 = 17;     // a = 1 critconfig, 2 media (no device key: legacy key refused)
+const SEC_MIN_VERSION: u32 = 18;     // a = new minimum security version
+const SEC_RATE_LIMIT: u32 = 19;      // summary: a = kind (1 SYN, 2 ICMP), b = dropped since last
+const SEC_LOGOUT: u32 = 20;          // a = source
+
+// +0 write seq, +4 flushed seq, +8 overwritten count, +12 fw drops pending,
+// +16 last fw drop source, +20 last fw summary us, +24 rate-limit drops
+// pending (SYN), +28 (ICMP)
+static SECLOG_HDR: [u8; 32];
+static SECLOG_RING: [u8; 1536];      // SECLOG_SLOTS x SECLOG_STRIDE
+static SECLOG_LINE: [u8; 192];
+static SECLOG_NAME: [u8; 16];
+
+fn seclog_current_task() -> u32 { return current_task_get(); }
+
+fn seclog_event(code: u32, a: u32, b: u32) -> i64 {
+  let crit: u32 = dhruva_crit_enter();
+  let seq: u32 = mmio_read_u32(SECLOG_HDR);
+  if wrapping_sub(seq, mmio_read_u32(SECLOG_HDR + 4)) >= SECLOG_SLOTS {
+    // ring full: the oldest unflushed entry is lost (counted)
+    let _ = mmio_write_u32(SECLOG_HDR + 4, wrapping_add(mmio_read_u32(SECLOG_HDR + 4), 1 as u32));
+    let _ = mmio_write_u32(SECLOG_HDR + 8, wrapping_add(mmio_read_u32(SECLOG_HDR + 8), 1 as u32));
+  }
+  let e: i64 = SECLOG_RING + ((seq % SECLOG_SLOTS) as i64) * SECLOG_STRIDE;
+  let _ = mmio_write_u32(e, timer_now_us());
+  let _ = mmio_write_u32(e + 4, (code & (0xFFFF as u32)) | ((seclog_current_task() & (0xFF as u32)) << (16 as u32)));
+  let _ = mmio_write_u32(e + 8, cred_current_uid());
+  let _ = mmio_write_u32(e + 12, a);
+  let _ = mmio_write_u32(e + 16, b);
+  let _ = mmio_write_u32(e + 20, seq);
+  let _ = mmio_write_u32(SECLOG_HDR, wrapping_add(seq, 1 as u32));
+  let _ = dhruva_crit_exit(crit);
+  return 0;
+}
+
+// burst-prone events: counted, summarised by seclog_summarise()
+// kind 1 = firewall drop (arg = source IP), 2 = SYN rate limit, 3 = ICMP rate limit
+fn seclog_count(kind: u32, arg: u32) -> i64 {
+  let crit: u32 = dhruva_crit_enter();
+  if kind == (1 as u32) {
+    let _ = mmio_write_u32(SECLOG_HDR + 12, wrapping_add(mmio_read_u32(SECLOG_HDR + 12), 1 as u32));
+    let _ = mmio_write_u32(SECLOG_HDR + 16, arg);
+  }
+  if kind == (2 as u32) { let _ = mmio_write_u32(SECLOG_HDR + 24, wrapping_add(mmio_read_u32(SECLOG_HDR + 24), 1 as u32)); }
+  if kind == (3 as u32) { let _ = mmio_write_u32(SECLOG_HDR + 28, wrapping_add(mmio_read_u32(SECLOG_HDR + 28), 1 as u32)); }
+  let _ = dhruva_crit_exit(crit);
+  return 0;
+}
+
+fn seclog_summarise() -> i64 {
+  if wrapping_sub(timer_now_us(), mmio_read_u32(SECLOG_HDR + 20)) < SECLOG_SUMMARY_US { return 0; }
+  let _ = mmio_write_u32(SECLOG_HDR + 20, timer_now_us());
+  let crit: u32 = dhruva_crit_enter();
+  let drops: u32 = mmio_read_u32(SECLOG_HDR + 12);
+  let src: u32 = mmio_read_u32(SECLOG_HDR + 16);
+  let syn: u32 = mmio_read_u32(SECLOG_HDR + 24);
+  let icmp: u32 = mmio_read_u32(SECLOG_HDR + 28);
+  let _ = mmio_write_u32(SECLOG_HDR + 12, 0 as u32);
+  let _ = mmio_write_u32(SECLOG_HDR + 24, 0 as u32);
+  let _ = mmio_write_u32(SECLOG_HDR + 28, 0 as u32);
+  let _ = dhruva_crit_exit(crit);
+  if drops != (0 as u32) { let _ = seclog_event(SEC_FW_DROP, drops, src); }
+  if syn != (0 as u32) { let _ = seclog_event(SEC_RATE_LIMIT, 1 as u32, syn); }
+  if icmp != (0 as u32) { let _ = seclog_event(SEC_RATE_LIMIT, 2 as u32, icmp); }
+  return 0;
+}
+
+fn seclog_code_name(code: u32) -> Str {
+  if code == SEC_BOOT { return "BOOT"; }
+  if code == SEC_BOOT_CONFIRMED { return "BOOT_CONFIRMED"; }
+  if code == SEC_AUTH_OK { return "AUTH_OK"; }
+  if code == SEC_AUTH_FAIL { return "AUTH_FAIL"; }
+  if code == SEC_AUTH_LOCKOUT { return "AUTH_LOCKOUT"; }
+  if code == SEC_PASSWD_CHANGE { return "PASSWD_CHANGE"; }
+  if code == SEC_SSHKEY_CHANGE { return "SSHKEY_CHANGE"; }
+  if code == SEC_FW_DROP { return "FW_DROP"; }
+  if code == SEC_FW_CHANGE { return "FW_CHANGE"; }
+  if code == SEC_UPDATE_SIG_FAIL { return "UPDATE_SIG_FAIL"; }
+  if code == SEC_UPDATE_DOWNGRADE { return "UPDATE_DOWNGRADE_REJECTED"; }
+  if code == SEC_UPDATE_INSTALLED { return "UPDATE_INSTALLED"; }
+  if code == SEC_SLOT_ACTIVATE { return "SLOT_ACTIVATE"; }
+  if code == SEC_PRIV_FAULT { return "PRIV_FAULT"; }
+  if code == SEC_CAP_DENIED { return "CAP_DENIED"; }
+  if code == SEC_CONFIG_CHANGE { return "CONFIG_CHANGE"; }
+  if code == SEC_KEY_REFUSED { return "LEGACY_KEY_REFUSED"; }
+  if code == SEC_MIN_VERSION { return "MIN_VERSION_RAISED"; }
+  if code == SEC_RATE_LIMIT { return "RATE_LIMIT"; }
+  if code == SEC_LOGOUT { return "LOGOUT"; }
+  return "EVENT";
+}
+
+// one text line for ring entry `seq` into SECLOG_LINE; returns its length
+fn seclog_format(seq: u32) -> i64 {
+  let e: i64 = SECLOG_RING + ((seq % SECLOG_SLOTS) as i64) * SECLOG_STRIDE;
+  let buf: mut ref i64 = addr_ref(SECLOG_LINE);
+  let us: u32 = mmio_read_u32(e);
+  let w1: u32 = mmio_read_u32(e + 4);
+  let off: i64 = 0;
+  off = off + kernlog_write_str(buf, off, "PT");
+  off = off + kernlog_write_decimal(buf, off, us / (1000000 as u32));
+  off = off + kernlog_write_str(buf, off, ".");
+  off = off + kernlog_write_6digits(buf, off, us % (1000000 as u32));
+  off = off + kernlog_write_str(buf, off, "S #");
+  off = off + kernlog_write_decimal(buf, off, mmio_read_u32(e + 20));
+  off = off + kernlog_write_str(buf, off, " ");
+  off = off + kernlog_write_str(buf, off, seclog_code_name(w1 & (0xFFFF as u32)));
+  off = off + kernlog_write_str(buf, off, " task=");
+  off = off + kernlog_write_decimal(buf, off, (w1 >> (16 as u32)) & (0xFF as u32));
+  off = off + kernlog_write_str(buf, off, " uid=");
+  off = off + kernlog_write_decimal(buf, off, mmio_read_u32(e + 8));
+  off = off + kernlog_write_str(buf, off, " a=0x");
+  off = off + kernlog_write_hex32(buf, off, mmio_read_u32(e + 12));
+  off = off + kernlog_write_str(buf, off, " b=0x");
+  off = off + kernlog_write_hex32(buf, off, mmio_read_u32(e + 16));
+  off = off + kernlog_write_str(buf, off, "\n");
+  return off;
+}
+
+// task_e, FS lock + ceiling held: persist every unflushed entry
+fn seclog_flush() -> i64 {
+  let _ = seclog_summarise();
+  let name: Str = "security";
+  let name_len: i64 = str_len_bytes(name);
+  let nb: mut ref i64 = addr_ref(SECLOG_NAME);
+  let i: i64 = 0;
+  while i < name_len { let _ = buf_write_byte(nb, i as u32, str_byte_at(name, i) as u32); i = i + 1; }
+  let n: i64 = 0;
+  while (mmio_read_u32(SECLOG_HDR + 4) != mmio_read_u32(SECLOG_HDR)) && (n < (SECLOG_SLOTS as i64)) {
+    let seq: u32 = mmio_read_u32(SECLOG_HDR + 4);
+    let len: i64 = seclog_format(seq);
+    // advance first: an entry the card refuses is not retried forever
+    let _ = mmio_write_u32(SECLOG_HDR + 4, wrapping_add(seq, 1 as u32));
+    let _ = dharafs_log_append_raw(nb, name_len, addr_ref(SECLOG_LINE), len, 0 as u32, 0 as u32, 0x180 as u32, 4096, 4);
+    n = n + 1;
+  }
+  return n;
+}
+
+// `seclog`: the most recent entries still in RAM (newest last)
+fn seclog_print(max_n: u32) -> i64 {
+  let w: u32 = mmio_read_u32(SECLOG_HDR);
+  let have: u32 = if w < SECLOG_SLOTS { w } else { SECLOG_SLOTS };
+  let n: u32 = if max_n < have { max_n } else { have };
+  let _ = uart_puts("seclog: ");
+  let _ = uart_put_i64(w as i64);
+  let _ = uart_puts(" events this boot, ");
+  let _ = uart_put_i64(mmio_read_u32(SECLOG_HDR + 8) as i64);
+  let _ = uart_puts(" lost to ring overflow; persisted to /logs/security-*.log\n");
+  let k: u32 = n;
+  while k > (0 as u32) {
+    let len: i64 = seclog_format(wrapping_sub(w, k));
+    let j: i64 = 0;
+    while j < len { let _ = uart_putc(buf_read_byte(addr_ref(SECLOG_LINE), j as u32) as i64); j = j + 1; }
+    k = k - (1 as u32);
+  }
+  return 0;
+}

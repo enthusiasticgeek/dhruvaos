@@ -4,7 +4,7 @@
 Each block's crypto metadata says plaintext / legacy-key / device-key, so
 all three coexist and reads follow the block, not the RAM on/off switch.
 
-  boot 1: write A (plain); crypto on (legacy key: no device key yet) -> B;
+  boot 1: write A (plain); plain `crypto on` refused; `crypto on --legacy` (QEMU hook) -> B;
           crypto off -> C (plain)
   boot 2: A,B,C read back (B is decrypted although the switch is OFF);
           the OFF policy persisted; crypto on -> D (legacy); provision the
@@ -55,8 +55,10 @@ def main() -> int:
     try:
         cmd(f"write /A {VAL['A']}", b"ok\r\n", 60)
         # wait for the END of the line: "LEGACY" comes after "encryption: ON"
-        out = cmd("crypto on", b"persists across reboot)", 120)
-        check("LEGACY" in out, "boot1: crypto on uses the legacy key (no device key yet)")
+        out = cmd("crypto on", b"crypto", 30) + cmd("", b"zz", 2)
+        check("refusing" in out, "boot1: plain `crypto on` refused without a device key (legacy key never used)")
+        out = cmd("crypto on --legacy", b"persists across reboot)", 120)   # QEMU-only hook: a legacy block as old kernels wrote it
+        check("LEGACY" in out, "boot1: crypto on --legacy (QEMU hook) uses the legacy key")
         cmd(f"write /B {VAL['B']}", b"ok\r\n", 120)
         cmd("crypto off", b"encryption: OFF", 60)
         cmd(f"write /C {VAL['C']}", b"ok\r\n", 60)
@@ -72,7 +74,7 @@ def main() -> int:
         check(all(r.values()), f"boot2: A,B,C read back with the switch OFF {r}")
         out = cmd("crypto status", b"encryption: O", 30) + cmd("", b"zz", 2)   # collect the rest of the line
         check("OFF" in out, "boot2: OFF policy persisted")
-        cmd("crypto on", b"persists across reboot)", 120)
+        cmd("crypto on --legacy", b"persists across reboot)", 120)
         cmd(f"write /D {VAL['D']}", b"ok\r\n", 120)
         keydir = tempfile.mkdtemp(prefix="mcdk_")
         secret = dp.save_secret(keydir, False)
@@ -102,7 +104,7 @@ def main() -> int:
     q, st, cmd = session()
     try:
         out = cmd("crypto status", b"encryption: O", 30) + cmd("", b"zz", 2)   # collect the rest of the line
-        check("ON" in out, "boot3: ON policy persisted")
+        check("policy ON, inactive" in out, "boot3: ON policy persisted, inactive without the device key (no legacy-key writes)")
         # Boot 2's compaction may already have relocated A..D and, with the
         # device key present then, re-encrypted them under it (the intended
         # migration) -- such blocks are correctly unreadable now. Guarantee:

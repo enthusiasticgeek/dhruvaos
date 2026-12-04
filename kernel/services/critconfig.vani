@@ -396,9 +396,28 @@ fn critical_config_read_raw(key_buf: mut ref i64, key_len: i64, out_buf: mut ref
 // 0 on success, -1 on a bad key/value length, -2 if the table is
 // full (no free slot for a genuinely new key), or a nonzero SD-write
 // status on a real I/O failure.
+// 2026-12-04: a secret is never newly encrypted under the legacy key (a
+// PBKDF2 of a passphrase that is a constant in this file -- protection in
+// name only). Without a provisioned device key an encrypted write fails
+// closed with -3. Only QEMU may write one, once, for the migration test
+// (`critconfig set ... --encrypted --legacy`); real hardware never can.
+static CRITCFG_LEGACY_ONCE: [u8; 4];
+fn critical_config_legacy_write_once() -> i64 {
+  if hardware_is_real_hw_get() == (1 as u32) { return 0 - 1; }
+  return mmio_write_u32(CRITCFG_LEGACY_ONCE, 1 as u32);
+}
+
 fn critical_config_write_raw(key_buf: mut ref i64, key_len: i64, value_buf: mut ref i64, value_len: i64, encrypted: u32) -> i64 {
   if (key_len <= 0) || (key_len > 24) || (value_len < 0) || (value_len > 200) {
     return 0 - 1;
+  }
+  if (encrypted != (0 as u32)) && (devkey_ensure() != 1) {
+    if mmio_read_u32(CRITCFG_LEGACY_ONCE) != (1 as u32) {
+      let _ = seclog_event(SEC_KEY_REFUSED, 1 as u32, 0 as u32);
+      let _ = uart_puts("critconfig: refusing to store a secret -- no device key (`devkey provision`); the legacy key is a public constant\n");
+      return 0 - 3;
+    }
+    let _ = mmio_write_u32(CRITCFG_LEGACY_ONCE, 0 as u32);
   }
   let loaded_gen: i64 = critical_config_table_load();
   if loaded_gen == (0 - 2) {

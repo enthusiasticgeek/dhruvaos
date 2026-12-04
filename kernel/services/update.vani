@@ -7,6 +7,31 @@ fn devkey_otp_is_blank(otp: mut ref i64) -> i64 {
   return 1;
 }
 
+static DEVKEY_SSH_HOST: [u8; 32];
+// +0 state (0 none, 1 from the device key, 2 random for this boot only)
+static SSH_HOST_SEED_STATE: [u8; 4];
+
+// 2026-12-04: the SSH server's Ed25519 host key seed into out (32 bytes).
+// From the device key when provisioned (stable: clients can pin it); else a
+// random key for this boot only (clients see a new key after each reboot,
+// but nobody can impersonate the board -- the old fixed key could be
+// copied from the source). Returns 1 = device key, 2 = per-boot random.
+fn ssh_host_seed_load(out: mut ref i64) -> i64 {
+  let st: u32 = mmio_read_u32(SSH_HOST_SEED_STATE);
+  if st == (0 as u32) {
+    if devkey_ensure() == 1 {
+      st = 1 as u32;
+    } else {
+      let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), addr_ref(DEVKEY_SSH_HOST), 32);
+      st = 2 as u32;
+    }
+    let _ = mmio_write_u32(SSH_HOST_SEED_STATE, st);
+  }
+  let i: i64 = 0;
+  while i < 32 { let _ = buf_write_byte(out, i as u32, mmio_read_u8(DEVKEY_SSH_HOST + i) as u32); i = i + 1; }
+  return st as i64;
+}
+
 // 1 = device key derived and ready, 0 = OTP not provisioned (or unreadable).
 fn devkey_ensure() -> i64 {
   let st: u32 = devkey_ready_get();
@@ -32,6 +57,10 @@ fn devkey_ensure() -> i64 {
   let _ = hkdf_expand(prk, 32, info, str_len_bytes("dhruva critconfig key v2"), 32, t_s, hin, devkey_cc_key_ptr());
   let _ = str_copy_to_buf("dhruva media key v2", info);
   let _ = hkdf_expand(prk, 32, info, str_len_bytes("dhruva media key v2"), 32, t_s, hin, devkey_media_key_ptr());
+  // 2026-12-04: the SSH host key (Ed25519 seed) -- stable per device,
+  // secret, and never in the source (it used to be the constant 00..1f)
+  let _ = str_copy_to_buf("dhruva ssh host ed25519 v1", info);
+  let _ = hkdf_expand(prk, 32, info, str_len_bytes("dhruva ssh host ed25519 v1"), 32, t_s, hin, addr_ref(DEVKEY_SSH_HOST));
   // wipe the root material from scratch
   let z: i64 = 0;
   while z < 40 { let _ = buf_write_byte(ikm, z as u32, 0 as u32); z = z + 1; }
@@ -1690,6 +1719,13 @@ fn kernelupload_commit_cmd(line_buf: mut ref i64, sub_end: i64, line_len: i64) -
     let _ = kernelupload_active_set(0 as u32);
     return 0;
   }
+  // 2026-12-04: anti-rollback -- the image's own (signed) security version
+  // must not be below the board's minimum
+  if ksvn_check_staged(base_block) != 0 {
+    let _ = uart_puts("kernelupload: not committing (slot NOT marked ready)\n");
+    let _ = kernelupload_active_set(0 as u32);
+    return 0;
+  }
 
   let lookup: KernelSlotRecord = kernelslot_lookup();
   if lookup.valid != 1 {
@@ -1801,6 +1837,74 @@ fn devkey_print_fingerprint(otp: mut ref i64) -> i64 {
 // rtl8188cu_fw_raw_sd_base_block for the raw block ranges.
 
 
+// ---- anti-rollback (2026-12-04) --------------------------------------
+// Every kernel image carries an identity block at byte 0x40 (right after the
+// vector table, board/<board>/vectors.S): "DHRVIDNT", format u32, security
+// version u32 -- from kernel/SECURITY_VERSION, bumped whenever a fix must
+// not be undone by re-installing an older image. The upload signature
+// covers the whole image, so the version is authenticated without any
+// change to the signed message (an older fallback kernel still accepts
+// the same uploads). The board keeps a minimum in critconfig ("ksvn_min"):
+// an image below it is refused at commit; the minimum is raised to the
+// running kernel's version only after that kernel's boot is CONFIRMED
+// (90 s healthy), so a bad new kernel can always be rolled back from.
+// Images without the block (built before 2026-12-04) count as version 1.
+// `kernelslot allowdowngrade` (root at the console, CAP_UPDATE) lets the
+// next commit through once -- the recovery path.
+const KSVN_IDENT_OFF: i64 = 0x40;
+const KSVN_MAGIC_LO: u32 = 0x56524844;   // "DHRV" little-endian
+const KSVN_MAGIC_HI: u32 = 0x544E4449;   // "IDNT"
+static KSVN_STATE: [u8; 8];             // +0 allow-downgrade-once
+fn ksvn_image_version(blk0: mut ref i64) -> u32 {
+  if buf_read_u32_le(blk0, KSVN_IDENT_OFF) != KSVN_MAGIC_LO { return 1 as u32; }
+  if buf_read_u32_le(blk0, KSVN_IDENT_OFF + 4) != KSVN_MAGIC_HI { return 1 as u32; }
+  return buf_read_u32_le(blk0, KSVN_IDENT_OFF + 12);
+}
+fn ksvn_min_get() -> u32 {
+  let b: mut ref i64 = dhruva_scratch_slot(64, 16);
+  if critical_config_read("ksvn_min", b) != 4 { return 0 as u32; }
+  return buf_read_u32_le(b, 0);
+}
+fn ksvn_allow_downgrade_once() -> i64 { return mmio_write_u32(KSVN_STATE, 1 as u32); }
+// 0 = allowed; 1 = refused (below the minimum)
+fn ksvn_check_staged(base_block: i64) -> i64 {
+  let blk: mut ref i64 = dharafs_sd_scratch_get();
+  if blockdev_read(base_block, blk) != 0 {
+    let _ = uart_puts("kernelupload: cannot read the staged image's first block for its security version\n");
+    return 1;
+  }
+  let v: u32 = ksvn_image_version(blk);
+  let m: u32 = ksvn_min_get();
+  let _ = uart_puts("kernelupload: image security version ");
+  let _ = uart_put_i64(v as i64);
+  let _ = uart_puts(", board minimum ");
+  let _ = uart_put_i64(m as i64);
+  let _ = uart_puts("\n");
+  if v >= m { return 0; }
+  if mmio_read_u32(KSVN_STATE) == (1 as u32) {
+    let _ = mmio_write_u32(KSVN_STATE, 0 as u32);
+    let _ = uart_puts("kernelupload: DOWNGRADE allowed once (kernelslot allowdowngrade)\n");
+    let _ = seclog_event(SEC_UPDATE_DOWNGRADE, v, m | (0x80000000 as u32));
+    return 0;
+  }
+  let _ = uart_puts("kernelupload: REFUSED -- older than the board's minimum security version (anti-rollback; root at the console: `kernelslot allowdowngrade`)\n");
+  let _ = seclog_event(SEC_UPDATE_DOWNGRADE, v, m);
+  return 1;
+}
+// after a confirmed boot: raise the minimum to this kernel's own version
+fn ksvn_raise_to_running() -> i64 {
+  let mine: u32 = KERNEL_SECURITY_VERSION as u32;
+  if ksvn_min_get() >= mine { return 0; }
+  let b: mut ref i64 = dhruva_scratch_slot(64, 16);
+  let _ = buf_write_u32_le(b, 0, mine);
+  if critical_config_write("ksvn_min", b, 4, 0 as u32) < 0 { return 0 - 1; }
+  let _ = seclog_event(SEC_MIN_VERSION, mine, 0 as u32);
+  let _ = uart_puts("kernelslot: minimum security version raised to ");
+  let _ = uart_put_i64(mine as i64);
+  let _ = uart_puts("\n");
+  return 0;
+}
+
 // 2026-12-04: deferred boot confirmation (see kernel_main). Armed at the
 // end of boot; task_e polls it and confirms once the system has run
 // multitasking for BOOT_CONFIRM_US without a fatal error (a fatal error
@@ -1818,6 +1922,8 @@ fn kernel_slot_confirm_poll() -> i64 {
   if wrapping_sub(timer_now_us(), mmio_read_u32(BOOT_CONFIRM)) < BOOT_CONFIRM_US { return 0; }
   let r: i64 = kernel_slot_mark_boot_good();
   let _ = mmio_write_u32(BOOT_CONFIRM + 4, 2 as u32);
+  let _ = seclog_event(SEC_BOOT_CONFIRMED, boot_diag_get_boot_slot_index(), KERNEL_SECURITY_VERSION as u32);
+  let _ = ksvn_raise_to_running();
   let _ = uart_puts("kernelslot: boot confirmed good after 90 s of multitasking (rc=");
   let _ = uart_put_i64(r);
   let _ = uart_puts(")\n");

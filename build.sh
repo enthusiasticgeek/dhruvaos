@@ -145,7 +145,10 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
   "${ROOT}/kernel/arch/armv6/swi_entry.S" -o "${BUILD_DIR}/swi_entry.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
+# 2026-12-04: the security version (anti-rollback) goes into the image's
+# identity block (vectors.S); genconfig gives vani the same number.
+SECURITY_VERSION="$(tr -dc '0-9' < "${ROOT}/kernel/SECURITY_VERSION")"
+arm-none-eabi-gcc -c -mcpu="${CPU}" -marm -DDHRUVA_SECURITY_VERSION="${SECURITY_VERSION}" \
   "${ROOT}/kernel/board/rpi1/vectors.S" -o "${BUILD_DIR}/vectors.o"
 
 arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \

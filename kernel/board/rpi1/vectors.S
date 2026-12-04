@@ -68,6 +68,15 @@ _vectors:
                             * routed here instead of ordinary IRQ, see
                             * that file's own header comment. */
 
+/* 2026-12-04: image identity block at byte 0x40 (right after the 16-word
+ * table copied to address 0): magic "DHRVIDNT", format 1, the security
+ * version (kernel/SECURITY_VERSION, passed in by build.sh), reserved.
+ * Read by the anti-rollback check on upload (services/update.vani ksvn_*)
+ * and by the PC upload tool; covered by the image signature. */
+.ascii "DHRVIDNT"
+.word 1
+.word DHRUVA_SECURITY_VERSION
+
 /* Phase 2 doesn't recover from most of these -- just halts, so a real
  * bug shows up as "the board stopped," not as running on into
  * corrupted state. undef/reserved still have no UART diagnostic; not

@@ -175,6 +175,9 @@ use "app/rtprobe.vani";
 // 2026-12-01: microsecond task wake-ups on system-timer compare C3
 use "core/hrtimer.vani";
 use "core/runtime.vani";   // 2026-12-01: the kernel runtime (was boot/rpi1/runtime_stubs.c)
+use "core/cred.vani";      // 2026-12-04: per-task credentials + capabilities
+use "services/seclog.vani"; // 2026-12-04: security audit log
+use "services/authstore.vani"; // 2026-12-04: persistent passwords + SSH keys
 use "config/config_gen.vani";   // kernel config + this board's modules (tools/genconfig.py)
 use "core/console.vani";
 use "app/ui_config.vani";
@@ -1265,6 +1268,7 @@ fn kernel_main() -> i64 {
   let _ = kernlog_config_init();
   let t8_2: u32 = mmio_read_u32(TIMER_CLO);
   let _ = media_crypto_boot_init();
+  let _ = cred_policy_load();     // 2026-12-04: /config/capabilities, /config/groups (core/cred.vani)
   let _ = wifi_config_init();
   let t8_3: u32 = mmio_read_u32(TIMER_CLO);
   let _ = ble_config_init();
@@ -1528,7 +1532,11 @@ fn kernel_main() -> i64 {
   // before a single `fw` rule has ever been added. Explicitly allow
   // by default, matching this project's existing permissive stance
   // (nothing to protect against until a rule is actually configured).
-  let _ = fw_set_default_policy(1 as u32);
+  // 2026-12-04: default DENY inbound (stateful: established, listening,
+  // DHCP/DNS replies, rate-limited ICMP -- net/filter.vani), unless the
+  // board config keeps the old allow-all. Self-tests use the loopback
+  // queue, which the stateful check does not apply to.
+  let _ = fw_set_default_policy(if CONFIG_FW_DEFAULT_DENY == 1 { 0 as u32 } else { 1 as u32 });
 
   // Phase 6 verification: netif's own loopback implementation.
   let _ = netif_init();
@@ -2420,6 +2428,13 @@ fn kernel_main() -> i64 {
   // had passed too. Must run here, strictly after ssh_auth_table_init
   // above, not anywhere else in this function.
   if boot_debug_enabled() == 1 { let _ = ssh_auth_self_test(); }
+  // 2026-12-04: passwords + SSH authorized keys survive reboots now
+  // (services/authstore.vani: critconfig, device-key AEAD)
+  let auth_restored: i64 = authstore_boot_load();
+  let _ = uart_puts("auth: ");
+  let _ = uart_put_i64(auth_restored);
+  let _ = uart_puts(" stored credentials restored (passwords + SSH keys)\n");
+  let _ = seclog_event(SEC_BOOT, boot_diag_get_boot_slot_index(), KERNEL_SECURITY_VERSION as u32);
 
   // Round 60 crash investigation: was 512 bytes (matching this fn's own
   // #[bounded_stack(bytes=512)] budget exactly, with zero headroom --

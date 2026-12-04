@@ -1,0 +1,210 @@
+// kernel/core/cred.vani -- per-task credentials and capabilities (2026-12-04).
+//
+// Before this, "the current user" was ONE global (DharaFS state +12/+16):
+// `su` in the UART shell changed it for every task, and an SSH session and
+// the console could not be different users. Now each task has its own
+// credentials, a new task inherits its creator's, and dharafs_user_get_uid/
+// _gid/_set (the existing API every caller uses) act on the CURRENT task.
+//
+// Root is no longer all-or-nothing: privileged operations check a named
+// capability (Linux capabilities / Zephyr object permissions, cut down to
+// what this system has). uid 0 holds all of them unless dropped; any other
+// uid holds only what /config/capabilities grants it ("<uid> <mask>" lines,
+// read at boot from a root-owned file that is not group/other-writable).
+// Supplementary groups come from /config/groups the same way
+// ("<uid> <gid> [<gid> ...]", up to CRED_MAX_GROUPS).
+//
+// A zeroed entry is root with every capability, so .bss zero-init keeps
+// every built-in task exactly as privileged as before.
+
+const CAP_UPDATE: u32 = 0x01;     // install kernels/stage0, switch slots, minimum version
+const CAP_KEYS: u32 = 0x02;       // device key, critconfig secrets, WiFi creds, other users' passwords/keys
+const CAP_NET_ADMIN: u32 = 0x04;  // firewall, WiFi join/creds, network servers (sshd, tlsd)
+const CAP_SYS: u32 = 0x08;        // reboot/shutdown, cache, fault injection, USB power, scheduler knobs
+const CAP_FS_ADMIN: u32 = 0x10;   // override file permissions, chown, fsrepair
+const CAP_AUDIT: u32 = 0x20;      // read security/crash/kernel logs and the black box
+const CAP_ALL: u32 = 0x3F;
+
+const CRED_SLOTS: u32 = 17;       // 16 tasks + 1 for the boot context
+const CRED_STRIDE: i64 = 32;      // uid, gid, dropped-caps, ngroups, groups[4]
+const CRED_MAX_GROUPS: u32 = 4;
+const CRED_GRANT_SLOTS: u32 = 8;  // non-root capability grants (uid, mask)
+const CRED_GROUP_SLOTS: u32 = 8;  // supplementary group lists (uid, n, g0..g3)
+const UID_NOBODY: u32 = 65534;
+
+static CRED_TABLE: [u8; 544];        // CRED_SLOTS x CRED_STRIDE
+static CRED_GRANTS: [u8; 64];        // CRED_GRANT_SLOTS x (uid+1, mask); uid+1 == 0 = free
+static CRED_GROUPS: [u8; 192];       // CRED_GROUP_SLOTS x (uid+1, n, g[4])
+
+fn cred_slot() -> u32 {
+  let t: u32 = current_task_get();
+  return if t < (16 as u32) { t } else { 16 as u32 };
+}
+fn cred_entry(slot: u32) -> i64 { return CRED_TABLE + (slot as i64) * CRED_STRIDE; }
+
+fn cred_current_uid() -> u32 { return mmio_read_u32(cred_entry(cred_slot())); }
+fn cred_current_gid() -> u32 { return mmio_read_u32(cred_entry(cred_slot()) + 4); }
+fn cred_task_uid(tid: u32) -> u32 { return if tid < CRED_SLOTS { mmio_read_u32(cred_entry(tid)) } else { UID_NOBODY }; }
+
+fn cred_granted_caps(uid: u32) -> u32 {
+  if uid == (0 as u32) { return CAP_ALL; }
+  for i from 0 to 8 {
+    let g: i64 = CRED_GRANTS + (i as i64) * 8;
+    if mmio_read_u32(g) == wrapping_add(uid, 1 as u32) { return mmio_read_u32(g + 4) & CAP_ALL; }
+  }
+  return 0 as u32;
+}
+fn cred_current_caps() -> u32 {
+  let e: i64 = cred_entry(cred_slot());
+  return cred_granted_caps(mmio_read_u32(e)) & (mmio_read_u32(e + 8) ^ (0xFFFFFFFF as u32));
+}
+fn cred_has_cap(cap: u32) -> bool { return (cred_current_caps() & cap) == cap; }
+
+// switch the CURRENT task to uid/gid (login, su, an SSH session): all of
+// that uid's capabilities, its supplementary groups from /config/groups
+fn cred_set_current(uid: u32, gid: u32) -> i64 {
+  let e: i64 = cred_entry(cred_slot());
+  let _ = mmio_write_u32(e, uid);
+  let _ = mmio_write_u32(e + 4, gid);
+  let _ = mmio_write_u32(e + 8, 0 as u32);
+  let _ = mmio_write_u32(e + 12, 0 as u32);
+  for i from 0 to 8 {
+    let g: i64 = CRED_GROUPS + (i as i64) * 24;
+    if mmio_read_u32(g) == wrapping_add(uid, 1 as u32) {
+      let n: u32 = mmio_read_u32(g + 4);
+      let _ = mmio_write_u32(e + 12, if n > CRED_MAX_GROUPS { CRED_MAX_GROUPS } else { n });
+      for k from 0 to 4 { let _ = mmio_write_u32(e + 16 + (k as i64) * 4, mmio_read_u32(g + 8 + (k as i64) * 4)); }
+    }
+  }
+  return 0;
+}
+// give up capabilities for the rest of this task's life (until the next
+// cred_set_current): least privilege for code that does not need them
+fn cred_drop_caps(mask: u32) -> i64 {
+  let e: i64 = cred_entry(cred_slot());
+  return mmio_write_u32(e + 8, mmio_read_u32(e + 8) | mask);
+}
+fn cred_in_group(gid: u32) -> bool {
+  let e: i64 = cred_entry(cred_slot());
+  if mmio_read_u32(e + 4) == gid { return true; }
+  let n: u32 = mmio_read_u32(e + 12);
+  for k from 0 to 4 {
+    if ((k as u32) < n) && (mmio_read_u32(e + 16 + (k as i64) * 4) == gid) { return true; }
+  }
+  return false;
+}
+// a new task starts with its creator's credentials (called by task_create)
+fn cred_inherit(slot: u32) -> i64 {
+  if slot >= (16 as u32) { return 0; }
+  let src: i64 = cred_entry(cred_slot());
+  let dst: i64 = cred_entry(slot);
+  for k from 0 to 8 { let _ = mmio_write_u32(dst + (k as i64) * 4, mmio_read_u32(src + (k as i64) * 4)); }
+  return 0;
+}
+
+fn cred_cap_name(cap: u32) -> Str {
+  if cap == CAP_UPDATE { return "CAP_UPDATE"; }
+  if cap == CAP_KEYS { return "CAP_KEYS"; }
+  if cap == CAP_NET_ADMIN { return "CAP_NET_ADMIN"; }
+  if cap == CAP_SYS { return "CAP_SYS"; }
+  if cap == CAP_FS_ADMIN { return "CAP_FS_ADMIN"; }
+  if cap == CAP_AUDIT { return "CAP_AUDIT"; }
+  return "CAP_?";
+}
+
+// ---- boot-time policy files ------------------------------------------
+// Parses "<n> <n> ..." decimal lines. A policy file is trusted only if it
+// is owned by root and not writable by group/other (else ignored, logged).
+fn cred_parse_u32(buf: mut ref i64, len: i64, pos: mut ref i64) -> i64 {
+  let p: i64 = buf_read_u32(pos, 0 as u32) as i64;
+  while (p < len) && ((buf_read_byte(buf, p as u32) == (32 as u32)) || (buf_read_byte(buf, p as u32) == (9 as u32))) { p = p + 1; }
+  let v: i64 = 0;
+  let digits: i64 = 0;
+  while (p < len) && (buf_read_byte(buf, p as u32) >= (48 as u32)) && (buf_read_byte(buf, p as u32) <= (57 as u32)) && (digits < 10) {
+    v = v * 10 + ((buf_read_byte(buf, p as u32) - (48 as u32)) as i64);
+    p = p + 1;
+    digits = digits + 1;
+  }
+  let _ = buf_write_u32(pos, 0 as u32, p as u32);
+  return if digits == 0 { 0 - 1 } else { v };
+}
+fn cred_skip_line(buf: mut ref i64, len: i64, pos: mut ref i64) -> i64 {
+  let p: i64 = buf_read_u32(pos, 0 as u32) as i64;
+  while (p < len) && (buf_read_byte(buf, p as u32) != (10 as u32)) { p = p + 1; }
+  if p < len { p = p + 1; }
+  return buf_write_u32(pos, 0 as u32, p as u32);
+}
+// /config/capabilities -> CRED_GRANTS; returns entries loaded
+fn cred_load_grants(buf: mut ref i64, len: i64, pos: mut ref i64) -> i64 {
+  let n: i64 = 0;
+  let _ = buf_write_u32(pos, 0 as u32, 0 as u32);
+  while ((buf_read_u32(pos, 0 as u32) as i64) < len) && (n < (CRED_GRANT_SLOTS as i64)) {
+    let uid: i64 = cred_parse_u32(buf, len, pos);
+    let mask: i64 = cred_parse_u32(buf, len, pos);
+    if (uid > 0) && (mask >= 0) {
+      let g: i64 = CRED_GRANTS + n * 8;
+      let _ = mmio_write_u32(g, wrapping_add((uid & 0xFFFFFFFF) as u32, 1 as u32));
+      let _ = mmio_write_u32(g + 4, ((mask & 0xFFFFFFFF) as u32) & CAP_ALL);
+      n = n + 1;
+    }
+    let _ = cred_skip_line(buf, len, pos);
+  }
+  return n;
+}
+// /config/groups -> CRED_GROUPS; returns entries loaded
+fn cred_load_groups(buf: mut ref i64, len: i64, pos: mut ref i64) -> i64 {
+  let n: i64 = 0;
+  let _ = buf_write_u32(pos, 0 as u32, 0 as u32);
+  while ((buf_read_u32(pos, 0 as u32) as i64) < len) && (n < (CRED_GROUP_SLOTS as i64)) {
+    let uid: i64 = cred_parse_u32(buf, len, pos);
+    if uid >= 0 {
+      let g: i64 = CRED_GROUPS + n * 24;
+      let k: i64 = 0;
+      while k < (CRED_MAX_GROUPS as i64) {
+        let gid: i64 = cred_parse_u32(buf, len, pos);
+        if gid < 0 { break; }
+        let _ = mmio_write_u32(g + 8 + k * 4, (gid & 0xFFFFFFFF) as u32);
+        k = k + 1;
+      }
+      let _ = mmio_write_u32(g, wrapping_add((uid & 0xFFFFFFFF) as u32, 1 as u32));
+      let _ = mmio_write_u32(g + 4, k as u32);
+      n = n + 1;
+    }
+    let _ = cred_skip_line(buf, len, pos);
+  }
+  return n;
+}
+
+static CRED_POLICY_STATE: [u8; 8];   // +0 grants loaded, +4 group lists loaded
+fn cred_policy_file_trusted(path: Str, meta: mut ref i64) -> bool {
+  if dharafs_stat(path, meta) != 0 { return false; }
+  if buf_read_u32(meta, 0 as u32) != (0 as u32) { return false; }               // owner root
+  return (buf_read_u32(meta, 8 as u32) & (0x12 as u32)) == (0 as u32);          // not g+w / o+w
+}
+// once at boot, after dharafs_init (FS lock held by the caller's context)
+fn cred_policy_load() -> i64 {
+  let buf: mut ref i64 = dhruva_alloc_bytes(dharafs_file_max_len());
+  let meta: mut ref i64 = dhruva_alloc_bytes(16);
+  let pos: mut ref i64 = dhruva_alloc_bytes(4);
+  if cred_policy_file_trusted("/config/capabilities", meta) {
+    let len: i64 = dharafs_read("/config/capabilities", buf);
+    if len > 0 { let _ = mmio_write_u32(CRED_POLICY_STATE, cred_load_grants(buf, len, pos) as u32); }
+  } else {
+    if dharafs_stat("/config/capabilities", meta) == 0 {
+      let _ = uart_puts("cred: /config/capabilities ignored (must be owned by root, not group/other-writable)\n");
+      let _ = seclog_event(SEC_CONFIG_CHANGE, 6 as u32, 1 as u32);
+    }
+  }
+  if cred_policy_file_trusted("/config/groups", meta) {
+    let len2: i64 = dharafs_read("/config/groups", buf);
+    if len2 > 0 { let _ = mmio_write_u32(CRED_POLICY_STATE + 4, cred_load_groups(buf, len2, pos) as u32); }
+  } else {
+    if dharafs_stat("/config/groups", meta) == 0 {
+      let _ = uart_puts("cred: /config/groups ignored (must be owned by root, not group/other-writable)\n");
+      let _ = seclog_event(SEC_CONFIG_CHANGE, 6 as u32, 2 as u32);
+    }
+  }
+  return 0;
+}
+fn cred_policy_grants_loaded() -> u32 { return mmio_read_u32(CRED_POLICY_STATE); }
+fn cred_policy_groups_loaded() -> u32 { return mmio_read_u32(CRED_POLICY_STATE + 4); }

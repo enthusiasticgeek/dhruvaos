@@ -19,6 +19,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "test"))
@@ -43,6 +44,9 @@ def main() -> int:
         print(("[PASS] " if cond else "[FAIL] ") + label, flush=True)
         ok &= bool(cond)
 
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import devkey_provision as dp
+    secret = dp.save_secret(tempfile.mkdtemp(prefix="ccdk_"), False)
     q, st = ev.boot(elf, sd)
     cmd = ev.make_cmd(q, st)
     try:
@@ -54,6 +58,18 @@ def main() -> int:
         check("bravo22" in out and "alpha1" not in out.split("critconfig get cc_probe")[-1],
               "overwrite reads back the NEW value without a reboot")
 
+        # 2026-12-04: secrets are only stored under a device key now (the
+        # legacy key is a public constant) -- provision QEMU's stand-in OTP
+        out = cmd("critconfig set refused_probe x --encrypted", b"\n", 30) + cmd("", b"zz", 3)
+        check("refusing to store a secret" in out, "encrypted write refused without a device key")
+        def qsend(c, pattern, timeout):
+            import re as _re
+            o = cmd(c, b"\x00never", 1)
+            t_end = time.time() + timeout
+            while not _re.search(pattern, o) and time.time() < t_end:
+                o += cmd("", b"\x00never", 1)
+            return o
+        check(dp.provision(qsend, secret) == 0, "QEMU stand-in device key provisioned")
         cmd("critconfig set wifi_password firstpass1 --encrypted", b"ok\r\n", 60)
         n1, h1 = pw_hash(cmd)
         check(n1 == 10 and h1 == hashlib.sha256(b"firstpass1").hexdigest(),
@@ -71,6 +87,16 @@ def main() -> int:
     cmd = ev.make_cmd(q, st)
     try:
         boot_text = st["buf"].decode(errors="replace")
+        # QEMU's stand-in OTP is RAM: burn the SAME secret again, which is
+        # what real OTP would still hold after a reboot
+        def qsend2(c, pattern, timeout):
+            import re as _re
+            o = cmd(c, b"\x00never", 1)
+            t_end = time.time() + timeout
+            while not _re.search(pattern, o) and time.time() < t_end:
+                o += cmd("", b"\x00never", 1)
+            return o
+        check(dp.provision(qsend2, secret) == 0, "same stand-in device key after reboot")
         out = cmd("critconfig get cc_probe", b"bravo22", 20)
         check("bravo22" in out, "value persists across reboot")
         n3, h3 = pw_hash(cmd)

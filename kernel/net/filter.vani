@@ -31,7 +31,222 @@ fn filter_config_from_state() -> FilterConfig {
   };
 }
 
+// ---------------------------------------------------------------------
+// 2026-12-04: stateful inbound filtering (CONFIG_FW_DEFAULT_DENY).
+//
+// The rule table and default policy keep their meaning: rules are checked
+// first (first match wins), and with default ALLOW nothing else changes.
+// With default DENY -- the boot default now -- inbound IPv4 that no rule
+// allows passes only if the stack is actually expecting it:
+//   TCP   a segment for a live connection (local port + remote ip/port of
+//         a tcp_conn slot), or a SYN to a slot that is listening (CLOSED
+//         with a local port -- tcp_conn_passive_open), SYNs rate-limited
+//         per source (FW_SYN_RATE/s, burst FW_SYN_BURST)
+//   UDP   DHCP replies (67 -> 68), DNS replies (53 -> the DNS client port),
+//         and ports a service registered with fw_udp_open()
+//   ICMP  echo reply, destination unreachable, time exceeded; echo request
+//         rate-limited (FW_ICMP_RATE/s)
+// IP fragments are dropped (this stack does not reassemble). Non-IPv4
+// (ARP, EAPOL) and the internal loopback queue are not filtered here.
+// Every drop is counted; drops of unicast traffic reach the security log as
+// a summary at most every 10 s (broadcast/multicast noise is only counted).
+// `fw default allow` (UART shell) restores the old allow-everything policy.
+//
+// It also no longer copies every frame into a 512-byte local array (one
+// byte at a time) before looking at it: headers are read in place.
+const FW_TCP_CONNS: u32 = 2;          // tcp_conn slots (net/state/tcp_state.vani)
+const FW_SYN_RATE: u32 = 10;
+const FW_SYN_BURST: u32 = 20;
+const FW_ICMP_RATE: u32 = 20;
+const FW_ICMP_BURST: u32 = 20;
+const FW_SRC_SLOTS: u32 = 8;
+// +0 drops, +4 allowed by state, +8 syn limited, +12 icmp limited,
+// +16 icmp tokens, +20 icmp last us, +24 fragments dropped, +28 rule drops
+static FW_STATS: [u8; 32];
+static FW_SRC: [u8; 96];              // FW_SRC_SLOTS x (ip, tokens, last us)
+static FW_UDP_OPEN: [u8; 32];         // 8 x (port + 1); 0 = free
+
+fn fw_stat(off: i64) -> u32 { return mmio_read_u32(FW_STATS + off); }
+fn fw_stat_inc(off: i64) -> i64 { return mmio_write_u32(FW_STATS + off, wrapping_add(mmio_read_u32(FW_STATS + off), 1 as u32)); }
+
+fn fw_udp_open(port: u32) -> i64 {
+  for i from 0 to 8 { if mmio_read_u32(FW_UDP_OPEN + (i as i64) * 4) == wrapping_add(port, 1 as u32) { return 0; } }
+  for i from 0 to 8 {
+    if mmio_read_u32(FW_UDP_OPEN + (i as i64) * 4) == (0 as u32) {
+      return mmio_write_u32(FW_UDP_OPEN + (i as i64) * 4, wrapping_add(port, 1 as u32));
+    }
+  }
+  return 0 - 1;
+}
+fn fw_udp_close(port: u32) -> i64 {
+  for i from 0 to 8 {
+    if mmio_read_u32(FW_UDP_OPEN + (i as i64) * 4) == wrapping_add(port, 1 as u32) { let _ = mmio_write_u32(FW_UDP_OPEN + (i as i64) * 4, 0 as u32); }
+  }
+  return 0;
+}
+fn fw_udp_is_open(port: u32) -> bool {
+  for i from 0 to 8 { if mmio_read_u32(FW_UDP_OPEN + (i as i64) * 4) == wrapping_add(port, 1 as u32) { return true; } }
+  return false;
+}
+
+// token bucket: refill rate/s up to burst, take one; true if allowed
+fn fw_bucket_take(tok_addr: i64, last_addr: i64, rate: u32, burst: u32) -> bool {
+  let now: u32 = timer_now_us();
+  let el: u32 = wrapping_sub(now, mmio_read_u32(last_addr));
+  let add: u32 = if el >= (1000000 as u32) { burst } else { (el / (1000 as u32)) * rate / (1000 as u32) };
+  let t: u32 = mmio_read_u32(tok_addr);
+  if add > (0 as u32) {
+    t = if (t + add) > burst { burst } else { t + add };
+    let _ = mmio_write_u32(last_addr, now);
+  }
+  if t == (0 as u32) { let _ = mmio_write_u32(tok_addr, 0 as u32); return false; }
+  let _ = mmio_write_u32(tok_addr, t - (1 as u32));
+  return true;
+}
+fn fw_syn_allowed(src: u32) -> bool {
+  let pick: i64 = 0;
+  let oldest: u32 = 0 as u32;
+  for i from 0 to 8 {
+    let e: i64 = FW_SRC + (i as i64) * 12;
+    if mmio_read_u32(e) == src { return fw_bucket_take(e + 4, e + 8, FW_SYN_RATE, FW_SYN_BURST); }
+    let age: u32 = wrapping_sub(timer_now_us(), mmio_read_u32(e + 8));
+    if age >= oldest { oldest = age; pick = i as i64; }
+  }
+  let e2: i64 = FW_SRC + pick * 12;
+  let _ = mmio_write_u32(e2, src);
+  let _ = mmio_write_u32(e2 + 4, FW_SYN_BURST);
+  let _ = mmio_write_u32(e2 + 8, timer_now_us());
+  return fw_bucket_take(e2 + 4, e2 + 8, FW_SYN_RATE, FW_SYN_BURST);
+}
+
+// rule table, read in place: 0 deny, 1 allow, 2 no rule matched
+fn fw_rules_match(proto: u32, peer_ip: u32, has_port: bool, dport: u32) -> u32 {
+  let n: u32 = fw_get_rule_count();
+  let i: u32 = 0 as u32;
+  while (i < n) && (i < (8 as u32)) {
+    let rp: u32 = fw_get_rule_proto(i);
+    let pm: bool = (rp == (0 as u32)) || (rp == proto);
+    let sm: bool = (fw_get_rule_src_ip_valid(i) == (0 as u32)) || (fw_get_rule_src_ip(i) == peer_ip);
+    let om: bool = (fw_get_rule_dst_port_valid(i) == (0 as u32)) || (has_port && (fw_get_rule_dst_port(i) == dport));
+    if pm && sm && om { return fw_get_rule_action(i); }
+    i = i + (1 as u32);
+  }
+  return 2 as u32;
+}
+
+fn fw_drop(src: u32, dst: u32) -> u32 {
+  let _ = fw_stat_inc(0);
+  let bcast: bool = (dst == (0xFFFFFFFF as u32)) || ((dst & (0xF0000000 as u32)) == (0xE0000000 as u32)) || ((dst & (0xFF as u32)) == (0xFF as u32));
+  if !bcast { let _ = seclog_count(1 as u32, src); }
+  return 0 as u32;
+}
+
+fn fw_tcp_expected(src: u32, sport: u32, dport: u32, flags: u32) -> bool {
+  let c: u32 = 0 as u32;
+  while c < FW_TCP_CONNS {
+    let lp: u32 = tcp_conn_get_local_port(c);
+    if (lp != (0 as u32)) && (lp == dport) {
+      let st: u32 = tcp_conn_get_state(c);
+      if st == tcp_state_closed() {
+        // listening: a fresh SYN only
+        if ((flags & (0x02 as u32)) != (0 as u32)) && ((flags & (0x10 as u32)) == (0 as u32)) {
+          if fw_syn_allowed(src) { return true; }
+          let _ = fw_stat_inc(8);
+          let _ = seclog_count(2 as u32, src);
+          return false;
+        }
+      } else {
+        if (tcp_conn_get_remote_ip(c) == src) && (tcp_conn_get_remote_port(c) == sport) { return true; }
+      }
+    }
+    c = c + (1 as u32);
+  }
+  return false;
+}
+
+fn filter_inbound(frame: mut ref i64, frame_len: i64) -> u32 {
+  if frame_len < 34 { return 1 as u32; }
+  if buf_read_u16_be(frame, 12) != (0x0800 as u32) { return 1 as u32; }
+  let proto: u32 = buf_read_byte(frame, 23 as u32);
+  let src: u32 = buf_read_u32_be(frame, 26);
+  let dst: u32 = buf_read_u32_be(frame, 30);
+  let l4: i64 = 14 + ((buf_read_byte(frame, 14 as u32) & (0x0F as u32)) as i64) * 4;
+  let has_port: bool = ((proto == (6 as u32)) || (proto == (17 as u32))) && (frame_len >= (l4 + 4));
+  let sport: u32 = if has_port { buf_read_u16_be(frame, l4) } else { 0 as u32 };
+  let dport: u32 = if has_port { buf_read_u16_be(frame, l4 + 2) } else { 0 as u32 };
+  let r: u32 = fw_rules_match(proto, src, has_port, dport);
+  if r == (1 as u32) { return 1 as u32; }
+  if r == (0 as u32) { let _ = fw_stat_inc(28); return fw_drop(src, dst); }
+  if fw_get_default_policy() == (1 as u32) { return 1 as u32; }
+  // default deny: stateful
+  let frag: u32 = buf_read_u16_be(frame, 20) & (0x3FFF as u32);   // MF | fragment offset
+  if frag != (0 as u32) { let _ = fw_stat_inc(24); return fw_drop(src, dst); }
+  if proto == (6 as u32) {
+    if (frame_len >= (l4 + 14)) && fw_tcp_expected(src, sport, dport, buf_read_byte(frame, (l4 + 13) as u32)) {
+      let _ = fw_stat_inc(4);
+      return 1 as u32;
+    }
+    return fw_drop(src, dst);
+  }
+  if proto == (17 as u32) {
+    if has_port && (((sport == (67 as u32)) && (dport == (68 as u32))) || ((sport == (53 as u32)) && (dport == dns_client_port())) || fw_udp_is_open(dport)) {
+      let _ = fw_stat_inc(4);
+      return 1 as u32;
+    }
+    return fw_drop(src, dst);
+  }
+  if (proto == (1 as u32)) && (frame_len > l4) {
+    let t: u32 = buf_read_byte(frame, l4 as u32);
+    if (t == (0 as u32)) || (t == (3 as u32)) || (t == (11 as u32)) { return 1 as u32; }
+    if t == (8 as u32) {
+      if fw_bucket_take(FW_STATS + 16, FW_STATS + 20, FW_ICMP_RATE, FW_ICMP_BURST) { return 1 as u32; }
+      let _ = fw_stat_inc(12);
+      let _ = seclog_count(3 as u32, src);
+      return 0 as u32;
+    }
+  }
+  return fw_drop(src, dst);
+}
+
+fn fw_status_print() -> i64 {
+  let _ = uart_puts("fw: default ");
+  let _ = uart_puts(if fw_get_default_policy() == (1 as u32) { "ALLOW" } else { "DENY (stateful: established/listening/DHCP/DNS/ICMP)" });
+  let _ = uart_puts(", rules ");
+  let _ = uart_put_i64(fw_get_rule_count() as i64);
+  let _ = uart_puts("; dropped ");
+  let _ = uart_put_i64(fw_stat(0) as i64);
+  let _ = uart_puts(" (rule ");
+  let _ = uart_put_i64(fw_stat(28) as i64);
+  let _ = uart_puts(", fragments ");
+  let _ = uart_put_i64(fw_stat(24) as i64);
+  let _ = uart_puts(", SYN rate ");
+  let _ = uart_put_i64(fw_stat(8) as i64);
+  let _ = uart_puts(", ICMP rate ");
+  let _ = uart_put_i64(fw_stat(12) as i64);
+  let _ = uart_puts("), allowed by state ");
+  let _ = uart_put_i64(fw_stat(4) as i64);
+  let _ = uart_puts("\n");
+  return 0;
+}
+
+fn filter_check_loopback(frame: mut ref i64, frame_len: i64) -> u32 {
+  if (frame_len < 34) || (buf_read_u16_be(frame, 12) != (0x0800 as u32)) { return 1 as u32; }
+  let proto: u32 = buf_read_byte(frame, 23 as u32);
+  let l4: i64 = 14 + ((buf_read_byte(frame, 14 as u32) & (0x0F as u32)) as i64) * 4;
+  let has_port: bool = ((proto == (6 as u32)) || (proto == (17 as u32))) && (frame_len >= (l4 + 4));
+  let r: u32 = fw_rules_match(proto, buf_read_u32_be(frame, 26), has_port, if has_port { buf_read_u16_be(frame, l4 + 2) } else { 0 as u32 });
+  return if r == (0 as u32) { 0 as u32 } else { 1 as u32 };
+}
+
+// is_outgoing: 1 outgoing, 0 inbound from a real interface
 fn filter_check_frame(frame: mut ref i64, frame_len: i64, is_outgoing: u32) -> u32 {
+  if is_outgoing == (0 as u32) { return filter_inbound(frame, frame_len); }
+  if fw_get_rule_count() == (0 as u32) { return 1 as u32; }   // nothing to match: skip the copy
+  return filter_check_frame_rules(frame, frame_len, is_outgoing);
+}
+
+// the original rule/default check (outgoing rules, the loopback queue)
+fn filter_check_frame_rules(frame: mut ref i64, frame_len: i64, is_outgoing: u32) -> u32 {
   let cfg: FilterConfig = filter_config_from_state();
   let copy_len: i64 = if frame_len < 512 { frame_len } else { 512 };
   let local_frame: [u8; 512] = netstack_zero_frame();

@@ -1,0 +1,144 @@
+// kernel/services/authstore.vani -- persistent login credentials (2026-12-04).
+//
+// The password table (`passwd`: uid, 16-byte salt, 32-byte PBKDF2 hash) and
+// the SSH authorized-keys table (`sshkey`: uid, 32-byte Ed25519 key) used to
+// live only in RAM: every reboot forgot them, so after a reboot nobody could
+// log in over SSH until someone re-added a key at the console. They are now
+// kept in the critical-config store as a few packed records, encrypted and
+// authenticated under the device key (AEAD: the hashes cannot be read for an
+// offline guessing attack, and a key cannot be planted by editing the card).
+// Without a device key nothing is persisted (critconfig refuses secrets) and
+// the tables stay RAM-only, as before.
+//
+// Records: "pwtab0".."pwtab2" hold password slots 0-2, 3-5, 6-7 (52 bytes
+// each: uid u32 LE, salt[16], hash[32]); "sktab0","sktab1" hold key slots
+// 0-4, 5-7 (36 bytes each: uid u32 LE, key[32]). An empty slot is uid
+// 0xFFFFFFFF, exactly as in RAM.
+
+const AUTHSTORE_PW_PER_REC: i64 = 3;
+const AUTHSTORE_PW_SIZE: i64 = 52;
+const AUTHSTORE_SK_PER_REC: i64 = 5;
+const AUTHSTORE_SK_SIZE: i64 = 36;
+static AUTHSTORE_BUF: [u8; 200];
+static AUTHSTORE_KEY: [u8; 8];
+
+fn authstore_key(prefix: Str, n: i64) -> i64 {
+  let kb: mut ref i64 = addr_ref(AUTHSTORE_KEY);
+  let i: i64 = 0;
+  while i < 5 { let _ = buf_write_byte(kb, i as u32, str_byte_at(prefix, i) as u32); i = i + 1; }
+  let _ = buf_write_byte(kb, 5 as u32, (48 + n) as u32);
+  return 6;
+}
+
+// password slots -> "pwtabN" (N = slot / 3); 0 ok, <0 not persisted
+fn authstore_save_passwords() -> i64 {
+  let rc: i64 = 0;
+  let r: i64 = 0;
+  while r < 3 {
+    let b: mut ref i64 = addr_ref(AUTHSTORE_BUF);
+    let len: i64 = 0;
+    let k: i64 = 0;
+    while (k < AUTHSTORE_PW_PER_REC) && ((r * AUTHSTORE_PW_PER_REC + k) < 8) {
+      let slot: u32 = (r * AUTHSTORE_PW_PER_REC + k) as u32;
+      let _ = buf_write_u32_le(b, len, auth_get_uid(slot));
+      let _ = buf_copy_bytes(b, (len + 4) as u32, auth_salt_ptr(slot), 0 as u32, 16 as u32);
+      let _ = buf_copy_bytes(b, (len + 20) as u32, auth_hash_ptr(slot), 0 as u32, 32 as u32);
+      len = len + AUTHSTORE_PW_SIZE;
+      k = k + 1;
+    }
+    let kl: i64 = authstore_key("pwtab", r);
+    if critical_config_write_raw(addr_ref(AUTHSTORE_KEY), kl, b, len, 1 as u32) < 0 { rc = 0 - 1; }
+    r = r + 1;
+  }
+  return rc;
+}
+
+fn authstore_save_sshkeys() -> i64 {
+  let rc: i64 = 0;
+  let r: i64 = 0;
+  while r < 2 {
+    let b: mut ref i64 = addr_ref(AUTHSTORE_BUF);
+    let len: i64 = 0;
+    let k: i64 = 0;
+    while (k < AUTHSTORE_SK_PER_REC) && ((r * AUTHSTORE_SK_PER_REC + k) < 8) {
+      let slot: u32 = (r * AUTHSTORE_SK_PER_REC + k) as u32;
+      let _ = buf_write_u32_le(b, len, ssh_auth_get_uid(slot));
+      let _ = buf_copy_bytes(b, (len + 4) as u32, ssh_auth_key_ptr(slot), 0 as u32, 32 as u32);
+      len = len + AUTHSTORE_SK_SIZE;
+      k = k + 1;
+    }
+    let kl: i64 = authstore_key("sktab", r);
+    if critical_config_write_raw(addr_ref(AUTHSTORE_KEY), kl, b, len, 1 as u32) < 0 { rc = 0 - 1; }
+    r = r + 1;
+  }
+  return rc;
+}
+
+// boot: refill both RAM tables from the store (after auth_table_init /
+// ssh_auth_table_init); returns entries restored
+fn authstore_boot_load() -> i64 {
+  let restored: i64 = 0;
+  let r: i64 = 0;
+  while r < 3 {
+    let kl: i64 = authstore_key("pwtab", r);
+    let b: mut ref i64 = addr_ref(AUTHSTORE_BUF);
+    let n: i64 = critical_config_read_raw(addr_ref(AUTHSTORE_KEY), kl, b);
+    let k: i64 = 0;
+    while (n > 0) && (((k + 1) * AUTHSTORE_PW_SIZE) <= n) && ((r * AUTHSTORE_PW_PER_REC + k) < 8) {
+      let slot: u32 = (r * AUTHSTORE_PW_PER_REC + k) as u32;
+      let off: i64 = k * AUTHSTORE_PW_SIZE;
+      let uid: u32 = buf_read_u32_le(b, off);
+      let _ = auth_set_uid(slot, uid);
+      let _ = buf_copy_bytes(auth_salt_ptr(slot), 0 as u32, b, (off + 4) as u32, 16 as u32);
+      let _ = buf_copy_bytes(auth_hash_ptr(slot), 0 as u32, b, (off + 20) as u32, 32 as u32);
+      if uid != (0xFFFFFFFF as u32) { restored = restored + 1; }
+      k = k + 1;
+    }
+    r = r + 1;
+  }
+  r = 0;
+  while r < 2 {
+    let kl2: i64 = authstore_key("sktab", r);
+    let b2: mut ref i64 = addr_ref(AUTHSTORE_BUF);
+    let n2: i64 = critical_config_read_raw(addr_ref(AUTHSTORE_KEY), kl2, b2);
+    let k2: i64 = 0;
+    while (n2 > 0) && (((k2 + 1) * AUTHSTORE_SK_SIZE) <= n2) && ((r * AUTHSTORE_SK_PER_REC + k2) < 8) {
+      let slot2: u32 = (r * AUTHSTORE_SK_PER_REC + k2) as u32;
+      let off2: i64 = k2 * AUTHSTORE_SK_SIZE;
+      let uid2: u32 = buf_read_u32_le(b2, off2);
+      let _ = ssh_auth_set_uid(slot2, uid2);
+      let _ = buf_copy_bytes(ssh_auth_key_ptr(slot2), 0 as u32, b2, (off2 + 4) as u32, 32 as u32);
+      if uid2 != (0xFFFFFFFF as u32) { restored = restored + 1; }
+      k2 = k2 + 1;
+    }
+    r = r + 1;
+  }
+  return restored;
+}
+
+// verify uid's password; 1 ok, 0 wrong, -1 locked out, -2 no password set.
+// Failed attempts count toward the per-account lockout; every outcome is
+// in the security log. source: 1 console login, 2 su, 3 ssh.
+fn auth_verify_password(uid: u32, pw_buf: mut ref i64, pw_len: i64, source: u32) -> i64 {
+  let slot: i64 = auth_find_slot(uid);
+  if slot < 0 { return 0 - 2; }
+  let now: u32 = scheduler_get_tick_count();
+  if now < auth_get_lockout_until(slot as u32) {
+    let _ = seclog_event(SEC_AUTH_LOCKOUT, source, uid);
+    return 0 - 1;
+  }
+  let computed: mut ref i64 = su_hash_scratch_ptr();
+  let _ = pbkdf2_hmac_sha256(pw_buf, pw_len, auth_salt_ptr(slot as u32), 16, pbkdf2_auth_iterations(), computed);
+  if hmac_sha256_bytes_equal(computed, auth_hash_ptr(slot as u32), 32) == 0 {
+    let fails: u32 = auth_get_fail_count(slot as u32) + (1 as u32);
+    let _ = auth_set_fail_count(slot as u32, fails);
+    let _ = seclog_event(SEC_AUTH_FAIL, source, uid);
+    if fails >= auth_max_fail_attempts() {
+      let _ = auth_set_lockout_until(slot as u32, now + auth_lockout_ticks());
+      let _ = seclog_event(SEC_AUTH_LOCKOUT, source, uid);
+    }
+    return 0;
+  }
+  let _ = auth_set_fail_count(slot as u32, 0 as u32);
+  return 1;
+}
