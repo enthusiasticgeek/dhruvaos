@@ -115,13 +115,26 @@ SECTIONS
 
     . = ALIGN(4);
     __bss_start = .;
-    .bss : { *(.bss*) *(COMMON) }
+    /* 2026-12-04: .kpriv (MMU tables) and .kuro (credential table) are
+     * page-aligned windows at the end of the zeroed range, so the MMU can
+     * deny user mode write (or any) access to exactly those 4 KB pages
+     * (arch/armv6/cache_policy.vani mem_protect_apply). */
+    .bss : {
+        *(.bss*) *(COMMON)
+        . = ALIGN(4096); __kpriv_start = .; *(.kpriv*) . = ALIGN(4096); __kpriv_end = .;
+        __kuro_start = .; *(.kuro*) . = ALIGN(4096); __kuro_end = .;
+    }
     __bss_end = .;
 
     /* 16KB boot stack, growing down from _stack_top. */
     . = ALIGN(16);
     . = . + 0x4000;
     _stack_top = .;
+
+    /* 2026-12-04: IRQ/FIQ/Abort stacks: one page-aligned window that user
+     * mode cannot touch (mem_protect_apply) */
+    . = ALIGN(4096);
+    __kstack_start = .;
 
     /* 4KB IRQ-mode stack, growing down from _irq_stack_top -- small on
      * purpose: irq_entry.S does minimal work on this stack before
@@ -164,6 +177,8 @@ SECTIONS
     . = ALIGN(16);
     . = . + 0x1000;
     _abort_stack_top = .;
+    . = ALIGN(4096);
+    __kstack_end = .;
     ASSERT(_abort_stack_top <= 0x00600000, "data/bss/heap/boot stacks exceed the guard-page section (mmu_init section 5)")
 
     /* No exception unwinding on bare metal, and no real .ARM.exidx

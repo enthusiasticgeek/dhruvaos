@@ -133,3 +133,58 @@ fn dma_sync_for_cpu(addr: i64, n: i64) -> i64 {
   if n <= 0 { return 0; }
   return dcache_inval_range(addr as u32, n as u32);
 }
+
+// ---- kernel memory protection (2026-12-04, HAL hal/memory.vani) --------
+// Every task runs in ARM user mode, but all data used to be mapped AP=11
+// (full access at both levels): a memory-corruption bug in task code could
+// rewrite the page tables (and so make code writable), the IRQ/FIQ/Abort
+// stacks (return addresses) or anyone's credentials. mem_protect_apply,
+// run just before multitasking starts (every task created, every guard page
+// installed), maps the linker's protected windows (kmem_range) as:
+//   .kpriv  MMU tables                 AP=01  privileged RW, user none
+//   .kuro   credential tables          AP=10  privileged RW, user read-only
+//   stacks  IRQ/FIQ/Abort stacks       AP=01
+// (small-page AP bits[5:4], APX bit 9 = 0). The windows sit in section 5,
+// whose coarse table mmu_init built; the L2 base is taken from the L1
+// descriptor, so nothing here assumes which section that is.
+// `memprot off|on` (SWI #13, CAP_SYS) switches it at run time.
+static MEM_PROTECT_STATE: [u8; 8];     // +0 on, +4 pages protected
+fn mem_protect_on() -> u32 { return mmio_read_u32(MEM_PROTECT_STATE); }
+fn mem_protect_pages() -> u32 { return mmio_read_u32(MEM_PROTECT_STATE + 4); }
+
+fn armv6_pages_set_ap(start: u32, end: u32, ap: u32) -> u32 {
+  let l1: i64 = mmu_l1_table_addr() as i64;
+  let n: u32 = 0 as u32;
+  let a: u32 = start & (0xFFFFF000 as u32);
+  while a < end {
+    let d: u32 = mmio_read_u32(l1 + ((a >> (20 as u32)) as i64) * 4);
+    if (d & (3 as u32)) == (1 as u32) {
+      let l2: i64 = (d & (0xFFFFFC00 as u32)) as i64;
+      let pa: i64 = l2 + (((a >> (12 as u32)) & (0xFF as u32)) as i64) * 4;
+      let e: u32 = mmio_read_u32(pa);
+      if (e & (2 as u32)) != (0 as u32) {
+        let _ = mmio_write_u32(pa, (e & (0xFFFFFDCF as u32)) | ((ap & (3 as u32)) << (4 as u32)));
+        let _ = dcache_clean_range(pa as u32, 4 as u32);   // the walker reads RAM
+        n = n + (1 as u32);
+      }
+    }
+    a = a + (4096 as u32);
+  }
+  return n;
+}
+
+fn mem_protect_set(on: u32) -> i64 {
+  let priv_ap: u32 = if on != (0 as u32) { 1 as u32 } else { 3 as u32 };
+  let ro_ap: u32 = if on != (0 as u32) { 2 as u32 } else { 3 as u32 };
+  let n: u32 = armv6_pages_set_ap(kmem_range(0 as u32), kmem_range(1 as u32), priv_ap);
+  n = n + armv6_pages_set_ap(kmem_range(2 as u32), kmem_range(3 as u32), ro_ap);
+  n = n + armv6_pages_set_ap(kmem_range(4 as u32), kmem_range(5 as u32), priv_ap);
+  let _ = mmu_tlb_invalidate_all();
+  let _ = mmio_write_u32(MEM_PROTECT_STATE, if on != (0 as u32) { 1 as u32 } else { 0 as u32 });
+  let _ = mmio_write_u32(MEM_PROTECT_STATE + 4, n);
+  return n as i64;
+}
+fn mem_protect_apply() -> i64 {
+  if CONFIG_MEM_PROTECT == 0 { return 0; }
+  return mem_protect_set(1 as u32);
+}

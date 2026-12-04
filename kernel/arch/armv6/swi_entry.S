@@ -250,6 +250,8 @@ swi_entry_skip_usr_sp_capture:
     beq swi_do_fatal_halt
     cmp r7, #12
     beq swi_do_uart_txq_puts
+    cmp r7, #13
+    beq swi_do_cred_op
     b swi_return_to_usr        /* unknown syscall number -- no-op,
                                * fall straight through to the restore
                                * rather than doing anything undefined */
@@ -320,6 +322,13 @@ swi_do_sd_fill_fifo:
  * same reason syscall #5 isn't -- see that syscall's own comment. */
 swi_do_sd_drain_fifo:
     bl sdhost_drain_fifo_to_buffer_impl
+    b swi_return_to_usr
+
+/* Syscall #13 (2026-12-04): cred_op(op, a, b) -- writes to the credential
+ * table and the kernel-memory protection switch, which user mode may only
+ * read (core/cred.vani, arch/armv6/cache_policy.vani). */
+swi_do_cred_op:
+    bl cred_op_impl
     b swi_return_to_usr
 
 /* Syscall #8 (2026-11-27): dhruva_stack_cache_set -- toggles data
@@ -1075,6 +1084,22 @@ dhruva_swi_fatal_halt:
     mov r7, #11
     swi #0
     b dhruva_swi_fatal_halt
+
+/* i64 cred_op(u32 op, u32 a, u32 b): privileged callers (boot) run the
+ * implementation directly; USR-mode tasks go through SWI #13. */
+.global cred_op
+cred_op:
+    mrs r12, cpsr
+    and r12, r12, #0x1F
+    cmp r12, #0x10
+    bne cred_op_impl
+    push {r4, r7}
+    mov r4, lr
+    mov r7, #13
+    swi #0
+    mov lr, r4
+    pop {r4, r7}
+    bx lr
 
 .global dhruva_stack_cache_set
 dhruva_stack_cache_set:

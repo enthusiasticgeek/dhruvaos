@@ -45,6 +45,7 @@ KNOWN = {
     'CONFIG_MEDIA_CRYPTO_DEFAULT': 'y',   # DharaFS media encryption on by default once a device key exists
     'CONFIG_FW_DEFAULT_DENY': 'y',        # inbound firewall: deny unless established/listening/allowed
     'CONFIG_CONSOLE_LOGIN': 'n',          # UART console starts logged out (login required)
+    'CONFIG_MEM_PROTECT': 'y',            # page tables/exception stacks/credentials not user-writable
 }
 REQUIRES = {
     'CONFIG_TLS': ['CONFIG_NET'],

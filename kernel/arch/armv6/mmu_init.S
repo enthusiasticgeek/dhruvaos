@@ -208,7 +208,11 @@
  * writing into a DIFFERENT task's own domain region) still faults
  * identically after this change. */
 
-.section ".bss"
+/* 2026-12-04: the MMU tables live in .kpriv -- 4 KB pages that user mode
+ * can neither read nor write once mem_protect_apply runs (link.ld groups
+ * the section; arch/armv6/cache_policy.vani sets the pages' AP). Still
+ * zeroed with .bss (link.ld puts it inside the zeroed range). */
+.section ".kpriv", "aw", %nobits
 .align 14   /* 16KB alignment -- TTBR0's own base-address field
              * requires bits[13:0] to be zero for a full, non-split
              * (N=0) first-level table. */
@@ -1136,6 +1140,53 @@ dcache_inval_range:
     mcr p15, 0, r0, c7, c10, 4      /* DSB */
     mov r1, #0
     bx lr
+
+/* ---- 2026-12-04: kernel memory protection (HAL hal/memory.vani) --------
+ * u32 kmem_range(u32 which): the linker-placed protected windows, all
+ * 4 KB-aligned in section 5 (board link.ld):
+ *   0/1 .kpriv  start/end  MMU tables              -> user: no access
+ *   2/3 .kuro   start/end  credential table        -> user: read-only
+ *   4/5 stacks  start/end  IRQ/FIQ/Abort stacks    -> user: no access */
+.global kmem_range
+kmem_range:
+    cmp r0, #0
+    ldreq r0, =__kpriv_start
+    bxeq lr
+    cmp r0, #1
+    ldreq r0, =__kpriv_end
+    bxeq lr
+    cmp r0, #2
+    ldreq r0, =__kuro_start
+    bxeq lr
+    cmp r0, #3
+    ldreq r0, =__kuro_end
+    bxeq lr
+    cmp r0, #4
+    ldreq r0, =__kstack_start
+    bxeq lr
+    ldr r0, =__kstack_end
+    bx lr
+
+/* u32 mmu_l2_data_table_addr(void): section 5's coarse table */
+.global mmu_l2_data_table_addr
+mmu_l2_data_table_addr:
+    ldr r0, =mmu_l2_table_data
+    bx lr
+
+/* u32 cred_table_base(void): the per-task credential table (core/cred.vani),
+ * in .kuro: user mode reads it, only privileged code (SWI #13) writes it */
+.global cred_table_base
+cred_table_base:
+    ldr r0, =cred_table_storage
+    bx lr
+.ltorg
+
+.section ".kuro", "aw", %nobits
+.align 5
+.global cred_table_storage
+cred_table_storage:
+    .space 2048   /* table 17x48 @0, grants 64 @832, group lists 192 @896 */
+.section ".text"
 
 /* D-cache off without losing the running code's own dirty stack lines:
  * clean+invalidate, clear SCTLR.C, then clean+invalidate again (catches

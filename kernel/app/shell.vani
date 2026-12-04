@@ -1239,9 +1239,9 @@ fn shell_dispatch_su(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 
     return 0;
   }
   if dharafs_user_get_uid() == (0 as u32) {
-    let _ = dharafs_user_set(uid as u32, gid as u32);
+    let _ = cred_su_push(uid as u32, gid as u32);
     let _ = seclog_event(SEC_AUTH_OK, 2 as u32, uid as u32);
-    let _ = uart_puts("ok\n");
+    let _ = uart_puts("ok (`exit` returns to the previous user)\n");
     return 0;
   }
   if gid_end >= line_len {
@@ -1271,9 +1271,9 @@ fn shell_dispatch_su(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 
     let _ = uart_puts("su: authentication failed\n");
     return 0;
   }
-  let _ = dharafs_user_set(uid as u32, uid as u32);
+  let _ = cred_su_push(uid as u32, uid as u32);
   let _ = seclog_event(SEC_AUTH_OK, 2 as u32, uid as u32);
-  let _ = uart_puts(if gid != uid { "ok (gid set to the uid: only root may choose a group)\n" } else { "ok\n" });
+  let _ = uart_puts(if gid != uid { "ok (gid set to the uid: only root may choose a group; `exit` returns)\n" } else { "ok (`exit` returns to the previous user)\n" });
   return 0;
 }
 
@@ -3184,6 +3184,15 @@ fn shell_dispatch_fault(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i
   }
   let sub_start: i64 = cmd_end + 1;
   let sub_end: i64 = shell_find_space(line_buf, sub_start, line_len);
+  // 2026-12-04: `fault kprot` -- prove kernel memory protection: a store
+  // from this (user-mode) task into the read-only credential page must take
+  // a permission Data Abort (the board then halts; watchdog resets it)
+  if shell_word_matches(line_buf, sub_start, sub_end, "kprot") == 1 {
+    let _ = uart_puts("fault kprot: writing the credential table from task code (expect a permission Data Abort)...\n");
+    let _ = mmio_write_u32(cred_table_base() as i64, 0 as u32);
+    let _ = uart_puts("fault kprot: write SUCCEEDED -- protection is OFF\n");
+    return 0;
+  }
   if sub_end >= line_len {
     let _ = uart_puts(usage);
     return 0;
@@ -3790,7 +3799,7 @@ fn shell_cmd_required_cap(line_buf: mut ref i64, cmd_end: i64, line_len: i64) ->
   if shell_cmd_is(line_buf, cmd_end, "reboot") || shell_cmd_is(line_buf, cmd_end, "shutdown") || shell_cmd_is(line_buf, cmd_end, "catchup")
      || shell_cmd_is(line_buf, cmd_end, "usbpowercycle") || shell_cmd_is(line_buf, cmd_end, "usbhubpowercycle") || shell_cmd_is(line_buf, cmd_end, "fault")
      || shell_cmd_is(line_buf, cmd_end, "eval") || shell_cmd_is(line_buf, cmd_end, "dhdl") || shell_cmd_is(line_buf, cmd_end, "sdmb") { return CAP_SYS; }
-  if (shell_cmd_is(line_buf, cmd_end, "cachectl") || shell_cmd_is(line_buf, cmd_end, "latency") || shell_cmd_is(line_buf, cmd_end, "ui")) && (!ro) { return CAP_SYS; }
+  if (shell_cmd_is(line_buf, cmd_end, "cachectl") || shell_cmd_is(line_buf, cmd_end, "latency") || shell_cmd_is(line_buf, cmd_end, "ui") || shell_cmd_is(line_buf, cmd_end, "memprot")) && (!ro) { return CAP_SYS; }
   if shell_cmd_is(line_buf, cmd_end, "kernelupload") || shell_cmd_is(line_buf, cmd_end, "wifikey") { return CAP_UPDATE; }
   if (shell_cmd_is(line_buf, cmd_end, "kernelslot") || shell_cmd_is(line_buf, cmd_end, "stage0") || shell_cmd_is(line_buf, cmd_end, "kernelsig")) && (!ro) { return CAP_UPDATE; }
   if shell_cmd_is(line_buf, cmd_end, "critconfig") || shell_cmd_is(line_buf, cmd_end, "wificreds") { return CAP_KEYS; }
@@ -3819,6 +3828,32 @@ fn shell_exec_line(line_buf: mut ref i64, line_len: i64) -> i64 {
   }
   if shell_cmd_is(line_buf, cmd_end, "seclog") {
     return seclog_print(32 as u32);
+  }
+  if shell_cmd_is(line_buf, cmd_end, "exit") {
+    // 2026-12-04: leave `su`: back to the identity before the first su
+    if cred_su_exit() != 0 { let _ = uart_puts("exit: not in an su session\n"); return 0; }
+    let _ = uart_puts("ok, uid ");
+    let _ = uart_put_i64(dharafs_user_get_uid() as i64);
+    let _ = uart_puts("\n");
+    return 0;
+  }
+  if shell_cmd_is(line_buf, cmd_end, "memprot") {
+    // 2026-12-04: kernel memory protection switch (runtime escape hatch)
+    if cmd_end < line_len {
+      let ms: i64 = cmd_end + 1;
+      let me: i64 = shell_find_space(line_buf, ms, line_len);
+      let want: i64 = if shell_word_matches(line_buf, ms, me, "on") == 1 { 1 } else { if shell_word_matches(line_buf, ms, me, "off") == 1 { 0 } else { 0 - 1 } };
+      if want >= 0 {
+        if cred_op(4 as u32, want as u32, 0 as u32) < 0 { let _ = uart_puts("memprot: needs CAP_SYS\n"); return 0; }
+        let _ = seclog_event(SEC_CONFIG_CHANGE, 8 as u32, want as u32);
+      }
+    }
+    let _ = uart_puts("memprot: kernel memory protection ");
+    let _ = uart_puts(if mem_protect_on() == (1 as u32) { "ON" } else { "OFF" });
+    let _ = uart_puts(", ");
+    let _ = uart_put_i64(mem_protect_pages() as i64);
+    let _ = uart_puts(" pages -- usage: memprot on|off\n");
+    return 0;
   }
 
   // Host-side real-HW test tooling (test/wifikey_upload.py and this
