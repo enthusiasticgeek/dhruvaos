@@ -1923,22 +1923,8 @@ resume_pc_sentinel_msg_ring:
  * "SLEEP: task_a resumed, outgoing=<hex>\n". Called only from task_
  * sleep_ticks_impl's own gated diagnostic above (current_task==0 at
  * that exact point), so the "resumed" framing is always accurate. */
-.global sleep_ticks_diag_print
-sleep_ticks_diag_print:
-    push {r0, lr}
-    ldr r0, =sleep_ticks_diag_msg
-    bl sched_diag_puts
-    pop {r0, lr}
-    push {lr}
-    bl sched_diag_put_hex32
-    mov r0, #10
-    bl sched_diag_putc
-    pop {lr}
-    bx lr
 
 .section ".rodata"
-sleep_ticks_diag_msg:
-    .asciz "SLEEP: task_a resumed, outgoing="
 .section ".text"
 
 /* i64 dhruva_prio_lock(i64 ceiling) -- boosts the calling task's effective
@@ -3155,30 +3141,6 @@ task_generic_init_stack_usr:
  * wiping out a live task's table entry. Splitting this into its own
  * one-shot function, called exactly once from kernel_main.vani
  * before anything else touches eff_prio_table, avoids both bugs. */
-.global task_table_init
-task_table_init:
-    ldr r0, =eff_prio_table
-    mov r1, #255
-    mov r2, #6
-ttinit_loop:
-    cmp r2, #16
-    bge ttinit_done
-    str r1, [r0, r2, lsl #2]
-    add r2, r2, #1
-    b ttinit_loop
-ttinit_done:
-    // Round 55: also seed mutex_owner_table's MAX_MUTEXES slots to the
-    // same 255 "unlocked" sentinel -- r1 still holds 255 from above.
-    ldr r0, =mutex_owner_table
-    mov r2, #0
-ttinit_mutex_loop:
-    cmp r2, #MAX_MUTEXES
-    bge ttinit_mutex_done
-    str r1, [r0, r2, lsl #2]
-    add r2, r2, #1
-    b ttinit_mutex_loop
-ttinit_mutex_done:
-    bx lr
 
 /* u32 task_create(fn() -> i64 entry_fn, mut ref i64 stack_base,
  *                  u32 stack_bytes, u32 priority)
@@ -3199,63 +3161,6 @@ ttinit_mutex_done:
  * on any other core -- moot on this single-core target, but same
  * discipline as every other shared-table mutation in this file) can
  * never observe a half-published slot. */
-.global task_create
-task_create:
-    stmdb sp!, {r4-r9, lr}
-    mov r4, r0              /* entry_fn */
-    mov r5, r1              /* stack_base */
-    mov r6, r2              /* stack_bytes */
-    mov r7, r3              /* priority */
-
-    mrs r8, cpsr
-    cpsid if
-
-    ldr r0, =eff_prio_table
-    mov r9, #6               /* first free-slot candidate */
-tc_scan_loop:
-    cmp r9, #16              /* MAX_TASKS */
-    bge tc_no_slot
-    ldr r1, [r0, r9, lsl #2]
-    cmp r1, #255
-    beq tc_found_slot
-    add r9, r9, #1
-    b tc_scan_loop
-tc_no_slot:
-    msr cpsr_c, r8
-    mvn r0, #0                /* u32 -1 == 0xFFFFFFFF: no free slot */
-    ldmia sp!, {r4-r9, lr}
-    bx lr
-tc_found_slot:
-    mov r0, r4                /* entry_fn */
-    mov r1, r5                /* stack_base */
-    mov r2, r6                /* stack_bytes */
-    bl task_generic_init_stack
-    /* r0 = new task's initial sp; r9 is callee-saved across `bl` per
-     * AAPCS, so it still holds the free slot index found above */
-
-    ldr r1, =sp_table
-    str r0, [r1, r9, lsl #2]
-    ldr r1, =eff_prio_table
-    str r7, [r1, r9, lsl #2]
-    ldr r1, =base_prio_table   /* Round 55: mirror eff_prio_table's own
-                                * store exactly -- this is the task's
-                                * TRUE priority, restored by dhruva_
-                                * mutex_unlock after any inheritance
-                                * boost */
-    str r7, [r1, r9, lsl #2]
-    ldr r1, =sleep_until_table
-    mov r2, #0
-    str r2, [r1, r9, lsl #2]   /* explicitly ready immediately -- .bss
-                                * zero-init already gives this for a
-                                * never-before-used slot, but set it
-                                * explicitly rather than rely on that,
-                                * since there's no task-deletion API to
-                                * reason about reuse safety for yet */
-
-    msr cpsr_c, r8
-    mov r0, r9                 /* return the new task's slot index */
-    ldmia sp!, {r4-r9, lr}
-    bx lr
 
 /* u32 task_create_usr(fn() -> i64 entry_fn, mut ref i64 stack_base,
  *                       u32 stack_bytes, u32 priority)
@@ -3276,56 +3181,6 @@ tc_found_slot:
  * this function only returns the new task's index, same as plain
  * task_create, so that pattern is unchanged, just now also needed
  * for 4 more callers instead of 1. */
-.global task_create_usr
-task_create_usr:
-    stmdb sp!, {r4-r9, lr}
-    mov r4, r0
-    mov r5, r1
-    mov r6, r2
-    mov r7, r3
-
-    mrs r8, cpsr
-    cpsid if
-
-    ldr r0, =eff_prio_table
-    mov r9, #6
-tcu_scan_loop:
-    cmp r9, #16
-    bge tcu_no_slot
-    ldr r1, [r0, r9, lsl #2]
-    cmp r1, #255
-    beq tcu_found_slot
-    add r9, r9, #1
-    b tcu_scan_loop
-tcu_no_slot:
-    msr cpsr_c, r8
-    mvn r0, #0
-    ldmia sp!, {r4-r9, lr}
-    bx lr
-tcu_found_slot:
-    mov r0, r4
-    mov r1, r5
-    mov r2, r6
-    bl task_generic_init_stack_usr
-    /* r9 still holds the free slot index (callee-saved across `bl`) */
-
-    ldr r1, =sp_table
-    str r0, [r1, r9, lsl #2]
-    ldr r1, =eff_prio_table
-    str r7, [r1, r9, lsl #2]
-    ldr r1, =base_prio_table
-    str r7, [r1, r9, lsl #2]
-    ldr r1, =sleep_until_table
-    mov r2, #0
-    str r2, [r1, r9, lsl #2]
-    ldr r1, =is_usr_mode_task
-    mov r2, #1
-    str r2, [r1, r9, lsl #2]
-
-    msr cpsr_c, r8
-    mov r0, r9
-    ldmia sp!, {r4-r9, lr}
-    bx lr
 
 /* i64 start_multitasking(mut ref i64 sp_a, mut ref i64 sp_b,
  *                          mut ref i64 sp_c, mut ref i64 sp_d,
@@ -3345,83 +3200,13 @@ tcu_found_slot:
  * below, and sp_e/sp_f must be read from the stack before this
  * function's own first push changes what those offsets mean. Never
  * returns in practice. */
-.global start_multitasking
-start_multitasking:
-    ldr r4, [sp, #0]           /* sp_e, passed on the stack -- read
-                                 * before anything below touches sp */
-    ldr r8, [sp, #4]           /* sp_f, likewise */
-    mov r5, r3                 /* save sp_d before r3 becomes scratch */
-
-    ldr r6, =sp_table
-    str r0, [r6, #0]
-    str r1, [r6, #4]
-    str r2, [r6, #8]
-    str r5, [r6, #12]
-    str r4, [r6, #16]          /* task 4 (GC) */
-    str r8, [r6, #20]          /* task 5 (SHELL) */
-
-    ldr r6, =eff_prio_table
-    mov r7, #0
-    str r7, [r6, #0]         /* task 0 (HIGH) priority 0 */
-    mov r7, #1
-    str r7, [r6, #4]         /* task 1 (MEDIUM) priority 1 */
-    mov r7, #2
-    str r7, [r6, #8]         /* task 2 (LOW) priority 2 */
-    mov r7, #3
-    str r7, [r6, #16]        /* task 4 (GC) priority 3 -- the reserved
-                               * best-effort band, below every hard-RT
-                               * task, above idle */
-    str r7, [r6, #20]        /* task 5 (SHELL) priority 3 too -- same
-                               * best-effort band as GC; ties between
-                               * them rotate fairly (round 75) rather
-                               * than always favoring one, though in
-                               * practice both are normally sleeping
-                               * and rarely contend at the same instant
-                               * anyway */
-    mov r7, #4
-    str r7, [r6, #12]        /* task 3 (IDLE) priority 4 -- worst,
-                               * as always */
-
-    // Round 55: mirror the exact same 6 stores into base_prio_table --
-    // each fixed task's TRUE priority, restored by dhruva_mutex_unlock
-    // after any inheritance boost (eff_prio_table's own value can be
-    // temporarily boosted; base_prio_table's never is).
-    ldr r6, =base_prio_table
-    mov r7, #0
-    str r7, [r6, #0]
-    mov r7, #1
-    str r7, [r6, #4]
-    mov r7, #2
-    str r7, [r6, #8]
-    mov r7, #3
-    str r7, [r6, #16]
-    str r7, [r6, #20]
-    mov r7, #4
-    str r7, [r6, #12]
-
-    // Round 54: indices 6-15 (task_create's free slots) are NOT
-    // touched here -- task_table_init() (see its own comment above)
-    // already seeded them to the 255 "unused" sentinel, and must run
-    // before this function so that any task_create() call made
-    // during kernel_main.vani's own boot sequence (before
-    // start_multitasking) sees real free slots. Re-seeding here would
-    // clobber whatever task_create already published into a slot.
-
-    ldr r6, =current_task
-    mov r7, #0
-    str r7, [r6]
-
-    /* Round 192: this function hands off straight to task 0 (HIGH)
-     * WITHOUT going through scheduler_pick_next -- its own DACR-
-     * restriction write (see that function's own comment) never runs
-     * for this very first task, which would otherwise leave DACR at
-     * mmu_init's permissive boot-time value (every domain Client)
-     * until the first real scheduling decision. Task 0's own domain is
-     * always domain 1 (task_index+1, task_index==0 here, hardcoded
-     * rather than computed since this path only ever picks task 0) --
-     * same domain-0-plus-own-domain-Client, everything-else-No-Access
-     * value scheduler_pick_next would compute: bit0:1 (domain 0) |
-     * bit2:3 (domain 1) = 0x1 | 0x4 = 0x5. */
+/* 2026-12-03 (scheduler port phase 6): task creation, the task table and
+ * the start-up seeding are vani (core/sched_tasks.vani). What stays here
+ * is the primitive that enters the first task: DACR for task 0 (domain 0 +
+ * domain 1 = Client), its stack, its saved USR state -- verbatim from the
+ * old start_multitasking tail. Never returns. r0 = task 0's saved sp. */
+.global sched_enter_first_task
+sched_enter_first_task:
     mov r7, #5
     mcr p15, 0, r7, c3, c0, 0
 
@@ -3443,6 +3228,7 @@ start_multitasking:
     ldr r1, [sp, #52]
     bl resume_pc_sentinel_check
     ldmia sp!, {r0-r12, lr, pc}^     /* see irq_entry.S's own restore
+
                                      * comment for why {lr,pc}^ replaces
                                      * the old {lr} + subs pc,lr,#0 */
 

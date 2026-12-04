@@ -1,6 +1,6 @@
 # Plan: move the scheduler from ARMv6 asm into vani
 
-Status: Phases 1-5 done (2026-12-03); Phases 6-7 planned. It follows
+Status: Phases 1-7 done (2026-12-03). Remaining: delete the asm reference copies and self-tests after a soak period. It follows
 the standing rule that all DhruvaOS logic is vani, with asm only for true
 CPU primitives.
 
@@ -190,11 +190,31 @@ owner, and unlock hands off and restores base priority.
 - Opportunity: raise `MAX_MUTEXES` from 4 once the tables are vani. The
   mailbox lock wanted a slot on 2026-12-02 and none was free.
 
-**Phase 6: task creation and start.** Slot search, initial table values,
+**Phase 6: task creation and start.** DONE 2026-12-03.
+- `core/sched_tasks.vani` holds `task_table_init`, `task_create`,
+  `task_create_usr` and `start_multitasking`. They use the same names and
+  signatures; all callers are vani.
+- Two kinds of primitive stay asm: the frame builders
+  (`task_generic_init_stack(_usr)`) and `sched_enter_first_task`, the old
+  `start_multitasking` tail kept verbatim (DACR=5, task 0's stack, its
+  saved state).
+- Slot ids came out identical (6-12). Slot search, initial table values,
 user-stack setup. The register-frame layout stays an asm primitive
 (`prepare_stack_common`).
 
-**Phase 7: guards and diagnostics.** Move `resume_pc_sentinel_check` and
+**Phase 7: guards and diagnostics.** DONE 2026-12-03, with a deliberate
+change of scope.
+- Ported: `sleep_ticks_diag_print`, which runs on a valid stack. It was
+  exercised once in a throwaway QEMU build, because the real trigger has
+  fired once in the whole UART history; the output matched the old format.
+- Kept in asm on purpose: the crash reporters (`resume_pc_sentinel_bad`,
+  `resume_mode_bad`, `swi_return_bad_mode`). They save registers to
+  static storage and print through register-passing helpers
+  (`swi_priv_*`) so they work even when the stack pointer is the thing
+  that is corrupt, and any vani function needs a valid stack. Also kept
+  in asm: the hot `resume_pc_sentinel_check`, which reads SPSR and runs on
+  every resume.
+- Original plan text: Move `resume_pc_sentinel_check` and
 the bad-mode printing to vani, called from the asm halt paths. They must
 keep working with a corrupted task state, so they are print-only and can
 never re-enter the scheduler.

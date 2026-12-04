@@ -1,0 +1,89 @@
+// kernel/core/sched_tasks.vani -- the task table: initialisation, task
+// creation and start-up (scheduler port phase 6, docs/SCHEDULER_VANI_PORT.md).
+//
+// Same names and signatures as the asm they replace (all callers are vani).
+// The CPU primitives stay asm: task_generic_init_stack(_usr) builds a new
+// task's initial register frame on its stack, and sched_enter_first_task
+// switches to task 0 (DACR, stack, saved state) and never returns.
+//
+// Slots 0-5 are the built-in tasks start_multitasking seeds (HIGH, MEDIUM,
+// LOW, IDLE, GC, SHELL); slots 6-15 are handed out by task_create(_usr). A
+// free slot is one whose effective priority is 255.
+
+const TASK_FIRST_DYNAMIC: u32 = 6;
+const TASK_SLOT_FREE: u32 = 255;
+
+#[inline]
+fn st_slot(table: i64, i: u32) -> i64 { return wrapping_add(table, ((i & (15 as u32)) as i64) << 2); }
+
+// Before any task exists: every dynamic slot free, every mutex unowned.
+fn task_table_init() -> i64 {
+  for i from 6 to 16 { let _ = mmio_write_u32(st_slot(eff_prio_table, i as u32), TASK_SLOT_FREE); }
+  for m from 0 to 4 { let _ = mmio_write_u32(wrapping_add(mutex_owner_table, (m as i64) << 2), TASK_SLOT_FREE); }
+  return 0;
+}
+
+// the first free dynamic slot, or 16
+fn st_free_slot() -> u32 {
+  for i from 6 to 16 {
+    if mmio_read_u32(st_slot(eff_prio_table, i as u32)) == TASK_SLOT_FREE { return i as u32; }
+  }
+  return 16 as u32;
+}
+
+// table entries for a new task in `slot` (shared by both creators)
+fn st_install(slot: u32, sp: u32, priority: u32, usr: u32) -> i64 {
+  let _ = mmio_write_u32(st_slot(sp_table, slot), sp);
+  let _ = mmio_write_u32(st_slot(eff_prio_table, slot), priority);
+  let _ = mmio_write_u32(st_slot(base_prio_table, slot), priority);
+  let _ = mmio_write_u32(st_slot(sleep_until_table, slot), 0 as u32);   // ready immediately
+  if usr == (1 as u32) {
+    let _ = mmio_write_u32(st_slot(is_usr_mode_task, slot), 1 as u32);
+  }
+  return 0;
+}
+
+// A kernel-mode (SVC) task. Returns its slot, or 0xFFFFFFFF if none is free.
+fn task_create(entry_fn: fn() -> i64, stack_base: mut ref i64, stack_bytes: u32, priority: u32) -> u32 {
+  let tok: u32 = cpu_mask_if();
+  let slot: u32 = st_free_slot();
+  if slot >= (16 as u32) {
+    let _ = cpu_restore_if(tok);
+    return 0xFFFFFFFF as u32;
+  }
+  let sp: u32 = task_generic_init_stack(entry_fn, stack_base, stack_bytes);
+  let _ = st_install(slot, sp, priority, 0 as u32);
+  let _ = cpu_restore_if(tok);
+  return slot;
+}
+
+// A user-mode task (runs in USR, enters the kernel by SWI).
+fn task_create_usr(entry_fn: fn() -> i64, stack_base: mut ref i64, stack_bytes: u32, priority: u32) -> u32 {
+  let tok: u32 = cpu_mask_if();
+  let slot: u32 = st_free_slot();
+  if slot >= (16 as u32) {
+    let _ = cpu_restore_if(tok);
+    return 0xFFFFFFFF as u32;
+  }
+  let sp: u32 = task_generic_init_stack_usr(entry_fn, stack_base, stack_bytes);
+  let _ = st_install(slot, sp, priority, 1 as u32);
+  let _ = cpu_restore_if(tok);
+  return slot;
+}
+
+// Seed the six built-in tasks and switch to task 0. Never returns.
+// Priorities: HIGH 0, MEDIUM 1, LOW 2, IDLE 4 (worst), GC 3, SHELL 3.
+fn start_multitasking(sp_a: mut ref i64, sp_b: mut ref i64, sp_c: mut ref i64, sp_d: mut ref i64, sp_e: mut ref i64, sp_f: mut ref i64) -> i64 {
+  let sps: [u32; 6] = [ref_addr(sp_a) as u32, ref_addr(sp_b) as u32, ref_addr(sp_c) as u32,
+                       ref_addr(sp_d) as u32, ref_addr(sp_e) as u32, ref_addr(sp_f) as u32];
+  let prios: [u32; 6] = [0 as u32, 1 as u32, 2 as u32, 4 as u32, 3 as u32, 3 as u32];
+  for i from 0 to 6 {
+    let _ = mmio_write_u32(st_slot(sp_table, i as u32), sps[i]);
+  }
+  for i from 0 to 6 {
+    let _ = mmio_write_u32(st_slot(eff_prio_table, i as u32), prios[i]);
+    let _ = mmio_write_u32(st_slot(base_prio_table, i as u32), prios[i]);
+  }
+  let _ = mmio_write_u32(current_task, 0 as u32);
+  return sched_enter_first_task(sps[0]);
+}
