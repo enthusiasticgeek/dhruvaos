@@ -850,7 +850,14 @@ fn sshd_session(my_mac: mut ref i64) -> i64 {
   }
   if !authed { return 0 - 1; }
   while sv(SV_DONE) == 0 {
-    if (sv(SV_STOP) == 1) || (!netif_owner_is_me()) { let _ = sshd_disconnect(my_mac, 11 as u32, "server is stopping"); break; }
+    if !netif_owner_is_me() { let _ = sv_set(SV_DONE, 1); break; }   // taken over: touch nothing
+    if sv(SV_STOP) == 1 { let _ = sshd_disconnect(my_mac, 11 as u32, "server is stopping"); break; }
+    if netif_owner_wanted() {
+      // the console (kernelupload net, ...) needs the network: hand it over now
+      let _ = sshd_say(my_mac, "\r\nsshd: the console needs the network -- session ends (reconnect in a minute)\r\n");
+      let _ = sshd_disconnect(my_mac, 11 as u32, "the console needs the network");
+      break;
+    }
     if wrapping_sub(timer_now_us(), sv(SV_LAST_RX_US) as u32) > SSHD_IDLE_US { let _ = sshd_disconnect(my_mac, 11 as u32, "idle timeout"); break; }
     let r: i64 = sshd_recv(my_mac, 1000000 as u32);
     if r >= 1 { let _ = sshd_connection_packet(my_mac); }
@@ -924,22 +931,28 @@ fn task_sshd() -> i64 {
   return 0;
 }
 
-// own the network for one accept window (and a session, if one arrives)
+// own the network and keep listening until someone else wants it (no gap
+// between accept windows: a client never finds port 22 closed while sshd
+// runs); one session at a time
 fn sshd_listen_once(my_mac: mut ref i64) -> i64 {
   let _ = netif_get_mac(my_mac);
-  let r: i64 = stream_accept(my_mac, SSHD_PORT, 2000000 as u32);
-  if r == 0 {
-    let _ = sv_set(SV_SESSIONS, sv(SV_SESSIONS) + 1);
-    let _ = uart_puts("sshd: connection accepted\n");
-    let _ = sshd_session(my_mac);
-    let _ = stream_close(my_mac);
-    if sv(SV_UID) >= 0 { let _ = seclog_event(SEC_LOGOUT, 3 as u32, sv(SV_UID) as u32); }
-    let _ = sv_set(SV_ACTIVE, 0);
-    let _ = cred_set_current(0 as u32, 0 as u32);
-    let _ = cred_drop_caps(CAP_ALL);
-    let _ = uart_puts("sshd: session ended\n");
+  let r: i64 = 0 - 1;
+  while sshd_enabled() && netif_owner_is_me() && (!netif_owner_wanted()) {
+    let _ = dhcp_client_check_lease(my_mac);   // the background poll is paused while we listen
+    r = stream_accept(my_mac, SSHD_PORT, 2000000 as u32);
+    if r == 0 {
+      let _ = sv_set(SV_SESSIONS, sv(SV_SESSIONS) + 1);
+      let _ = uart_puts("sshd: connection accepted\n");
+      let _ = sshd_session(my_mac);
+      if netif_owner_is_me() { let _ = stream_close(my_mac); }
+      if sv(SV_UID) >= 0 { let _ = seclog_event(SEC_LOGOUT, 3 as u32, sv(SV_UID) as u32); }
+      let _ = sv_set(SV_ACTIVE, 0);
+      let _ = cred_set_current(0 as u32, 0 as u32);
+      let _ = cred_drop_caps(CAP_ALL);
+      let _ = uart_puts("sshd: session ended\n");
+    }
   }
   let _ = netif_fg_session_set(0 as u32);
-  let _ = task_sleep_ms(if r == 0 { 50 } else { 300 });
+  let _ = task_sleep_ms(300);
   return r;
 }

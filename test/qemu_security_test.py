@@ -74,6 +74,24 @@ def main():
         check("CAP_DENIED" in out and "AUTH_FAIL" in out and "CRED_CHANGE" in out and "PASSWD_CHANGE" in out,
               "audit log has the denials, failures, credential and password changes")
 
+        # CPU budgets: a spinning task gets demoted, the console stays responsive
+        out = cmd("budget 6 20 200", b"CPU budgets", 20) + cmd("", b"zz", 2)
+        check("task 6: 20 of every 200 ticks" in out, "budget set for the demo task (20 ms / 200 ms)")
+        cmd("fault stuck 3000", b"\n", 10)
+        import time as _t
+        t_end = _t.time() + 30
+        while _t.time() < t_end and b"fault-injected stuck spin" not in st["buf"]:
+            _t.sleep(0.5)
+        _t.sleep(1)
+        t0 = _t.time()
+        out = cmd("id", b"task=", 20)
+        check("uid=0" in out and (_t.time() - t0) < 5, f"console answers while the demo task spins ({_t.time() - t0:.1f} s)")
+        _t.sleep(2)
+        out = cmd("budget", b"CPU budgets", 20) + cmd("", b"zz", 2)
+        import re as _re
+        m = _re.search(r"task 6: .*demoted (\d+) times", out)
+        check(m is not None and int(m.group(1)) > 0, f"the spinning task was demoted ({m.group(1) if m else None} times)")
+        out = cmd("budget 6 off", b"CPU budgets", 20)
         out = cmd("fault kprot", b"Abort", 20) + cmd("", b"zz", 3)
         check("write SUCCEEDED" not in out and "permission" in out.lower(),
               "task-mode write to the credential page takes a permission Data Abort")

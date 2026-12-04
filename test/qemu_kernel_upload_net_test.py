@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import struct
 import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -121,9 +122,19 @@ def main() -> int:
             # 2026-11-29: multi-block (CMD25) SD writes for the upload; the
             # commit's full SD readback re-hash verifies what landed.
             cmd("sdmb on", b"fill_stalls=", 20)
+        # 2026-12-04: test images carry the identity block (anti-rollback,
+        # kernel/board/rpi1/vectors.S) at the current security version --
+        # the board raises its minimum once its boot is confirmed (90 s)
+        svn = int(open(os.path.join(REPO, "kernel", "SECURITY_VERSION")).read().strip())
+
+        def with_ident(n):
+            import struct as _st
+            d = bytearray(os.urandom(n))
+            d[0x40:0x50] = b"DHRVIDNT" + _st.pack("<II", 1, svn)
+            return bytes(d)
         img = os.path.join(tmp, "new.img")
-        open(img, "wb").write(os.urandom(300 * 1024 + 123))   # not block-aligned on purpose
-        rc, host, board = upload(img, key, ("--activate",))
+        open(img, "wb").write(with_ident(300 * 1024 + 123))   # not block-aligned on purpose
+        rc, host, board = upload(img, key, ("--activate", "--pq", "no"))
         if rxdrop:
             import re as _re
             m = _re.search(r"ooo_kept=(\d+)", board)
@@ -148,7 +159,7 @@ def main() -> int:
 
         img2 = os.path.join(tmp, "evil.img")
         open(img2, "wb").write(os.urandom(64 * 1024))
-        rc, host, board = upload(img2, rogue)
+        rc, host, board = upload(img2, rogue, ("--pq", "no"))
         results.append(("image signed by an untrusted key refused", rc != 0 and "FAIL signature" in host, host + board))
 
         # header claims more bytes than are sent: the board must not commit
@@ -187,6 +198,24 @@ def main() -> int:
         st = state["buf"][mark:].decode(errors="replace")
         results.append(("interrupted upload leaves its target slot not-ready",
                         bool(re.search(r"slot %s: ready=0" % tslot, st)), st))
+
+        # 2026-12-04: post-quantum hybrid (SLH-DSA-SHA2-128s alongside Ed25519)
+        slh = os.path.join(tmp, "slh.pem")
+        slh_rogue = os.path.join(tmp, "slh_rogue.pem")
+        slh_pk = kernel_sign.slh_keygen(slh)
+        kernel_sign.slh_keygen(slh_rogue)
+        out = cmd(f"kernelsig setslh {slh_pk}", b"post-quantum key set", 30)
+        pqimg = os.path.join(tmp, "pq.img")
+        open(pqimg, "wb").write(with_ident(48 * 1024 + 7))
+        rc, host, board = upload(pqimg, key, ("--pq", "no"))
+        results.append(("PQ key provisioned: an Ed25519-only (DKU1) upload is refused", rc != 0 and "post-quantum" in host, host + board))
+        rc, host, board = upload(pqimg, key, ("--pq", "yes", "--slh-key", slh_rogue))
+        results.append(("SLH-DSA signature by another key refused", rc != 0 and "post-quantum" in host, host + board))
+        rc, host, board = upload(pqimg, key, ("--pq", "yes", "--slh-key", slh))
+        results.append(("hybrid Ed25519 + SLH-DSA (DKU2) upload committed", rc == 0 and "OK slot" in host and "SLH-DSA-SHA2-128s) valid" in board, host + board))
+        cmd("kernelsig clearslh", b"post-quantum key removed", 30)
+        rc, host, board = upload(pqimg, key, ("--pq", "no"))
+        results.append(("after clearslh, Ed25519 alone is accepted again", rc == 0 and "OK slot" in host, host + board))
     finally:
         q.kill()
         shutil.rmtree(tmp, ignore_errors=True)
@@ -195,7 +224,7 @@ def main() -> int:
         print(("[PASS] " if good else "[FAIL] ") + name)
         if not good:
             print("   ", "\n    ".join(detail.strip().splitlines()[-12:]))
-    ok = len(results) == 4 + ("--rxdrop" in sys.argv) + ("--sdmb" in sys.argv) and all(g for _, g, _ in results)
+    ok = len(results) == 8 + ("--rxdrop" in sys.argv) + ("--sdmb" in sys.argv) and all(g for _, g, _ in results)
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

@@ -45,6 +45,7 @@ KNOWN = {
     'CONFIG_MEDIA_CRYPTO_DEFAULT': 'y',   # DharaFS media encryption on by default once a device key exists
     'CONFIG_FW_DEFAULT_DENY': 'y',        # inbound firewall: deny unless established/listening/allowed
     'CONFIG_CONSOLE_LOGIN': 'n',          # UART console starts logged out (login required)
+    'CONFIG_CONSOLE_IDLE_S': '600',       # console login: idle seconds before an automatic logout
     'CONFIG_MEM_PROTECT': 'y',
     'CONFIG_SSHD_AUTOSTART': 'y',         # start sshd at boot when an authorized key exists            # page tables/exception stacks/credentials not user-writable
 }

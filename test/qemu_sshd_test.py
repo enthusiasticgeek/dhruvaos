@@ -143,6 +143,41 @@ def main():
         rc, so, se = ssh("root", keys["root"][0], "ping 10.0.2.2")
         check("takes over the network" in so, "network-owning commands refused inside a session")
 
+        # the console needs the network while a session is open: the session
+        # must hand it over (graceful disconnect), not after the 15 s takeover
+        with lock:
+            logins0 = state["buf"].count(b"logged in")
+        hold = None
+        for attempt in range(3):
+            hold = subprocess.Popen(["ssh", "-p", str(PORT), "-i", keys["root"][0], "-o", "StrictHostKeyChecking=no",
+                                     "-o", "UserKnownHostsFile=/dev/null", "-o", "IdentitiesOnly=yes", "-tt", "root@127.0.0.1"],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            t_end = time.time() + 120
+            up = False
+            while time.time() < t_end and hold.poll() is None:
+                with lock:
+                    if state["buf"].count(b"logged in") > logins0:
+                        up = True
+                        break
+                time.sleep(0.5)
+            if up:
+                break
+        check(up, "a second session is held open")
+        t0 = time.time()
+        out = cmd("ping 10.0.2.2", "reply from", 60)
+        took = time.time() - t0
+        try:
+            hold_out = hold.communicate(timeout=30)[0].decode(errors="replace")
+        except subprocess.TimeoutExpired:
+            hold.kill()
+            hold_out = hold.communicate()[0].decode(errors="replace")
+        check("reply from" in out and took < 12, f"console ping gets the network from an open session in {took:.1f} s")
+        check("console needs the network" in hold_out, "the session was told why it ended")
+        if "console needs the network" not in hold_out:
+            print("---- held session output ----\n" + hold_out[-800:])
+        with lock:
+            log = state["buf"].decode(errors="replace")
+        check("taking it over" not in log, "no forced 15 s takeover needed")
         with lock:
             log = state["buf"].decode(errors="replace")
         check("keys agreed (mlkem768x25519-sha256" in log, "board log: post-quantum KEX")

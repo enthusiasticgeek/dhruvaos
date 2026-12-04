@@ -7,6 +7,7 @@ config.txt to it (effective on the next reboot). Signed with the kernel
 signing key under the stage0 tag (kernel_sign.signed_message_stage0).
 
 Header: b"DS01" | len u32 LE | flags u32 LE (0) | sha256 | ed25519 sig (64)
+        b"DS02" | (the same) | slh-dsa-sha2-128s sig (7856)   [--pq, 2026-12-04]
 
 Usage:
     (board shell) stage0 net
@@ -38,6 +39,8 @@ def main() -> int:
     ap.add_argument("--kernel-tag", action="store_true", help="TEST ONLY: sign with the kernel tag (must be refused)")
     ap.add_argument("--no-marker-check", action="store_true", help="TEST ONLY: skip the local stage0 marker check")
     ap.add_argument("--timeout", type=float, default=300.0)
+    ap.add_argument("--pq", choices=["auto", "yes", "no"], default="auto", help="post-quantum SLH-DSA signature (DS02)")
+    ap.add_argument("--slh-key", default=kernel_sign.DEFAULT_SLH_KEY)
     a = ap.parse_args()
 
     image = open(a.image, "rb").read()
@@ -46,8 +49,11 @@ def main() -> int:
     digest = hashlib.sha256(image).digest()
     msg = kernel_sign.signed_message(image) if a.kernel_tag else kernel_sign.signed_message_stage0(image)
     sig = kernel_sign.load_key(a.key).sign(msg)
-    header = b"DS01" + struct.pack("<II", len(image), 0) + digest + sig
+    pq = a.pq == "yes" or (a.pq == "auto" and os.path.exists(a.slh_key))
+    header = (b"DS02" if pq else b"DS01") + struct.pack("<II", len(image), 0) + digest + sig
     assert len(header) == 108
+    if pq:   # 2026-12-04: + SLH-DSA-SHA2-128s over the same message
+        header += kernel_sign.slh_sign(msg, a.slh_key)
 
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3

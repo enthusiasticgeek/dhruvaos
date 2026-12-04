@@ -1900,6 +1900,35 @@ fn shell_dispatch_kernelsig(line_buf: mut ref i64, cmd_end: i64, line_len: i64) 
     let _ = uart_puts("kernelsig: trusted key ");
     let _ = kernelsig_print_fingerprint(kernelsig_pub_scratch_get());
     let _ = uart_puts("... -- uploads REQUIRE a valid signature\n");
+    if kslh_pub_load() {
+      let _ = uart_puts("kernelsig: post-quantum SLH-DSA-SHA2-128s key ");
+      let _ = kernelsig_print_fingerprint(kslh_pub_buf());
+      let _ = uart_puts("... -- network uploads REQUIRE both signatures (hybrid)\n");
+    } else {
+      let _ = uart_puts("kernelsig: no post-quantum key (`kernelsig setslh <64 hex>`) -- Ed25519 only\n");
+    }
+    return 0;
+  }
+  // 2026-12-04: post-quantum (SLH-DSA-SHA2-128s) update key: setslh <hex> | clearslh
+  if shell_word_matches(line_buf, sub_start, sub_end, "setslh") == 1 {
+    let ks2: i64 = sub_end + 1;
+    let ke2: i64 = shell_find_space(line_buf, ks2, line_len);
+    if (sub_end >= line_len) || ((ke2 - ks2) != 64) || (shell_parse_hex_bytes(line_buf, ks2, ke2, kslh_pub_buf(), 32) != 0) {
+      let _ = uart_puts("usage: kernelsig setslh <64 hex chars: SLH-DSA-SHA2-128s public key, PK.seed||PK.root>\n");
+      return 0;
+    }
+    if critical_config_write("kslh_pub", kslh_pub_buf(), 32, 0 as u32) < 0 { let _ = uart_puts("kernelsig: failed to store key\n"); return 0; }
+    let _ = seclog_event(SEC_CONFIG_CHANGE, 10 as u32, 1 as u32);
+    let _ = uart_puts("ok, post-quantum key set: ");
+    let _ = kernelsig_print_fingerprint(kslh_pub_buf());
+    let _ = uart_puts("... -- network uploads now need Ed25519 AND SLH-DSA (`kernelsig clearslh` undoes)\n");
+    return 0;
+  }
+  if shell_word_matches(line_buf, sub_start, sub_end, "clearslh") == 1 {
+    let z: mut ref i64 = kslh_pub_buf();
+    let _ = critical_config_write("kslh_pub", z, 0, 0 as u32);
+    let _ = seclog_event(SEC_CONFIG_CHANGE, 10 as u32, 0 as u32);
+    let _ = uart_puts("ok, post-quantum key removed -- Ed25519 alone is accepted again\n");
     return 0;
   }
   if shell_word_matches(line_buf, sub_start, sub_end, "setkey") == 1 {
@@ -3792,7 +3821,82 @@ fn shell_dispatch() -> i64 {
   // building the host-side tool for re-provisioning wifi_password into
   // the new Critical Config Store; removed rather than special-cased
   // per this project's standing anti-workaround policy.
+  if CONFIG_CONSOLE_LOGIN == 1 {
+    if console_login_gate(line_buf, line_len) != 0 { return 0; }
+  }
   return shell_exec_line(line_buf, line_len);
+}
+
+// 2026-12-04: console login (CONFIG_CONSOLE_LOGIN). The UART console starts
+// as `nobody` (uid 65534, no capabilities); `login <root|uid> <password>`
+// (same verifier, lockout and audit as su) switches the shell task to that
+// user, `logout` -- or CONFIG_CONSOLE_IDLE_S without a command -- returns it
+// to nobody. Only the UART path goes through here; SSH authenticates itself.
+// Off on rpi1: its UART is the remote recovery path (see config/rpi1.conf).
+static CONSOLE_LOGIN: [u8; 12];   // +0 initialised, +4 logged in, +8 last command us
+fn console_logged_in() -> bool { return mmio_read_u32(CONSOLE_LOGIN + 4) == (1 as u32); }
+fn console_to_nobody() -> i64 {
+  let _ = cred_set_current(UID_NOBODY, UID_NOBODY);
+  return mmio_write_u32(CONSOLE_LOGIN + 4, 0 as u32);
+}
+// 0 = let the line run; 1 = handled (or refused) here
+fn console_login_gate(line_buf: mut ref i64, line_len: i64) -> i64 {
+  // first boot: with no root password there is nothing to log in with --
+  // the console stays root (and says so) until `passwd 0 <password>`
+  if auth_find_slot(0 as u32) < 0 {
+    if mmio_read_u32(CONSOLE_LOGIN) == (0 as u32) {
+      let _ = mmio_write_u32(CONSOLE_LOGIN, 2 as u32);
+      let _ = uart_puts("console: WARNING no root password set -- the console is open as root; `passwd 0 <password>` enables login\n");
+    }
+    return 0;
+  }
+  if mmio_read_u32(CONSOLE_LOGIN) != (1 as u32) {
+    let _ = mmio_write_u32(CONSOLE_LOGIN, 1 as u32);
+    let _ = console_to_nobody();
+  }
+  let ce: i64 = shell_find_space(line_buf, 0, line_len);
+  if console_logged_in() && (wrapping_sub(timer_now_us(), mmio_read_u32(CONSOLE_LOGIN + 8)) > ((CONFIG_CONSOLE_IDLE_S as u32) * (1000000 as u32))) {
+    let _ = console_to_nobody();
+    let _ = seclog_event(SEC_LOGOUT, 1 as u32, 1 as u32);
+    let _ = uart_puts("console: logged out after inactivity\n");
+  }
+  let _ = mmio_write_u32(CONSOLE_LOGIN + 8, timer_now_us());
+  if shell_word_matches(line_buf, 0, ce, "logout") == 1 {
+    let _ = console_to_nobody();
+    let _ = seclog_event(SEC_LOGOUT, 1 as u32, 0 as u32);
+    let _ = uart_puts("logged out\n");
+    return 1;
+  }
+  if console_logged_in() { return 0; }
+  if (shell_word_matches(line_buf, 0, ce, "ready") == 1) || (shell_word_matches(line_buf, 0, ce, "id") == 1) { return 0; }
+  if shell_word_matches(line_buf, 0, ce, "login") != 1 {
+    let _ = uart_puts("login required: login <root|uid> <password>\n");
+    return 1;
+  }
+  let us: i64 = ce + 1;
+  let ue: i64 = shell_find_space(line_buf, us, line_len);
+  let ps: i64 = ue + 1;
+  let pe: i64 = shell_find_space(line_buf, ps, line_len);
+  let uid: i64 = if shell_word_matches(line_buf, us, ue, "root") == 1 { 0 } else { shell_parse_decimal(line_buf, us, ue) };
+  if (ce >= line_len) || (ue >= line_len) || (uid < 0) || ((pe - ps) < 1) || ((pe - ps) > 64) {
+    let _ = uart_puts("usage: login <root|uid> <password>\n");
+    return 1;
+  }
+  let pw: mut ref i64 = passwd_scratch_ptr();
+  let _ = shell_copy_range(line_buf, ps, pe, pw);
+  let v: i64 = auth_verify_password(uid as u32, pw, pe - ps, 1 as u32);
+  let z: i64 = 0;
+  while z < 64 { let _ = buf_write_byte(pw, z as u32, 0 as u32); z = z + 1; }
+  if v == 1 {
+    let _ = cred_set_current(uid as u32, uid as u32);
+    let _ = mmio_write_u32(CONSOLE_LOGIN + 4, 1 as u32);
+    let _ = seclog_event(SEC_AUTH_OK, 1 as u32, uid as u32);
+    let _ = uart_puts("login ok\n");
+    return 1;
+  }
+  if v == (0 - 2) { let _ = seclog_event(SEC_AUTH_FAIL, 1 as u32, uid as u32); }
+  let _ = uart_puts(if v == (0 - 1) { "login: account locked, try again later\n" } else { "login incorrect\n" });
+  return 1;
 }
 
 // 2026-12-04: capability each command needs (core/cred.vani). Read-only
@@ -3814,6 +3918,7 @@ fn shell_cmd_required_cap(line_buf: mut ref i64, cmd_end: i64, line_len: i64) ->
      || shell_cmd_is(line_buf, cmd_end, "usbpowercycle") || shell_cmd_is(line_buf, cmd_end, "usbhubpowercycle") || shell_cmd_is(line_buf, cmd_end, "fault")
      || shell_cmd_is(line_buf, cmd_end, "eval") || shell_cmd_is(line_buf, cmd_end, "dhdl") || shell_cmd_is(line_buf, cmd_end, "sdmb") { return CAP_SYS; }
   if (shell_cmd_is(line_buf, cmd_end, "cachectl") || shell_cmd_is(line_buf, cmd_end, "latency") || shell_cmd_is(line_buf, cmd_end, "ui") || shell_cmd_is(line_buf, cmd_end, "memprot")) && (!ro) { return CAP_SYS; }
+  if shell_cmd_is(line_buf, cmd_end, "budget") && (cmd_end < line_len) { return CAP_SYS; }
   if shell_cmd_is(line_buf, cmd_end, "kernelupload") || shell_cmd_is(line_buf, cmd_end, "wifikey") { return CAP_UPDATE; }
   if (shell_cmd_is(line_buf, cmd_end, "kernelslot") || shell_cmd_is(line_buf, cmd_end, "stage0") || shell_cmd_is(line_buf, cmd_end, "kernelsig")) && (!ro) { return CAP_UPDATE; }
   if shell_cmd_is(line_buf, cmd_end, "critconfig") || shell_cmd_is(line_buf, cmd_end, "wificreds") { return CAP_KEYS; }
@@ -3854,6 +3959,53 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
   }
   if shell_cmd_is(line_buf, cmd_end, "seclog") {
     return seclog_print(32 as u32);
+  }
+  if shell_cmd_is(line_buf, cmd_end, "budget") {
+    // 2026-12-04: CPU budgets (core/sched_pick.vani): budget <task> <ms> <period_ms> | budget <task> off | budget
+    if cmd_end < line_len {
+      let ts: i64 = cmd_end + 1;
+      let te: i64 = shell_find_space(line_buf, ts, line_len);
+      let tk: i64 = shell_parse_decimal(line_buf, ts, te);
+      let bs: i64 = te + 1;
+      let be: i64 = shell_find_space(line_buf, bs, line_len);
+      let rc: i64 = 0 - 1;
+      if (tk >= 0) && (te < line_len) {
+        if shell_word_matches(line_buf, bs, be, "off") == 1 {
+          rc = sched_budget_set(tk as u32, 0 as u32, 0 as u32);
+        } else {
+          let ps: i64 = be + 1;
+          let pe: i64 = shell_find_space(line_buf, ps, line_len);
+          let bms: i64 = shell_parse_decimal(line_buf, bs, be);
+          let pms: i64 = if be < line_len { shell_parse_decimal(line_buf, ps, pe) } else { 0 - 1 };
+          if (bms > 0) && (pms > 0) { rc = sched_budget_set(tk as u32, sched_ms_to_ticks(bms), sched_ms_to_ticks(pms)); }
+        }
+      }
+      if rc != 0 { let _ = uart_puts("usage: budget <task> <budget_ms> <period_ms> | budget <task> off | budget  (budget <= period)\n"); return 0; }
+      let _ = seclog_event(SEC_CONFIG_CHANGE, 11 as u32, tk as u32);
+    }
+    let _ = uart_puts("CPU budgets (over budget = demoted to the idle band until the period ends):\n");
+    let shown: i64 = 0;
+    let bt: u32 = 0 as u32;
+    while bt < (16 as u32) {
+      if (sched_budget_get(bt, 0 as u32) != (0 as u32)) || (sched_budget_get(bt, 4 as u32) != (0 as u32)) {
+        let _ = uart_puts("  task ");
+        let _ = uart_put_i64(bt as i64);
+        let _ = uart_puts(": ");
+        let _ = uart_put_i64(sched_budget_get(bt, 0 as u32) as i64);
+        let _ = uart_puts(" of every ");
+        let _ = uart_put_i64(sched_budget_get(bt, 1 as u32) as i64);
+        let _ = uart_puts(" ticks, used ");
+        let _ = uart_put_i64(sched_budget_get(bt, 2 as u32) as i64);
+        let _ = uart_puts(if sched_budget_get(bt, 3 as u32) != (0 as u32) { ", DEMOTED now" } else { "" });
+        let _ = uart_puts(", demoted ");
+        let _ = uart_put_i64(sched_budget_get(bt, 4 as u32) as i64);
+        let _ = uart_puts(" times\n");
+        shown = shown + 1;
+      }
+      bt = bt + (1 as u32);
+    }
+    if shown == 0 { let _ = uart_puts("  (none set)\n"); }
+    return 0;
   }
   if shell_cmd_is(line_buf, cmd_end, "exit") {
     // 2026-12-04: leave `su`: back to the identity before the first su

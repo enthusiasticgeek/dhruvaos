@@ -50,10 +50,69 @@ fn sp_ready(t: u32, tick: i32) -> bool {
   return (sp_word(sleep_until_table, t) as i32) <= tick;
 }
 
+// ---- CPU budgets (2026-12-04) -------------------------------------------
+// A task may be given `budget` ticks of CPU per `period` ticks. Past its
+// budget it is DEMOTED to the idle band for the rest of the period: it still
+// runs whenever nothing else wants the CPU (round-robin with idle), but it
+// can no longer hold the CPU against any other task -- temporal isolation,
+// so one runaway best-effort task cannot starve the rest (ARINC 653 /
+// AUTOSAR timing protection, without killing anything). A task holding a
+// priority-ceiling lock is never demoted (the ceiling protocol needs it to
+// finish its critical section). All zero = no budget, and the picker
+// behaves exactly as before (the boot differential test runs with none).
+static sched_budget_ticks: [u8; 64];    // per task: ticks allowed per period (0 = no budget)
+static sched_budget_period: [u8; 64];   // per task: period in ticks
+static sched_budget_used: [u8; 64];     // ticks used in the current window
+static sched_budget_win: [u8; 64];      // tick the current window started
+static sched_budget_thr: [u8; 64];      // 1 = demoted until the window ends
+static sched_budget_events: [u8; 64];   // times it was demoted
+static sched_budget_any: [u8; 4];       // number of tasks currently demoted
+#[inline]
+fn sp_budget_charge(cur: u32, tick: u32) -> i64 {
+  let lim: u32 = sp_word(sched_budget_ticks, cur);
+  if lim == (0 as u32) { return 0; }
+  if wrapping_sub(tick, sp_word(sched_budget_win, cur)) >= sp_word(sched_budget_period, cur) {
+    if sp_word(sched_budget_thr, cur) != (0 as u32) {
+      let _ = mmio_write_u32(sched_budget_any, wrapping_sub(mmio_read_u32(sched_budget_any), 1 as u32));
+    }
+    let _ = mmio_write_u32(sp_addr(sched_budget_used, cur), 0 as u32);
+    let _ = mmio_write_u32(sp_addr(sched_budget_win, cur), tick);
+    let _ = mmio_write_u32(sp_addr(sched_budget_thr, cur), 0 as u32);
+  }
+  let used: u32 = wrapping_add(sp_word(sched_budget_used, cur), 1 as u32);
+  let _ = mmio_write_u32(sp_addr(sched_budget_used, cur), used);
+  if (used > lim) && (sp_word(sched_budget_thr, cur) == (0 as u32)) && (sp_word(ceiling_depth_table, cur) == (0 as u32)) {
+    let _ = mmio_write_u32(sp_addr(sched_budget_thr, cur), 1 as u32);
+    let _ = mmio_write_u32(sp_addr(sched_budget_events, cur), wrapping_add(sp_word(sched_budget_events, cur), 1 as u32));
+    let _ = mmio_write_u32(sched_budget_any, wrapping_add(mmio_read_u32(sched_budget_any), 1 as u32));
+  }
+  return 0;
+}
+// demoted tasks whose window has ended get their priority back (they may
+// not have run since, so the charge path above would not see it)
+#[inline]
+fn sp_budget_expire(tick: u32) -> i64 {
+  if mmio_read_u32(sched_budget_any) == (0 as u32) { return 0; }
+  for i from 0 to 16 {
+    let t: u32 = i as u32;
+    if (sp_word(sched_budget_thr, t) != (0 as u32)) && (wrapping_sub(tick, sp_word(sched_budget_win, t)) >= sp_word(sched_budget_period, t)) {
+      let _ = mmio_write_u32(sp_addr(sched_budget_thr, t), 0 as u32);
+      let _ = mmio_write_u32(sp_addr(sched_budget_used, t), 0 as u32);
+      let _ = mmio_write_u32(sp_addr(sched_budget_win, t), tick);
+      let _ = mmio_write_u32(sched_budget_any, wrapping_sub(mmio_read_u32(sched_budget_any), 1 as u32));
+    }
+  }
+  return 0;
+}
+
 // eff_prio minus the aging bonus (the asm's 71/72/73 blocks); 32-bit
 // wrapping arithmetic, as the asm's `sub`
 #[inline]
 fn sp_aged_prio(t: u32) -> i32 {
+  // 2026-12-04: a demoted (over-budget) task competes in the idle band
+  if (sp_word(sched_budget_thr, t) != (0 as u32)) && (sp_word(ceiling_depth_table, t) == (0 as u32)) {
+    return sp_word(eff_prio_table, SCHED_IDLE_TASK) as i32;
+  }
   let eff: i32 = sp_word(eff_prio_table, t) as i32;
   if eff < (SCHED_AGING_FLOOR as i32) { return eff; }
   let bonus: i32 = (sp_word(ready_wait_ticks_table, t) >> SCHED_AGING_SHIFT) as i32;
@@ -76,6 +135,8 @@ fn sched_pick_next() -> u32 {
   let cur: u32 = mmio_read_u32(current_task) & (15 as u32);   // always < 16; the mask makes it provable
   let _ = mmio_write_u32(sp_addr(task_run_ticks_table, cur),
                          wrapping_add(sp_word(task_run_ticks_table, cur), 1 as u32));
+  let _ = sp_budget_charge(cur, tick_u);   // 2026-12-04: CPU budgets
+  let _ = sp_budget_expire(tick_u);
 
   let best: u32 = cur;
   let decided: bool = false;
@@ -149,6 +210,28 @@ fn sched_pick_next() -> u32 {
     }
   }
   return best;
+}
+
+// set/clear a task's budget (task context; masked so the picker never sees
+// half an update). budget 0 = none.
+fn sched_budget_set(t: u32, budget_ticks: u32, period_ticks: u32) -> i64 {
+  if (t >= SCHED_TASKS) || ((budget_ticks != (0 as u32)) && ((period_ticks == (0 as u32)) || (budget_ticks > period_ticks))) { return 0 - 1; }
+  let tok: u32 = cpu_mask_if();
+  if sp_word(sched_budget_thr, t) != (0 as u32) {
+    let _ = mmio_write_u32(sched_budget_any, wrapping_sub(mmio_read_u32(sched_budget_any), 1 as u32));
+  }
+  let _ = mmio_write_u32(sp_addr(sched_budget_ticks, t), budget_ticks);
+  let _ = mmio_write_u32(sp_addr(sched_budget_period, t), period_ticks);
+  let _ = mmio_write_u32(sp_addr(sched_budget_used, t), 0 as u32);
+  let _ = mmio_write_u32(sp_addr(sched_budget_win, t), mmio_read_u32(tick_count));
+  let _ = mmio_write_u32(sp_addr(sched_budget_thr, t), 0 as u32);
+  let _ = cpu_restore_if(tok);
+  return 0;
+}
+fn sched_budget_get(t: u32, field: u32) -> u32 {
+  let tab: i64 = if field == (0 as u32) { sched_budget_ticks } else { if field == (1 as u32) { sched_budget_period } else {
+                 if field == (2 as u32) { sched_budget_used } else { if field == (3 as u32) { sched_budget_thr } else { sched_budget_events } } } };
+  return sp_word(tab, t);
 }
 
 // ---------------------------------------------------------------------

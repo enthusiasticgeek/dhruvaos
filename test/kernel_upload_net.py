@@ -11,6 +11,7 @@ it before marking it ready.
 
 Wire format (inside TLS):
     b"DKU1" | len u32 LE | flags u32 LE | sha256(image) | ed25519 sig (64)
+    b"DKU2" | (the same fields) | slh-dsa-sha2-128s sig (7856)   [--pq, 2026-12-04]
     then the image bytes; the board replies with one "OK ..." / "FAIL ..." line.
 
 Prerequisites (one-time, see test/tls_pki.py and test/kernel_sign.py):
@@ -47,13 +48,22 @@ def main() -> int:
     ap.add_argument("--key", default=kernel_sign.DEFAULT_KEY, help="kernel signing key")
     ap.add_argument("--activate", action="store_true", help="activate the new slot after a verified commit")
     ap.add_argument("--timeout", type=float, default=900.0)
+    ap.add_argument("--pq", choices=["auto", "yes", "no"], default="auto", help="post-quantum SLH-DSA signature (DKU2)")
+    ap.add_argument("--slh-key", default=kernel_sign.DEFAULT_SLH_KEY)
     a = ap.parse_args()
 
     image = open(a.image, "rb").read()
     digest = hashlib.sha256(image).digest()
     sig = kernel_sign.load_key(a.key).sign(kernel_sign.signed_message(image))
-    header = b"DKU1" + struct.pack("<II", len(image), 1 if a.activate else 0) + digest + sig
+    # 2026-12-04: DKU2 = DKU1 + an SLH-DSA-SHA2-128s (post-quantum) signature
+    # over the same message. auto: when the key exists. A board with a
+    # post-quantum key requires it; an older kernel only knows DKU1
+    # (--pq no for an older fallback slot).
+    pq = a.pq == "yes" or (a.pq == "auto" and os.path.exists(a.slh_key))
+    header = (b"DKU2" if pq else b"DKU1") + struct.pack("<II", len(image), 1 if a.activate else 0) + digest + sig
     assert len(header) == 108
+    if pq:
+        header += kernel_sign.slh_sign(kernel_sign.signed_message(image), a.slh_key)
 
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3

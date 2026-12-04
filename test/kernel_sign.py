@@ -16,6 +16,8 @@ Usage:
   python3 test/kernel_sign.py pubkey            # print the public key hex again
   python3 test/kernel_sign.py sign build/dhruva_real_hw.img   # -> <img>.sig (64 raw bytes)
   python3 test/kernel_sign.py verify build/dhruva_real_hw.img # local check of <img>.sig
+  python3 test/kernel_sign.py slh-keygen        # post-quantum key; prints the setslh line
+  python3 test/kernel_sign.py slh-pubkey
 
 Provision the board once, from its UART shell as root:
   kernelsig setkey <64-hex pubkey printed by keygen/pubkey>
@@ -50,6 +52,49 @@ def signed_message_stage0(image: bytes) -> bytes:
     return STAGE0_TAG + struct.pack("<I", len(image)) + hashlib.sha256(image).digest()
 
 
+# 2026-12-04: post-quantum hybrid. An SLH-DSA-SHA2-128s key (NIST FIPS 205,
+# stateless hash-based -- nothing to keep in sync between signings) signs
+# the SAME message; the board checks both once `kernelsig setslh` is set.
+# OpenSSL >= 3.5 does the signing (and is the reference the board's
+# verifier, vendor/slhdsa, is tested against).
+import subprocess  # noqa: E402
+import tempfile  # noqa: E402
+DEFAULT_SLH_KEY = os.path.expanduser("~/.config/dhruva/kernel_slhdsa_key.pem")
+SLH_SIG_BYTES = 7856
+
+
+def slh_keygen(path: str = DEFAULT_SLH_KEY) -> str:
+    if os.path.exists(path):
+        sys.exit(f"{path} exists -- refusing to overwrite a signing key")
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    old = os.umask(0o077)
+    try:
+        subprocess.run(["openssl", "genpkey", "-algorithm", "SLH-DSA-SHA2-128s", "-out", path], check=True)
+    finally:
+        os.umask(old)
+    os.chmod(path, 0o600)
+    return slh_pub_hex(path)
+
+
+def slh_pub_hex(path: str = DEFAULT_SLH_KEY) -> str:
+    der = subprocess.run(["openssl", "pkey", "-in", path, "-pubout", "-outform", "DER"], check=True, capture_output=True).stdout
+    return der[-32:].hex()
+
+
+def slh_sign(message: bytes, path: str = DEFAULT_SLH_KEY) -> bytes:
+    st = os.stat(path)
+    if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+        sys.exit(f"refusing to use {path}: permissions {oct(st.st_mode & 0o777)} -- must be 0600")
+    with tempfile.TemporaryDirectory() as d:
+        m, o = os.path.join(d, "m"), os.path.join(d, "s")
+        open(m, "wb").write(message)
+        subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", path, "-rawin", "-in", m, "-out", o], check=True)
+        sig = open(o, "rb").read()
+    if len(sig) != SLH_SIG_BYTES:
+        sys.exit(f"unexpected SLH-DSA signature length {len(sig)}")
+    return sig
+
+
 def load_key(path: str) -> Ed25519PrivateKey:
     st = os.stat(path)
     if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
@@ -67,11 +112,21 @@ def pub_hex(key: Ed25519PrivateKey) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["keygen", "pubkey", "sign", "verify"])
+    ap.add_argument("cmd", choices=["keygen", "pubkey", "sign", "verify", "slh-keygen", "slh-pubkey"])
     ap.add_argument("image", nargs="?")
     ap.add_argument("--key", default=DEFAULT_KEY)
     ap.add_argument("--force", action="store_true", help="keygen: overwrite an existing key")
+    ap.add_argument("--slh-key", default=DEFAULT_SLH_KEY)
     a = ap.parse_args()
+
+    if a.cmd == "slh-keygen":
+        pk = slh_keygen(a.slh_key)
+        print(f"wrote {a.slh_key} (0600, SLH-DSA-SHA2-128s)")
+        print(f"provision the board (UART shell, as root):\n  kernelsig setslh {pk}")
+        return 0
+    if a.cmd == "slh-pubkey":
+        print(slh_pub_hex(a.slh_key))
+        return 0
 
     if a.cmd == "keygen":
         if os.path.exists(a.key) and not a.force:
