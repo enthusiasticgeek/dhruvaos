@@ -107,6 +107,12 @@ python3 "${ROOT}/test/asm_safety_audit.py" \
 # written signature must match it. Fails the build otherwise.
 python3 "${ROOT}/tools/layer_deps.py" --check
 
+# Storage-layout gate (2026-12-04): the board's raw block map
+# (kernel/board/<board>/storage_layout.vani) has no overlaps, stays below
+# the first partition, matches hal/storage.vani, and the copies in the PC
+# card tools / stage0 / asm agree with it. Fails the build otherwise.
+python3 "${ROOT}/tools/storage_layout_check.py" "${CONFIG}"
+
 # Per-task stack-depth gate (user request, 2026-10-18): the kernel_main
 # gate above only ever covered kernel_main's own boot-time call chain --
 # every real task entry point (task_a..f, the 4 dynamically-created

@@ -2401,9 +2401,11 @@ fn sdhost_read_block_once(block_num: i64, buf: mut ref i64) -> i64 {
 // SD survive the watchdog's own hardware reset (a .bss snapshot would
 // not). Read back on the next boot via the `sdckpt` shell command.
 // 2026-11-27: were 8224/8225 -- INSIDE critical config copy A (8224-8239).
-const SD_WEDGE_CKPT_BLOCK_PRE: i64 = 9840;
+// 2026-12-04: were 9840/9841 -- 9840 is the stage0-OTA geometry table. Now
+// from the board storage map (board/<board>/storage_layout.vani).
+const SD_WEDGE_CKPT_BLOCK_PRE: i64 = SDL_SD_WEDGE_CKPT_BASE;
 
-const SD_WEDGE_CKPT_BLOCK_POST: i64 = 9841;
+const SD_WEDGE_CKPT_BLOCK_POST: i64 = SDL_SD_WEDGE_CKPT_BASE + 1;
 
 fn sd_wedge_checkpoint(block_num: i64, tag: u32, attempt: u32, result: u32) -> i64 {
   let buf: mut ref i64 = sd_wedge_ckpt_scratch_get();
@@ -2507,6 +2509,16 @@ fn sdhost_read_block(block_num: i64, buf: mut ref i64) -> i64 {
     // full card re-inits per block. Report it (same suspect/bad-block
     // escalation as before) and return straight away.
     if result == 9 {
+      // 2026-12-04: one plain re-read (no controller reset) before
+      // escalating: an uncorrectable result is cheap to double-check and
+      // the escalation can end in a permanent bad-block mark.
+      let again: i64 = sdhost_read_block_once(block_num, buf);
+      if (again == 0) && (dharafs_ecc_verify_on_read(block_num, buf) == 0) {
+        let _ = uart_puts("SD: block ");
+        let _ = uart_put_i64(block_num);
+        let _ = uart_puts(" read clean on re-read after an ECC failure\n");
+        return 0;
+      }
       let _ = dharafs_badblock_report_failure(block_num);
       return 9;
     }
@@ -3194,6 +3206,16 @@ fn sdhost_write_block(block_num: i64, buf: mut ref i64) -> i64 {
   if fault_write_maybe_inject() == (1 as u32) {
     return 1;
   }
+  // NAND-FTL ECC, 2026-12-04: the block's parity entry (DEC2: this data's
+  // parity + the one it replaces) is made durable BEFORE the data write,
+  // so whenever power drops the block on disk matches one of the two --
+  // see dharafs_ecc_entry_store. (It used to run after a successful write,
+  // which left "new data, old parity" for a power loss in between: intact
+  // data then read as UNCORRECTABLE.) buf is not modified by the retries
+  // below, so the parity is computed once, for exactly the bytes written.
+  // Best-effort as before: a failure persisting the table sector never
+  // fails the primary write.
+  let _ = dharafs_ecc_protect_on_write(block_num, buf, skip_protect_this_write);
   let attempt: i64 = 0;
   while attempt < SD_MAX_ATTEMPTS {
     // TASK #353 REAL-HW FOLLOW-UP #2: same reasoning as sdhost_read_
@@ -3205,19 +3227,6 @@ fn sdhost_write_block(block_num: i64, buf: mut ref i64) -> i64 {
     }
     let result: i64 = sdhost_write_block_once(block_num, buf);
     if result == 0 {
-      // NAND-FTL ECC: only reached once the hardware write itself
-      // already succeeded durably -- compute and cache this block's
-      // BCH parity against the data actually written, never against
-      // data that might still be retried with different bytes. Best-
-      // effort: a failure persisting/loading the ECC table sector
-      // itself never fails the primary write (dharafs_ecc_cache_
-      // ensure already falls back to a zeroed sector on its own read
-      // failure) -- same posture as dharafs_badblock_bitmap_persist.
-      // Hooked here, not inside sdhost_write_block_once, for the same
-      // emergency-diagnostic-path reason given on the read side (sd_
-      // wedge_checkpoint itself writes via sdhost_write_block_once
-      // directly, specifically so it still works mid-wedge).
-      let _ = dharafs_ecc_protect_on_write(block_num, buf, skip_protect_this_write);
       // See sdhost_read_block's own matching comment -- same forgive-
       // on-success policy, write side.
       let _ = dharafs_suspect_forgive_on_success(block_num);
@@ -3429,9 +3438,11 @@ fn sdmb_pattern_into(b: mut ref i64, k: i64, seed: u32) -> i64 {
   return 0;
 }
 
-const SDMB_TEST_BASE: i64 = 34304;   // last 512 blocks of kernel slot B (unused by a < 5.75 MB image)
+// 2026-12-04: was 34304, inside kernel slot B (fine only while the image
+// stayed under 5.75 MB; uploads accept the full 6 MiB). Own region now.
+const SDMB_TEST_BASE: i64 = SDL_SDMB_TEST_BASE;
 
-const SDMB_TEST_BLOCKS: i64 = 256;
+const SDMB_TEST_BLOCKS: i64 = SDL_SDMB_TEST_BLOCKS;
 
 // Write nblocks blocks of a fresh pattern into the test region (batches of
 // `batch`, current multi-block mode), read each back and compare. Prints

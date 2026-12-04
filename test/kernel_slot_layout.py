@@ -21,12 +21,12 @@ import zlib
 
 BLOCK_SIZE = 512
 
-# Existing regions (unchanged, documented here only so the free-space
-# math is visible in one place -- not touched by this tool):
-#   blocks 1-2047      DharaFS log
-#   blocks 4000-4127   crypto metadata
-#   blocks 8192-8223   RTL8188CU WiFi firmware raw fallback
-#   block 9840         stage0-over-WiFi geometry table (test/stage0_ota_prep.py)
+# 2026-12-04: the board's whole raw layout is defined ONCE, in
+# kernel/board/rpi1/storage_layout.vani (all regions: DharaFS log,
+# metadata pools, ECC/wear tables, WiFi firmware, critical config, kernel
+# slots, stage0-OTA table, diagnostics). The constants below are a PC-side
+# copy; tools/storage_layout_check.py fails the kernel build if they ever
+# disagree with that file.
 SLOT_STATE_BLOCK_A = 9216
 SLOT_STATE_BLOCK_B = 9217
 SLOT_SIZE_BLOCKS = 12288  # 6 MiB

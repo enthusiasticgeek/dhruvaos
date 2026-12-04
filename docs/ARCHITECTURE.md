@@ -124,6 +124,7 @@ real signatures.
 | wifi_radio | `wifi_radio_bind` (fills the frame tx/rx table) plus key install, BSSID, preamble, power-off, diagnostics | drivers/wifi (RTL8188CU) |
 | display | `display_mode_{open,get,release}`, GPIO | drivers/fb (VideoCore mailbox) |
 | power | CPU frequency governor, throttle status | drivers/videocore |
+| storage | the raw block layout of the boot medium: `SDL_<REGION>_BASE` / `_BLOCKS` for every DharaFS metadata region, the kernel slots, stage0-OTA table, critical config, WiFi firmware, diagnostics; `SDL_FIRST_PARTITION_BASE` | board/rpi1/storage_layout.vani |
 
 The BLE host binds its HCI transport the same way WiFi binds its radio
 (`ble_radio_set_send_cmd_fn(usb_bt_hci_command)`), so `bt/` has no USB
@@ -131,8 +132,21 @@ knowledge.
 
 A new board provides: `config/<board>.conf`, `kernel/board/<board>/`
 (`modules.vani` listing its drivers, the timer/platform implementations,
-`shell_cmds.vani`), and a driver for each contract it needs. With
-`layer_deps --check` passing, nothing above the HAL needs editing.
+`shell_cmds.vani`, `storage_layout.vani`), and a driver for each contract
+it needs. With `layer_deps --check` and `storage_layout_check` passing,
+nothing above the HAL needs editing.
+
+Storage layout (2026-12-04): block numbers on the boot medium are board
+facts, so they live only in `board/<board>/storage_layout.vani`; DharaFS
+and the update service use the `SDL_*` names. `tools/storage_layout_check.py`
+(a build gate) rejects overlapping regions, regions past the first
+partition, a name missing from `hal/storage.vani`, and any PC card tool,
+stage0 or asm literal that disagrees with the board file. It was added
+after two silent collisions: block 9840 shared by the stage0-OTA table and
+the SD wedge checkpoint, and the SD multi-block self-test writing into the
+tail of kernel slot B. Endianness is a config key too
+(`CONFIG_CPU_LITTLE_ENDIAN`); portable code that wants a word-wide fast
+path checks it (or, in the DharaFS package, probes the CPU once).
 
 ## Kernel configuration
 

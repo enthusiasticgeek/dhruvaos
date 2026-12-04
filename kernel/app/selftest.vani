@@ -331,7 +331,7 @@ fn bench_cmd() -> i64 {
   let par: [u8; 32] = bch_zero32_bytes();
   if dharafs_ecc_fast_ensure() == 1 {
     t0 = timer_now_us();
-    let _ = dharafs_ecc_fast_parity(dharafs_ecc_fast_table_get(), fsb, mut ref par);
+    let _ = dharafs_ecc_fast_parity(dharafs_ecc_fast_table_get(), fsb, mut ref par, dharafs_ecc_fast_state_get() == (1 as u32));
     let _ = bench_report("1 BCH parity, byte-table", t0);
   }
   let plainb: [u8; 512] = [0 as u8; 512];
@@ -789,3 +789,76 @@ fn uart_clock_governor_cross_check_self_test() -> i64 {
   return 0;
 }
 
+
+// 2026-12-04: `sdcheck <block> <n>` -- read stability of one SD block.
+// Raw reads (blockdev_read_once: no ECC, no retry) n times; every read
+// is compared word by word with the first. A stable card + driver gives 0
+// differing reads; anything else means the read path returned wrong bytes
+// with a success status (what DharaFS ECC saw on block 0xBC). Also checks
+// the block's ECC-table sector the same way. Runs in the shell task with
+// the FS lock held (shell_dispatch), alongside whatever the other tasks do.
+static SDCHK_A: [u8; 512];
+static SDCHK_B: [u8; 512];
+
+fn sdcheck_bits(x: u32) -> u32 {
+  let v: u32 = x;
+  let c: u32 = 0 as u32;
+  while v != (0 as u32) { v = v & wrapping_sub(v, 1 as u32); c = c + (1 as u32); }
+  return c;
+}
+
+fn sdcheck_one(label: Str, block: i64, n: i64) -> i64 {
+  let a: mut ref i64 = addr_ref(SDCHK_A);
+  let b: mut ref i64 = addr_ref(SDCHK_B);
+  let rc0: i64 = blockdev_read_once(block, a);
+  let bad_rc: i64 = if rc0 != 0 { 1 } else { 0 };
+  let diff_reads: i64 = 0;
+  let worst_bits: u32 = 0 as u32;
+  let first_diff_word: i64 = 0 - 1;
+  let t0: u32 = timer_now_us();
+  let i: i64 = 1;
+  while i < n {
+    let rc: i64 = blockdev_read_once(block, b);
+    if rc != 0 {
+      bad_rc = bad_rc + 1;
+    } else {
+      let bits: u32 = 0 as u32;
+      for w from 0 to 128 {
+        let d: u32 = buf_read_u32(a, (w * 4) as u32) ^ buf_read_u32(b, (w * 4) as u32);
+        if d != (0 as u32) {
+          bits = bits + sdcheck_bits(d);
+          if first_diff_word < 0 { first_diff_word = w; }
+        }
+      }
+      if bits != (0 as u32) { diff_reads = diff_reads + 1; }
+      if bits > worst_bits { worst_bits = bits; }
+    }
+    if hardware_is_real_hw_get() == (1 as u32) { let _ = watchdog_kick(); }
+    i = i + 1;
+  }
+  let _ = uart_puts("sdcheck ");
+  let _ = uart_puts(label);
+  let _ = uart_puts(" block ");
+  let _ = uart_put_i64(block);
+  let _ = uart_puts(": reads ");
+  let _ = uart_put_i64(n);
+  let _ = uart_puts(", differing from first ");
+  let _ = uart_put_i64(diff_reads);
+  let _ = uart_puts(" (worst ");
+  let _ = uart_put_i64(worst_bits as i64);
+  let _ = uart_puts(" bits, first word ");
+  let _ = uart_put_i64(first_diff_word);
+  let _ = uart_puts("), failed rc ");
+  let _ = uart_put_i64(bad_rc);
+  let _ = uart_puts(", us/read ");
+  let _ = uart_put_i64((wrapping_sub(timer_now_us(), t0) as i64) / (if n > 1 { n - 1 } else { 1 }));
+  let _ = uart_puts("\n");
+  return diff_reads + bad_rc;
+}
+
+fn sdcheck_cmd(block: i64, n: i64) -> i64 {
+  let cnt: i64 = if (n < 2) || (n > 100000) { 200 } else { n };
+  let r1: i64 = sdcheck_one("data", block, cnt);
+  let r2: i64 = if dharafs_ecc_in_scope(block) == 1 { sdcheck_one("ecc-table", dharafs_ecc_table_sector_for(block), cnt) } else { 0 };
+  return r1 + r2;
+}

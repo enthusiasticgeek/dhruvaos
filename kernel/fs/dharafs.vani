@@ -150,7 +150,7 @@ fn dharafs_ecc_gen_poly() -> [u8; 32] {
 // and every parity update for those blocks clobbered critical config.
 // Log-only scope: its sole writer is DharaFS's own ECC-aware path; the
 // metadata has its own checksums + N-way/two-copy redundancy.
-fn dharafs_ecc_scope_end() -> i64 { return 7600; }
+fn dharafs_ecc_scope_end() -> i64 { return (SDL_DHARAFS_LOG_BASE + SDL_DHARAFS_LOG_BLOCKS); }   // board storage map (hal/storage.vani)
 
 // The ECC table's own backing blocks must be excluded from self-
 // coverage, or encoding/decoding a block of the table would recurse
@@ -168,14 +168,14 @@ fn dharafs_ecc_scope_end() -> i64 { return 7600; }
 // 2026-11-27: relocated to 9365-9839 -- after the wear table (9220-9364),
 // before kernel slot A (10240); verified free by scanning every decimal
 // AND hex literal in kernel/boot/stage0/tools (the 8228 lesson above).
-fn dharafs_ecc_table_base() -> i64 { return 9365; }
+fn dharafs_ecc_table_base() -> i64 { return SDL_DHARAFS_ECC_TABLE_BASE; }
 
-fn dharafs_ecc_table_sector_count() -> i64 { return 475; } // ceil(7600/16)
+fn dharafs_ecc_table_sector_count() -> i64 { return SDL_DHARAFS_ECC_TABLE_BLOCKS; } // ceil(log end / 16)
 
 // Marker for the one-time zeroing of the relocated table (see
 // dharafs_ecc_layout_v2_init): whatever a card held at 9365-9839 before
 // must never be taken for valid parity.
-fn dharafs_ecc_layout_marker_block() -> i64 { return 9844; }
+fn dharafs_ecc_layout_marker_block() -> i64 { return SDL_DHARAFS_ECC_MARKER_BASE; }
 
 // One-time (per card) zeroing of the relocated ECC table, gated by a
 // marker block. Until a log block is rewritten its parity entry is then
@@ -395,7 +395,7 @@ fn dharafs_ecc_fast_build_table(table: mut ref i64) -> i64 {
 }
 
 // parity of a 512-byte heap block into out[0..12] (out[13..31] zeroed)
-fn dharafs_ecc_fast_parity(table: mut ref i64, buf: mut ref i64, out: mut ref [u8; 32]) -> i64 {
+fn dharafs_ecc_fast_parity(table: mut ref i64, buf: mut ref i64, out: mut ref [u8; 32], cpu_le: bool) -> i64 {
   // 2026-12-03: the 104-bit register lives in four u32 locals (machine
   // registers) instead of a [u8; 32] in RAM: per data byte one 8-bit shift
   // across the words + 4 table-word XORs, not a 13-byte array shift + 13
@@ -405,7 +405,9 @@ fn dharafs_ecc_fast_parity(table: mut ref i64, buf: mut ref i64, out: mut ref [u
   let w1: u32 = 0 as u32;
   let w2: u32 = 0 as u32;
   let w3: u32 = 0 as u32;
-  let aligned: bool = (ref_addr(buf) & 3) == 0;
+  // word reads of the data need an aligned buffer AND a little-endian CPU
+  // (byte 4k+3 = the word's top byte); otherwise assemble from bytes
+  let aligned: bool = cpu_le && ((ref_addr(buf) & 3) == 0);
   let wi: i64 = 127;
   while wi >= 0 {
     // data enters from byte 511 down; a word read gives 4 bytes at once
@@ -437,13 +439,17 @@ fn dharafs_ecc_fast_parity(table: mut ref i64, buf: mut ref i64, out: mut ref [u
 // it on first use; state 2 = disabled after a self-check mismatch.
 fn dharafs_ecc_fast_ensure() -> i64 {
   let st: u32 = dharafs_ecc_fast_state_get();
-  if st == (1 as u32) { return 1; }
+  // 1 = ready (little-endian CPU), 3 = ready (big-endian), 2 = disabled
+  if (st == (1 as u32)) || (st == (3 as u32)) { return 1; }
   if st == (2 as u32) { return 0; }
   let table: mut ref i64 = dhruva_alloc_bytes(4096);   // 256 x 16-byte entries, once per boot (never-free pattern: built exactly once)
   let _ = dharafs_ecc_fast_build_table(table);
   let _ = dharafs_ecc_fast_table_set(table);
   // self-check against the reference bit-serial encoder on two patterns
   let probe: mut ref i64 = dhruva_alloc_bytes(512);
+  // CPU byte order, probed once (portable: no board config needed)
+  let _ = buf_write_u32(probe, 0 as u32, 0x11223344 as u32);
+  let cpu_le: bool = buf_read_byte(probe, 0 as u32) == (0x44 as u32);
   let gen: [u8; 32] = dharafs_ecc_gen_poly();
   let ok: i64 = 1;
   let pat: i64 = 0;
@@ -459,16 +465,16 @@ fn dharafs_ecc_fast_ensure() -> i64 {
     let ref_par: [u8; 32] = bch_zero32_bytes();
     let _ = bch_encode(ref plain, dharafs_ecc_param_data_bits(), ref gen, dharafs_ecc_param_parity_bits(), mut ref ref_par);
     let fast_par: [u8; 32] = bch_zero32_bytes();
-    let _ = dharafs_ecc_fast_parity(table, probe, mut ref fast_par);
+    let _ = dharafs_ecc_fast_parity(table, probe, mut ref fast_par, cpu_le);
     let q: i64 = 0;
     while q < 13 { if ref_par[q] != fast_par[q] { ok = 0; } q = q + 1; }
     pat = pat + 1;
   }
   if ok == 1 {
-    let _ = dharafs_ecc_fast_state_set(1 as u32);
+    let _ = dharafs_ecc_fast_state_set(if cpu_le { 1 as u32 } else { 3 as u32 });
     let tp: [u8; 32] = bch_zero32_bytes();
     let t0: u32 = timer_now_us();
-    let _ = dharafs_ecc_fast_parity(table, probe, mut ref tp);
+    let _ = dharafs_ecc_fast_parity(table, probe, mut ref tp, cpu_le);
     let t1: u32 = timer_now_us();
     // one timed encode per boot (2026-12-03: 284 us on the Pi 1B; the
     // previous byte-array version measured 1246 us on the same boot)
@@ -480,6 +486,55 @@ fn dharafs_ecc_fast_ensure() -> i64 {
   let _ = dharafs_ecc_fast_state_set(2 as u32);
   let _ = uart_puts("DharaFS ECC: byte-table encoder self-check MISMATCH -- using bit-serial BCH only\n");
   return 0;
+}
+
+// 2026-12-04: two-slot ECC entry ("DEC2"), shared with the dharafs
+// package (src/ecc.vani). The one-parity "DECC" entry (still read) left a
+// window -- data written, power lost before its parity sector -- where
+// INTACT data decoded as uncorrectable and was escalated toward a bad-block
+// mark (the 2026-11-26 write-through narrowed it to one block, but did not
+// close it). DEC2 keeps the new parity AND the one it replaces and is made
+// durable BEFORE the data write (sdhost_write_block), so the block on disk
+// matches one of the two whenever power drops.
+//   +0  "DEC2"   +4..+16 current parity (13 B)   +17..+29 previous (13 B)
+//   +30 bit0 = previous slot valid                +31 0
+const DHARAFS_ECC_MAGIC_V1: u32 = 0x44454343;   // "DECC": t, m, 0, 0, parity at +8
+const DHARAFS_ECC_MAGIC_V2: u32 = 0x44454332;   // "DEC2"
+
+// Byte offset of parity slot `slot` (0 = current, 1 = previous); -1 = none.
+fn dharafs_ecc_entry_slot_off(cache_buf: mut ref i64, off: i64, slot: i64) -> i64 {
+  let magic: u32 = buf_read_u32_be(cache_buf, off as u32);
+  if magic == DHARAFS_ECC_MAGIC_V1 { return if slot == 0 { off + 8 } else { 0 - 1 }; }
+  if magic != DHARAFS_ECC_MAGIC_V2 { return 0 - 1; }
+  if slot == 0 { return off + 4; }
+  if (buf_read_byte(cache_buf, (off + 30) as u32) & (1 as u32)) == (1 as u32) { return off + 17; }
+  return 0 - 1;
+}
+
+// `parity` becomes current; the entry's old current parity becomes previous.
+fn dharafs_ecc_entry_store(cache_buf: mut ref i64, off: i64, parity: ref [u8; 32]) -> i64 {
+  let prev_off: i64 = dharafs_ecc_entry_slot_off(cache_buf, off, 0);
+  let prev: [u8; 32] = bch_zero32_bytes();
+  if prev_off >= 0 {
+    for q from 0 to 13 { prev[q] = buf_read_byte(cache_buf, (prev_off + q) as u32) as u8; }
+  }
+  let _ = buf_write_u32_be(cache_buf, off as u32, DHARAFS_ECC_MAGIC_V2);
+  for q from 0 to 13 {
+    let _ = buf_write_byte(cache_buf, (off + 4 + q) as u32, parity[q] as u32);
+    let _ = buf_write_byte(cache_buf, (off + 17 + q) as u32, prev[q] as u32);
+  }
+  let _ = buf_write_byte(cache_buf, (off + 30) as u32, if prev_off >= 0 { 1 as u32 } else { 0 as u32 });
+  let _ = buf_write_byte(cache_buf, (off + 31) as u32, 0 as u32);
+  return 0;
+}
+
+// 1 when the 13 parity bytes at cache_buf[poff..] equal fp[0..13]
+fn dharafs_ecc_slot_matches(cache_buf: mut ref i64, poff: i64, fp: ref [u8; 32]) -> i64 {
+  if poff < 0 { return 0; }
+  for q from 0 to 13 {
+    if (fp[q] as u32) != buf_read_byte(cache_buf, (poff + q) as u32) { return 0; }
+  }
+  return 1;
 }
 
 fn dharafs_ecc_protect_on_write(block_num: i64, buf: mut ref i64, skip_protect: u32) -> i64 {
@@ -514,7 +569,7 @@ fn dharafs_ecc_protect_on_write(block_num: i64, buf: mut ref i64, skip_protect: 
   }
   let parity: [u8; 32] = bch_zero32_bytes();
   if dharafs_ecc_fast_ensure() == 1 {
-    let _ = dharafs_ecc_fast_parity(dharafs_ecc_fast_table_get(), buf, mut ref parity);
+    let _ = dharafs_ecc_fast_parity(dharafs_ecc_fast_table_get(), buf, mut ref parity, dharafs_ecc_fast_state_get() == (1 as u32));
   } else {
     let plain: [u8; 512] = [0 as u8; 512];
     let i: i64 = 0;
@@ -530,16 +585,7 @@ fn dharafs_ecc_protect_on_write(block_num: i64, buf: mut ref i64, skip_protect: 
   let _ = dharafs_ecc_cache_ensure(sector_num);
   let cache_buf: mut ref i64 = dharafs_ecc_cache_buf_get();
   let off: i64 = dharafs_ecc_table_offset_for(block_num);
-  let _ = buf_write_u32_be(cache_buf, off as u32, 0x44454343 as u32); // "DECC"
-  let _ = buf_write_byte(cache_buf, (off + 4) as u32, dharafs_ecc_param_t() as u32);
-  let _ = buf_write_byte(cache_buf, (off + 5) as u32, dharafs_ecc_param_m() as u32);
-  let _ = buf_write_byte(cache_buf, (off + 6) as u32, 0 as u32);
-  let _ = buf_write_byte(cache_buf, (off + 7) as u32, 0 as u32);
-  let pi: i64 = 0;
-  while pi < 24 {
-    let _ = buf_write_byte(cache_buf, (off + 8 + pi) as u32, parity[pi] as u32);
-    pi = pi + 1;
-  }
+  let _ = dharafs_ecc_entry_store(cache_buf, off, ref parity);
   let _ = dharafs_ecc_cache_set_dirty(1 as u32);
   // BUG FIXED 2026-11-26 (SD audit): write-through, not write-back.
   // The parity table used to be a write-back cache flushed only on
@@ -577,43 +623,40 @@ fn dharafs_ecc_verify_on_read(block_num: i64, buf: mut ref i64) -> i64 {
   let _ = dharafs_ecc_cache_ensure(sector_num);
   let cache_buf: mut ref i64 = dharafs_ecc_cache_buf_get();
   let off: i64 = dharafs_ecc_table_offset_for(block_num);
-  let magic: u32 = buf_read_u32_be(cache_buf, off as u32);
-  if magic != (0x44454343 as u32) {
-    return 0;
+  let p0: i64 = dharafs_ecc_entry_slot_off(cache_buf, off, 0);
+  if p0 < 0 {
+    return 0;   // no entry: written before ECC, or erased
   }
-  // fast path: clean block <=> recomputed parity == stored parity
+  let p1: i64 = dharafs_ecc_entry_slot_off(cache_buf, off, 1);
+  // fast path: clean block <=> recomputed parity == a stored parity (the
+  // previous one when power was lost after the entry, before the data)
   if dharafs_ecc_fast_ensure() == 1 {
     let fp: [u8; 32] = bch_zero32_bytes();
-    let _ = dharafs_ecc_fast_parity(dharafs_ecc_fast_table_get(), buf, mut ref fp);
-    let same: i64 = 1;
-    let q: i64 = 0;
-    while q < 13 {
-      if (fp[q] as u32) != buf_read_byte(cache_buf, (off + 8 + q) as u32) { same = 0; }
-      q = q + 1;
-    }
-    if same == 1 {
+    let _ = dharafs_ecc_fast_parity(dharafs_ecc_fast_table_get(), buf, mut ref fp, dharafs_ecc_fast_state_get() == (1 as u32));
+    if (dharafs_ecc_slot_matches(cache_buf, p0, ref fp) == 1) || (dharafs_ecc_slot_matches(cache_buf, p1, ref fp) == 1) {
       return 0;
     }
   }
   let plain: [u8; 512] = [0 as u8; 512];
-  let i: i64 = 0;
-  while i < 512 {
+  for i from 0 to 512 {
     plain[i] = buf_read_byte(buf, i as u32) as u8;
-    i = i + 1;
   }
-  let parity: [u8; 32] = bch_zero32_bytes();
-  let pi: i64 = 0;
-  while pi < 24 {
-    parity[pi] = buf_read_byte(cache_buf, (off + 8 + pi) as u32) as u8;
-    pi = pi + 1;
+  let corrected: i64 = 0 - 1;
+  for slot from 0 to 2 {
+    let poff: i64 = if slot == 0 { p0 } else { p1 };
+    if (corrected < 0) && (poff >= 0) {
+      // bch_decode_correct leaves plain/parity untouched when it fails
+      let parity: [u8; 32] = bch_zero32_bytes();
+      for pi from 0 to 13 {
+        parity[pi] = buf_read_byte(cache_buf, (poff + pi) as u32) as u8;
+      }
+      corrected = bch_decode_correct(mut ref plain, dharafs_ecc_param_data_bits(), mut ref parity, dharafs_ecc_param_parity_bits(),
+                                     dharafs_ecc_param_prim_poly(), dharafs_ecc_param_m(), dharafs_ecc_param_t());
+    }
   }
-  let corrected: i64 = bch_decode_correct(mut ref plain, dharafs_ecc_param_data_bits(), mut ref parity, dharafs_ecc_param_parity_bits(),
-                                          dharafs_ecc_param_prim_poly(), dharafs_ecc_param_m(), dharafs_ecc_param_t());
   if corrected > 0 {
-    let j: i64 = 0;
-    while j < 512 {
+    for j from 0 to 512 {
       let _ = buf_write_byte(buf, j as u32, plain[j] as u32);
-      j = j + 1;
     }
     let _ = uart_puts("DharaFS ECC: corrected ");
     let _ = uart_put_hex32(corrected as u32);
@@ -682,11 +725,11 @@ fn nand_read_page(block_num: i64, buf: mut ref i64) -> i64 {
 // ECC+retry-wrapped sdhost_read_block/write_block directly (verified
 // harmless: dharafs_ecc_verify_on_read/protect_on_write both already
 // no-op outside dharafs_ecc_in_scope).
-fn dharafs_wear_table_sector_for(erase_unit_num: i64) -> i64 { return 9220 + (erase_unit_num / 64); }
+fn dharafs_wear_table_sector_for(erase_unit_num: i64) -> i64 { return SDL_DHARAFS_WEAR_BASE + (erase_unit_num / 64); }
 
 fn dharafs_wear_table_offset_for(erase_unit_num: i64) -> i64 { return (erase_unit_num % 64) * 8; }
 
-fn dharafs_wear_table_sector_count() -> i64 { return 145; } // ceil(9220/64)
+fn dharafs_wear_table_sector_count() -> i64 { return SDL_DHARAFS_WEAR_BLOCKS; } // ceil(9220/64)
 
 // Same one-sector-cache shape as dharafs_ecc_cache_ensure/_flush, same
 // reasoning (sparse table, mostly-sequential real access pattern).
@@ -1266,11 +1309,11 @@ fn dharafs_dirindex_snapshot_slot_bytes() -> i64 { return 44; }
 
 fn dharafs_dirindex_snapshot_slots_per_block() -> i64 { return 11; }
 
-fn dharafs_dirindex_snapshot_data_blocks() -> i64 { return 24; }
+fn dharafs_dirindex_snapshot_data_blocks() -> i64 { return SDL_DHARAFS_DIRIDX_V1_BLOCKS - 1; }
 
-fn dharafs_dirindex_snapshot_header_block() -> i64 { return 8108; }
+fn dharafs_dirindex_snapshot_header_block() -> i64 { return SDL_DHARAFS_DIRIDX_V1_BASE; }
 
-fn dharafs_dirindex_snapshot_data_base() -> i64 { return 8109; }
+fn dharafs_dirindex_snapshot_data_base() -> i64 { return SDL_DHARAFS_DIRIDX_V1_BASE + 1; }
 
 fn dharafs_dirindex_snapshot_block_for(slot: i64) -> i64 {
   return dharafs_dirindex_snapshot_data_base() + (slot / dharafs_dirindex_snapshot_slots_per_block());
@@ -1296,9 +1339,9 @@ fn dharafs_dirindex_snapshot_entries_per_block() -> i64 { return 12; }
 
 fn dharafs_dirindex_snapshot_entry_bytes() -> i64 { return 41; }
 
-fn dharafs_dirindex_snapshot_v2_base() -> i64 { return 9845; }
+fn dharafs_dirindex_snapshot_v2_base() -> i64 { return SDL_DHARAFS_DIRIDX_V2_BASE; }
 
-fn dharafs_dirindex_snapshot_v2_blocks() -> i64 { return 381; }
+fn dharafs_dirindex_snapshot_v2_blocks() -> i64 { return SDL_DHARAFS_DIRIDX_V2_BLOCKS; }
 
 fn dharafs_dirindex_snapshot_persist(generation: u32) -> i64 {
   let scratch: mut ref i64 = dhruva_scratch_slot(31, 512);   // was a per-call 512 B leak
@@ -1603,9 +1646,8 @@ fn dharafs_dirindex_upsert_raw(path_buf: mut ref i64, path_len: i64, block: i64)
 fn dharafs_checkpoint_pool_size() -> i64 { return 8; }
 
 fn dharafs_checkpoint_block_at(slot: i64) -> i64 {
-  if slot == 0 { return 8101; }
-  if slot == 1 { return 8102; }
-  return 8807 + (slot - 2);
+  if slot < 2 { return SDL_DHARAFS_CKPT_BASE + slot; }
+  return SDL_DHARAFS_CKPT_EXT_BASE + (slot - 2);
 }
 
 // Correctness invariant this record exists to capture, load-bearing
@@ -1829,9 +1871,8 @@ fn dharafs_checkpoint_write(generation: u32, log_start: u32, log_end: u32, slot:
 fn dharafs_write_cursor_pool_size() -> i64 { return 8; }
 
 fn dharafs_write_cursor_block_at(slot: i64) -> i64 {
-  if slot == 0 { return 8135; }
-  if slot == 1 { return 8136; }
-  return 8801 + (slot - 2);
+  if slot < 2 { return SDL_DHARAFS_WCURSOR_BASE + slot; }
+  return SDL_DHARAFS_WCURSOR_EXT_BASE + (slot - 2);
 }
 
 struct DharaFsWriteCursor {
@@ -1999,14 +2040,10 @@ fn dharafs_write_cursor_persist_fast(buf: mut ref i64, next_block: u32, next_seq
 fn dharafs_badblock_bitmap_pool_size() -> i64 { return 8; }
 
 fn dharafs_badblock_bitmap_block_at(half: i64, pool_idx: i64) -> i64 {
-  if half == 0 {
-    if pool_idx == 0 { return 8103; }
-    if pool_idx == 1 { return 8105; }
-    return 8820 + (pool_idx - 2);
-  }
-  if pool_idx == 0 { return 8104; }
-  if pool_idx == 1 { return 8106; }
-  return 8826 + (pool_idx - 2);
+  // slots 0-1 interleave the halves (base, base+1 = slot 0 half 0/1;
+  // base+2, base+3 = slot 1); slots 2-7: half 0 then half 1
+  if pool_idx < 2 { return SDL_DHARAFS_BADBLOCK_BASE + (pool_idx * 2) + half; }
+  return SDL_DHARAFS_BADBLOCK_EXT_BASE + (half * 6) + (pool_idx - 2);
 }
 
 // 504, not 508: 4 bytes of this half's own on-disk payload are given
@@ -2068,7 +2105,7 @@ fn dharafs_badblock_bitmap_half_last_pool_slot_set(half: i64, v: u32) -> u32 {
 // safe (that was Phase 2's own fix for a different bug); the write
 // paths themselves must simply refuse to allocate past this boundary
 // instead of trusting next_block always stays inside it.
-fn dharafs_log_max_blk() -> i64 { return 7600; }
+fn dharafs_log_max_blk() -> i64 { return (SDL_DHARAFS_LOG_BASE + SDL_DHARAFS_LOG_BLOCKS); }
 
 // Loads both backing SD blocks into the RAM cache (boot/dharafs_
 // state.S's own dharafs_badblock_bitmap, 1024 bytes = 8192 bits,
@@ -2254,8 +2291,8 @@ fn dharafs_suspect_max_entries() -> i64 { return 120; }
 fn dharafs_suspect_pool_size() -> i64 { return 8; }
 
 fn dharafs_suspect_table_block_at(pool_idx: i64) -> i64 {
-  if pool_idx == 0 { return 8107; }
-  return 8813 + (pool_idx - 1);
+  if pool_idx == 0 { return SDL_DHARAFS_SUSPECT_BASE; }
+  return SDL_DHARAFS_SUSPECT_EXT_BASE + (pool_idx - 1);
 }
 
 fn dharafs_suspect_find_slot(blk: i64) -> i64 {
@@ -8282,7 +8319,7 @@ fn fsrepair_cmd(apply: i64) -> i64 {
 // self-check block (8100) and rtl8188cu_fw_raw_sd_base_block (8192)
 // above it.
 fn dharafs_crypto_meta_sector_for(block_num: i64) -> i64 {
-  return 7600 + (block_num / 16);
+  return SDL_DHARAFS_CRYPTO_META_BASE + (block_num / 16);
 }
 
 fn dharafs_crypto_meta_offset_for(block_num: i64) -> i64 {
