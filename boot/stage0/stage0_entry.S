@@ -12,9 +12,11 @@
  * exactly the kind of silent unrecoverable hang this whole feature
  * exists to let the user avoid without a physical card swap. Everything
  * else about boot.S (MMU page tables, per-mode stacks beyond SVC,
- * domain setup) is deliberately NOT replicated -- stage-0 never enables
- * the MMU and never unmasks IRQ/FIQ, so none of that machinery is
- * needed, and every line not needed is a line that can't have a bug.
+ * domain setup) is deliberately NOT replicated -- stage-0 never unmasks
+ * IRQ/FIQ, so none of that machinery is needed, and every line not needed
+ * is a line that can't have a bug. 2026-12-04: stage-0 does turn the MMU
+ * on, with a flat 1:1 section map built in vani (s0_caches_on), purely so
+ * the data cache works; stage0_jump_kernel turns it off again.
  */
 
 .section ".vectors", "ax"
@@ -64,6 +66,8 @@ boot_entry:
      * ON (flat physical addressing throughout -- there is no page
      * table here), this only clears whatever might already be stale. */
     mrc p15, 0, r0, c1, c0, 0
+    ldr r1, =stage0_boot_sctlr      /* firmware's SCTLR, for the jump */
+    str r0, [r1]
     bic r0, r0, #0x1000
     bic r0, r0, #0x7
     mcr p15, 0, r0, c1, c0, 0
@@ -129,16 +133,69 @@ stage0_dmb:
     mov r1, #0
     bx lr
 
-/* stage0_jump_kernel(u32 arg): make the loaded image visible to
- * instruction fetch (DSB, invalidate I+D caches, TLBs, branch predictor,
- * DSB, prefetch flush), then enter it at 0x00200000 with r0 = arg. */
+/* i64 stage0_mmu_dcache_on(u32 ttb): MMU + data cache ON with the flat
+ * section table at ttb (16 KiB-aligned, written while the data cache was
+ * off, so already in RAM). TTBCR=0 (TTBR0 covers all 4 GiB), table walks
+ * uncached, domain 0 = client (the descriptors' AP=11 grants access),
+ * SCTLR.XP=1 (ARMv6 descriptor format: bit 4 is XN). VA == PA, so the
+ * next instruction after the SCTLR write is the same physical address. */
+.global stage0_mmu_dcache_on
+stage0_mmu_dcache_on:
+    mov r1, #0
+    mcr p15, 0, r1, c7, c6, 0       /* invalidate D-cache (off: nothing dirty) */
+    mcr p15, 0, r1, c8, c7, 0       /* invalidate TLBs */
+    mcr p15, 0, r1, c2, c0, 2       /* TTBCR = 0 */
+    mcr p15, 0, r0, c2, c0, 0       /* TTBR0 = table, non-cacheable walks */
+    mov r1, #1
+    mcr p15, 0, r1, c3, c0, 0       /* DACR: domain 0 client */
+    mov r1, #0
+    mcr p15, 0, r1, c7, c10, 4      /* DSB */
+    mrc p15, 0, r1, c1, c0, 0
+    orr r1, r1, #0x800000           /* XP */
+    orr r1, r1, #0x5                /* M + C */
+    mcr p15, 0, r1, c1, c0, 0
+    mov r1, #0
+    mcr p15, 0, r1, c7, c5, 4       /* prefetch flush */
+    mov r0, #0
+    bx lr
+
+/* i64 stage0_dcache_clean_inval(void): write every dirty data-cache line
+ * back to RAM and drop all lines, then DSB. For memory the GPU reads or
+ * writes behind the CPU's back (the mailbox buffer). Harmless with the
+ * data cache off. */
+.global stage0_dcache_clean_inval
+stage0_dcache_clean_inval:
+    mov r0, #0
+    mcr p15, 0, r0, c7, c14, 0
+    mcr p15, 0, r0, c7, c10, 4
+    mov r1, #0
+    bx lr
+
+/* stage0_jump_kernel(u32 arg): write the data cache back (the loaded
+ * kernel is in it), turn MMU, D-cache, I-cache and branch prediction off
+ * and put SCTLR.XP back to the firmware's value, then make the image
+ * visible to instruction fetch (DSB, invalidate I+D caches, TLBs, branch
+ * predictor, DSB, prefetch flush) and enter it at 0x00200000 with r0 = arg.
+ * The kernel therefore starts in the same state as before stage-0 used
+ * the MMU. Only registers between the clean and the SCTLR write: no
+ * store can re-dirty the cache. */
 .global stage0_jump_kernel
 stage0_jump_kernel:
     mov r4, r0
-    mrc p15, 0, r0, c1, c0, 0       /* I-cache + branch prediction back OFF */
-    bic r0, r0, #0x1800
+    mov r0, #0
+    mcr p15, 0, r0, c7, c14, 0      /* clean + invalidate D-cache */
+    mcr p15, 0, r0, c7, c10, 4      /* DSB */
+    ldr r1, =stage0_boot_sctlr
+    ldr r1, [r1]
+    and r1, r1, #0x800000           /* firmware's XP bit */
+    mrc p15, 0, r0, c1, c0, 0
+    bic r0, r0, #0x1800             /* I + Z off */
+    bic r0, r0, #0x5                /* M + C off */
+    bic r0, r0, #0x800000
+    orr r0, r0, r1
     mcr p15, 0, r0, c1, c0, 0
     mov r0, #0
+    mcr p15, 0, r0, c7, c5, 4       /* prefetch flush */
     mcr p15, 0, r0, c7, c10, 4
     mcr p15, 0, r0, c7, c7, 0
     mcr p15, 0, r0, c8, c7, 0
@@ -149,6 +206,12 @@ stage0_jump_kernel:
     ldr r1, =0x00200000
     bx r1
 .ltorg
+
+.section ".data"
+.align 2
+.global stage0_boot_sctlr
+stage0_boot_sctlr:
+    .word 0
 
 /* void exit(int code): the compiler's trap paths call exit(3) straight
  * from the trapping function -- pass that call site on to the vani panic

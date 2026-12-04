@@ -4,9 +4,9 @@
  * (see boot/rpi1/link.ld's own header comment for why the real DhruvaOS
  * kernel moved to 0x00200000 instead).
  *
- * Deliberately far simpler than the real kernel's own link.ld: no MMU
- * (stage-0 never turns it on, flat physical addressing throughout), so
- * no 1MB W^X alignment, no per-exception-mode stacks beyond SVC (IRQ/
+ * Deliberately far simpler than the real kernel's own link.ld: the MMU
+ * map stage-0 uses (2026-12-04, data cache only) is a flat 1:1 map built
+ * at run time, so no 1MB W^X alignment, no per-exception-mode stacks beyond SVC (IRQ/
  * FIQ are masked for this program's entire lifetime, never unmasked),
  * no domain-stack regions.
  */
@@ -21,6 +21,15 @@ SECTIONS
     .text.boot : { *(.text.boot) }
     .text : { *(.text*) }
     .rodata : { *(.rodata*) }
+
+    /* Same libgcc/__aeabi_uidiv unwind-table requirement boot/rpi1/
+     * link.ld's own comment explains -- the unsigned division pulls in
+     * libgcc.a's unwind-arm.o, which references __exidx_start/__exidx_end
+     * unconditionally. 2026-12-04: kept with the other loaded sections,
+     * before .bss -- linked after the stack it made objcopy pad the whole
+     * .bss + stack into stage0.img as zeros. */
+    .ARM.exidx : { __exidx_start = .; *(.ARM.exidx*) __exidx_end = .; }
+    .ARM.extab : { *(.ARM.extab*) }
 
     . = ALIGN(4);
     .data : { *(.data*) }
@@ -37,10 +46,9 @@ SECTIONS
     . = . + 0x2000;
     _stage0_stack_top = .;
 
-    /* Same libgcc/__aeabi_uidiv unwind-table requirement boot/rpi1/
-     * link.ld's own comment explains -- stage0_main.c's unsigned
-     * division pulls in libgcc.a's unwind-arm.o, which references
-     * __exidx_start/__exidx_end unconditionally. */
-    .ARM.exidx : { __exidx_start = .; *(.ARM.exidx*) __exidx_end = .; }
-    .ARM.extab : { *(.ARM.extab*) }
+    /* The kernel is loaded at 0x00200000 by stage-0 itself: stage-0's own
+     * image, .bss (incl. the 16 KiB-aligned page table) and stack must end
+     * below it. */
+    ASSERT(_stage0_stack_top <= 0x00200000, "stage0 overlaps the kernel load address")
+
 }

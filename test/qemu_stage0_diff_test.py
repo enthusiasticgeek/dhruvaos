@@ -15,6 +15,7 @@ copy, an invalid recorded length, and slot B active.
 Usage: python3 test/qemu_stage0_diff_test.py <ref stage0.elf> <cand stage0.elf> <kernel.img>
 """
 import hashlib
+import re
 import os
 import select
 import subprocess
@@ -52,6 +53,7 @@ def boot(stage0, img, secs):
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     buf = b""
     end = time.time() + secs
+    stop_after = None   # byte offset of the end marker once seen
     while time.time() < end:
         r, _, _ = select.select([q.stdout], [], [], 0.5)
         if r:
@@ -59,16 +61,29 @@ def boot(stage0, img, secs):
             if not ch:
                 break
             buf += ch
-            if b"BOOT DIAG: kernel_main entry" in buf or b"FATAL, halting" in buf:
-                time.sleep(1)
-                break
+        if stop_after is None:
+            for m in (b"BOOT DIAG: kernel_main entry", b"FATAL, halting"):
+                i = buf.find(m)
+                if i >= 0:
+                    stop_after = i
+                    end = min(end, time.time() + 3)
+        # 2026-12-04: keep reading until the marker's line is complete --
+        # stopping at the marker itself cut "FATAL, halting (code=...)" at
+        # whatever byte the pipe chunk ended on, so two identical stage0
+        # builds could compare different.
+        if stop_after is not None and b"\n" in buf[stop_after:]:
+            break
     q.kill()
     q.wait()
     return buf.decode(errors="replace")
 
 
 def stage0_lines(out):
-    return [l.strip() for l in out.replace("\r", "").splitlines() if l.strip().startswith("stage0:")]
+    # 2026-12-04: stage0 prints its load / SHA-256 times ("us=0x...");
+    # those differ on every boot, so they are masked -- the decisions are
+    # what must match, not the clock.
+    lines = [l.strip() for l in out.replace("\r", "").splitlines() if l.strip().startswith("stage0:")]
+    return [re.sub(r"us=0x[0-9A-Fa-f]+", "us=<t>", l) for l in lines]
 
 
 def slot_blocks(img):

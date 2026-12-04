@@ -3,7 +3,9 @@
 // 2026-12-01: ported from stage0_main.c + sdread.c + sha256.c (deleted).
 // Loaded by the GPU firmware at 0x8000 (config.txt kernel=STAGE0A.IMG /
 // STAGE0B.IMG); stage0_entry.S sets up SVC mode, the vector table and the
-// stack, then calls stage0_main. MMU and caches are off throughout.
+// stack, then calls stage0_main. 2026-12-04: after SD init the MMU goes on
+// with a flat 1:1 map so the DATA cache can be used (s0_caches_on); the
+// kernel is still entered with MMU and caches off, its RAM written back.
 //
 // Sequence (unchanged from the C version):
 //   1. Read both slot-state ping-pong copies (blocks 9216/9217), pick the
@@ -27,6 +29,8 @@
 extern "C" fn stage0_dsb() -> i64;
 extern "C" fn stage0_dmb() -> i64;
 extern "C" fn stage0_jump_kernel(arg: u32) -> i64;
+extern "C" fn stage0_mmu_dcache_on(ttb: u32) -> i64;
+extern "C" fn stage0_dcache_clean_inval() -> i64;
 
 const BLOCK_SIZE: u32 = 512;
 const SLOT_STATE_BLOCK_A: u32 = 9216;
@@ -45,7 +49,10 @@ const REASON_AUTO_FALLBACK: u32 = 3;
 
 // ---- storage (zeroed .bss) ------------------------------------------
 static BLOCK_BUF: [u8; 512];
-static MBOX_BUF: [u8; 32];                    // 16-aligned property buffer
+// Mailbox property buffer: the GPU reads and writes it in RAM directly, so
+// with the data cache on it must own whole 32-byte cache lines (nothing
+// else may dirty a line it shares) -- mbox_buf() is the 32-aligned slice.
+static MBOX_SPACE: [u8; 96];
 static SLOT_A_REC: [u8; 128];                 // parsed slot-state records,
 static SLOT_B_REC: [u8; 128];                 // on-disk field layout
 static CHOSEN: [u8; 128];
@@ -66,6 +73,38 @@ fn s0_drop_to_safe_clock() -> i64 {
   let _ = u_puts("stage0: SD error at 25 MHz, re-initialising at 1 MHz\n");
   let _ = mmio_write_u32(S0_DATA_HZ, S0_SAFE_HZ);
   return stage0_sd_init();
+}
+
+// ---- MMU + data cache (2026-12-04) ------------------------------------
+// With the data cache off every load/store of the SHA-256 state, the copy
+// loop and the image itself was a DRAM access: SHA of a 2 MB kernel took
+// 8.5 s even with the I-cache on. ARM1176's data cache only works with the
+// MMU on, so stage0 builds a flat (VA == PA) map of 1 MB sections:
+//   [0, S0_CACHED_END)  normal memory, write-back cacheable: stage0 itself
+//                       (vectors at 0, image at 0x8000, .bss, stack) and
+//                       the kernel load window
+//   everything else     strongly ordered + execute-never -- exactly how
+//                       every access behaves with the MMU off, so all
+//                       peripherals (wherever the board puts them) are safe
+// Nothing here is board-specific: the cached window is derived from this
+// program's own load address and slot size. stage0_jump_kernel writes the
+// cache back and turns the MMU off again before entering the kernel.
+static S0_TTB_SPACE: [u8; 32768];             // 16 KiB table, 16 KiB-aligned inside
+const S0_SECTIONS: i64 = 4096;                // 4 GiB / 1 MiB
+const S0_SECT_NORMAL_WB: u32 = 0x00001C0E;    // TEX=001 C=1 B=1, AP=11, section
+const S0_SECT_STRONGLY_ORDERED: u32 = 0x00000C12; // TEX=000 C=0 B=0, AP=11, XN, section
+const S0_CACHED_END: i64 = REAL_KERNEL_LOAD_ADDR + (SLOT_SIZE_BYTES as i64);
+fn s0_ttb() -> i64 { return (S0_TTB_SPACE + 16383) & (0 - 16384); }
+fn s0_caches_on() -> i64 {
+  let ttb: i64 = s0_ttb();
+  let cached_sections: i64 = (S0_CACHED_END + 0xFFFFF) >> 20;
+  let s: i64 = 0;
+  while s < S0_SECTIONS {
+    let attr: u32 = if s < cached_sections { S0_SECT_NORMAL_WB } else { S0_SECT_STRONGLY_ORDERED };
+    let _ = mmio_write_u32(ttb + s * 4, ((s << 20) as u32) | attr);
+    s = s + 1;
+  }
+  return stage0_mmu_dcache_on(ttb as u32);
 }
 
 // ---- MMIO with the barriers the C version used ----------------------
@@ -146,12 +185,15 @@ fn stage0_panic_exit(_code: i32, caller: u32) -> i64 {
 
 // ---- real hardware or QEMU (firmware revision fingerprint) -----------
 const QEMU_FIRMWARE_REVISION_FINGERPRINT: u32 = 346337;
-fn mbox_w(word: i64, v: u32) -> i64 { return mmio_write_u32(MBOX_BUF + word * 4, v); }
-fn mbox_r(word: i64) -> u32 { return mmio_read_u32(MBOX_BUF + word * 4); }
-// property call on MBOX_BUF, channel 8: 0 ok, -1 timeout / failure
+fn mbox_buf() -> i64 { return (MBOX_SPACE + 31) & (0 - 32); }
+fn mbox_w(word: i64, v: u32) -> i64 { return mmio_write_u32(mbox_buf() + word * 4, v); }
+fn mbox_r(word: i64) -> u32 { return mmio_read_u32(mbox_buf() + word * 4); }
+// property call on mbox_buf(), channel 8: 0 ok, -1 timeout / failure.
+// The data cache may be on (s0_caches_on): the request is written back to
+// RAM before the GPU sees it, and the GPU's reply is fetched fresh after.
 fn mbox_call(poll_cap: u32) -> i64 {
-  let msg: u32 = ((MBOX_BUF & 0xFFFFFFF0) as u32) | (8 as u32);
-  let _ = stage0_dmb();
+  let msg: u32 = (mbox_buf() as u32) | (8 as u32);
+  let _ = stage0_dcache_clean_inval();
   let i: u32 = 0 as u32;
   while (i < poll_cap) && ((mmio_read_u32(0x2000B898) & (0x80000000 as u32)) != (0 as u32)) { i = i + (1 as u32); }
   if i == poll_cap { return 0 - 1; }
@@ -160,6 +202,7 @@ fn mbox_call(poll_cap: u32) -> i64 {
   i = 0 as u32;
   while i < poll_cap {
     if ((mmio_read_u32(0x2000B898) & (0x40000000 as u32)) == (0 as u32)) && (mmio_read_u32(0x2000B880) == msg) {
+      let _ = stage0_dcache_clean_inval();
       return if mbox_r(1) == (0x80000000 as u32) { 0 } else { 0 - 1 };
     }
     i = i + (1 as u32);
@@ -748,6 +791,7 @@ fn stage0_main() -> i64 {
     let _ = u_puts("\n");
     let _ = stage0_fault(0xDEAD0001 as u32);
   }
+  let _ = s0_caches_on();
 
   let have_a: u32 = if sd_read_retry(SLOT_STATE_BLOCK_A, BLOCK_BUF) == 0 { parse_slot_state(BLOCK_BUF, SLOT_A_REC) } else { 0 as u32 };
   let have_b: u32 = if sd_read_retry(SLOT_STATE_BLOCK_B, BLOCK_BUF) == 0 { parse_slot_state(BLOCK_BUF, SLOT_B_REC) } else { 0 as u32 };
