@@ -48,6 +48,8 @@ def main():
         check("login incorrect" in out, "wrong password refused")
         out = cmd("login root Rootpass1x", b"login ok", 120)
         check("login ok" in out, "right password accepted")
+        log = st["buf"].decode(errors="replace")
+        check("Rootpass1x" not in log and "wrongpass9" not in log, "typed passwords never echoed (login, passwd)")
         out = cmd("id", b"task=", 20)
         check("uid=0" in out and "caps=0x0000003F" in out, "root again, all capabilities")
         out = cmd("seclog", b"lost to ring overflow", 20) + cmd("", b"zz", 3)

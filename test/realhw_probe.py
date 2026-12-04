@@ -74,11 +74,61 @@ def drain_quiet(fd, quiet_s, max_total_s):
     return buf
 
 
+# 2026-12-04: console login (CONFIG_CONSOLE_LOGIN). If the board answers
+# "login required", log in as root with the password kept on this PC
+# (~/.config/dhruva/console_root_pw, mode 0600 -- never in the repo) and send
+# the command again. Detected from the always-on logger's file, not by
+# reading the serial port (which would steal bytes from the logger).
+UART_LOG = os.path.expanduser("~/dhruva_uart.log")
+ROOT_PW = os.path.expanduser("~/.config/dhruva/console_root_pw")
+
+
+def log_size():
+    try:
+        return os.path.getsize(UART_LOG)
+    except OSError:
+        return 0
+
+
+def log_since(off):
+    try:
+        with open(UART_LOG, "rb") as f:
+            f.seek(off)
+            return f.read()
+    except OSError:
+        return b""
+
+
+def wait_log(off, needles, sec):
+    end = time.time() + sec
+    while time.time() < end:
+        got = log_since(off)
+        for n in needles:
+            if n in got:
+                return n
+        time.sleep(0.1)
+    return None
+
+
+def send_with_login(fd, cmd):
+    off = log_size()
+    send_verified(fd, (cmd + "\r").encode())
+    if cmd.startswith("login ") or not os.path.exists(ROOT_PW):
+        return
+    if wait_log(off, [b"login required"], 1.5) is None:
+        return
+    pw = open(ROOT_PW).read().strip()
+    off = log_size()
+    send_verified(fd, ("login root " + pw + "\r").encode())
+    if wait_log(off, [b"login ok", b"login incorrect", b"locked"], 20) == b"login ok":
+        send_verified(fd, (cmd + "\r").encode())
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "kernelslot status"
     wait_s = float(sys.argv[2]) if len(sys.argv) > 2 else 3.0
     fd = open_serial(DEV, termios.B115200)
-    send_verified(fd, (cmd + "\r").encode())
+    send_with_login(fd, cmd)
     # wait 0 = send only: do NOT read at all. (Until 2026-11-30 this still
     # ran one os.read with VTIME=1, i.e. up to 100 ms, stealing the first
     # ~12-16 bytes of the reply from the always-on logger -- seen as

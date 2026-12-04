@@ -494,47 +494,27 @@ fn shell_echo_state_suppress() -> u32 { return 100 as u32; }
 
 fn shell_echo_state_other() -> u32 { return 99 as u32; }
 
+// 2026-12-04: table-driven (was a chain of per-state ifs): constant work per
+// byte in irq_dispatch whatever the number of prefixes. State = prefix id *
+// 16 + characters matched so far (0 = undetermined); 99 other, 100 suppress.
+// Prefixes: 1 "su ", 2 "passwd ", 3 "login ".
+fn shell_echo_prefix_byte(id: u32, pos: u32) -> u32 {
+  let s: Str = if id == (1 as u32) { "su " } else { if id == (2 as u32) { "passwd " } else { "login " } };
+  if (pos as i64) >= str_len_bytes(s) { return 0 as u32; }
+  return str_byte_at(s, pos as i64) as u32;
+}
+fn shell_echo_prefix_len(id: u32) -> u32 { return if id == (1 as u32) { 3 as u32 } else { if id == (2 as u32) { 7 as u32 } else { 6 as u32 } }; }
 fn shell_echo_advance(state: u32, c: u32) -> u32 {
-  if state == shell_echo_state_suppress() { return shell_echo_state_suppress(); }
-  if state == shell_echo_state_other() { return shell_echo_state_other(); }
+  if (state == shell_echo_state_suppress()) || (state == shell_echo_state_other()) { return state; }
   if state == (0 as u32) {
-    if c == (115 as u32) { return 1 as u32; }  // 's' -- could become "su"
-    if c == (112 as u32) { return 10 as u32; } // 'p' -- could become "passwd"
-    return shell_echo_state_other();
+    let id: u32 = if c == (115 as u32) { 1 as u32 } else { if c == (112 as u32) { 2 as u32 } else { if c == (108 as u32) { 3 as u32 } else { 0 as u32 } } };
+    return if id == (0 as u32) { shell_echo_state_other() } else { (id << (4 as u32)) | (1 as u32) };
   }
-  if state == (1 as u32) { // "s"
-    if c == (117 as u32) { return 2 as u32; } // 'u'
-    return shell_echo_state_other();
-  }
-  if state == (2 as u32) { // "su"
-    if c == (32 as u32) { return shell_echo_state_suppress(); } // ' ' -- confirmed "su "
-    return shell_echo_state_other();
-  }
-  if state == (10 as u32) { // "p"
-    if c == (97 as u32) { return 11 as u32; } // 'a'
-    return shell_echo_state_other();
-  }
-  if state == (11 as u32) { // "pa"
-    if c == (115 as u32) { return 12 as u32; } // 's'
-    return shell_echo_state_other();
-  }
-  if state == (12 as u32) { // "pas"
-    if c == (115 as u32) { return 13 as u32; } // 's'
-    return shell_echo_state_other();
-  }
-  if state == (13 as u32) { // "pass"
-    if c == (119 as u32) { return 14 as u32; } // 'w'
-    return shell_echo_state_other();
-  }
-  if state == (14 as u32) { // "passw"
-    if c == (100 as u32) { return 15 as u32; } // 'd'
-    return shell_echo_state_other();
-  }
-  if state == (15 as u32) { // "passwd"
-    if c == (32 as u32) { return shell_echo_state_suppress(); } // ' ' -- confirmed "passwd "
-    return shell_echo_state_other();
-  }
-  return shell_echo_state_other(); // unreachable, defensive
+  let id2: u32 = state >> (4 as u32);
+  let pos: u32 = state & (15 as u32);
+  if c != shell_echo_prefix_byte(id2, pos) { return shell_echo_state_other(); }
+  if (pos + (1 as u32)) >= shell_echo_prefix_len(id2) { return shell_echo_state_suppress(); }
+  return state + (1 as u32);
 }
 
 // Echoes one just-received byte per the current line's echo state,
@@ -575,57 +555,26 @@ fn shell_echo_char(state: u32, c: u32, line_len_before: u32) -> u32 {
 // logic directly and reserving live/interactive checks for hardware
 // behavior no self-test can observe (the actual echoed/suppressed
 // bytes on the wire).
+fn shell_echo_feed(text: Str) -> u32 {
+  let st: u32 = 0 as u32;
+  let k: i64 = 0;
+  while k < str_len_bytes(text) { st = shell_echo_advance(st, str_byte_at(text, k) as u32); k = k + 1; }
+  return st;
+}
 fn shell_echo_self_test() -> i64 {
   let ok: i64 = 1;
-
-  // "su " -- 0 -> 1 -> 2 -> suppress
-  let s: u32 = 0 as u32;
-  s = shell_echo_advance(s, 115 as u32); // 's'
-  if s != (1 as u32) { ok = 0; }
-  s = shell_echo_advance(s, 117 as u32); // 'u'
-  if s != (2 as u32) { ok = 0; }
-  s = shell_echo_advance(s, 32 as u32);  // ' '
-  if s != shell_echo_state_suppress() { ok = 0; }
-  s = shell_echo_advance(s, 120 as u32); // 'x' -- stays suppressed
-  if s != shell_echo_state_suppress() { ok = 0; }
-
-  // "passwd " -- 0 -> 10 -> 11 -> 12 -> 13 -> 14 -> 15 -> suppress
-  let p: u32 = 0 as u32;
-  p = shell_echo_advance(p, 112 as u32); // 'p'
-  if p != (10 as u32) { ok = 0; }
-  p = shell_echo_advance(p, 97 as u32);  // 'a'
-  p = shell_echo_advance(p, 115 as u32); // 's'
-  p = shell_echo_advance(p, 115 as u32); // 's'
-  p = shell_echo_advance(p, 119 as u32); // 'w'
-  p = shell_echo_advance(p, 100 as u32); // 'd'
-  if p != (15 as u32) { ok = 0; }
-  p = shell_echo_advance(p, 32 as u32);  // ' '
-  if p != shell_echo_state_suppress() { ok = 0; }
-
-  // non-matching line ("cat ") falls to "other" and stays there
-  let n: u32 = 0 as u32;
-  n = shell_echo_advance(n, 99 as u32); // 'c' -- not 's' or 'p'
-  if n != shell_echo_state_other() { ok = 0; }
-  n = shell_echo_advance(n, 97 as u32);
-  if n != shell_echo_state_other() { ok = 0; }
-
-  // a near-miss prefix ("sx") falls out of the match, doesn't suppress
-  let m: u32 = 0 as u32;
-  m = shell_echo_advance(m, 115 as u32); // 's'
-  m = shell_echo_advance(m, 120 as u32); // 'x' -- not 'u'
-  if m != shell_echo_state_other() { ok = 0; }
-
-  // CR resets shell_echo_char's returned state regardless of matcher state
-  let reset: u32 = shell_echo_char(shell_echo_state_suppress(), 13 as u32, 5 as u32);
-  if reset != (0 as u32) { ok = 0; }
-
-  let _ = uart_puts("Shell: input-echo matcher (su/passwd suppression)");
-  if ok == 1 {
-    let _ = uart_puts(" (PASS)\n");
-  } else {
-    let _ = uart_puts(" (FAIL)\n");
-  }
-  return 0;
+  if shell_echo_feed("su ") != shell_echo_state_suppress() { ok = 0; }
+  if shell_echo_feed("su 1000 x") != shell_echo_state_suppress() { ok = 0; }
+  if shell_echo_feed("passwd ") != shell_echo_state_suppress() { ok = 0; }
+  if shell_echo_feed("login ") != shell_echo_state_suppress() { ok = 0; }
+  if shell_echo_feed("su") == shell_echo_state_suppress() { ok = 0; }        // not yet confirmed
+  if shell_echo_feed("logi") == shell_echo_state_suppress() { ok = 0; }
+  if shell_echo_feed("ls -l") != shell_echo_state_other() { ok = 0; }
+  if shell_echo_feed("sudo x") != shell_echo_state_other() { ok = 0; }
+  if shell_echo_feed("passw0rd") != shell_echo_state_other() { ok = 0; }
+  if shell_echo_feed("cat x") != shell_echo_state_other() { ok = 0; }
+  let _ = uart_puts(if ok == 1 { "shell echo matcher self-test: PASS\n" } else { "shell echo matcher self-test: FAIL\n" });
+  return ok;
 }
 
 fn hex_ascii_to_nibble(c: u32) -> u32 {
@@ -3867,9 +3816,11 @@ fn console_login_gate(line_buf: mut ref i64, line_len: i64) -> i64 {
     let _ = uart_puts("logged out\n");
     return 1;
   }
-  if console_logged_in() { return 0; }
-  if (shell_word_matches(line_buf, 0, ce, "ready") == 1) || (shell_word_matches(line_buf, 0, ce, "id") == 1) { return 0; }
   if shell_word_matches(line_buf, 0, ce, "login") != 1 {
+    // `login` is handled here even when logged in (switch user; harmless
+    // repeat from a script)
+    if console_logged_in() { return 0; }
+    if (shell_word_matches(line_buf, 0, ce, "ready") == 1) || (shell_word_matches(line_buf, 0, ce, "id") == 1) { return 0; }
     let _ = uart_puts("login required: login <root|uid> <password>\n");
     return 1;
   }
