@@ -78,20 +78,28 @@ fiq_usr_capture_scratch:
     ldr r1, =0x009F0000
     ldr r2, [r1, #4]
     and r2, r2, #63           /* RAM is random on a cold boot */
-    add r3, r2, #1
-    and r3, r3, #63
-    str r3, [r1, #4]
-    add r2, r1, r2, lsl #4
-    add r2, r2, #64
+    add r2, r1, r2, lsl #4    /* r2 = base + idx*16 (entry at +64) */
     ldr r3, =0x20003004
     ldr r3, [r3]
-    str r3, [r2, #0]
-    str lr, [r2, #8]
-    str r0, [r2, #12]
+    str r3, [r2, #64]
+    str lr, [r2, #72]
+    str r0, [r2, #76]
     ldr r3, =current_task
     ldr r3, [r3]
     orr r3, r3, #(\kind << 8)
-    str r3, [r2, #4]
+    str r3, [r2, #68]
+    /* 2026-12-04: publish the index LAST, then drain the write buffer.
+     * It used to be stored first and the ring is Normal non-cacheable
+     * memory: the write buffer merged the repeated index stores and a
+     * watchdog reset dropped them, so after `reboot` the saved index
+     * lagged the entries by 4-9 (entries newer than "newest"). */
+    sub r2, r2, r1
+    add r2, r2, #16
+    and r2, r2, #0x3F0        /* ((idx + 1) & 63) * 16 */
+    lsr r2, r2, #4
+    str r2, [r1, #4]
+    mov r3, #0
+    mcr p15, 0, r3, c7, c10, 4   /* DSB */
 .endm
 
 .global fiq_entry
