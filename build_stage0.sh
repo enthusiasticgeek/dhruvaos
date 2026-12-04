@@ -21,7 +21,11 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
 # setup and machine primitives.
 VANIC="${VANIC:-/home/virgo/source/vani-compiler/target/release/vanic}"
 "${VANIC}" emit "${ROOT}/boot/stage0/stage0.vani" --backend=llvm -o "${BUILD_DIR}/stage0.ll"
-opt -passes=always-inline,mem2reg "${BUILD_DIR}/stage0.ll" -S -o "${BUILD_DIR}/stage0.inl.ll"
+# 2026-12-04: same IR pipeline as build.sh (see its comment): the target
+# triple gives opt the 32-bit datalayout, then function-local cleanup.
+opt -mtriple=armv6-none-eabi \
+  -passes='always-inline,mem2reg,instcombine<no-verify-fixpoint>,simplifycfg,early-cse' \
+  "${BUILD_DIR}/stage0.ll" -S -o "${BUILD_DIR}/stage0.inl.ll"
 llc -mtriple=armv6-none-eabi -mcpu="${CPU}" -filetype=obj -O1 \
   -function-sections -data-sections \
   "${BUILD_DIR}/stage0.inl.ll" -o "${BUILD_DIR}/stage0_vani.o"

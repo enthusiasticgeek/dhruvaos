@@ -74,6 +74,18 @@ boot_entry:
     mcr p15, 0, r0, c7, c10, 4
     mcr p15, 0, r0, c7, c5, 4
 
+    /* 2026-12-04: instruction cache + branch prediction ON for stage0's own
+     * run (SCTLR.I bit 12, SCTLR.Z bit 11; legal with the MMU off -- data
+     * stays uncached). With I off every instruction was a DRAM fetch:
+     * SHA-256 of a 2 MB kernel took 13.3 s. Both caches were just
+     * invalidated above; stage0_jump_kernel turns I/Z back off and
+     * invalidates again, so the kernel is entered exactly as before. */
+    mrc p15, 0, r0, c1, c0, 0
+    orr r0, r0, #0x1800
+    mcr p15, 0, r0, c1, c0, 0
+    mov r0, #0
+    mcr p15, 0, r0, c7, c5, 4
+
     ldr sp, =_stage0_stack_top
 
     /* 2026-12-01: zero .bss -- the vani stage0 keeps its state in
@@ -123,6 +135,9 @@ stage0_dmb:
 .global stage0_jump_kernel
 stage0_jump_kernel:
     mov r4, r0
+    mrc p15, 0, r0, c1, c0, 0       /* I-cache + branch prediction back OFF */
+    bic r0, r0, #0x1800
+    mcr p15, 0, r0, c1, c0, 0
     mov r0, #0
     mcr p15, 0, r0, c7, c10, 4
     mcr p15, 0, r0, c7, c7, 0

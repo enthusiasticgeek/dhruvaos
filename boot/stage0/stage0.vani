@@ -54,6 +54,19 @@ static SHA_W: [u8; 256];
 static SHA_CTX: [u8; 112];                    // h[8] @0, buf[64] @32, buf_len @96, total_len lo @100 hi @104
 static SHA_OUT: [u8; 32];
 static ST: [u8; 32];                          // detect done @0, real hw @4, rca @8, is_sdhc @12, resp[4] @16
+// 2026-12-04: SD data clock for this boot (Hz). Starts at the kernel's proven
+// 25 MHz (1-bit bus here); the first read failure or SHA-256 mismatch drops
+// it to 1 MHz -- the previous fixed speed -- for the rest of the boot.
+static S0_DATA_HZ: [u8; 4];
+const S0_FAST_HZ: u32 = 25000000;
+const S0_SAFE_HZ: u32 = 1000000;
+fn s0_data_hz() -> u32 { let v: u32 = mmio_read_u32(S0_DATA_HZ); return if v == (0 as u32) { S0_FAST_HZ } else { v }; }
+fn s0_drop_to_safe_clock() -> i64 {
+  if s0_data_hz() == S0_SAFE_HZ { return 0; }
+  let _ = u_puts("stage0: SD error at 25 MHz, re-initialising at 1 MHz\n");
+  let _ = mmio_write_u32(S0_DATA_HZ, S0_SAFE_HZ);
+  return stage0_sd_init();
+}
 
 // ---- MMIO with the barriers the C version used ----------------------
 fn r32(a: i64) -> u32 {
@@ -363,11 +376,11 @@ fn stage0_sd_init() -> i64 {
   let _ = mmio_write_u32(ST + 8, rca);
   if sd_cmd(9 as u32, rca << (16 as u32), 3 as u32, 0 as u32, 0 as u32) != 0 { return 0 - 6; }
   if sd_cmd(7 as u32, rca << (16 as u32), 5 as u32, 0 as u32, 0 as u32) != 0 { return 0 - 7; }
-  // data clock: 1 MHz (Linux/U-Boot set_clock formula); keep the
+  // data clock: s0_data_hz() (Linux/U-Boot set_clock formula); keep the
   // identification divisor if the core clock is unknown
   let core: u32 = stage0_get_core_clock_hz();
   if core > (0 as u32) {
-    let target: u32 = 1000000 as u32;
+    let target: u32 = s0_data_hz();
     let div0: u32 = core / target;
     let div1: u32 = if div0 < (2 as u32) { 2 as u32 } else { div0 };
     let div2: u32 = if (core / div1) > target { div1 + (1 as u32) } else { div1 };
@@ -490,7 +503,9 @@ fn sd_read_retry(block_num: u32, dst: i64) -> i64 {
   let attempt: i64 = 0;
   while (attempt < 3) && (rc != 0) {
     let _ = kick_if_real();
-    if attempt > 0 { let _ = stage0_sd_init(); }
+    // a failed read drops to the safe clock (which re-inits); a failure at
+    // the safe clock re-inits as before
+    if attempt > 0 { let _ = if s0_data_hz() != S0_SAFE_HZ { s0_drop_to_safe_clock() } else { stage0_sd_init() }; }
     rc = stage0_sd_read_block(block_num, dst);
     attempt = attempt + 1;
   }
@@ -816,6 +831,7 @@ fn stage0_main() -> i64 {
       let _ = u_hex32(len_bytes);
       let _ = u_puts("\n");
       let _ = kick_if_real();
+      let t_load0: u32 = now_us();
       let nblocks: u32 = (len_bytes + BLOCK_SIZE - (1 as u32)) / BLOCK_SIZE;
       let i: u32 = 0 as u32;
       while (i < nblocks) && (fail == (0 as u32)) {
@@ -832,9 +848,14 @@ fn stage0_main() -> i64 {
         }
       }
       let _ = kick_if_real();
+      // 2026-12-04: boot-time cost, reported in hex us
+      let _ = u_puts("stage0: load us=0x");
+      let _ = u_hex32(wrapping_sub(now_us(), t_load0));
+      let _ = u_puts("\n");
     }
     if fail == (0 as u32) {
       // SHA-256 of the loaded image, in 256 KiB chunks (watchdog kicked between)
+      let t_sha0: u32 = now_us();
       let _ = sha256_init();
       let off: u32 = 0 as u32;
       while off < len_bytes {
@@ -844,13 +865,22 @@ fn stage0_main() -> i64 {
         off = off + chunk;
       }
       let _ = sha256_finalize();
+      let _ = u_puts("stage0: sha256 us=0x");
+      let _ = u_hex32(wrapping_sub(now_us(), t_sha0));
+      let _ = u_puts("\n");
       for k from 0 to 32 {
         if mmio_read_u8(SHA_OUT + (k as i64)) != mmio_read_u8(expect + (k as i64)) { fail = 0xDEAD0006 as u32; }
       }
       if fail != (0 as u32) { let _ = u_puts("stage0: payload SHA-256 mismatch, refusing to jump\n"); }
     }
+    let speed_retry: bool = (fail != (0 as u32)) && (fail != (0xDEAD0003 as u32)) && (s0_data_hz() != S0_SAFE_HZ);
     if fail == (0 as u32) {
       booted = 1 as u32;
+    } else if speed_retry {
+      // read error or SHA-256 mismatch at the fast clock: reload THIS slot
+      // at the proven 1 MHz before blaming the slot (doesn't use a load_try)
+      let _ = s0_drop_to_safe_clock();
+      load_try = load_try - 1;
     } else {
       let other_ready: u32 = if active == (0 as u32) { rd8(CHOSEN + F_B_READY) } else { rd8(CHOSEN + F_A_READY) };
       if (load_try == 0) && (other_ready != (0 as u32)) {
