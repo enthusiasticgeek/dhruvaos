@@ -63,9 +63,9 @@ static VC_MBOX_LOCK: [u8; 16];
 // address. Bus alias 0x0 goes through the VideoCore's own L1/L2 caches, so
 // part of a reply could stay in the GPU cache: every boot since the C era
 // read USB power-on as failed -- reply taglen=0x80000008 (processed) but
-// code and state still the request's own words. Kernel RAM is mapped
-// Non-cacheable on the ARM side, so the uncached GPU alias makes the
-// buffer coherent both ways.
+// code and state still the request's own words. The ARM side of the
+// buffer is never cached either (the DMA-pool bounce buffer below, since
+// 2026-12-04), so the uncached GPU alias makes it coherent both ways.
 fn vc_mbox_bus_addr(phys: u32) -> u32 {
   return (phys & (0x3FFFFFF0 as u32)) | (0xC0000000 as u32);
 }
@@ -98,10 +98,58 @@ fn vc_mbox_call(buf: i64) -> i64 {
   return r;
 }
 
+// 2026-12-04: the GPU reads the request and writes the reply in RAM,
+// behind the ARM data cache, and callers' buffers are ordinary (cached)
+// memory. Every call therefore goes through ONE bounce buffer in the
+// never-cached DMA pool (hal/memory.vani): request copied in, reply copied
+// back -- whatever buffer the caller used. Both posting paths
+// (vc_mbox_call_locked, rt_vc_prop_call_locked) hold the VC mailbox lock,
+// which also serialises the bounce buffer.
+const VC_MBOX_BOUNCE_BYTES: u32 = 1024;
+static VC_MBOX_BOUNCE: [u8; 4];
+fn vc_mbox_bounce() -> i64 {
+  if mmio_read_u32(VC_MBOX_BOUNCE) == (0 as u32) {
+    let _ = mmio_write_u32(VC_MBOX_BOUNCE, ptr_to_u32(dma_alloc_coherent(VC_MBOX_BOUNCE_BYTES as i64)));
+  }
+  return mmio_read_u32(VC_MBOX_BOUNCE) as i64;
+}
+// copy the request (word 0 = its total size in bytes) in; its size, or 0
+// if the size is not a sane word multiple that fits
+fn vc_mbox_bounce_in(buf: i64) -> u32 {
+  let n: u32 = mmio_read_u32(buf);
+  if (n < (12 as u32)) || (n > VC_MBOX_BOUNCE_BYTES) || ((n & (3 as u32)) != (0 as u32)) { return 0 as u32; }
+  let bb: i64 = vc_mbox_bounce();
+  let i: u32 = 0 as u32;
+  while i < n {
+    let _ = mmio_write_u32(bb + (i as i64), mmio_read_u32(buf + (i as i64)));
+    i = i + (4 as u32);
+  }
+  return n;
+}
+fn vc_mbox_bounce_out(buf: i64, n: u32) -> i64 {
+  let bb: i64 = vc_mbox_bounce();
+  let i: u32 = 0 as u32;
+  while i < n {
+    let _ = mmio_write_u32(buf + (i as i64), mmio_read_u32(bb + (i as i64)));
+    i = i + (4 as u32);
+  }
+  return 0;
+}
+
 fn vc_mbox_call_locked(buf: i64) -> i64 {
+  let n: u32 = vc_mbox_bounce_in(buf);
+  if n == (0 as u32) { return 4; }
+  let r: i64 = vc_mbox_post_wait(vc_mbox_bounce());
+  let _ = vc_mbox_bounce_out(buf, n);
+  return r;
+}
+
+// post the (never-cached) property buffer at pbuf on channel 8 and wait
+// for its reply: 0 ok, 1 send timeout, 2 reply timeout
+fn vc_mbox_post_wait(pbuf: i64) -> i64 {
   // the GPU must see the request words before it sees the message
   let _ = memory_barrier();
-  let msg: u32 = vc_mbox_bus_addr(buf as u32) | (8 as u32);
+  let msg: u32 = vc_mbox_bus_addr(pbuf as u32) | (8 as u32);
   let i: i64 = 0;
   while (mmio_read_u32(VC_MBOX_STATUS) & (0x80000000 as u32)) != (0 as u32) {   // FULL
     i = i + 1;

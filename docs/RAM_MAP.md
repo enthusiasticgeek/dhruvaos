@@ -23,12 +23,19 @@
 | 0x006E1A00-0x006E1AFF | wake-up latency probe state (kernel/app/rtprobe.vani) | " |
 | 0x006F0000-0x006F0FFF | display/input UI state (kernel/app/ui/ui.vani; cleared by ui_init at boot) | " |
 | 0x00700000-0x009DFFFF | **optional-subsystem arena** (kernel/app/ui/ui.vani): terminal scrollback 256 KB + console mirror ring 32 KB, carved only when the display is first enabled | " |
-| 0x009F0000-0x009FFFFF | BLACKBOX interrupt ring (survives watchdog reset) | " |
+| 0x009F0000-0x009FFFFF | BLACKBOX interrupt ring (survives watchdog reset) | section 9: never cached (`MEM_PERSIST_*`) |
 | 0x00A00000-0x018FFFFF | per-task stack domains, 1 MB each | sections 10-24 |
+| 0x01900000-0x019FFFFF | DMA pool (`MEM_DMA_POOL_*`, `dma_alloc_coherent`): USB DMA scratch + RX ring, HID poller DMA buffers, DMA-UART control block, mailbox bounce buffer | section 25, never cached |
 | 0x1C000000-0x1FFFFFFF | VideoCore RAM: framebuffer (allocated by the GPU, released by `ui display off`) | sections 448-511, RW, non-cacheable |
 | 0x20000000-0x20FFFFFF | peripherals | device |
 
-The data cache is off (SCTLR.C=0); only code sections are cacheable.
+Data cache (2026-12-04, `CONFIG_DCACHE`): the board map
+(`kernel/board/rpi1/memory_map.vani`) marks 0x00500000-0x018FFFFF
+cacheable -- sections 5-8 and the task stack domains are write-back
+cached; section 9 (BLACKBOX, read after a reset), the DMA pool and
+VideoCore RAM never are. Kernel code/rodata (sections 0-4) were already
+cacheable. Anything a device or the GPU reads or writes must come from the
+DMA pool (or use `dma_sync_for_*`, hal/memory.vani).
 
 Kernel state that is not at a fixed address (driver/subsystem state, scratch
 pointers, small tables) lives in `.bss`/`.data` as vani `static` storage, one

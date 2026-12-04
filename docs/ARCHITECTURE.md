@@ -124,6 +124,7 @@ real signatures.
 | wifi_radio | `wifi_radio_bind` (fills the frame tx/rx table) plus key install, BSSID, preamble, power-off, diagnostics | drivers/wifi (RTL8188CU) |
 | display | `display_mode_{open,get,release}`, GPIO | drivers/fb (VideoCore mailbox) |
 | power | CPU frequency governor, throttle status | drivers/videocore |
+| memory | data-cache policy and device-shared memory: the board's cacheable RAM, never-cached persistent RAM and DMA pool (`MEM_*`), `mem_cache_policy_apply`, `mem_dcache_{on,set}`, streaming `dma_sync_for_{device,cpu}`; `dma_alloc_coherent` (core) allocates from the pool | board/rpi1/memory_map.vani (ranges), arch/armv6/cache_policy.vani (descriptors, enable) |
 | storage | the raw block layout of the boot medium: `SDL_<REGION>_BASE` / `_BLOCKS` for every DharaFS metadata region, the kernel slots, stage0-OTA table, critical config, WiFi firmware, diagnostics; `SDL_FIRST_PARTITION_BASE` | board/rpi1/storage_layout.vani |
 
 The BLE host binds its HCI transport the same way WiFi binds its radio
@@ -132,7 +133,7 @@ knowledge.
 
 A new board provides: `config/<board>.conf`, `kernel/board/<board>/`
 (`modules.vani` listing its drivers, the timer/platform implementations,
-`shell_cmds.vani`, `storage_layout.vani`), and a driver for each contract
+`shell_cmds.vani`, `storage_layout.vani`, `memory_map.vani`), and a driver for each contract
 it needs. With `layer_deps --check` and `storage_layout_check` passing,
 nothing above the HAL needs editing.
 
@@ -147,6 +148,23 @@ the SD wedge checkpoint, and the SD multi-block self-test writing into the
 tail of kernel slot B. Endianness is a config key too
 (`CONFIG_CPU_LITTLE_ENDIAN`); portable code that wants a word-wide fast
 path checks it (or, in the DharaFS package, probes the CPU once).
+
+Data cache (2026-12-04): which RAM may be cached is a board fact
+(`board/<board>/memory_map.vani`: `MEM_CACHED_*`, never-cached
+`MEM_PERSIST_*` for RAM read back after a reset, and the `MEM_DMA_POOL_*`
+device-shared pool); how is the architecture's
+(`arch/armv6/cache_policy.vani` turns Normal non-cacheable descriptors in
+the cached range into write-back, at 1 MB granularity or 4 KB where a
+coarse table exists, never-cached wins in a shared unit, then sets
+SCTLR.C). It runs first in `kernel_main`, before any DMA or mailbox use.
+Device sharing follows Linux: memory a device owns comes from
+`dma_alloc_coherent()` (never cached: USB host DMA scratch and RX ring, the
+HID poller's buffers, DMA-UART control block, the GPU mailbox bounce
+buffer that every property call goes through); a cached buffer handed to a
+device for one transfer uses `dma_sync_for_device` / `dma_sync_for_cpu`.
+Page-table writers clean the descriptor's cache line (the walker reads
+RAM). `CONFIG_DCACHE=n` keeps everything uncached; `cachectl data on|off`
+switches at run time.
 
 ## Kernel configuration
 

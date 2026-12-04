@@ -27,18 +27,17 @@
 // Channel map: 0 control / bulk-OUT (polled), 1 WiFi bulk-IN queue,
 // 2 HID interrupt-IN (here).
 //
-// State lives in a fixed, otherwise unused RAM block (docs/RAM_MAP.md),
-// mapped read-write non-cacheable, so the DMA buffers need no cache
-// maintenance (bus alias 0x4xxxxxxx). usb_hidq_init() clears it at boot,
-// before the first scheduler tick.
+// State lives in a fixed, otherwise unused RAM block (docs/RAM_MAP.md).
+// 2026-12-04: that block is data-cached now; the three buffers the USB
+// host DMAs to/from (split SETUP, split data, HID report) live in the
+// never-cached DMA pool instead (hal/memory.vani), so they still need no
+// cache maintenance (bus alias 0x4xxxxxxx). usb_hidq_init() clears the
+// state and takes the pool block at boot, before the first scheduler tick.
 
 const SX_ROUTES: i64 = 0x006E0000;     // 128 x u32: bit0 split, bit1 low-speed, hub<<8, port<<16
 const SX_STAT: i64 = 0x006E0200;       // u32 x 12 (see usb_sx_stat_get), +44 = current PID
-const SX_SETUP_DMA: i64 = 0x006E0300;  // 8 bytes
-const SX_DATA_DMA: i64 = 0x006E0340;   // 64 bytes
 const HQ_G: i64 = 0x006E0400;          // poller globals (offsets below)
 const HQ_EP: i64 = 0x006E0600;         // 4 x 128-byte endpoint records
-const HQ_DMA: i64 = 0x006E0800;        // 64 bytes
 const HQ_RING: i64 = 0x006E1000;       // 32 x 32-byte report slots
 const HQ_END: i64 = 0x006E1400;
 
@@ -147,6 +146,17 @@ fn he_inc(i: i64, off: i64) -> i64 {
 fn sx_stat_inc(i: i64) -> i64 {
   return w32(SX_STAT + i * 4, m32(SX_STAT + i * 4) + 1);
 }
+// DMA buffers: one 192-byte DMA-pool block -- split SETUP (8 bytes) at +0,
+// split data (64) at +64, HID report (64) at +128
+static HQ_DMA_BLOCK: [u8; 4];
+#[inline]
+fn hq_dma_block() -> i64 { return mmio_read_u32(HQ_DMA_BLOCK) as i64; }
+#[inline]
+fn sx_setup_dma() -> i64 { return hq_dma_block(); }
+#[inline]
+fn sx_data_dma() -> i64 { return hq_dma_block() + 64; }
+#[inline]
+fn hq_dma() -> i64 { return hq_dma_block() + 128; }
 fn bus_addr(a: i64) -> i64 {
   return a | 0x40000000;
 }
@@ -162,6 +172,9 @@ fn usb_hidq_init() -> i64 {
     a = a + 4;
   }
   let _ = hg_w(HG_WAKE, 0xFF);
+  if mmio_read_u32(HQ_DMA_BLOCK) == (0 as u32) {
+    let _ = mmio_write_u32(HQ_DMA_BLOCK, ptr_to_u32(dma_alloc_coherent(192)));
+  }
   return 0;
 }
 
@@ -352,11 +365,11 @@ fn usb_sx_control(dev: u32, mps: u32, setup: mut ref i64, dir_in: u32, data: mut
   }
   let i: i64 = 0;
   while i < 8 {
-    let _ = mmio_write_u8(SX_SETUP_DMA + i, buf_read_byte(setup, i as u32) as u8);
+    let _ = mmio_write_u8(sx_setup_dma() + i, buf_read_byte(setup, i as u32) as u8);
     i = i + 1;
   }
   let _ = w32(SX_STAT + 44, PID_SETUP);
-  let r: i64 = sx_packet(0, d, 0, 0, 0, m, SX_SETUP_DMA, 8, 500000);
+  let r: i64 = sx_packet(0, d, 0, 0, 0, m, sx_setup_dma(), 8, 500000);
   let stage: i64 = 1;
   if r == 8 {
     stage = 2;
@@ -368,11 +381,11 @@ fn usb_sx_control(dev: u32, mps: u32, setup: mut ref i64, dir_in: u32, data: mut
       if din == 0 {
         let k: i64 = 0;
         while k < chunk {
-          let _ = mmio_write_u8(SX_DATA_DMA + k, buf_read_byte(data, (done + k) as u32) as u8);
+          let _ = mmio_write_u8(sx_data_dma() + k, buf_read_byte(data, (done + k) as u32) as u8);
           k = k + 1;
         }
       }
-      r = sx_packet(0, d, 0, 0, din, m, SX_DATA_DMA, chunk, 500000);
+      r = sx_packet(0, d, 0, 0, din, m, sx_data_dma(), chunk, 500000);
       if r < 0 {
         more = 0;
       } else if din == 1 {
@@ -380,7 +393,7 @@ fn usb_sx_control(dev: u32, mps: u32, setup: mut ref i64, dir_in: u32, data: mut
         let _ = mem_barrier_dmb();
         let k2: i64 = 0;
         while k2 < got {
-          let _ = buf_write_byte(data, (done + k2) as u32, mmio_read_u8(SX_DATA_DMA + k2) as u32);
+          let _ = buf_write_byte(data, (done + k2) as u32, mmio_read_u8(sx_data_dma() + k2) as u32);
           k2 = k2 + 1;
         }
         done = done + got;
@@ -396,7 +409,7 @@ fn usb_sx_control(dev: u32, mps: u32, setup: mut ref i64, dir_in: u32, data: mut
       stage = 3;
       let _ = w32(SX_STAT + 44, PID_DATA1);
       let sdir: i64 = if (total > 0) && (din == 1) { 0 } else { 1 };
-      r = sx_packet(0, d, 0, 0, sdir, m, SX_DATA_DMA, 0, 500000);
+      r = sx_packet(0, d, 0, 0, sdir, m, sx_data_dma(), 0, 500000);
     }
   }
   let _ = hc_w(0, 0x04, 0);
@@ -423,7 +436,7 @@ fn usb_sx_control(dev: u32, mps: u32, setup: mut ref i64, dir_in: u32, data: mut
 // toggle: 0 = DATA0, 1 = DATA1; the next toggle is usb_sx_xfer_toggle().
 // IN stops at a short packet or len bytes. Returns bytes moved, -1 on
 // error / timeout (an IN endpoint with nothing to send NAKs until
-// budget_us runs out), -2 on STALL. Packets <= 64 bytes (SX_DATA_DMA).
+// budget_us runs out), -2 on STALL. Packets <= 64 bytes (sx_data_dma()).
 fn usb_sx_xfer(dev: u32, ep: u32, dir_in: u32, mps: u32, buf: mut ref i64, xfer_len: i64, toggle: u32, budget_us: i64) -> i64 {
   let d: i64 = dev as i64;
   let m: i64 = mps as i64;
@@ -441,12 +454,12 @@ fn usb_sx_xfer(dev: u32, ep: u32, dir_in: u32, mps: u32, buf: mut ref i64, xfer_
     if din == 0 {
       let k: i64 = 0;
       while k < chunk {
-        let _ = mmio_write_u8(SX_DATA_DMA + k, buf_read_byte(buf, (done + k) as u32) as u8);
+        let _ = mmio_write_u8(sx_data_dma() + k, buf_read_byte(buf, (done + k) as u32) as u8);
         k = k + 1;
       }
     }
     let left: i64 = budget_us - us_since(t0);
-    let r: i64 = sx_packet(0, d, (ep & (0xF as u32)) as i64, 2, din, m, SX_DATA_DMA, chunk, if left > 1000 { left } else { 1000 });
+    let r: i64 = sx_packet(0, d, (ep & (0xF as u32)) as i64, 2, din, m, sx_data_dma(), chunk, if left > 1000 { left } else { 1000 });
     if r < 0 {
       let _ = hc_w(0, 0x04, 0);
       let _ = w32(SX_STAT + 40, 0x200 | (0 - r));
@@ -457,7 +470,7 @@ fn usb_sx_xfer(dev: u32, ep: u32, dir_in: u32, mps: u32, buf: mut ref i64, xfer_
       let _ = mem_barrier_dmb();
       let k2: i64 = 0;
       while k2 < got {
-        let _ = buf_write_byte(buf, (done + k2) as u32, mmio_read_u8(SX_DATA_DMA + k2) as u32);
+        let _ = buf_write_byte(buf, (done + k2) as u32, mmio_read_u8(sx_data_dma() + k2) as u32);
         k2 = k2 + 1;
       }
       done = done + got;
@@ -628,7 +641,7 @@ fn hq_start(i: i64) -> i64 {
   let _ = hc_w(HQ_CH, 0x08, 0xFFFFFFFF);
   let _ = hc_w(HQ_CH, 0x04, if split == 1 { sx_hcsplt(dev, 0) } else { 0 });
   let _ = hc_w(HQ_CH, 0x10, (he(i, HE_PID) << 29) | (1 << 19) | mps);
-  let _ = hc_w(HQ_CH, 0x14, bus_addr(HQ_DMA));
+  let _ = hc_w(HQ_CH, 0x14, bus_addr(hq_dma()));
   let _ = mem_barrier_dmb();
   let _ = hg_w(HG_STATE, if split == 1 { 1 } else { 3 });
   let _ = hg_w(HG_T_START, clo_now());
@@ -643,7 +656,7 @@ fn hq_csplit() -> i64 {
   let _ = hc_w(HQ_CH, 0x08, 0xFFFFFFFF);
   let _ = hc_w(HQ_CH, 0x04, sx_hcsplt(dev, 1));
   let _ = hc_w(HQ_CH, 0x10, (he(i, HE_PID) << 29) | (1 << 19) | mps);
-  let _ = hc_w(HQ_CH, 0x14, bus_addr(HQ_DMA));
+  let _ = hc_w(HQ_CH, 0x14, bus_addr(hq_dma()));
   let _ = mem_barrier_dmb();
   let _ = hg_w(HG_STATE, 2);
   return hc_w(HQ_CH, 0x00, 0x80000000 | next_oddfrm() | sx_hcchar(dev, he(i, HE_EP), 3, 1, mps));
@@ -672,10 +685,11 @@ fn hq_deliver(i: i64, got: i64) -> i64 {
   }
   let n: i64 = if got > 16 { 16 } else { got };
   let slot: i64 = HQ_RING + (head & (HQ_RING_SLOTS - 1)) * 32;
+  let src: i64 = hq_dma();
   let _ = mem_barrier_dmb();
   for k from 0 to 16 {
     if k < n {
-      let _ = mmio_write_u8(slot + 4 + k, mmio_read_u8(HQ_DMA + k));
+      let _ = mmio_write_u8(slot + 4 + k, mmio_read_u8(src + k));
     }
   }
   let _ = w32(slot, i);

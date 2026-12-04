@@ -24,6 +24,11 @@
  * ALIGN before .data is what makes a clean code/data split possible
  * at this granularity at all; see that file's own comment.
  *
+ * 2026-12-04: the paragraph below is history -- the data cache is now on
+ * for the RAM the board's memory map marks cacheable, applied over this
+ * table by arch/armv6/cache_policy.vani (hal/memory.vani); this file still
+ * builds every RAM mapping non-cacheable first.
+ *
  * Deliberately does NOT enable caching (SCTLR bits 2/12 stay clear) --
  * every mapped region uses Normal-Non-cacheable (RAM) or Strongly
  * Ordered (peripherals, fixed from Shareable Device by the 34th SD
@@ -977,7 +982,12 @@ mmu_guard_page_install:
     lsr r1, r1, #12
     ldr r2, =mmu_l2_table_data
     mov r3, #0
-    str r3, [r2, r1, lsl #2]
+    str r3, [r2, r1, lsl #2]!
+    /* 2026-12-04: the tables live in cacheable .bss once the data cache is
+     * on, but the hardware walker reads RAM (TTBR0 walks uncached): write
+     * the descriptor's line back before the TLB can refetch it. */
+    mcr p15, 0, r2, c7, c10, 1  /* clean D line by MVA */
+    mcr p15, 0, r3, c7, c10, 4  /* DSB */
 
     mcr p15, 0, r0, c8, c7, 1   /* TLBIMVA: invalidate this one page's
                                  * TLB entry by MVA (r0 still holds the
@@ -1020,7 +1030,9 @@ mmu_guard_page_install_domain:
     lsr r3, r3, #12                /* r3 = page index (0-255) */
 
     mov r2, #0
-    str r2, [r4, r3, lsl #2]
+    str r2, [r4, r3, lsl #2]!
+    mcr p15, 0, r4, c7, c10, 1  /* clean D line by MVA (see above) */
+    mcr p15, 0, r2, c7, c10, 4  /* DSB */
 
     mcr p15, 0, r0, c8, c7, 1   /* TLBIMVA, same as above */
     mov r0, #0
@@ -1028,42 +1040,13 @@ mmu_guard_page_install_domain:
     bx lr
 
 /* ------------------------------------------------------------------
- * 2026-11-27, option B: data caching for task-stack pages ONLY.
- *
- * mmu_task_domains_set_cacheable(on): every task stack lives in its own
- * 1 MB domain (0x00A00000 + idx*1MB, dhruva_alloc_stack_domain), mapped
- * by mmu_l2_table_task_domains as 0x73 small pages (TEX=001, C=B=0:
- * Normal non-cacheable). Sets (on != 0) or clears C|B on every non-guard
- * entry (guard pages are 0 and stay 0) -- TEX=001,C=B=1 is Normal
- * write-back write-allocate -- then invalidates the whole TLB. No DMA
- * ever targets these regions (all DWC2 DMA goes through two dedicated
- * heap scratch buffers; mailbox buffers are in .bss; SD is PIO).
- * Privileged: called from SWI #8 only. Returns pages changed.
+ * Data cache (2026-12-04). Which memory is cacheable is the BOARD's
+ * decision (board/<board>/memory_map.vani, HAL hal/memory.vani), applied
+ * by arch/armv6/cache_policy.vani on top of the table mmu_init built. The
+ * primitives below are the architecture's part: enable/disable, maintenance
+ * by address, TLB invalidation. (Replaces the 2026-11-27 task-stack-only
+ * toggle, mmu_task_domains_set_cacheable.)
  * ------------------------------------------------------------------ */
-.global mmu_task_domains_set_cacheable
-mmu_task_domains_set_cacheable:
-    ldr r3, =mmu_l2_table_task_domains
-    mov r2, #0                      /* index 0 .. 15*256-1 */
-    mov r12, r0                     /* on flag */
-    mov r0, #0                      /* count */
-1:  ldr r1, [r3, r2, lsl #2]
-    cmp r1, #0
-    beq 2f
-    bic r1, r1, #0xC
-    cmp r12, #0
-    orrne r1, r1, #0xC
-    str r1, [r3, r2, lsl #2]
-    add r0, r0, #1
-2:  add r2, r2, #1
-    cmp r2, #3840
-    blo 1b
-    mov r1, #0
-    mcr p15, 0, r1, c7, c10, 4      /* DSB: table writes visible to the walker */
-    mcr p15, 0, r1, c8, c7, 0       /* invalidate entire unified TLB */
-    mcr p15, 0, r1, c7, c5, 6       /* invalidate branch predictor */
-    mcr p15, 0, r1, c7, c5, 4       /* ISB */
-    bx lr
-
 .global dcache_enable_seq
 dcache_enable_seq:
     mov r0, #0
@@ -1073,6 +1056,85 @@ dcache_enable_seq:
     orr r1, r1, #0x4
     mcr p15, 0, r1, c1, c0, 0
     mcr p15, 0, r0, c7, c5, 4       /* ISB */
+    bx lr
+
+/* u32 mmu_l1_table_addr(void): the first-level table's address (identity
+ * mapped, so also its virtual address). */
+.global mmu_l1_table_addr
+mmu_l1_table_addr:
+    ldr r0, =mmu_page_table
+    bx lr
+
+/* i64 mmu_tlb_invalidate_all(void): after page-table edits -- DSB so the
+ * edits reach RAM first, then the whole TLB and the branch predictor. */
+.global mmu_tlb_invalidate_all
+mmu_tlb_invalidate_all:
+    mov r0, #0
+    mcr p15, 0, r0, c7, c10, 4      /* DSB */
+    mcr p15, 0, r0, c8, c7, 0       /* invalidate unified TLB */
+    mcr p15, 0, r0, c7, c5, 6       /* invalidate branch predictor */
+    mcr p15, 0, r0, c7, c5, 4       /* ISB */
+    mov r1, #0
+    bx lr
+
+/* Maintenance by address range (u32 addr, u32 len), VA == PA. ARM1176 data
+ * cache lines are 32 bytes. Each ends with a DSB, so the operation is
+ * complete before the caller touches the device. Harmless with the data
+ * cache off.
+ *   dcache_clean_range: write dirty lines back (CPU wrote, device reads)
+ *   dcache_flush_range: write back + drop
+ *   dcache_inval_range: drop (device wrote, CPU reads); a line the range
+ *     only partly covers is written back + dropped instead, so data that
+ *     shares the line is never lost. */
+.global dcache_clean_range
+dcache_clean_range:
+    add r1, r0, r1
+    bic r0, r0, #31
+1:  cmp r0, r1
+    bhs 2f
+    mcr p15, 0, r0, c7, c10, 1      /* clean D line by MVA */
+    add r0, r0, #32
+    b 1b
+2:  mov r0, #0
+    mcr p15, 0, r0, c7, c10, 4      /* DSB */
+    mov r1, #0
+    bx lr
+
+.global dcache_flush_range
+dcache_flush_range:
+    add r1, r0, r1
+    bic r0, r0, #31
+1:  cmp r0, r1
+    bhs 2f
+    mcr p15, 0, r0, c7, c14, 1      /* clean+invalidate D line by MVA */
+    add r0, r0, #32
+    b 1b
+2:  mov r0, #0
+    mcr p15, 0, r0, c7, c10, 4      /* DSB */
+    mov r1, #0
+    bx lr
+
+.global dcache_inval_range
+dcache_inval_range:
+    add r1, r0, r1                  /* r1 = end (exclusive) */
+    tst r0, #31
+    bic r0, r0, #31
+    beq 1f
+    mcr p15, 0, r0, c7, c14, 1      /* partial head line: clean+invalidate */
+    add r0, r0, #32
+1:  tst r1, #31
+    bic r1, r1, #31
+    beq 2f
+    cmp r1, r0
+    mcrhs p15, 0, r1, c7, c14, 1    /* partial tail line (not the head's) */
+2:  cmp r0, r1
+    bhs 3f
+    mcr p15, 0, r0, c7, c6, 1       /* invalidate D line by MVA */
+    add r0, r0, #32
+    b 2b
+3:  mov r0, #0
+    mcr p15, 0, r0, c7, c10, 4      /* DSB */
+    mov r1, #0
     bx lr
 
 /* D-cache off without losing the running code's own dirty stack lines:

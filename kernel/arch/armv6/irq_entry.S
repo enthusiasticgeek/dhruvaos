@@ -65,7 +65,7 @@ irq_usr_capture_scratch:
 
 .section ".text"
 /* 2026-11-30 BLACKBOX: record every interrupt entry into a RAM ring at
- * 0x009F0000 (uncached section 9; unused, above the loaded kernel image),
+ * 0x009F0000 (never-cached section 9, board memory_map MEM_PERSIST_*; unused, above the loaded kernel image),
  * which survives a watchdog reset. The next boot snapshots it before
  * enabling interrupts (bb_boot_snapshot) and prints it after a hang
  * (`blackbox`). Entry (16 bytes): CLO, current_task | kind<<8, interrupted

@@ -1,0 +1,135 @@
+// kernel/arch/armv6/cache_policy.vani -- ARMv6 (ARM1176) data cache: applies
+// the board's memory map (HAL hal/memory.vani) to the page tables mmu_init.S
+// built, and provides the streaming DMA syncs. 2026-12-04.
+//
+// mmu_init.S maps all RAM Normal NON-cacheable (TEX=001, C=B=0) and kernel
+// code/rodata write-back cacheable (for the I-cache). mem_cache_policy_apply:
+//   1. maps the board's DMA pool (it is outside mmu_init's map) as Normal
+//      non-cacheable, read-write, execute-never;
+//   2. walks the board's cacheable RAM range and turns every Normal
+//      non-cacheable descriptor into Normal write-back (C=B=1) -- 1 MB
+//      sections, and the 4 KB small pages of every coarse table mmu_init
+//      put there (.data/.bss/heap, the per-task stack domains). Device and
+//      strongly-ordered entries are never touched, nor invalid ones (guard
+//      pages). A section that shares any byte with a never-cached range
+//      (the pool, the board's persistent RAM) stays non-cacheable whole;
+//   3. invalidates the TLB and turns SCTLR.C on (if CONFIG_DCACHE).
+// It runs first thing in kernel_main, with the data cache still off, so
+// every descriptor written here is already in RAM for the table walker.
+//
+// Descriptor formats (SCTLR.XP=1, set by mmu_init): section [1:0]=10,
+// B=bit2, C=bit3, TEX=bits[14:12]; small page bit1=1 (bit0=XN), B=bit2,
+// C=bit3, TEX=bits[8:6]. Normal non-cacheable = TEX 001, C=B=0.
+
+const ARMV6_SECTION_BYTES: i64 = 0x100000;
+const ARMV6_SECT_NORMAL_NC_RW_XN: u32 = 0x00001C12;   // TEX=001 C=B=0, AP=11, XN, section
+const ARMV6_SECT_TEXCB_MASK: u32 = 0x0000700C;
+const ARMV6_SECT_NORMAL_NC: u32 = 0x00001000;
+const ARMV6_PAGE_TEXCB_MASK: u32 = 0x000001CC;
+const ARMV6_PAGE_NORMAL_NC: u32 = 0x00000040;
+const ARMV6_CB_WRITE_BACK: u32 = 0x0000000C;
+
+// [0] data cache on, [4] sections made cacheable, [8] pages made
+// cacheable, [12] last apply result
+static MEM_CACHE_STATE: [u8; 16];
+
+fn mem_dcache_on() -> u32 { return mmio_read_u32(MEM_CACHE_STATE); }
+fn mem_cache_sections() -> u32 { return mmio_read_u32(MEM_CACHE_STATE + 4); }
+fn mem_cache_pages() -> u32 { return mmio_read_u32(MEM_CACHE_STATE + 8); }
+fn mem_cache_apply_result() -> u32 { return mmio_read_u32(MEM_CACHE_STATE + 12); }
+
+fn armv6_ranges_overlap(a0: i64, a1: i64, b0: i64, b1: i64) -> bool {
+  return (a0 < b1) && (b0 < a1);
+}
+fn armv6_section_never_cached(base: i64) -> bool {
+  let end: i64 = base + ARMV6_SECTION_BYTES;
+  return armv6_ranges_overlap(base, end, MEM_DMA_POOL_BASE, MEM_DMA_POOL_END)
+      || armv6_ranges_overlap(base, end, MEM_PERSIST_BASE, MEM_PERSIST_END);
+}
+fn armv6_section_aligned(a: i64) -> bool { return (a & (ARMV6_SECTION_BYTES - 1)) == 0; }
+
+// 0 ok; 1 pool not whole sections; 2 pool collides with an existing
+// mapping; 3 cached range empty or reversed
+fn mem_cache_policy_apply() -> i64 {
+  let l1: i64 = mmu_l1_table_addr() as i64;
+  if (!armv6_section_aligned(MEM_DMA_POOL_BASE)) || (!armv6_section_aligned(MEM_DMA_POOL_END))
+      || (MEM_DMA_POOL_END <= MEM_DMA_POOL_BASE) {
+    let _ = mmio_write_u32(MEM_CACHE_STATE + 12, 1 as u32);
+    return 1;
+  }
+  let s: i64 = MEM_DMA_POOL_BASE;
+  while s < MEM_DMA_POOL_END {
+    if mmio_read_u32(l1 + (s >> 20) * 4) != (0 as u32) {
+      let _ = mmio_write_u32(MEM_CACHE_STATE + 12, 2 as u32);
+      return 2;
+    }
+    s = s + ARMV6_SECTION_BYTES;
+  }
+  s = MEM_DMA_POOL_BASE;
+  while s < MEM_DMA_POOL_END {
+    let _ = mmio_write_u32(l1 + (s >> 20) * 4, (s as u32) | ARMV6_SECT_NORMAL_NC_RW_XN);
+    s = s + ARMV6_SECTION_BYTES;
+  }
+  if (CONFIG_DCACHE == 0) || (MEM_CACHED_END <= MEM_CACHED_BASE) {
+    let _ = mmu_tlb_invalidate_all();
+    let r: u32 = if CONFIG_DCACHE == 0 { 0 as u32 } else { 3 as u32 };
+    let _ = mmio_write_u32(MEM_CACHE_STATE + 12, r);
+    return r as i64;
+  }
+  let sections: u32 = 0 as u32;
+  let pages: u32 = 0 as u32;
+  let sec: i64 = MEM_CACHED_BASE & (0 - ARMV6_SECTION_BYTES);
+  while sec < MEM_CACHED_END {
+    if !armv6_section_never_cached(sec) {
+      let ea: i64 = l1 + (sec >> 20) * 4;
+      let d: u32 = mmio_read_u32(ea);
+      let kind: u32 = d & (3 as u32);
+      if (kind == (2 as u32)) && ((d & ARMV6_SECT_TEXCB_MASK) == ARMV6_SECT_NORMAL_NC) {
+        let _ = mmio_write_u32(ea, d | ARMV6_CB_WRITE_BACK);
+        sections = sections + (1 as u32);
+      }
+      if kind == (1 as u32) {
+        let l2: i64 = (d & (0xFFFFFC00 as u32)) as i64;
+        for k from 0 to 256 {
+          let pa: i64 = l2 + (k as i64) * 4;
+          let e: u32 = mmio_read_u32(pa);
+          if ((e & (2 as u32)) != (0 as u32)) && ((e & ARMV6_PAGE_TEXCB_MASK) == ARMV6_PAGE_NORMAL_NC) {
+            let _ = mmio_write_u32(pa, e | ARMV6_CB_WRITE_BACK);
+            pages = pages + (1 as u32);
+          }
+        }
+      }
+    }
+    sec = sec + ARMV6_SECTION_BYTES;
+  }
+  let _ = mmio_write_u32(MEM_CACHE_STATE + 4, sections);
+  let _ = mmio_write_u32(MEM_CACHE_STATE + 8, pages);
+  let _ = mmu_tlb_invalidate_all();
+  let _ = dcache_enable_seq();
+  let _ = mmio_write_u32(MEM_CACHE_STATE, 1 as u32);
+  let _ = mmio_write_u32(MEM_CACHE_STATE + 12, 0 as u32);
+  return 0;
+}
+
+// Runtime switch (cachectl data on|off, privileged -- SWI #8). Off cleans
+// and invalidates everything first, so nothing is lost; the descriptors
+// keep their cacheable attributes, SCTLR.C alone decides.
+fn mem_dcache_set(on: u32) -> u32 {
+  if on != (0 as u32) {
+    if mem_dcache_on() == (0 as u32) { let _ = dcache_enable_seq(); }
+    let _ = mmio_write_u32(MEM_CACHE_STATE, 1 as u32);
+  } else {
+    if mem_dcache_on() != (0 as u32) { let _ = dcache_disable_seq(); }
+    let _ = mmio_write_u32(MEM_CACHE_STATE, 0 as u32);
+  }
+  return mem_dcache_on();
+}
+
+fn dma_sync_for_device(addr: i64, n: i64) -> i64 {
+  if n <= 0 { return 0; }
+  return dcache_clean_range(addr as u32, n as u32);
+}
+fn dma_sync_for_cpu(addr: i64, n: i64) -> i64 {
+  if n <= 0 { return 0; }
+  return dcache_inval_range(addr as u32, n as u32);
+}

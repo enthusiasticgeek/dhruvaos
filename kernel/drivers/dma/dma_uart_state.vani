@@ -11,8 +11,16 @@
 // storage: +0 uart_dma_ready, +16 channel_valid, +20 channel number,
 // +32 mailbox buffer (16-aligned)
 static S_DMA_UART_STATE: [u8; 64];
-#[align(32)]
-static DMA_UART_CB: [u8; 32];
+// The control block is read by the DMA engine, so it lives in the
+// never-cached DMA pool (hal/memory.vani; 64-byte aligned, more than the
+// required 32), allocated on first use. Was a 32-aligned .bss static.
+static DMA_UART_CB_PTR: [u8; 4];
+fn dma_uart_cb() -> i64 {
+  if mmio_read_u32(DMA_UART_CB_PTR) == (0 as u32) {
+    let _ = mmio_write_u32(DMA_UART_CB_PTR, ptr_to_u32(dma_alloc_coherent(32)));
+  }
+  return mmio_read_u32(DMA_UART_CB_PTR) as i64;
+}
 
 const DMA_BASE: i64 = 0x20007000;          // channel n at + n * 0x100
 const DMA_ENABLE: i64 = 0x20007FF0;
@@ -54,18 +62,18 @@ fn dma_uart_init() -> i64 {
 
 // fill the control block (TI, SOURCE_AD, DEST_AD, TXFR_LEN; the rest 0)
 fn dma_cb_fill(ti: u32, src: u32, dst: u32, n: u32) -> i64 {
-  let _ = mmio_write_u32(DMA_UART_CB, ti);
-  let _ = mmio_write_u32(DMA_UART_CB + 4, src);
-  let _ = mmio_write_u32(DMA_UART_CB + 8, dst);
-  let _ = mmio_write_u32(DMA_UART_CB + 12, n);
+  let _ = mmio_write_u32(dma_uart_cb(), ti);
+  let _ = mmio_write_u32(dma_uart_cb() + 4, src);
+  let _ = mmio_write_u32(dma_uart_cb() + 8, dst);
+  let _ = mmio_write_u32(dma_uart_cb() + 12, n);
   for k from 4 to 8 {
-    let _ = mmio_write_u32(DMA_UART_CB + (k as i64) * 4, 0 as u32);
+    let _ = mmio_write_u32(dma_uart_cb() + (k as i64) * 4, 0 as u32);
   }
   return 0;
 }
 fn dma_chan_start() -> i64 {
   let r: i64 = dma_chan_regs();
-  let _ = mmio_write_u32(r + 4, DMA_UART_CB as u32);   // CONBLK_AD
+  let _ = mmio_write_u32(r + 4, dma_uart_cb() as u32);   // CONBLK_AD
   let _ = mem_barrier();
   let _ = mmio_write_u32(r, 1 as u32);                 // CS.ACTIVE
   let _ = mem_barrier();
@@ -85,6 +93,9 @@ fn dma_uart_tx_start(buf: mut ref i64, byte_count: u32) -> u32 {
   if byte_count == (0 as u32) {
     return 1 as u32;
   }
+  // 2026-12-04: buf may be ordinary cached memory -- write it back so the
+  // DMA engine reads what the CPU wrote (no-op for DMA-pool buffers)
+  let _ = dma_sync_for_device(ref_addr(buf), byte_count as i64);
   let _ = mem_barrier();
   // TI: SRC_INC | DEST_DREQ | PERMAP 12 (UART TX) | WAIT_RESP
   let _ = dma_cb_fill(0x000C0148 as u32, ref_addr(buf) as u32, 0x7E201000 as u32, byte_count);

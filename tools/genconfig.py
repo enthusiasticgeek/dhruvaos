@@ -41,6 +41,7 @@ KNOWN = {
     'CONFIG_TICK_HZ': '1000',
     'CONFIG_TICKLESS': 'y',
     'CONFIG_CPU_LITTLE_ENDIAN': 'y',   # CPU data byte order (arch fact; n = big-endian)
+    'CONFIG_DCACHE': 'y',    # data cache for the board's cacheable RAM (hal/memory.vani)
 }
 REQUIRES = {
     'CONFIG_TLS': ['CONFIG_NET'],

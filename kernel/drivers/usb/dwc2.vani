@@ -7021,7 +7021,7 @@ fn usb_downstream_addr() -> u32 { return dwc2_downstream_addr(); }
 // at `head` (free whenever the ring is not full); completion just records
 // the length and advances head. The C version copied every frame (up to
 // 2 KB) inside the USB interrupt. With the ring full, the transfer lands
-// in B_RXQ_DMA and is dropped (counted), as before.
+// in the overflow slot past the ring and is dropped (counted), as before.
 // ---------------------------------------------------------------------
 const RXQ_HC: i64 = 0x20980520;     // DWC2 0x500 + channel 1 * 0x20
 
@@ -7040,7 +7040,7 @@ fn rxq_arm() -> i64 {
   let mps: u32 = rt_r(V_RXQ_MPS);
   let head: u32 = rt_r(V_RXQ_HEAD);
   let to_slot: u32 = if wrapping_sub(head, rt_r(V_RXQ_TAIL)) < RXQ_SLOTS { 1 as u32 } else { 0 as u32 };
-  let dma: u32 = if to_slot == (1 as u32) { rt_r(V_RXQ_SLOT) + (head % RXQ_SLOTS) * RXQ_MAX } else { rt_addr(B_RXQ_DMA) };
+  let dma: u32 = if to_slot == (1 as u32) { rt_r(V_RXQ_SLOT) + (head % RXQ_SLOTS) * RXQ_MAX } else { rt_r(V_RXQ_SLOT) + RXQ_SLOTS * RXQ_MAX };   // overflow slot
   let _ = rt_w(V_RXQ_ARMED_SLOT, to_slot);
   let pk: u32 = RXQ_MAX / (if mps != (0 as u32) { mps } else { 512 as u32 });
   let _ = mmio_write_u32(RXQ_HC + 0x08, 0xFFFFFFFF as u32);                    // clear HCINT
@@ -7091,7 +7091,10 @@ fn usb_rxq_service() -> i64 {
 
 fn usb_rxq_start(dev: u32, ep: u32, mps: u32, toggle: u32) -> i64 {
   if rt_r(V_RXQ_SLOT) == (0 as u32) {
-    let _ = rt_w(V_RXQ_SLOT, ptr_to_u32(dhruva_alloc_bytes((RXQ_SLOTS * RXQ_MAX) as i64)));
+    // 2026-12-04: the device writes these directly -> never-cached DMA pool
+    // (hal/memory.vani); one extra slot past the ring is the overflow
+    // target (was B_RXQ_DMA in the cached runtime block).
+    let _ = rt_w(V_RXQ_SLOT, ptr_to_u32(dma_alloc_coherent(((RXQ_SLOTS + (1 as u32)) * RXQ_MAX) as i64)));
   }
   let _ = rt_w(V_RXQ_DEV, dev);
   let _ = rt_w(V_RXQ_EP, ep & (0xF as u32));

@@ -40,7 +40,7 @@ const V_FATAL: i64 = 0x000;
 const V_HEAP_USED: i64 = 0x004;
 const V_ALLOC_COUNT: i64 = 0x008;
 const V_FAULT_CD: i64 = 0x00C;
-const V_STACK_CACHE: i64 = 0x010;
+// 0x010 free (was V_STACK_CACHE; the data-cache state is arch/armv6/cache_policy.vani's, 2026-12-04)
 const V_MEDIA_KEY_STATE: i64 = 0x014;
 const V_CC_VALID: i64 = 0x018;
 const V_CC_GEN: i64 = 0x020;          // i64
@@ -133,7 +133,7 @@ const A_SCRATCH_PTR: i64 = 0x640;     // 96 x u32
 const A_SCRATCH_LEN: i64 = 0x800;     // 96 x i64
 const A_RXQ_LEN: i64 = 0xB00;         // 64 x u32
 const A_BB_PREV: i64 = 0xC00;         // 64 x 4 x u32
-const B_RXQ_DMA: i64 = 0x1100;        // 2048 bytes, DMA target
+// 0x1100-0x18FF free (was B_RXQ_DMA; DMA targets live in the never-cached DMA pool since 2026-12-04)
 const B_SD_MB_RBUF: i64 = 0x1A00;     // 512 bytes
 const B_SD_MB: i64 = 0x2000;          // 16 x 512 bytes
 const B_TLSD_OOO: i64 = 0x4000;       // 8 x 1472 bytes
@@ -453,6 +453,39 @@ fn dhruva_alloc_bytes(n: i64) -> mut ref i64 {
   return u32_to_ptr(p);
 }
 
+// 2026-12-04: device-shared (DMA) memory -- hal/memory.vani. A bump
+// allocator over the board's never-cached DMA pool, for every buffer a DMA
+// engine or the GPU reads or writes behind the CPU. Blocks are 64-byte
+// aligned and padded (whole cache lines on any core this kernel targets),
+// zeroed, never freed (the persistent-scratch pattern the heap uses too).
+const DMA_POOL_ALIGN: u32 = 64;
+static DMA_POOL_USED: [u8; 4];
+fn dma_pool_used_bytes() -> i64 { return mmio_read_u32(DMA_POOL_USED) as i64; }
+fn dma_pool_size_bytes() -> i64 { return MEM_DMA_POOL_END - MEM_DMA_POOL_BASE; }
+fn dma_alloc_coherent(n: i64) -> mut ref i64 {
+  let need: u32 = wrapping_add((n & 0xFFFFFFFF) as u32, DMA_POOL_ALIGN - (1 as u32)) & wrapping_sub(0 as u32, DMA_POOL_ALIGN);
+  let size: u32 = (dma_pool_size_bytes() & 0xFFFFFFFF) as u32;
+  let crit: u32 = dhruva_crit_enter();
+  let used: u32 = mmio_read_u32(DMA_POOL_USED);
+  if (n <= 0) || (need > size) || (used > (size - need)) {
+    let _ = cpu_mask_if();
+    let _ = rt_raw_puts("\nFATAL: dma_alloc_coherent: DMA pool exhausted -- requested ");
+    let _ = rt_raw_put_u64(n as u64);
+    let _ = rt_raw_puts(" bytes, ");
+    let _ = rt_raw_put_u64(used as u64);
+    let _ = rt_raw_puts(" of ");
+    let _ = rt_raw_put_u64(size as u64);
+    let _ = rt_raw_puts(" used (board memory_map.vani MEM_DMA_POOL_*). Halting.\n");
+    if hardware_is_real_hw_get() == (1 as u32) { let _ = rt_panic_watchdog_arm(); }
+    let _ = rt_halt_forever();
+  }
+  let _ = mmio_write_u32(DMA_POOL_USED, used + need);
+  let _ = dhruva_crit_exit(crit);
+  let p: u32 = (MEM_DMA_POOL_BASE as u32) + used;
+  let _ = rt_zero(p, need);
+  return u32_to_ptr(p);
+}
+
 // Task stack with a 4 KB guard page below it (Data Abort on overflow).
 fn dhruva_alloc_stack_guarded(n: i64) -> mut ref i64 {
   let need: u32 = (n & 0xFFFFFFFF) as u32;
@@ -520,25 +553,18 @@ fn dhruva_scratch_slot(id: i64, n: i64) -> mut ref i64 {
   return u32_to_ptr(p);
 }
 
-// Data cache for task-stack pages (SWI #8 -- privileged). On: pages
-// cacheable first, then SCTLR.C; off: clean+invalidate + SCTLR.C off first.
+// Data cache on/off at run time (SWI #8 -- privileged; `cachectl data`).
+// 2026-12-04: was a task-stack-only toggle; which memory is cacheable is
+// now the board's memory map, applied at boot (hal/memory.vani). The
+// historical names stay: the SWI table and hal/cpu.vani use them.
 #[no_mangle]
 fn dhruva_stack_cache_set_impl(on: u32) -> u32 {
   let saved: u32 = cpu_mask_if();
-  let pages: u32 = 0 as u32;
-  if on != (0 as u32) {
-    pages = mmu_task_domains_set_cacheable(1 as u32);
-    if rt_r(V_STACK_CACHE) == (0 as u32) { let _ = dcache_enable_seq(); }
-    let _ = rt_w(V_STACK_CACHE, 1 as u32);
-  } else {
-    if rt_r(V_STACK_CACHE) != (0 as u32) { let _ = dcache_disable_seq(); }
-    pages = mmu_task_domains_set_cacheable(0 as u32);
-    let _ = rt_w(V_STACK_CACHE, 0 as u32);
-  }
+  let r: u32 = mem_dcache_set(on);
   let _ = cpu_restore_if(saved);
-  return pages;
+  return r;
 }
-fn dhruva_stack_cache_get() -> u32 { return rt_r(V_STACK_CACHE); }
+fn dhruva_stack_cache_get() -> u32 { return mem_dcache_on(); }
 
 // dev==2 block backend exists only in the host harness: fail loudly.
 fn host_virtual_disk_read(_block_num: i64, _buf: mut ref i64) -> i64 { return 0 - 1; }

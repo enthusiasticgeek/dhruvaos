@@ -545,8 +545,31 @@ use "../vendor/csprng/src/core.vani";
 use "../vendor/ieee80211/src/core.vani";
 
 
+// 2026-12-04: one boot line for the data-cache policy (hal/memory.vani)
+fn mem_cache_report(rc: i64) -> i64 {
+  // hex only: this runs before the scratch buffers uart_put_i64 needs exist
+  let _ = uart_puts("MEM: data cache ");
+  let _ = uart_puts(if mem_dcache_on() == (1 as u32) { "ON" } else { "OFF" });
+  let _ = uart_puts(" (sections=0x");
+  let _ = uart_put_hex32(mem_cache_sections());
+  let _ = uart_puts(" pages=0x");
+  let _ = uart_put_hex32(mem_cache_pages());
+  let _ = uart_puts(" made cacheable, policy rc=0x");
+  let _ = uart_put_hex32((rc & 0xFFFFFFFF) as u32);
+  let _ = uart_puts("), DMA pool 0x");
+  let _ = uart_put_hex32(MEM_DMA_POOL_BASE as u32);
+  let _ = uart_puts("-0x");
+  let _ = uart_put_hex32((MEM_DMA_POOL_END - 1) as u32);
+  let _ = uart_puts(" never cached\n");
+  return 0;
+}
+
 #[no_mangle]
 fn kernel_main() -> i64 {
+  // 2026-12-04: FIRST -- maps the DMA pool every device buffer comes from
+  // and turns the data cache on (board memory map, hal/memory.vani). Must
+  // precede every DMA buffer, mailbox call and the HID/USB state init.
+  let mem_rc: i64 = mem_cache_policy_apply();
   let _ = rt_init();          // 2026-12-01: runtime state (kernel/core/runtime.vani) before anything uses it
   let _ = bb_boot_snapshot();   // 2026-11-30: save the previous boot's interrupt black box before anything runs
   let _ = usb_hidq_init();   // 2026-11-30: HID poller / split state (before the first tick)
@@ -590,6 +613,7 @@ fn kernel_main() -> i64 {
   let _ = uart_puts("BOOT DIAG: kernel_main entry, TIMER_CLO=0x");
   let _ = uart_put_hex32(mmio_read_u32(TIMER_CLO));
   let _ = uart_puts("\n");
+  let _ = mem_cache_report(mem_rc);
 
   // Round 2026-09-15: print all 7 pre-kernel_main checkpoint TIMER_CLO
   // snapshots boot.S took (see SNAP_TIMER there) -- the smallest gap
@@ -953,7 +977,7 @@ fn kernel_main() -> i64 {
   let _ = eval_values_scratch_set(dhruva_alloc_bytes(128));
   let _ = eval_ops_scratch_set(dhruva_alloc_bytes(64));
   let _ = uart_digits_scratch_set(dhruva_alloc_bytes(24));
-  let _ = dwc2_dma_scratch_set(dhruva_alloc_bytes(128));
+  let _ = dwc2_dma_scratch_set(dma_alloc_coherent(128));   // 2026-12-04: DMA buffer -> never-cached pool (hal/memory.vani)
   // Round 2026-11-22: bumped from 512 to 1632 -- dwc2_wifi_bulk_out's
   // own hard reject of any out_len>512 (now relaxed to match) existed
   // only because this buffer, and rtl_tx_buf_scratch below, were
@@ -968,7 +992,7 @@ fn kernel_main() -> i64 {
   // this was never a hardware limit, just an artificially small
   // buffer/cap pair that would have silently rejected any real data
   // frame larger than one USB packet.
-  let _ = usb_bulk_data_scratch_set(dhruva_alloc_bytes(2048));   // 2026-11-27: 1632 -> 2048, one-transfer WiFi RX frames
+  let _ = usb_bulk_data_scratch_set(dma_alloc_coherent(2048));   // 2026-11-27: 1632 -> 2048, one-transfer WiFi RX frames; 2026-12-04: DMA pool
   let _ = usb_downstream_desc_scratch_set(dhruva_alloc_bytes(18));
   let _ = hub_port_status_scratch_set(dhruva_alloc_bytes(4));
   let _ = rtl_lan_reg_scratch_set(dhruva_alloc_bytes(4));
@@ -1062,7 +1086,7 @@ fn kernel_main() -> i64 {
   // buffer needs 4x UART_DMA_SCRATCH_CAP's real-byte-length bound, not
   // 1x. UART_DMA_SCRATCH_CAP itself stays the max-real-string-length
   // check uart_puts already uses -- only this allocation size changes.
-  let _ = uart_dma_scratch_set(dhruva_alloc_bytes(UART_DMA_SCRATCH_CAP * 4));
+  let _ = uart_dma_scratch_set(dma_alloc_coherent(UART_DMA_SCRATCH_CAP * 4));   // 2026-12-04: DMA source -> never-cached pool
   // TASK #357 real-HW follow-up (2026-10-17): only mark DMA ready if
   // dma_uart_init() actually found a VideoCore-firmware-safe channel
   // to use -- see its own header comment (boot/dma_uart_state.S) for
