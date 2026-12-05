@@ -231,14 +231,15 @@ one buggy component damaging the rest -- not untrusted local programs.
 |---|---|---|
 | Boot / update | A slot is confirmed only after 90 s of healthy multitasking (a crash before that is a failed attempt; stage0 falls back after 3). Uploads need Ed25519 + (once `kernelsig setslh`) SLH-DSA-SHA2-128s signatures (FIPS 205, post-quantum, hybrid); images below the board's minimum security version are refused (`kernel/SECURITY_VERSION`, identity block at image byte 0x40). | services/update.vani, vendor/slhdsa |
 | Keys at rest | Secrets (critconfig, DharaFS media blocks, SSH host key) derive from the OTP device key; nothing is newly encrypted under the legacy source-constant key. Media encryption on by default once a device key exists. | services/update.vani devkey_ensure, services/critconfig.vani |
-| Network | Inbound default DENY (stateful: established TCP, SYN to a listener (rate-limited), DHCP/DNS replies, ICMP replies, rate-limited echo); fragments dropped. TLS 1.3 X25519MLKEM768; SSH mlkem768x25519-sha256, strict KEX, publickey only. | net/filter.vani, net/tlsd.vani, net/sshd.vani |
-| Identity | Per-task credentials (uid, gid, supplementary groups) and capabilities (UPDATE, KEYS, NET_ADMIN, SYS, FS_ADMIN, AUDIT) instead of all-powerful root; `su` needs the target's password unless the caller is root, `exit` returns. Optional console login (`CONFIG_CONSOLE_LOGIN`). | core/cred.vani, app/shell.vani |
+| Network | Inbound default DENY (stateful: established TCP, SYN to a listener (rate-limited), DHCP/DNS replies, ICMP replies, rate-limited echo); fragments dropped. TLS 1.3 X25519MLKEM768; SSH mlkem768x25519-sha256, strict KEX; publickey, plus the password for any user that has one (root always: key AND password). | net/filter.vani, net/tlsd.vani, net/sshd.vani |
+| Identity | Per-task credentials (uid, gid, supplementary groups) and capabilities (UPDATE, KEYS, NET_ADMIN, SYS, FS_ADMIN, AUDIT) instead of all-powerful root; `su` needs the target's password unless the caller is root, `exit` returns. Named users (`useradd/userdel/users`). Console login (`CONFIG_CONSOLE_LOGIN`, on for rpi1): terminals tty0 (UART) and tty1 (HDMI keyboard) each have their own login, identity, idle timeout and output; ssh0 is the SSH session; `who` lists them. No default password: on first boot the console accepts only `passwd root <password>`. Typed passwords are never echoed (console, keyboard, SSH). | core/cred.vani, app/shell.vani |
 | Memory | Page tables and IRQ/FIQ/Abort stacks: no access from task (user-mode) code; credential tables: read-only (written via SWI #13). W^X as before. | arch/armv6/cache_policy.vani mem_protect_apply |
 | Time | Per-task CPU budgets: over budget = demoted to the idle band until the period ends (sshd 60 %, UI 40 % by default). | core/sched_pick.vani |
 | Audit | Logins, failures, lockouts, key/password/credential changes, firewall drops (summarised), update refusals, slot changes, capability denials -> /logs/security-*.log (`seclog`). | services/seclog.vani |
 
-Remote recovery paths are kept on purpose: the UART console stays root on
-rpi1 (`CONFIG_CONSOLE_LOGIN=n`), `kernelupload net` from the console always
+Remote recovery paths are kept on purpose: the host tools (test/realhw_probe.py,
+test/kernel_upload.py) log in with the root password kept on the PC
+(~/.config/dhruva/console_root_pw), `kernelupload net` from the console always
 gets the network (an SSH session hands it over), and each protection has a
 console switch (`fw default allow`, `memprot off`, `cachectl data off`,
 `kernelsig clearslh`, `kernelslot allowdowngrade`, `budget <task> off`).
@@ -246,5 +247,8 @@ console switch (`fw default allow`, `memprot off`, `cachectl data off`,
 Known limits: stage0 itself is not signature-checked (the Pi 1 boot ROM
 cannot verify stage0, and a stage0 that refuses to boot cannot be recovered
 remotely); the UART `kernelupload` path checks Ed25519 only; sshd does not
-re-key (it disconnects; OpenSSH re-keys only after ~1 GB); the console
-echoes a typed password.
+re-key (it disconnects; OpenSSH re-keys only after ~1 GB); identities
+limit what a *session* may do (no untrusted code is loaded, and in-kernel
+code could call the credential SWI directly); whoever holds the SD card
+can rewrite it on a PC (stage0 has no input path of its own; the card's
+secrets stay encrypted under the OTP device key).

@@ -23,8 +23,27 @@ fn uart_putc(c: i64) -> i64 {
   }
   // 2026-12-01: bytes go into the interrupt-driven TX queue
   // (boot/uart_txq.S) -- no PIO wait on the wire, no DMA, no ceiling.
-  let _ = con_putc(c as u32);   // HDMI console mirror (kernel/app/ui/ui.vani), no-op when off
+  let r: u32 = tty_route_mine();
+  if r != TTY_ROUTE_UART { let _ = con_putc(c as u32); }   // HDMI console mirror (kernel/app/ui/ui.vani), no-op when off
+  if r == TTY_ROUTE_HDMI { return 0; }
   return uart_txq_put(c as u32);
+}
+
+// 2026-12-04: terminals. While the console shell task runs a tty0 (UART)
+// line its output goes to the UART only, a tty1 (HDMI keyboard) line's to
+// the HDMI console only -- one terminal's session never shows on the
+// other. Everything else (kernel log, other tasks) still goes to both.
+const TTY_ROUTE_BOTH: u32 = 0;
+const TTY_ROUTE_UART: u32 = 1;
+const TTY_ROUTE_HDMI: u32 = 2;
+static TTY_ROUTE: [u8; 8];   // +0 owner task + 1, +4 route
+fn tty_route_mine() -> u32 {
+  if mmio_read_u32(TTY_ROUTE) != wrapping_add(current_task_get(), 1 as u32) { return TTY_ROUTE_BOTH; }
+  return mmio_read_u32(TTY_ROUTE + 4);
+}
+fn tty_route_set(r: u32) -> i64 {
+  let _ = mmio_write_u32(TTY_ROUTE + 4, r);
+  return mmio_write_u32(TTY_ROUTE, if r == TTY_ROUTE_BOTH { 0 as u32 } else { wrapping_add(current_task_get(), 1 as u32) });
 }
 
 // Best-effort, WCET-safe single-char write for hard-RT contexts.
@@ -307,7 +326,8 @@ fn uart_puts(s: Str) -> i64 {
   // the PL011 TX interrupt sends it. A line stays atomic unless the
   // 16 KB queue is full, in which case the caller waits (outside any
   // lock) and continues.
-  if (shell_get_line_ready() == (0 as u32)) && (shell_get_line_len() > (0 as u32)) {
+  let route: u32 = tty_route_mine();
+  if (route != TTY_ROUTE_HDMI) && (shell_get_line_ready() == (0 as u32)) && (shell_get_line_len() > (0 as u32)) {
     let _ = uart_putc(13);
     let _ = uart_putc(10);
   }
@@ -320,13 +340,14 @@ fn uart_puts(s: Str) -> i64 {
     }
     return 0;
   }
-  if ui_mode_get() != (0 as u32) {
+  if (ui_mode_get() != (0 as u32)) && (route != TTY_ROUTE_UART) {
     let mi: i64 = 0;
     while mi < n {
       let _ = con_putc(str_byte_at(s, mi) as u32);
       mi = mi + 1;
     }
   }
+  if route == TTY_ROUTE_HDMI { return 0; }
   let off: u32 = 0 as u32;
   let tries: i64 = 0;
   while ((off as i64) < n) && (tries < UART_TXQ_MAX_WAITS) {

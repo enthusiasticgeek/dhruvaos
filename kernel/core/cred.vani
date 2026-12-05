@@ -40,6 +40,9 @@ const UID_NOBODY: u32 = 65534;
 //   +0   table   CRED_SLOTS x CRED_STRIDE
 //   +832 grants  CRED_GRANT_SLOTS x (uid+1, mask); uid+1 == 0 = free
 //   +896 groups  CRED_GROUP_SLOTS x (uid+1, n, g[4])
+//   +1152 tty    CRED_TTY_AREAS x (CRED_STRIDE entry + valid word): the
+//                console shell task's identity per terminal (tty0 UART,
+//                tty1 HDMI keyboard) while the other terminal's line runs
 fn cred_tab() -> i64 { return cred_table_base() as i64; }
 fn cred_grants() -> i64 { return (cred_table_base() as i64) + 832; }
 fn cred_groups() -> i64 { return (cred_table_base() as i64) + 896; }
@@ -52,6 +55,16 @@ fn cred_entry(slot: u32) -> i64 { return cred_tab() + (slot as i64) * CRED_STRID
 
 fn cred_current_uid() -> u32 { return mmio_read_u32(cred_entry(cred_slot())); }
 fn cred_current_gid() -> u32 { return mmio_read_u32(cred_entry(cred_slot()) + 4); }
+const CRED_TTY_AREAS: u32 = 2;
+fn cred_tty_area(t: u32) -> i64 { return (cred_table_base() as i64) + 1152 + (t as i64) * 52; }
+// uid saved for terminal t (UID_NOBODY if it never ran)
+fn cred_tty_uid(t: u32) -> u32 {
+  if t >= CRED_TTY_AREAS { return UID_NOBODY; }
+  return if mmio_read_u32(cred_tty_area(t) + 48) == (1 as u32) { mmio_read_u32(cred_tty_area(t)) } else { UID_NOBODY };
+}
+// console shell task only: save the current identity as terminal `from`'s,
+// take terminal `to`'s (nobody if it has none yet)
+fn cred_tty_switch(frm: u32, tyo: u32) -> i64 { return cred_op(7 as u32, frm, tyo); }
 fn cred_task_uid(tid: u32) -> u32 { return if tid < CRED_SLOTS { mmio_read_u32(cred_entry(tid)) } else { UID_NOBODY }; }
 
 fn cred_granted_caps(uid: u32) -> u32 {
@@ -160,6 +173,22 @@ fn cred_op_impl(op: u32, a: u32, b: u32) -> i64 {
     let _ = mmio_write_u32(e6 + 8, mmio_read_u32(e6 + 40));
     let _ = mmio_write_u32(e6 + 44, 0 as u32);
     let _ = seclog_event(SEC_CRED_CHANGE, old6, mmio_read_u32(e6));
+    return 0;
+  }
+  if op == (7 as u32) {
+    // terminal switch (2026-12-04): only the console shell task (task_f)
+    if (a >= CRED_TTY_AREAS) || (b >= CRED_TTY_AREAS) || (a == b) || (current_task_get() != (5 as u32)) { return 0 - 1; }
+    let e7: i64 = cred_entry(cred_slot());
+    let sa: i64 = cred_tty_area(a);
+    let sb: i64 = cred_tty_area(b);
+    for k from 0 to 12 { let _ = mmio_write_u32(sa + (k as i64) * 4, mmio_read_u32(e7 + (k as i64) * 4)); }
+    let _ = mmio_write_u32(sa + 48, 1 as u32);
+    if mmio_read_u32(sb + 48) == (1 as u32) {
+      for k2 from 0 to 12 { let _ = mmio_write_u32(e7 + (k2 as i64) * 4, mmio_read_u32(sb + (k2 as i64) * 4)); }
+    } else {
+      let _ = cred_set_current_raw(UID_NOBODY, UID_NOBODY);
+      let _ = mmio_write_u32(e7 + 44, 0 as u32);
+    }
     return 0;
   }
   if op == (2 as u32) { return cred_drop_caps_raw(a); }

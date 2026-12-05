@@ -3771,7 +3771,11 @@ fn shell_dispatch() -> i64 {
   // the new Critical Config Store; removed rather than special-cased
   // per this project's standing anti-workaround policy.
   if CONFIG_CONSOLE_LOGIN == 1 {
-    if console_login_gate(line_buf, line_len) != 0 { return 0; }
+    // tty0's session goes to the UART only (tty1 owns the HDMI console)
+    let _ = tty_route_set(TTY_ROUTE_UART);
+    let r0: i64 = if console_login_gate(line_buf, line_len) != 0 { 0 } else { shell_exec_line(line_buf, line_len) };
+    let _ = tty_route_set(TTY_ROUTE_BOTH);
+    return r0;
   }
   return shell_exec_line(line_buf, line_len);
 }
@@ -3783,11 +3787,88 @@ fn shell_dispatch() -> i64 {
 // to nobody. Only the UART path goes through here; SSH authenticates itself.
 // Off on rpi1: its UART is the remote recovery path (see config/rpi1.conf).
 static CONSOLE_LOGIN: [u8; 12];   // +0 initialised, +4 logged in, +8 last command us
-fn console_logged_in() -> bool { return mmio_read_u32(CONSOLE_LOGIN + 4) == (1 as u32); }
+static TTY1_LOGIN: [u8; 12];      // same layout, tty1 (HDMI keyboard)
+static TTY_CUR: [u8; 4];          // terminal whose line the console shell task is running: 0 tty0 (UART), 1 tty1
+fn tty_cur() -> u32 { return mmio_read_u32(TTY_CUR); }
+fn tty_login_base() -> i64 { return if tty_cur() == (1 as u32) { TTY1_LOGIN } else { CONSOLE_LOGIN }; }
+fn tty_src() -> u32 { return if tty_cur() == (1 as u32) { 4 as u32 } else { 1 as u32 }; }   // seclog source
+fn console_logged_in() -> bool { return mmio_read_u32(tty_login_base() + 4) == (1 as u32); }
+fn tty_logged_in(t: u32) -> bool { return mmio_read_u32((if t == (1 as u32) { TTY1_LOGIN } else { CONSOLE_LOGIN }) + 4) == (1 as u32); }
+// uid of terminal t: the console task's own while t's line runs, else the saved one
+fn tty_uid(t: u32) -> u32 {
+  if tty_cur() == t {
+    return if task_is_console() { cred_current_uid() } else { cred_task_uid(5 as u32) };
+  }
+  return if (t == (0 as u32)) && (cred_tty_uid(0 as u32) == UID_NOBODY) && (tty_cur() == (0 as u32)) { cred_task_uid(5 as u32) } else { cred_tty_uid(t) };
+}
 fn task_is_console() -> bool { return current_task_get() == (5 as u32); }   // task_f runs the console shell
 fn console_to_nobody() -> i64 {
   let _ = cred_set_current(UID_NOBODY, UID_NOBODY);
-  return mmio_write_u32(CONSOLE_LOGIN + 4, 0 as u32);
+  return mmio_write_u32(tty_login_base() + 4, 0 as u32);
+}
+
+// ---- tty1: the HDMI keyboard's own terminal (2026-12-04) ------------------
+// With console login on, the USB keyboard no longer types into the UART's
+// line: it has its own 127-byte line, echo (HDMI only; nothing after
+// `login `/`passwd `/`su ` is shown), login state, identity and idle
+// timeout. task_f runs its lines like tty0's, under tty1's identity, with
+// output routed to the HDMI console only (core/console.vani).
+static TTY1_LINE: [u8; 144];      // +0 line[128], +128 len, +132 ready, +136 echo state
+fn tty1_line_ready() -> u32 { return mmio_read_u32(TTY1_LINE + 132); }
+// UI task, inside a critical section. Returns what to echo: 0 nothing,
+// 1 the byte, 2 a new line, 3 erase one character.
+fn tty1_push_char(c: u32) -> u32 {
+  let s: i64 = TTY1_LINE;
+  if mmio_read_u32(s + 132) != (0 as u32) { return 0 as u32; }   // the previous line is still being run
+  let st: u32 = mmio_read_u32(s + 136);
+  let quiet: bool = st == shell_echo_state_suppress();
+  if (c == (13 as u32)) || (c == (10 as u32)) {
+    let _ = mmio_write_u32(s + 136, 0 as u32);
+    let _ = mmio_write_u32(s + 132, 1 as u32);
+    return 2 as u32;
+  }
+  let n: u32 = mmio_read_u32(s + 128);
+  if (c == (8 as u32)) || (c == (127 as u32)) {
+    if n == (0 as u32) { return 0 as u32; }
+    let _ = mmio_write_u32(s + 128, n - (1 as u32));
+    return if quiet { 0 as u32 } else { 3 as u32 };
+  }
+  if n >= (127 as u32) { return 0 as u32; }
+  let _ = mmio_write_u8(s + (n as i64), c as u8);
+  let _ = mmio_write_u32(s + 128, n + (1 as u32));
+  let _ = mmio_write_u32(s + 136, shell_echo_advance(st, c));
+  return if quiet { 0 as u32 } else { 1 as u32 };
+}
+// task_f, under fs_lock + prio_lock(2) like shell_dispatch
+fn tty1_dispatch() -> i64 {
+  let line_buf: mut ref i64 = shell_line_scratch_get();
+  let crit: u32 = dhruva_crit_enter();
+  let n: i64 = mmio_read_u32(TTY1_LINE + 128) as i64;
+  let k: i64 = 0;
+  while (k < n) && (k < 127) { let _ = buf_write_byte(line_buf, k as u32, mmio_read_u8(TTY1_LINE + k) as u32); k = k + 1; }
+  let _ = mmio_write_u32(TTY1_LINE + 128, 0 as u32);
+  let _ = mmio_write_u32(TTY1_LINE + 132, 0 as u32);
+  let _ = dhruva_crit_exit(crit);
+  if k == 0 { return 0; }
+  if cred_tty_switch(0 as u32, 1 as u32) != 0 { return 0 - 1; }   // tty0's identity saved, tty1's taken
+  let _ = mmio_write_u32(TTY_CUR, 1 as u32);
+  let _ = tty_route_set(TTY_ROUTE_HDMI);
+  let ce: i64 = shell_find_space(line_buf, 0, k);
+  let ss: i64 = ce + 1;
+  let se: i64 = shell_find_space(line_buf, ss, k);
+  if (shell_word_matches(line_buf, 0, ce, "kernelupload") == 1) && (ce < k) && (shell_word_matches(line_buf, ss, se, "net") != 1) {
+    // the raw UART upload streams read the UART, not this keyboard
+    let _ = uart_puts("kernelupload: only `kernelupload net` works from the HDMI keyboard (the other forms stream over the UART)\n");
+  } else {
+    if (CONFIG_CONSOLE_LOGIN != 1) || (console_login_gate(line_buf, k) == 0) {
+      let _ = shell_exec_line(line_buf, k);
+    }
+  }
+  let _ = uart_puts(if cred_current_uid() == (0 as u32) { "tty1# " } else { "tty1$ " });
+  let _ = tty_route_set(TTY_ROUTE_BOTH);
+  let _ = mmio_write_u32(TTY_CUR, 0 as u32);
+  let _ = cred_tty_switch(1 as u32, 0 as u32);
+  return 0;
 }
 // 0 = let the line run; 1 = handled (or refused) here
 fn console_login_gate(line_buf: mut ref i64, line_len: i64) -> i64 {
@@ -3798,40 +3879,44 @@ fn console_login_gate(line_buf: mut ref i64, line_len: i64) -> i64 {
     // one (no shared default password exists to fall back on -- the
     // person at the console chooses it). QEMU stays open (every test boots
     // a blank card), with a warning.
+    // State 3 = this terminal is setting the root password: if that
+    // succeeds it alone stays logged in (other terminals start logged out).
     let ce0: i64 = shell_find_space(line_buf, 0, line_len);
+    let ts0: i64 = ce0 + 1;
+    let te0: i64 = shell_find_space(line_buf, ts0, line_len);
+    let is_root_pw: bool = (shell_word_matches(line_buf, 0, ce0, "passwd") == 1) && (ce0 < line_len) && (user_parse(line_buf, ts0, te0) == 0);
+    if is_root_pw { let _ = mmio_write_u32(tty_login_base(), 3 as u32); }
+    if (!is_root_pw) && (mmio_read_u32(tty_login_base()) == (3 as u32)) { let _ = mmio_write_u32(tty_login_base(), 2 as u32); }
     if hardware_is_real_hw_get() == (1 as u32) {
-      let ts0: i64 = ce0 + 1;
-      let te0: i64 = shell_find_space(line_buf, ts0, line_len);
-      let is_root_pw: bool = (shell_word_matches(line_buf, 0, ce0, "passwd") == 1) && (ce0 < line_len) && (user_parse(line_buf, ts0, te0) == 0);
-      if is_root_pw { let _ = mmio_write_u32(CONSOLE_LOGIN, 2 as u32); return 0; }   // whoever sets it stays logged in
+      if is_root_pw { return 0; }
       if (shell_word_matches(line_buf, 0, ce0, "id") == 1) || (shell_word_matches(line_buf, 0, ce0, "ready") == 1) { return 0; }
       let _ = uart_puts("first boot: choose the root password first -- passwd root <password> (8+ characters; nothing you type after `passwd ` is shown)\n");
       return 1;
     }
-    if mmio_read_u32(CONSOLE_LOGIN) == (0 as u32) {
-      let _ = mmio_write_u32(CONSOLE_LOGIN, 2 as u32);
+    if mmio_read_u32(tty_login_base()) == (0 as u32) {
+      let _ = mmio_write_u32(tty_login_base(), 2 as u32);
       let _ = uart_puts("console: WARNING no root password set -- the console is open as root; `passwd root <password>` enables login\n");
     }
     return 0;
   }
-  if mmio_read_u32(CONSOLE_LOGIN) != (1 as u32) {
+  if mmio_read_u32(tty_login_base()) != (1 as u32) {
     // the console was open (no root password) and one now exists: whoever
     // just chose it stays logged in as root; login applies from the next
     // logout or idle timeout. At boot (state 0) it starts logged out.
-    let was_open: bool = mmio_read_u32(CONSOLE_LOGIN) == (2 as u32);
-    let _ = mmio_write_u32(CONSOLE_LOGIN, 1 as u32);
-    if was_open { let _ = mmio_write_u32(CONSOLE_LOGIN + 4, 1 as u32); } else { let _ = console_to_nobody(); }
+    let was_open: bool = mmio_read_u32(tty_login_base()) == (3 as u32);   // this terminal set it
+    let _ = mmio_write_u32(tty_login_base(), 1 as u32);
+    if was_open { let _ = mmio_write_u32(tty_login_base() + 4, 1 as u32); } else { let _ = console_to_nobody(); }
   }
   let ce: i64 = shell_find_space(line_buf, 0, line_len);
-  if console_logged_in() && (wrapping_sub(timer_now_us(), mmio_read_u32(CONSOLE_LOGIN + 8)) > ((CONFIG_CONSOLE_IDLE_S as u32) * (1000000 as u32))) {
+  if console_logged_in() && (wrapping_sub(timer_now_us(), mmio_read_u32(tty_login_base() + 8)) > ((CONFIG_CONSOLE_IDLE_S as u32) * (1000000 as u32))) {
     let _ = console_to_nobody();
-    let _ = seclog_event(SEC_LOGOUT, 1 as u32, 1 as u32);
+    let _ = seclog_event(SEC_LOGOUT, tty_src(), 1 as u32);
     let _ = uart_puts("console: logged out after inactivity\n");
   }
-  let _ = mmio_write_u32(CONSOLE_LOGIN + 8, timer_now_us());
+  let _ = mmio_write_u32(tty_login_base() + 8, timer_now_us());
   if shell_word_matches(line_buf, 0, ce, "logout") == 1 {
     let _ = console_to_nobody();
-    let _ = seclog_event(SEC_LOGOUT, 1 as u32, 0 as u32);
+    let _ = seclog_event(SEC_LOGOUT, tty_src(), 0 as u32);
     let _ = uart_puts("logged out\n");
     return 1;
   }
@@ -3854,17 +3939,17 @@ fn console_login_gate(line_buf: mut ref i64, line_len: i64) -> i64 {
   }
   let pw: mut ref i64 = passwd_scratch_ptr();
   let _ = shell_copy_range(line_buf, ps, pe, pw);
-  let v: i64 = auth_verify_password(uid as u32, pw, pe - ps, 1 as u32);
+  let v: i64 = auth_verify_password(uid as u32, pw, pe - ps, tty_src());
   let z: i64 = 0;
   while z < 64 { let _ = buf_write_byte(pw, z as u32, 0 as u32); z = z + 1; }
   if v == 1 {
     let _ = cred_set_current(uid as u32, uid as u32);
-    let _ = mmio_write_u32(CONSOLE_LOGIN + 4, 1 as u32);
-    let _ = seclog_event(SEC_AUTH_OK, 1 as u32, uid as u32);
+    let _ = mmio_write_u32(tty_login_base() + 4, 1 as u32);
+    let _ = seclog_event(SEC_AUTH_OK, tty_src(), uid as u32);
     let _ = uart_puts("login ok\n");
     return 1;
   }
-  if v == (0 - 2) { let _ = seclog_event(SEC_AUTH_FAIL, 1 as u32, uid as u32); }
+  if v == (0 - 2) { let _ = seclog_event(SEC_AUTH_FAIL, tty_src(), uid as u32); }
   let _ = uart_puts(if v == (0 - 1) { "login: account locked, try again later\n" } else { "login incorrect\n" });
   return 1;
 }
@@ -3963,12 +4048,19 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
   if shell_cmd_is(line_buf, cmd_end, "who") {
     // 2026-12-04: logged-in sessions. tty0 = the console (UART; the HDMI
     // keyboard feeds the same line), ssh0 = the SSH session
-    let _ = uart_puts("tty0 (console)  ");
-    if (CONFIG_CONSOLE_LOGIN == 1) && (auth_find_slot(0 as u32) >= 0) && (!console_logged_in()) {
-      let _ = uart_puts("-- logged out\n");
-    } else {
-      let _ = user_print_name(if task_is_console() { dharafs_user_get_uid() } else { cred_task_uid(5 as u32) });
-      let _ = uart_puts(if CONFIG_CONSOLE_LOGIN == 1 { "\n" } else { " (no console login on this build)\n" });
+    // tty0 = UART, tty1 = HDMI keyboard (its own login; with console
+    // login off the keyboard types into tty0)
+    let nt: u32 = if CONFIG_CONSOLE_LOGIN == 1 { 2 as u32 } else { 1 as u32 };
+    let t: u32 = 0 as u32;
+    while t < nt {
+      let _ = uart_puts(if t == (0 as u32) { "tty0 (UART)     " } else { "tty1 (keyboard) " });
+      if (CONFIG_CONSOLE_LOGIN == 1) && (auth_find_slot(0 as u32) >= 0) && (!tty_logged_in(t)) {
+        let _ = uart_puts("-- logged out\n");
+      } else {
+        let _ = user_print_name(tty_uid(t));
+        let _ = uart_puts(if CONFIG_CONSOLE_LOGIN == 1 { "\n" } else { " (no console login on this build)\n" });
+      }
+      t = t + (1 as u32);
     }
     let su: i64 = sshd_session_uid();
     if su >= 0 {

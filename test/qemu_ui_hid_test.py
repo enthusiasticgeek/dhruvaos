@@ -113,14 +113,52 @@ def main() -> int:
         results.append(("desktop framebuffer up", "display desktop " in st and "x" in st.split("display desktop ")[-1][:12], st))
 
         qmp = Qmp(qmp_path)
-        mark = len(state["buf"])
-        for k in ["u", "p", "t", "i", "m", "e", "ret"]:
-            qmp.cmd("send-key", keys=[{"type": "qcode", "data": k}])
+        # 2026-12-04: with console login on, the keyboard is its own
+        # terminal (tty1): own line, login state and identity; its output
+        # goes to the HDMI console only. Checked through side effects
+        # (files written from the keyboard) seen from the UART.
+        QC = {" ": "spc", "/": "slash", "-": "minus", ".": "dot"}
+
+        def kbd(text):
+            for ch in text:
+                k = QC.get(ch, ch.lower())
+                keys = [{"type": "qcode", "data": k}]
+                if ch.isupper():
+                    keys = [{"type": "qcode", "data": "shift"}] + keys
+                qmp.cmd("send-key", keys=keys)
+                time.sleep(0.12)
+            qmp.cmd("send-key", keys=[{"type": "qcode", "data": "ret"}])
             time.sleep(0.12)
-        got = pump(10, b"uptime", mark)
-        pump(3)
-        out = state["buf"][mark:].decode(errors="replace")
-        results.append(("USB keyboard keys reach the shell (uptime ran)", got and ("up " in out or "uptime" in out), out[-600:]))
+            pump(4)
+
+        def cmdw(line, sec=5):
+            m = len(state["buf"])
+            q.stdin.write((line + "\r").encode())
+            q.stdin.flush()
+            pump(sec)
+            return state["buf"][m:].decode(errors="replace")
+
+        mark = len(state["buf"])
+        kbd("write /kbone a")
+        out = cmdw("cat /kbone")
+        results.append(("USB keyboard lines run on tty1 (file written from the keyboard)", "a" in out and "not found" not in out.lower(), out))
+        out = cmd("passwd root Rootpass1x", b"ok", 120)
+        cmd("id", b"uid=", 20)
+        kbd("write /kbtwo b")
+        out = cmdw("cat /kbtwo")
+        results.append(("tty1 logged out once a root password exists (set from tty0)", "b" not in out.split("cat /kbtwo")[-1].replace("kbtwo", ""), out))
+        kbd("login root Rootpass1x")
+        kbd("write /kbthree c")
+        out = cmdw("cat /kbthree")
+        results.append(("tty1 login works (file written after login)", "c" in out.split("cat /kbthree")[-1].replace("kbthree", ""), out))
+        out = cmdw("who")
+        results.append(("`who` lists tty0 and tty1 with their users", "tty0 (UART)     root" in out and "tty1 (keyboard) root" in out, out))
+        kbd("logout")
+        out = cmdw("who")
+        results.append(("tty1 logout leaves tty0 logged in", "tty1 (keyboard) -- logged out" in out and "tty0 (UART)     root" in out, out))
+        uart = state["buf"][mark:].decode(errors="replace")
+        results.append(("nothing typed on the keyboard or shown on tty1 reaches the UART",
+                        "Rootpass1x" not in uart and "login required" not in uart and "login ok" not in uart and "write /kb" not in uart, uart[-800:]))
 
         for _ in range(10):
             qmp.cmd("input-send-event", events=[{"type": "rel", "data": {"axis": "x", "value": 15}},

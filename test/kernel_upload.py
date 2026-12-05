@@ -390,6 +390,8 @@ def main() -> int:
                          "board, and the retry needlessly re-streamed the full image twice)")
     ap.add_argument("--ready-timeout", type=float, default=30, help="seconds to wait for the board to answer 'ready' at all")
     ap.add_argument("--log", default="/tmp/kernel_upload_full.log", help="path to write the raw captured serial log")
+    ap.add_argument("--password-file", default="~/.config/dhruva/console_root_pw",
+                    help="root console password (file, first line); used when the board has console login on")
     ap.add_argument("--sig", default=None,
                     help="64-byte Ed25519 signature file from test/kernel_sign.py (default: <kernel_img>.sig if it "
                          "exists). Sent as kernelupload sig1/sig2 + kernelsig authorize before commit; a board "
@@ -510,6 +512,22 @@ def _attempt_upload(args, data: bytes, real_len: int, real_sha256: str) -> int:
             print("[FAIL] board never answered 'ready' -- is it powered on and already booted?")
             return 1
         print("[board ready]")
+
+        # 2026-12-04: console login (CONFIG_CONSOLE_LOGIN). `kernelupload`
+        # needs CAP_UPDATE, so log in as root first. The password is read
+        # from --password-file (default ~/.config/dhruva/console_root_pw,
+        # 0600, never in the repo); the board does not echo it.
+        pwf = os.path.expanduser(args.password_file)
+        if os.path.exists(pwf):
+            pw = open(pwf).read().strip()
+            session.send(f"login root {pw}")
+            if not session.read_until("login ok", timeout=30):
+                print("[FAIL] console login as root was refused (wrong password, or locked) -- "
+                      "the upload needs a logged-in root console")
+                print("---last output---")
+                print(session.tail_text())
+                return 1
+            print("[logged in as root]")
 
         print(f"sending 'kernelupload stream {real_len}'...")
         session.send(f"kernelupload stream {real_len}")
