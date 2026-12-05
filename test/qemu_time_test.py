@@ -177,6 +177,9 @@ def main():
         check(diff < 3 and "[NTP]" in out, f"`date` matches the host clock ({diff:.1f} s)", out)
         srv1.mode = "ahead"
         srv2.mode = "good"
+        # only the "ahead" server: the round-robin index (moved by background
+        # syncs) must not decide which server is asked first
+        cmd("ntp servers 10.0.2.2:12301", "servers:")
         out = cmd("ntp sync", "\n", 30)
         out += cmd("", "zz", 3)
         check("waiting for a second server" in out, "a 2-hour jump from one server is held", out)
@@ -185,6 +188,7 @@ def main():
         diff = abs((datetime.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=datetime.timezone.utc) - datetime.datetime.now(datetime.timezone.utc)).total_seconds()) if m else 999
         check(diff < 3, "  ... and the clock did not move", out)
         srv2.mode = "ahead"
+        cmd("ntp servers 10.0.2.2:12302", "servers:")   # a different source agreeing
         out = cmd("ntp sync", "clock set", 30)
         check("clock set" in out, "a second server agreeing applies the step", out)
         out = cmd("date", "uptime")
