@@ -302,7 +302,7 @@ fn dhruva_fatal_halt_get() -> u32 { return rt_r(V_FATAL); }
 // Stop the machine: from a USR task the halt goes through SWI #11 (a USR
 // task cannot mask the scheduler); privileged callers mask I+F here.
 fn rt_halt_forever() -> i64 {
-  if (cpu_cpsr_get() & (0x1F as u32)) == (0x10 as u32) {
+  if cpu_in_task_mode() {
     let _ = dhruva_swi_fatal_halt();
   }
   let _ = cpu_mask_if();
@@ -345,7 +345,7 @@ fn crit_prof_reset() -> i64 {
   return mmio_write_u32(CRIT_PROF + 4, 0 as u32);
 }
 fn dhruva_crit_enter() -> u32 {
-  let tok: u32 = if (cpu_cpsr_get() & (0x1F as u32)) == (0x10 as u32) { dhruva_swi_crit_enter() } else { cpu_mask_if() };
+  let tok: u32 = if cpu_in_task_mode() { dhruva_swi_crit_enter() } else { cpu_mask_if() };
   if (tok & (0x80 as u32)) == (0 as u32) {
     let _ = mmio_write_u32(CRIT_PROF, timer_now_us());   // outermost: IRQs were on
   }
@@ -359,7 +359,7 @@ fn dhruva_crit_exit(token: u32) -> i64 {
       let _ = mmio_write_u32(CRIT_PROF + 8, current_task_get());
     }
   }
-  if (cpu_cpsr_get() & (0x1F as u32)) == (0x10 as u32) {
+  if cpu_in_task_mode() {
     return dhruva_swi_crit_exit(token);
   }
   return cpu_restore_if(token);
@@ -474,7 +474,7 @@ fn dhruva_alloc_bytes(n: i64) -> mut ref i64 {
   let p: u32 = rt_heap_base() + aligned;
   let _ = rt_w(V_HEAP_USED, aligned + need);
   let _ = rt_w(V_ALLOC_COUNT, wrapping_add(rt_r(V_ALLOC_COUNT), 1 as u32));
-  if uart_cpu_is_usr() == (1 as u32) {
+  if cpu_in_task_mode() {
     // 2026-12-04 (long-uptime audit): every allocation is meant to happen
     // once; ones made by tasks after boot are recorded (tick, task, size,
     // the last 8) so a repeating one -- a leak that would exhaust the heap
@@ -532,7 +532,7 @@ fn dhruva_alloc_stack_guarded(n: i64) -> mut ref i64 {
   let used: u32 = rt_r(V_HEAP_USED);
   let aligned_abs: u32 = wrapping_add(base + used, 4095 as u32) & (0xFFFFF000 as u32);
   let guard_off: u32 = aligned_abs - base;
-  let usable_off: u32 = guard_off + (4096 as u32);
+  let usable_off: u32 = guard_off + (MEM_PAGE_BYTES as u32);
   if (need > RT_HEAP_BYTES) || (usable_off > (RT_HEAP_BYTES - need)) {
     let _ = rt_oom_fatal(need, used, 0 as u32);
   }
@@ -591,19 +591,19 @@ fn stack_scan_impl(tid: u32, which: u32, frm: u32, nwords: u32) -> i64 {
   return found;
 }
 
-// Per-task 1 MB domain (0x00A00000 + i MB): SVC stack at +0x1000 with its
+// Per-task 1 MB domain (MEM_TASK_DOMAINS + i MB): SVC stack at +0x1000 with its
 // guard page at +0; tasks 15+ fall back to the shared guarded heap.
 fn dhruva_alloc_stack_domain(n: u32, task_index: u32) -> mut ref i64 {
   if task_index > (14 as u32) {
     return dhruva_alloc_stack_guarded(n as i64);
   }
-  let domain_base: u32 = (0x00A00000 as u32) + task_index * (0x00100000 as u32);
-  if n > (0x000FF000 as u32) {
+  let domain_base: u32 = (MEM_TASK_DOMAINS as u32) + task_index * (MEM_TASK_DOMAIN_BYTES as u32);
+  if n > ((MEM_TASK_DOMAIN_BYTES - MEM_PAGE_BYTES) as u32) {   // was 0x000FF000
     let _ = rt_oom_fatal(n, 0 as u32, 0 as u32);
   }
   let _ = mmu_guard_page_install_domain(domain_base, task_index);
-  let _ = stack_paint_register(task_index, 0 as u32, domain_base + (4096 as u32), n);
-  return u32_to_ptr(domain_base + (4096 as u32));
+  let _ = stack_paint_register(task_index, 0 as u32, domain_base + (MEM_PAGE_BYTES as u32), n);
+  return u32_to_ptr(domain_base + (MEM_PAGE_BYTES as u32));
 }
 
 // USR-mode stack in the same domain at +0x80000 (guard page there).
@@ -611,13 +611,13 @@ fn dhruva_alloc_usrstack_domain(n: u32, task_index: u32) -> mut ref i64 {
   if task_index > (14 as u32) {
     return dhruva_alloc_stack_guarded(n as i64);
   }
-  let guard: u32 = (0x00A00000 as u32) + task_index * (0x00100000 as u32) + (0x00080000 as u32);
-  if n > (0x0007F000 as u32) {
+  let guard: u32 = (MEM_TASK_DOMAINS as u32) + task_index * (MEM_TASK_DOMAIN_BYTES as u32) + (MEM_TASK_USR_STACK_OFF as u32);
+  if n > ((MEM_TASK_DOMAIN_BYTES - MEM_TASK_USR_STACK_OFF - MEM_PAGE_BYTES) as u32) {   // was 0x0007F000
     let _ = rt_oom_fatal(n, 0 as u32, 0 as u32);
   }
   let _ = mmu_guard_page_install_domain(guard, task_index);
-  let _ = stack_paint_register(task_index, 1 as u32, guard + (4096 as u32), n);
-  return u32_to_ptr(guard + (4096 as u32));
+  let _ = stack_paint_register(task_index, 1 as u32, guard + (MEM_PAGE_BYTES as u32), n);
+  return u32_to_ptr(guard + (MEM_PAGE_BYTES as u32));
 }
 
 // Persistent per-call-site scratch: allocated once, zeroed on every use.
