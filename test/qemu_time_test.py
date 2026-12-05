@@ -212,6 +212,21 @@ def main():
         m3 = re.search(r"syncs (\d+)", out)
         check(m3 is not None and int(m3.group(1)) >= 3, "  ... and it succeeded", out)
 
+        # 2026-12-05: a server given by NAME (DNS through slirp's resolver)
+        # -- the hostname buffer used to overlap our MAC address
+        try:
+            socket.gethostbyname("time.cloudflare.com")
+            have_net = True
+        except OSError:
+            have_net = False
+        if have_net:
+            cmd("ntp servers time.cloudflare.com", "servers:")
+            out = cmd("ntp sync", "ntp:", 40) + cmd("", "zz", 3)
+            check("could not resolve" not in out and "clock set" in out, "server given by name: resolved and synced (via QEMU's DNS/NAT)", out)
+            cmd("ntp servers 10.0.2.2:12301 10.0.2.2:12302", "servers:")
+        else:
+            print("[SKIP] no internet on this PC: NTP-by-name check skipped")
+
         # profiling
         out = cmd("ping 10.0.2.2", "\n", 20)
         out = cmd("profile now", "recent:", 60)
