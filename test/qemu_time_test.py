@@ -196,6 +196,21 @@ def main():
         check(m2 is not None and int(m2.group(1)) >= 2, "`ntp` status counts syncs (a held round still syncs from the other, sane server)", out)
         out = cmd("seclog", "lost to ring overflow")
         check("CLOCK_SET" in out, "clock steps are audited", out)
+        # 2026-12-05: background sync while sshd is an idle listener (it
+        # holds the network; NTP used to defer forever)
+        srv1.mode = srv2.mode = "good"
+        cmd("sshd start", "sessions this boot", 20)
+        time.sleep(3)
+        before = srv1.hits + srv2.hits
+        cmd("ntp kick", "due now", 10)
+        end = time.time() + 30
+        while time.time() < end and srv1.hits + srv2.hits == before:
+            time.sleep(0.5)
+        check(srv1.hits + srv2.hits > before, "background sync runs while sshd listens (idle listener hands the network over)")
+        time.sleep(3)
+        out = cmd("ntp", "servers:")
+        m3 = re.search(r"syncs (\d+)", out)
+        check(m3 is not None and int(m3.group(1)) >= 3, "  ... and it succeeded", out)
 
         # profiling
         out = cmd("ping 10.0.2.2", "\n", 20)
