@@ -136,6 +136,14 @@ def main():
         check(rc == 0 and "uid=0" in so and "CAP_UPDATE" in so, f"ssh root@ id with key + password (rc={rc}): {so.strip()[:80]}")
         if rc != 0:
             print("---- 2FA client stderr ----\n" + "\n".join(se.splitlines()[-14:]))
+        # 2026-12-05: per-task output capture -- a command run over SSH
+        # that itself captures (the profiler's log line) must not cut off
+        # the session's output; the buffer-check probe run from sshd (task
+        # 13) must aim at another task's stack
+        rc, so, se = ssh("root", keys["root"][0], "profile now", password="Rootpw12345")
+        check(rc == 0 and "stacks (high-water" in so and "samples every" in so, "`profile now` over SSH: full output")
+        rc, so, se = ssh("root", keys["root"][0], "fault uaccess", password="Rootpw12345")
+        check(rc == 0 and "both refused" in so, "`fault uaccess` over SSH (task 13) refused")
         check("Authenticated using \"password\"" in se or "partial success" in se.lower() or "Authenticated to" in se, "two factors: publickey then password")
         if rc != 0:
             print("---- client stderr (tail) ----\n" + "\n".join(se.splitlines()[-25:]))

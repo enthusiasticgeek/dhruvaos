@@ -12,12 +12,12 @@ fn uart_putc(c: i64) -> i64 {
   // adaptation naturally re-applies correctly on its own -- doing it
   // twice would double every newline in the final printed output.
   if uart_capture_mine() {
-    let cur_len: u32 = uart_capture_get_len();
-    let cur_cap: u32 = uart_capture_get_cap();
+    let cur_len: u32 = cap_r(CAPT_LEN);
+    let cur_cap: u32 = cap_r(CAPT_CAP);
     if cur_len < cur_cap {
-      let cap_buf: mut ref i64 = uart_capture_get_buf_ptr();
+      let cap_buf: mut ref i64 = addr_ref(cap_r(CAPT_BUF) as i64);
       let _ = buf_write_byte(cap_buf, cur_len, c as u32);
-      let _ = uart_capture_set_len(cur_len + (1 as u32));
+      let _ = cap_w(CAPT_LEN, cur_len + (1 as u32));
     }
     return 0;
   }
@@ -247,22 +247,59 @@ fn uart_put_hex32_irq(v: u32) -> i64 {
 // began the capture goes into the buffer (an SSH session capturing a
 // command's output must not swallow other tasks' console lines, and they
 // must not land in the session)
-static CAPTURE_OWNER: [u8; 4];   // task + 1
+// 2026-12-05: capture state is PER TASK (it was one global: the profiler
+// formatting its log line every minute through it cut off whatever an SSH
+// command was capturing at that moment), with one level of nesting per
+// task (a command run under sshd's capture may itself capture). The global
+// uart_capture_active word stays the master switch: the fatal-exception
+// path (board vectors.S) clears it so a crash report always reaches the
+// UART.
+const CAPT_ACTIVE: i64 = 0;
+const CAPT_BUF: i64 = 4;
+const CAPT_LEN: i64 = 8;
+const CAPT_CAP: i64 = 12;
+const CAPT_SAVED: i64 = 16;      // +16 saved flag, +20 buf, +24 len, +28 cap
+static CAPT_TAB: [u8; 544];      // 17 slots (16 tasks + boot context) x 32 bytes
+fn capt_slot() -> i64 {
+  let t: u32 = current_task_get();
+  return CAPT_TAB + ((if t < (16 as u32) { t } else { 16 as u32 }) as i64) * 32;
+}
+#[inline]
+fn cap_r(o: i64) -> u32 { return mmio_read_u32(capt_slot() + o); }
+#[inline]
+fn cap_w(o: i64, v: u32) -> i64 { return mmio_write_u32(capt_slot() + o, v); }
 fn uart_capture_mine() -> bool {
-  return (uart_capture_get_active() == (1 as u32)) && (mmio_read_u32(CAPTURE_OWNER) == wrapping_add(current_task_get(), 1 as u32));
+  return (uart_capture_get_active() == (1 as u32)) && (cap_r(CAPT_ACTIVE) == (1 as u32));
 }
 fn uart_capture_begin(buf: mut ref i64, cap: u32) -> i64 {
-  let _ = mmio_write_u32(CAPTURE_OWNER, wrapping_add(current_task_get(), 1 as u32));
-  let _ = uart_capture_set_buf_ptr(buf);
-  let _ = uart_capture_set_cap(cap);
-  let _ = uart_capture_set_len(0 as u32);
+  let e: i64 = capt_slot();
+  if mmio_read_u32(e + CAPT_ACTIVE) == (1 as u32) {
+    // nested: keep the outer capture to resume at uart_capture_end
+    let _ = mmio_write_u32(e + CAPT_SAVED + 4, mmio_read_u32(e + CAPT_BUF));
+    let _ = mmio_write_u32(e + CAPT_SAVED + 8, mmio_read_u32(e + CAPT_LEN));
+    let _ = mmio_write_u32(e + CAPT_SAVED + 12, mmio_read_u32(e + CAPT_CAP));
+    let _ = mmio_write_u32(e + CAPT_SAVED, 1 as u32);
+  }
+  let _ = mmio_write_u32(e + CAPT_BUF, ref_addr(buf) as u32);
+  let _ = mmio_write_u32(e + CAPT_CAP, cap);
+  let _ = mmio_write_u32(e + CAPT_LEN, 0 as u32);
+  let _ = mmio_write_u32(e + CAPT_ACTIVE, 1 as u32);
   let _ = uart_capture_set_active(1 as u32);
   return 0;
 }
 
 fn uart_capture_end() -> i64 {
-  let _ = uart_capture_set_active(0 as u32);
-  return uart_capture_get_len() as i64;
+  let e: i64 = capt_slot();
+  let n: i64 = mmio_read_u32(e + CAPT_LEN) as i64;
+  if mmio_read_u32(e + CAPT_SAVED) == (1 as u32) {
+    let _ = mmio_write_u32(e + CAPT_BUF, mmio_read_u32(e + CAPT_SAVED + 4));
+    let _ = mmio_write_u32(e + CAPT_LEN, mmio_read_u32(e + CAPT_SAVED + 8));
+    let _ = mmio_write_u32(e + CAPT_CAP, mmio_read_u32(e + CAPT_SAVED + 12));
+    let _ = mmio_write_u32(e + CAPT_SAVED, 0 as u32);
+  } else {
+    let _ = mmio_write_u32(e + CAPT_ACTIVE, 0 as u32);
+  }
+  return n;
 }
 
 // Task #357 (adopts boot/dma_uart_state.S's own proven-but-previously-
