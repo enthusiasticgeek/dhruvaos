@@ -254,6 +254,8 @@ swi_entry_skip_usr_sp_capture:
     beq swi_do_cred_op
     cmp r7, #14
     beq swi_do_gpio_bb
+    cmp r7, #15
+    beq swi_do_stack_scan
     b swi_return_to_usr        /* unknown syscall number -- no-op,
                                * fall straight through to the restore
                                * rather than doing anything undefined */
@@ -304,8 +306,32 @@ swi_do_prio_unlock:
  * others' -- left unmeasured here deliberately; a future round can add
  * its own dedicated counters (mirroring swi_fast_worst_us's own
  * pattern) if this trap's own overhead ever needs the same scrutiny. */
+/* 2026-12-05: #5/#6 take a 512-byte buffer pointer from the task and use it
+ * in privileged mode -- checked first (uaccess_ok: the task's own memory
+ * only), or the SD card could be made to write over the MMU tables or the
+ * credential table. A refused call returns -1 and is counted. */
 swi_do_sd_fill_fifo:
+    push {r0-r3}
+    mov r1, #512
+    mov r2, #0                     /* the kernel READS the task's buffer */
+    bl uaccess_ok
+    mov r12, r0
+    pop {r0-r3}
+    cmp r12, #0
+    beq swi_uaccess_refused_5
     bl sdhost_fill_fifo_from_buffer_impl
+    b swi_return_to_usr
+swi_uaccess_refused_5:
+    mov r1, r0
+    mov r0, #5
+    b swi_uaccess_refused
+swi_uaccess_refused_6:
+    mov r1, r0
+    mov r0, #6
+swi_uaccess_refused:
+    bl uaccess_denied_note
+    mvn r0, #0                     /* -1 */
+    mvn r1, #0
     b swi_return_to_usr
 
 /* Syscall #6 (2026-09-25, 30th SD round): sdhost_drain_fifo_to_buffer
@@ -323,6 +349,14 @@ swi_do_sd_fill_fifo:
  * fix relies on. Not bracketed by swi_fast_measure_start/_end for the
  * same reason syscall #5 isn't -- see that syscall's own comment. */
 swi_do_sd_drain_fifo:
+    push {r0-r3}
+    mov r1, #512
+    mov r2, #1                     /* the kernel WRITES the task's buffer */
+    bl uaccess_ok
+    mov r12, r0
+    pop {r0-r3}
+    cmp r12, #0
+    beq swi_uaccess_refused_6
     bl sdhost_drain_fifo_to_buffer_impl
     b swi_return_to_usr
 
@@ -339,6 +373,13 @@ swi_do_cred_op:
  * returning here). */
 swi_do_gpio_bb:
     bl gpio_bb_impl
+    b swi_return_to_usr
+
+/* Syscall #15 (2026-12-05): stack_scan_call(task, which, from, nwords) --
+ * read part of a task stack for its high-water mark (core/runtime.vani
+ * stack_scan_impl opens all MMU domains for the duration, IRQs masked). */
+swi_do_stack_scan:
+    bl stack_scan_impl
     b swi_return_to_usr
 
 /* Syscall #8 (2026-11-27): dhruva_stack_cache_set -- toggles data

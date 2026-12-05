@@ -41,6 +41,49 @@ ISN is not random (no RNG200 driver yet) and there is no IPv4 header
 checksum check; 4 boot self-tests already failing before 2026-11-26
 (FW rule matching, FW egress, TCP header/SYN, TCP lifecycle).
 
+## Languages and locales (2026-12-05 -- planned, not started)
+
+Goal: every user-visible surface (shell messages, `date`, the HDMI console,
+logs meant for people, the docs) can be read in the user's language, with
+local number/date conventions -- Indian subcontinent first, then global.
+Kernel logs and machine-parsed lines stay ASCII/English (stable for tools).
+
+Order:
+1. **Indian subcontinent (phase 1):** Hindi (hi, Devanagari), Bengali (bn),
+   Tamil (ta), Telugu (te), Marathi (mr, Devanagari), Gujarati (gu),
+   Kannada (kn), Malayalam (ml), Punjabi (pa, Gurmukhi; pa-Arab Shahmukhi),
+   Odia (or), Urdu (ur, Nastaliq/Arabic script, right-to-left), Assamese
+   (as), Nepali (ne), Sinhala (si), Sanskrit (sa), Konkani, Maithili,
+   Santali (Ol Chiki), Kashmiri, Sindhi, Dogri, Manipuri (Meitei Mayek),
+   Bodo -- the 22 scheduled languages plus neighbours (Nepali, Sinhala,
+   Dhivehi/Thaana, Dzongkha/Tibetan). Indian numbering (lakh/crore digit
+   grouping: 12,34,567), native digits (०-९, ০-৯, ௦-௯ ...) as an option,
+   Indian national calendar (Saka) next to Gregorian in `date`.
+2. **Global (phase 2):** CLDR-driven: the UN languages (ar, zh, en, fr, ru,
+   es), then by speaker count (pt, ja, de, id, ko, tr, vi, fa, sw, ...).
+   Right-to-left (ar, he, fa, ur) and CJK wide characters.
+
+Pieces:
+* Message catalogs: every user-facing string gets an ID; per-language
+  catalogs (`/locale/<lang>/messages`, UTF-8) loaded from DharaFS; fallback
+  to English per string; `locale <lang>` per user (stored with the user).
+  vani's multilingual keywords (the compiler already ships translated
+  keyword tables) cover the *language*, this covers the *OS text*.
+* Text rendering on HDMI: UTF-8 decode, a font with the needed scripts
+  (Noto, subset per language to fit RAM), and complex-script shaping for
+  Indic scripts (conjuncts, matras, reordering -- HarfBuzz-equivalent rules
+  in vani) and bidi for Urdu/Arabic. The UART console passes UTF-8 through
+  (the terminal renders it).
+* Input: keyboard layouts (InScript for Indic scripts, phonetic/ITRANS
+  transliteration as an alternative), selectable per tty.
+* Formatting: CLDR data for date/time patterns, digit grouping, decimal
+  separators, weekday/month names; time zones already in core/clock.vani
+  (extend the built-in name table from the IANA database).
+* Collation/sorting for `ls` and user-visible lists (CLDR root collation +
+  tailorings).
+* Tests: catalog completeness per language, round-trip UTF-8, golden
+  renders of shaped text, Indian digit grouping.
+
 ## Storage & USB portability (Pi 4 / Pi 5 / Compute Module)
 
 The filesystem layer below is named **DharaFS** ("dhara" — धर,

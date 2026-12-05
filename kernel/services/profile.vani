@@ -1,0 +1,217 @@
+// kernel/services/profile.vani -- memory and network profiling (2026-12-05).
+//
+// Every PROFILE period (default 60 s, `profile period <s>`), from task_e:
+//   * heap bytes used, allocations (total, and by tasks after boot), DMA pool;
+//   * every task's stack high-water mark, kernel-mode and user-mode stack
+//     (exact: each stack is filled with STACK_PAINT at creation and the
+//     deepest overwritten word is found, core/runtime.vani);
+//   * network frames/bytes sent and received (net/core.vani).
+// Samples go to a RAM ring (the last 32, `profile`); a line is appended to
+// /logs/profile (rotated, 4 x 4 KB) whenever the heap or any stack grew,
+// and every 10th sample otherwise. Each line is stamped with the wall
+// clock (UTC, once NTP or an RTC has set it) or "+<seconds since boot>".
+// Growth of the heap after boot or of a stack is the early warning for a
+// leak or an overflow long before either hurts.
+
+const PROF_RING_N: i64 = 32;
+const PROF_SCAN_WORDS: u32 = 256;        // per privileged step (~12 us with IRQs masked)
+static PROF: [u8; 64];
+// +0 period s, +4 next due (uptime s), +8 samples, +12 last heap used,
+// +16 last alloc count, +20 pending line length, +24 grew flag
+static PROF_RING: [u8; 1024];            // 32 x 32 bytes
+// entry: +0 uptime s, +4 wall s (low 32 bits, 0 = unknown), +8 heap used,
+// +12 allocations, +16 tx frames, +20 rx frames, +24 deepest stack (% x 100),
+// +28 deepest stack's task*2+which
+static PROF_LINE: [u8; 512];
+
+fn prof_r(o: i64) -> u32 { return mmio_read_u32(PROF + o); }
+fn prof_w(o: i64, v: u32) -> i64 { return mmio_write_u32(PROF + o, v); }
+fn profile_init() -> i64 { let _ = prof_w(0, 60 as u32); return prof_w(4, 30 as u32); }
+fn profile_set_period(s: u32) -> i64 { return prof_w(0, if s < (5 as u32) { 5 as u32 } else { s }); }
+
+// exact high-water mark (bytes used) of one stack; 0 if not registered
+fn prof_scan_stack(t: u32, w: u32) -> u32 {
+  let size: u32 = stack_reg_size(t, w);
+  if size == (0 as u32) { return 0 as u32; }
+  let words: u32 = size / (4 as u32);
+  let i: u32 = 0 as u32;
+  let found: i64 = 0 - 1;
+  while (i < words) && (found < 0) {
+    let r: i64 = stack_scan_call(t, w, i, PROF_SCAN_WORDS);
+    if r == (0 - 2) { return 0 as u32; }
+    if r >= 0 { found = r; }
+    i = i + PROF_SCAN_WORDS;
+  }
+  let used: u32 = if found < 0 { 0 as u32 } else { size - (found as u32) * (4 as u32) };
+  let e: i64 = stack_reg(t, w);
+  let prev: u32 = mmio_read_u32(e + 8);
+  if used > prev {
+    let _ = mmio_write_u32(e + 8, used);
+    if prev != (0 as u32) { let _ = prof_w(24, 1 as u32); }   // growth after the first measurement
+  }
+  return used;
+}
+
+fn prof_task_name(t: u32) -> Str { return task_label(t as i64); }
+
+// one sample (task_e, no locks held); formats the log line if due
+fn profile_sample() -> i64 {
+  let deep_pct: u32 = 0 as u32;
+  let deep_id: u32 = 0 as u32;
+  for t from 0 to 16 {
+    for w from 0 to 2 {
+      let used: u32 = prof_scan_stack(t as u32, w as u32);
+      let size: u32 = stack_reg_size(t as u32, w as u32);
+      if size > (0 as u32) {
+        let pct: u32 = ((used as i64) * 10000 / (size as i64)) as u32;
+        if pct > deep_pct { deep_pct = pct; deep_id = (t as u32) * (2 as u32) + (w as u32); }
+      }
+    }
+  }
+  let heap: u32 = dhruva_heap_used_bytes() as u32;
+  let allocs: u32 = dhruva_alloc_count_get() as u32;
+  let heap_grew: bool = (prof_r(8) != (0 as u32)) && (heap > prof_r(12));
+  let n: u32 = prof_r(8);
+  let e: i64 = PROF_RING + ((n as i64) % PROF_RING_N) * 32;
+  let up: u32 = (uptime_us64() / 1000000) as u32;
+  let ws: i64 = wall_unix_s();
+  let _ = mmio_write_u32(e, up);
+  let _ = mmio_write_u32(e + 4, if ws < 0 { 0 as u32 } else { (ws & 0xFFFFFFFF) as u32 });
+  let _ = mmio_write_u32(e + 8, heap);
+  let _ = mmio_write_u32(e + 12, allocs);
+  let _ = mmio_write_u32(e + 16, net_prof_frames(false));
+  let _ = mmio_write_u32(e + 20, net_prof_frames(true));
+  let _ = mmio_write_u32(e + 24, deep_pct);
+  let _ = mmio_write_u32(e + 28, deep_id);
+  let grew: bool = heap_grew || (prof_r(24) == (1 as u32));
+  let log_due: bool = grew || ((n % (10 as u32)) == (0 as u32));
+  if log_due && (prof_r(20) == (0 as u32)) {
+    // format through the per-task output capture
+    let lb: mut ref i64 = addr_ref(PROF_LINE);
+    let _ = uart_capture_begin(lb, 500 as u32);
+    let _ = clock_print_stamp();
+    let _ = uart_puts(" heap=");
+    let _ = uart_put_i64(heap as i64);
+    if heap_grew { let _ = uart_puts("(+"); let _ = uart_put_i64((heap - prof_r(12)) as i64); let _ = uart_puts(")"); }
+    let _ = uart_puts(" allocs=");
+    let _ = uart_put_i64(allocs as i64);
+    let _ = uart_puts(" late=");
+    let _ = uart_put_i64(alloc_late_count() as i64);
+    let _ = uart_puts(" dma=");
+    let _ = uart_put_i64(dma_pool_used_bytes());
+    let _ = uart_puts(" tx=");
+    let _ = uart_put_i64(net_prof_frames(false) as i64);
+    let _ = uart_puts("/");
+    let _ = uart_put_i64(net_prof_bytes(false));
+    let _ = uart_puts("B rx=");
+    let _ = uart_put_i64(net_prof_frames(true) as i64);
+    let _ = uart_puts("/");
+    let _ = uart_put_i64(net_prof_bytes(true));
+    let _ = uart_puts("B stack-max=");
+    let _ = uart_puts(prof_task_name(deep_id / (2 as u32)));
+    let _ = uart_puts(if (deep_id & (1 as u32)) == (1 as u32) { "/user " } else { "/kernel " });
+    let _ = uart_put_i64((deep_pct / (100 as u32)) as i64);
+    let _ = uart_puts("%");
+    if prof_r(24) == (1 as u32) { let _ = uart_puts(" STACK-GREW"); }
+    let _ = uart_puts("\n");
+    let len: i64 = uart_capture_end();
+    let _ = prof_w(20, len as u32);
+  }
+  let _ = prof_w(24, 0 as u32);
+  let _ = prof_w(12, heap);
+  let _ = prof_w(16, allocs);
+  return prof_w(8, n + (1 as u32));
+}
+
+// task_e, every pass, no locks held: keeps the 64-bit clock running and
+// takes a sample when due
+fn profile_tick() -> i64 {
+  let _ = clock_keepalive();
+  let up: u32 = (uptime_us64() / 1000000) as u32;
+  if up < prof_r(4) { return 0; }
+  let _ = prof_w(4, up + prof_r(0));
+  return profile_sample();
+}
+// task_e, FS lock held: persist the pending line
+fn profile_flush() -> i64 {
+  let len: u32 = prof_r(20);
+  if len == (0 as u32) { return 0; }
+  let nb: mut ref i64 = addr_ref(PROF_LINE + 504);
+  let _ = str_copy_to_buf("profile", nb);
+  let _ = dharafs_log_append_raw(nb, 7, addr_ref(PROF_LINE), len as i64, 0 as u32, 0 as u32, 0x1A4 as u32, 4096, 4);
+  return prof_w(20, 0 as u32);
+}
+
+// `profile`: stacks, heap, network, recent samples
+fn profile_print() -> i64 {
+  let _ = uart_puts("time: ");
+  let _ = clock_print_stamp();
+  let _ = uart_puts("  uptime ");
+  let _ = clock_print_uptime(uptime_us64());
+  let _ = uart_puts("\nheap: ");
+  let _ = uart_put_i64(dhruva_heap_used_bytes());
+  let _ = uart_puts(" bytes, ");
+  let _ = uart_put_i64(dhruva_alloc_count_get());
+  let _ = uart_puts(" allocations (");
+  let _ = uart_put_i64(alloc_late_count() as i64);
+  let _ = uart_puts(" by tasks after boot -- `heap` lists them); DMA pool ");
+  let _ = uart_put_i64(dma_pool_used_bytes());
+  let _ = uart_puts(" bytes\nnet: tx ");
+  let _ = uart_put_i64(net_prof_frames(false) as i64);
+  let _ = uart_puts(" frames / ");
+  let _ = uart_put_i64(net_prof_bytes(false));
+  let _ = uart_puts(" B, rx ");
+  let _ = uart_put_i64(net_prof_frames(true) as i64);
+  let _ = uart_puts(" frames / ");
+  let _ = uart_put_i64(net_prof_bytes(true));
+  let _ = uart_puts(" B\nstacks (high-water / size, bytes; measured at the last sample):\n  task          user                kernel\n");
+  for t from 0 to 16 {
+    let us: u32 = stack_reg_size(t as u32, 1 as u32);
+    let ks: u32 = stack_reg_size(t as u32, 0 as u32);
+    if (us > (0 as u32)) || (ks > (0 as u32)) {
+      let _ = uart_puts("  ");
+      let _ = uart_put_i64(t as i64);
+      let _ = uart_puts(if t < 10 { "  " } else { " " });
+      let nm: Str = prof_task_name(t as u32);
+      let _ = uart_puts(nm);
+      let pad: i64 = 10 - str_len_bytes(nm);
+      while pad > 0 { let _ = uart_putc(32); pad = pad - 1; }
+      let _ = uart_put_i64(stack_reg_hwm(t as u32, 1 as u32) as i64);
+      let _ = uart_puts(" / ");
+      let _ = uart_put_i64(us as i64);
+      let _ = uart_puts("     ");
+      let _ = uart_put_i64(stack_reg_hwm(t as u32, 0 as u32) as i64);
+      let _ = uart_puts(" / ");
+      let _ = uart_put_i64(ks as i64);
+      let _ = uart_puts("\n");
+    }
+  }
+  let n: i64 = prof_r(8) as i64;
+  let _ = uart_puts("samples every ");
+  let _ = uart_put_i64(prof_r(0) as i64);
+  let _ = uart_puts(" s (");
+  let _ = uart_put_i64(n);
+  let _ = uart_puts(" so far; log: /logs/profile-*.log), recent:\n  uptime_s  heap  allocs  tx_frames  rx_frames  deepest_stack%\n");
+  let shown: i64 = if n < 8 { n } else { 8 };
+  let k: i64 = n - shown;
+  while k < n {
+    let e: i64 = PROF_RING + (k % PROF_RING_N) * 32;
+    let _ = uart_puts("  ");
+    let _ = uart_put_i64(mmio_read_u32(e) as i64);
+    let _ = uart_puts("  ");
+    let _ = uart_put_i64(mmio_read_u32(e + 8) as i64);
+    let _ = uart_puts("  ");
+    let _ = uart_put_i64(mmio_read_u32(e + 12) as i64);
+    let _ = uart_puts("  ");
+    let _ = uart_put_i64(mmio_read_u32(e + 16) as i64);
+    let _ = uart_puts("  ");
+    let _ = uart_put_i64(mmio_read_u32(e + 20) as i64);
+    let _ = uart_puts("  ");
+    let _ = uart_put_i64((mmio_read_u32(e + 24) / (100 as u32)) as i64);
+    let _ = uart_puts(" (");
+    let _ = uart_puts(prof_task_name(mmio_read_u32(e + 28) / (2 as u32)));
+    let _ = uart_puts(")\n");
+    k = k + 1;
+  }
+  return 0;
+}

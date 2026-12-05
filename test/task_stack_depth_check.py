@@ -68,7 +68,7 @@ def main() -> int:
     try:
         proc = subprocess.run(
             [VANIC, "stack-depth", SOURCE, "--format=json"],
-            capture_output=True, text=True, check=True, timeout=120,
+            capture_output=True, text=True, check=True, timeout=600,   # 2026-12-05: ~2 min at 4 cores now; 120 s was too tight
         )
     except subprocess.CalledProcessError as e:
         print("ERROR: task_stack_depth_check: vanic stack-depth itself failed:")

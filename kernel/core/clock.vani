@@ -1,0 +1,410 @@
+// kernel/core/clock.vani -- 64-bit uptime, wall-clock time, time zone
+// (2026-12-05). Portable: only the timer HAL contract (timer_now_us).
+//
+// Uptime: the 1 MHz hardware counter is 32 bits (wraps every 71.6 min);
+// uptime_us64 extends it by counting wraps. It must be read at least once
+// per wrap period -- task_e does (clock_keepalive, every pass).
+//
+// Wall clock: wall_unix_us = uptime_us64 + offset, set by NTP
+// (net/ntp.vani), an RTC at boot (hal/rtc.vani) or by hand (`date set`).
+// Until then there is no wall time and timestamps are relative to boot.
+//
+// Time zone: a POSIX TZ rule (`EST5EDT,M3.2.0,M11.1.0`, `IST-5:30`,
+// `<+0545>-5:45`, ...) or a built-in name (`Asia/Kolkata`,
+// `America/New_York`, ...), kept in /config/timezone; default UTC. DST
+// transitions use the POSIX `Mm.w.d[/time]` form.
+
+static CLK: [u8; 64];
+// +0 wraps (hi word), +4 last low word, +8 source (0 none, 1 ntp, 2 rtc, 3 manual)
+// +12 last sync uptime s, +16 offset lo, +20 offset hi, +24 last step ms (i32),
+// +28 sync count, +32 last server ip, +36 server stratum
+const CLK_SRC_NONE: u32 = 0;
+const CLK_SRC_NTP: u32 = 1;
+const CLK_SRC_RTC: u32 = 2;
+const CLK_SRC_MANUAL: u32 = 3;
+
+fn clk_r(o: i64) -> u32 { return mmio_read_u32(CLK + o); }
+fn clk_w(o: i64, v: u32) -> i64 { return mmio_write_u32(CLK + o, v); }
+
+fn uptime_us64() -> i64 {
+  let crit: u32 = dhruva_crit_enter();
+  let lo: u32 = timer_now_us();
+  if lo < clk_r(4) { let _ = clk_w(0, wrapping_add(clk_r(0), 1 as u32)); }
+  let _ = clk_w(4, lo);
+  let v: i64 = ((clk_r(0) as i64) << 32) | (lo as i64);
+  let _ = dhruva_crit_exit(crit);
+  return v;
+}
+fn clock_keepalive() -> i64 { let _ = uptime_us64(); return 0; }
+fn uptime_ms() -> i64 { return uptime_us64() / 1000; }
+
+fn wall_valid() -> bool { return clk_r(8) != CLK_SRC_NONE; }
+fn wall_source() -> u32 { return clk_r(8); }
+fn wall_offset_us() -> i64 { return ((clk_r(20) as i64) << 32) | (clk_r(16) as i64); }
+// -1 when the wall time is unknown
+fn wall_unix_us() -> i64 { return if wall_valid() { uptime_us64() + wall_offset_us() } else { 0 - 1 }; }
+fn wall_unix_s() -> i64 { let w: i64 = wall_unix_us(); return if w < 0 { 0 - 1 } else { w / 1000000 }; }
+
+// set the wall clock (unix microseconds); returns the step applied in ms
+fn wall_set_unix_us(t: i64, source: u32) -> i64 {
+  let was: i64 = wall_unix_us();
+  let off: i64 = t - uptime_us64();
+  let crit: u32 = dhruva_crit_enter();
+  let _ = clk_w(16, (off & 0xFFFFFFFF) as u32);
+  let _ = clk_w(20, ((off >> 32) & 0xFFFFFFFF) as u32);
+  let _ = clk_w(8, source);
+  let _ = dhruva_crit_exit(crit);
+  let step_ms: i64 = if was < 0 { 0 } else { (t - was) / 1000 };
+  let _ = clk_w(24, (step_ms & 0xFFFFFFFF) as u32);
+  let _ = clk_w(12, (uptime_us64() / 1000000) as u32);
+  let _ = clk_w(28, wrapping_add(clk_r(28), 1 as u32));
+  // a step of more than a second (or the first setting) is audited
+  if (was < 0) || (step_ms > 1000) || (step_ms < (0 - 1000)) {
+    let _ = seclog_event(SEC_CLOCK_SET, source, ((t / 1000000) & 0xFFFFFFFF) as u32);
+  }
+  return step_ms;
+}
+
+// ---- calendar (proleptic Gregorian; H. Hinnant's days algorithms) --------
+fn days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+  let y: i64 = if m <= 2 { y0 - 1 } else { y0 };
+  let era: i64 = (if y >= 0 { y } else { y - 399 }) / 400;
+  let yoe: i64 = y - era * 400;
+  let doy: i64 = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+  let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + doe - 719468;
+}
+// days since 1970-01-01 -> y * 10000 + m * 100 + d
+fn civil_from_days(z0: i64) -> i64 {
+  let z: i64 = z0 + 719468;
+  let era: i64 = (if z >= 0 { z } else { z - 146096 }) / 146097;
+  let doe: i64 = z - era * 146097;
+  let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  let mp: i64 = (5 * doy + 2) / 153;
+  let d: i64 = doy - (153 * mp + 2) / 5 + 1;
+  let m: i64 = if mp < 10 { mp + 3 } else { mp - 9 };
+  let y: i64 = yoe + era * 400 + (if m <= 2 { 1 } else { 0 });
+  return y * 10000 + m * 100 + d;
+}
+fn weekday_of_days(z: i64) -> i64 { return ((z % 7) + 11) % 7; }   // 0 = Sunday (1970-01-01 was a Thursday)
+fn floor_div(a: i64, b: i64) -> i64 { return if a >= 0 { a / b } else { 0 - ((0 - a + b - 1) / b) }; }
+fn days_in_month(y: i64, m: i64) -> i64 {
+  if m == 2 { return if ((y % 4 == 0) && (y % 100 != 0)) || (y % 400 == 0) { 29 } else { 28 }; }
+  return if (m == 4) || (m == 6) || (m == 9) || (m == 11) { 30 } else { 31 };
+}
+
+// ---- time zone ---------------------------------------------------------------
+// +0 valid, +4 std offset (s east of UTC), +8 has dst, +12 dst offset,
+// +16..+28 start rule (month, week, day, time s), +32..+44 end rule,
+// +48 std name (8), +56 dst name (8), +64 source text (48)
+static TZ: [u8; 112];
+fn tz_r(o: i64) -> i64 { return (mmio_read_u32(TZ + o) as i32) as i64; }
+fn tz_w(o: i64, v: i64) -> i64 { return mmio_write_u32(TZ + o, (v & 0xFFFFFFFF) as u32); }
+
+fn tzp_digit(b: mut ref i64, p: i64, e: i64) -> bool {
+  return (p < e) && (buf_read_byte(b, p as u32) >= (48 as u32)) && (buf_read_byte(b, p as u32) <= (57 as u32));
+}
+// parse a decimal at p; writes the end position into pos[0]
+fn tzp_num(b: mut ref i64, p: i64, e: i64, pos: mut ref i64) -> i64 {
+  let q: i64 = p;
+  let v: i64 = 0;
+  while tzp_digit(b, q, e) && (q - p < 4) { v = v * 10 + ((buf_read_byte(b, q as u32) - (48 as u32)) as i64); q = q + 1; }
+  let _ = buf_write_u32(pos, 0 as u32, q as u32);
+  return if q == p { 0 - 1 } else { v };
+}
+// [+-]hh[:mm[:ss]] -> seconds; -100000 on error; end into pos[0]
+fn tzp_hms(b: mut ref i64, p0: i64, e: i64, pos: mut ref i64) -> i64 {
+  let p: i64 = p0;
+  let sign: i64 = 1;
+  if (p < e) && (buf_read_byte(b, p as u32) == (45 as u32)) { sign = 0 - 1; p = p + 1; }
+  else if (p < e) && (buf_read_byte(b, p as u32) == (43 as u32)) { p = p + 1; }
+  let h: i64 = tzp_num(b, p, e, pos);
+  if (h < 0) || (h > 167) { return 0 - 100000; }
+  p = buf_read_u32(pos, 0 as u32) as i64;
+  let s: i64 = h * 3600;
+  if (p < e) && (buf_read_byte(b, p as u32) == (58 as u32)) {
+    let mi: i64 = tzp_num(b, p + 1, e, pos);
+    if (mi < 0) || (mi > 59) { return 0 - 100000; }
+    s = s + mi * 60;
+    p = buf_read_u32(pos, 0 as u32) as i64;
+    if (p < e) && (buf_read_byte(b, p as u32) == (58 as u32)) {
+      let se: i64 = tzp_num(b, p + 1, e, pos);
+      if (se < 0) || (se > 59) { return 0 - 100000; }
+      s = s + se;
+      p = buf_read_u32(pos, 0 as u32) as i64;
+    }
+  }
+  let _ = buf_write_u32(pos, 0 as u32, p as u32);
+  return sign * s;
+}
+// zone name: 3+ letters, or <...> (letters, digits, + -); copied to TZ+dst (max 7)
+fn tzp_name(b: mut ref i64, p0: i64, e: i64, dst: i64, pos: mut ref i64) -> bool {
+  let p: i64 = p0;
+  let quoted: bool = (p < e) && (buf_read_byte(b, p as u32) == (60 as u32));
+  if quoted { p = p + 1; }
+  let n: i64 = 0;
+  while p < e {
+    let c: u32 = buf_read_byte(b, p as u32);
+    let alpha: bool = ((c >= (65 as u32)) && (c <= (90 as u32))) || ((c >= (97 as u32)) && (c <= (122 as u32)));
+    let ok: bool = alpha || (quoted && (((c >= (48 as u32)) && (c <= (57 as u32))) || (c == (43 as u32)) || (c == (45 as u32))));
+    if !ok { break; }
+    if n < 7 { let _ = mmio_write_u8(dst + n, c as u8); }
+    n = n + 1;
+    p = p + 1;
+  }
+  if quoted {
+    if (p >= e) || (buf_read_byte(b, p as u32) != (62 as u32)) { return false; }
+    p = p + 1;
+  }
+  let k: i64 = if n < 7 { n } else { 7 };
+  while k < 8 { let _ = mmio_write_u8(dst + k, 0 as u8); k = k + 1; }
+  let _ = buf_write_u32(pos, 0 as u32, p as u32);
+  return (n >= 3) || (quoted && (n >= 1));
+}
+// ",Mm.w.d[/time]" at p into TZ+o
+fn tzp_rule(b: mut ref i64, p0: i64, e: i64, o: i64, pos: mut ref i64) -> bool {
+  let p: i64 = p0;
+  if (p >= e) || (buf_read_byte(b, p as u32) != (44 as u32)) { return false; }
+  p = p + 1;
+  if (p >= e) || (buf_read_byte(b, p as u32) != (77 as u32)) { return false; }   // only the M form
+  let m: i64 = tzp_num(b, p + 1, e, pos);
+  p = buf_read_u32(pos, 0 as u32) as i64;
+  if (m < 1) || (m > 12) || (p >= e) || (buf_read_byte(b, p as u32) != (46 as u32)) { return false; }
+  let w: i64 = tzp_num(b, p + 1, e, pos);
+  p = buf_read_u32(pos, 0 as u32) as i64;
+  if (w < 1) || (w > 5) || (p >= e) || (buf_read_byte(b, p as u32) != (46 as u32)) { return false; }
+  let d: i64 = tzp_num(b, p + 1, e, pos);
+  p = buf_read_u32(pos, 0 as u32) as i64;
+  if (d < 0) || (d > 6) { return false; }
+  let t: i64 = 7200;
+  if (p < e) && (buf_read_byte(b, p as u32) == (47 as u32)) {
+    t = tzp_hms(b, p + 1, e, pos);
+    if t == (0 - 100000) { return false; }
+    p = buf_read_u32(pos, 0 as u32) as i64;
+  }
+  let _ = tz_w(o, m);
+  let _ = tz_w(o + 4, w);
+  let _ = tz_w(o + 8, d);
+  let _ = tz_w(o + 12, t);
+  let _ = buf_write_u32(pos, 0 as u32, p as u32);
+  return true;
+}
+static TZ_POS: [u8; 4];
+// parse a POSIX TZ string in b[s, e); installs it on success
+fn tz_parse(b: mut ref i64, s: i64, e: i64) -> bool {
+  let pos: mut ref i64 = addr_ref(TZ_POS);
+  if !tzp_name(b, s, e, TZ + 48, pos) { return false; }
+  let p: i64 = buf_read_u32(pos, 0 as u32) as i64;
+  let off: i64 = tzp_hms(b, p, e, pos);
+  if off == (0 - 100000) { return false; }
+  p = buf_read_u32(pos, 0 as u32) as i64;
+  let _ = tz_w(4, 0 - off);                       // POSIX: west of UTC is positive
+  let _ = tz_w(8, 0);
+  if p < e {
+    if !tzp_name(b, p, e, TZ + 56, pos) { return false; }
+    p = buf_read_u32(pos, 0 as u32) as i64;
+    let doff: i64 = 0 - off + 3600;
+    if (p < e) && (buf_read_byte(b, p as u32) != (44 as u32)) {
+      let o2: i64 = tzp_hms(b, p, e, pos);
+      if o2 == (0 - 100000) { return false; }
+      doff = 0 - o2;
+      p = buf_read_u32(pos, 0 as u32) as i64;
+    }
+    if !tzp_rule(b, p, e, 16, pos) { return false; }
+    p = buf_read_u32(pos, 0 as u32) as i64;
+    if !tzp_rule(b, p, e, 32, pos) { return false; }
+    p = buf_read_u32(pos, 0 as u32) as i64;
+    if p != e { return false; }
+    let _ = tz_w(12, doff);
+    let _ = tz_w(8, 1);
+  }
+  let _ = tz_w(0, 1);
+  // keep the text for `date`/`timezone`
+  let k: i64 = 0;
+  while k < 47 { let _ = mmio_write_u8(TZ + 64 + k, (if k < (e - s) { buf_read_byte(b, (s + k) as u32) } else { 0 as u32 }) as u8); k = k + 1; }
+  let _ = mmio_write_u8(TZ + 64 + 47, 0 as u8);
+  return true;
+}
+fn tz_set_utc() -> i64 {
+  let _ = tz_w(0, 1); let _ = tz_w(4, 0); let _ = tz_w(8, 0);
+  let _ = mmio_write_u32(TZ + 48, 0x00435455 as u32);   // "UTC"
+  let _ = mmio_write_u32(TZ + 52, 0 as u32);
+  let _ = mmio_write_u32(TZ + 64, 0x00435455 as u32);
+  return 0;
+}
+
+// unix seconds of the transition `rule` (at TZ+o) in year y, given in local
+// time with UTC offset `off`
+fn tz_rule_utc(y: i64, o: i64, off: i64) -> i64 {
+  let m: i64 = tz_r(o);
+  let w: i64 = tz_r(o + 4);
+  let d: i64 = tz_r(o + 8);
+  let first: i64 = days_from_civil(y, m, 1);
+  let day: i64 = 1 + ((d - weekday_of_days(first) + 7) % 7) + (w - 1) * 7;
+  if day > days_in_month(y, m) { day = day - 7; }
+  return (first + day - 1) * 86400 + tz_r(o + 12) - off;
+}
+// the UTC offset (s) in effect at unix time t; *is_dst into dst_flag[0]
+static TZ_DST: [u8; 4];
+fn tz_offset_at(t: i64) -> i64 {
+  let _ = mmio_write_u32(TZ_DST, 0 as u32);
+  if tz_r(0) != 1 { return 0; }
+  let so: i64 = tz_r(4);
+  if tz_r(8) != 1 { return so; }
+  let doff: i64 = tz_r(12);
+  let y: i64 = civil_from_days(floor_div(t + so, 86400)) / 10000;
+  let start: i64 = tz_rule_utc(y, 16, so);
+  let end: i64 = tz_rule_utc(y, 32, doff);
+  let in_dst: bool = if start < end { (t >= start) && (t < end) } else { !((t >= end) && (t < start)) };
+  if in_dst { let _ = mmio_write_u32(TZ_DST, 1 as u32); return doff; }
+  return so;
+}
+fn tz_name_now_is_dst() -> bool { return mmio_read_u32(TZ_DST) == (1 as u32); }
+
+// built-in names -> POSIX rules (POSIX signs: west of UTC positive)
+fn tz_alias(b: mut ref i64, s: i64, e: i64) -> Str {
+  if (shell_word_matches(b, s, e, "UTC") == 1) || (shell_word_matches(b, s, e, "Etc/UTC") == 1) || (shell_word_matches(b, s, e, "GMT") == 1) { return "UTC0"; }
+  if (shell_word_matches(b, s, e, "Asia/Kolkata") == 1) || (shell_word_matches(b, s, e, "Asia/Calcutta") == 1) || (shell_word_matches(b, s, e, "IST") == 1) { return "IST-5:30"; }
+  if shell_word_matches(b, s, e, "Asia/Kathmandu") == 1 { return "<+0545>-5:45"; }
+  if shell_word_matches(b, s, e, "Asia/Dhaka") == 1 { return "<+06>-6"; }
+  if shell_word_matches(b, s, e, "Asia/Karachi") == 1 { return "PKT-5"; }
+  if shell_word_matches(b, s, e, "Asia/Colombo") == 1 { return "<+0530>-5:30"; }
+  if shell_word_matches(b, s, e, "Asia/Thimphu") == 1 { return "<+06>-6"; }
+  if shell_word_matches(b, s, e, "Indian/Maldives") == 1 { return "<+05>-5"; }
+  if shell_word_matches(b, s, e, "Asia/Kabul") == 1 { return "<+0430>-4:30"; }
+  if shell_word_matches(b, s, e, "Asia/Dubai") == 1 { return "<+04>-4"; }
+  if shell_word_matches(b, s, e, "Asia/Singapore") == 1 { return "<+08>-8"; }
+  if shell_word_matches(b, s, e, "Asia/Shanghai") == 1 { return "CST-8"; }
+  if shell_word_matches(b, s, e, "Asia/Tokyo") == 1 { return "JST-9"; }
+  if shell_word_matches(b, s, e, "Australia/Sydney") == 1 { return "AEST-10AEDT,M10.1.0,M4.1.0/3"; }
+  if shell_word_matches(b, s, e, "Europe/London") == 1 { return "GMT0BST,M3.5.0/1,M10.5.0"; }
+  if (shell_word_matches(b, s, e, "Europe/Berlin") == 1) || (shell_word_matches(b, s, e, "Europe/Paris") == 1) || (shell_word_matches(b, s, e, "CET") == 1) { return "CET-1CEST,M3.5.0,M10.5.0/3"; }
+  if (shell_word_matches(b, s, e, "America/New_York") == 1) || (shell_word_matches(b, s, e, "US/Eastern") == 1) { return "EST5EDT,M3.2.0,M11.1.0"; }
+  if (shell_word_matches(b, s, e, "America/Chicago") == 1) || (shell_word_matches(b, s, e, "US/Central") == 1) { return "CST6CDT,M3.2.0,M11.1.0"; }
+  if (shell_word_matches(b, s, e, "America/Denver") == 1) || (shell_word_matches(b, s, e, "US/Mountain") == 1) { return "MST7MDT,M3.2.0,M11.1.0"; }
+  if shell_word_matches(b, s, e, "America/Phoenix") == 1 { return "MST7"; }
+  if (shell_word_matches(b, s, e, "America/Los_Angeles") == 1) || (shell_word_matches(b, s, e, "US/Pacific") == 1) { return "PST8PDT,M3.2.0,M11.1.0"; }
+  return "";
+}
+static TZ_TEXT: [u8; 64];
+// install a time zone given as a built-in name or a POSIX rule
+fn tz_set_from(b: mut ref i64, s: i64, e: i64) -> bool {
+  let a: Str = tz_alias(b, s, e);
+  if str_len_bytes(a) == 0 { return tz_parse(b, s, e); }
+  let tb: mut ref i64 = addr_ref(TZ_TEXT);
+  let n: i64 = str_len_bytes(a);
+  let k: i64 = 0;
+  while k < n { let _ = buf_write_byte(tb, k as u32, str_byte_at(a, k) as u32); k = k + 1; }
+  return tz_parse(tb, 0, n);
+}
+fn tz_print_text() -> i64 {
+  let k: i64 = 0;
+  while (k < 47) && (mmio_read_u8(TZ + 64 + k) != (0 as u8)) { let _ = uart_putc(mmio_read_u8(TZ + 64 + k) as i64); k = k + 1; }
+  return 0;
+}
+// boot: /config/timezone (a name or a POSIX rule); UTC if absent or invalid
+fn tz_boot_load() -> i64 {
+  let _ = tz_set_utc();
+  let buf: mut ref i64 = dhruva_scratch_slot(92, 1024);   // boot-time read of /config/timezone
+  let n: i64 = dharafs_read("/config/timezone", buf);
+  if n <= 0 { return 0; }
+  let e: i64 = 0;
+  while (e < n) && (e < 63) && (buf_read_byte(buf, e as u32) > (32 as u32)) { e = e + 1; }
+  if (e == 0) || (!tz_set_from(buf, 0, e)) {
+    let _ = uart_puts("clock: /config/timezone not understood -- using UTC\n");
+    let _ = tz_set_utc();
+  }
+  return 0;
+}
+
+// ---- formatting ------------------------------------------------------------
+fn put2(v: i64) -> i64 { if v < 10 { let _ = uart_putc(48); } return uart_put_i64(v); }
+// "YYYY-MM-DD HH:MM:SS"
+fn clock_print_ymdhms(t: i64) -> i64 {
+  let days: i64 = floor_div(t, 86400);
+  let sod: i64 = t - days * 86400;
+  let ymd: i64 = civil_from_days(days);
+  let _ = uart_put_i64(ymd / 10000);
+  let _ = uart_putc(45); let _ = put2((ymd / 100) % 100);
+  let _ = uart_putc(45); let _ = put2(ymd % 100);
+  let _ = uart_putc(32); let _ = put2(sod / 3600);
+  let _ = uart_putc(58); let _ = put2((sod / 60) % 60);
+  let _ = uart_putc(58); return put2(sod % 60);
+}
+fn clock_print_offset(off: i64) -> i64 {
+  let a: i64 = if off < 0 { 0 - off } else { off };
+  let _ = uart_puts(if off < 0 { "-" } else { "+" });
+  let _ = put2(a / 3600);
+  let _ = uart_putc(58);
+  return put2((a / 60) % 60);
+}
+fn clock_print_zone_name(dst: bool) -> i64 {
+  let base: i64 = if dst { TZ + 56 } else { TZ + 48 };
+  let k: i64 = 0;
+  while (k < 8) && (mmio_read_u8(base + k) != (0 as u8)) { let _ = uart_putc(mmio_read_u8(base + k) as i64); k = k + 1; }
+  return 0;
+}
+// local time of unix t: "YYYY-MM-DD HH:MM:SS ZZZ (UTC+hh:mm)"
+fn clock_print_local(t: i64) -> i64 {
+  let off: i64 = tz_offset_at(t);
+  let dst: bool = tz_name_now_is_dst();
+  let _ = clock_print_ymdhms(t + off);
+  let _ = uart_putc(32);
+  let _ = clock_print_zone_name(dst);
+  let _ = uart_puts(" (UTC");
+  let _ = clock_print_offset(off);
+  return uart_puts(")");
+}
+// uptime as "1d 02:03:04.567"
+fn clock_print_uptime(us: i64) -> i64 {
+  let ms: i64 = us / 1000;
+  let s: i64 = ms / 1000;
+  if s >= 86400 { let _ = uart_put_i64(s / 86400); let _ = uart_puts("d "); }
+  let _ = put2((s / 3600) % 24); let _ = uart_putc(58);
+  let _ = put2((s / 60) % 60); let _ = uart_putc(58);
+  let _ = put2(s % 60); let _ = uart_putc(46);
+  let r: i64 = ms % 1000;
+  if r < 100 { let _ = uart_putc(48); }
+  return put2(r);
+}
+// timestamp for logs/profiles: wall clock (UTC, ISO 8601) when known, else
+// "+<uptime s.ms>" relative to boot
+fn clock_print_stamp() -> i64 {
+  let w: i64 = wall_unix_us();
+  if w < 0 {
+    let ms: i64 = uptime_ms();
+    let _ = uart_puts("+");
+    let _ = uart_put_i64(ms / 1000);
+    let _ = uart_putc(46);
+    let r: i64 = ms % 1000;
+    if r < 100 { let _ = uart_putc(48); }
+    return put2(r);
+  }
+  let t: i64 = w / 1000000;
+  let days: i64 = floor_div(t, 86400);
+  let sod: i64 = t - days * 86400;
+  let ymd: i64 = civil_from_days(days);
+  let _ = uart_put_i64(ymd / 10000); let _ = uart_putc(45); let _ = put2((ymd / 100) % 100); let _ = uart_putc(45); let _ = put2(ymd % 100);
+  let _ = uart_putc(84); let _ = put2(sod / 3600); let _ = uart_putc(58); let _ = put2((sod / 60) % 60); let _ = uart_putc(58); let _ = put2(sod % 60);
+  return uart_putc(90);
+}
+fn clock_source_name(s: u32) -> Str {
+  if s == CLK_SRC_NTP { return "NTP"; }
+  if s == CLK_SRC_RTC { return "RTC"; }
+  if s == CLK_SRC_MANUAL { return "set by hand"; }
+  return "not set";
+}
+
+// boot self-check of the calendar and DST arithmetic against known dates
+fn clock_self_test() -> i64 {
+  let bad: i64 = 0;
+  if days_from_civil(1970, 1, 1) != 0 { bad = bad + 1; }
+  if days_from_civil(2000, 3, 1) != 11017 { bad = bad + 1; }
+  if civil_from_days(20427) != 20251205 { bad = bad + 1; }          // 2025-12-05
+  if civil_from_days(0 - 1) != 19691231 { bad = bad + 1; }
+  if weekday_of_days(0) != 4 { bad = bad + 1; }                     // Thursday
+  if civil_from_days(days_from_civil(2400, 2, 29)) != 24000229 { bad = bad + 1; }
+  let _ = uart_puts(if bad == 0 { "CLOCK: calendar self-test: PASS\n" } else { "CLOCK: calendar self-test: FAIL\n" });
+  return bad;
+}

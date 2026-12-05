@@ -145,7 +145,39 @@ fn netif_get_mac(out_buf: mut ref i64) -> i64 {
 // packet afterward so the device knows the frame is complete instead
 // of waiting for more data that never comes (usb_net_bulk_out(...,
 // out_len=0) is exactly that ZLP, per its own comment).
+// 2026-12-05: traffic counters for profiling (services/profile.vani):
+// frames and bytes handed to the interface and delivered from it (after
+// the filters). 64-bit byte counts.
+static NET_PROF: [u8; 32];   // +0 tx frames, +4 rx frames, +8 tx bytes (u64), +16 rx bytes (u64)
+fn net_prof_add(rx: bool, len: i64) -> i64 {
+  let crit: u32 = dhruva_crit_enter();
+  let fo: i64 = if rx { 4 } else { 0 };
+  let bo: i64 = if rx { 16 } else { 8 };
+  let _ = mmio_write_u32(NET_PROF + fo, wrapping_add(mmio_read_u32(NET_PROF + fo), 1 as u32));
+  let lo: u32 = mmio_read_u32(NET_PROF + bo);
+  let nlo: u32 = wrapping_add(lo, (len & 0xFFFF) as u32);
+  if nlo < lo { let _ = mmio_write_u32(NET_PROF + bo + 4, wrapping_add(mmio_read_u32(NET_PROF + bo + 4), 1 as u32)); }
+  let _ = mmio_write_u32(NET_PROF + bo, nlo);
+  return dhruva_crit_exit(crit);
+}
+fn net_prof_frames(rx: bool) -> u32 { return mmio_read_u32(NET_PROF + (if rx { 4 } else { 0 })); }
+fn net_prof_bytes(rx: bool) -> i64 {
+  let bo: i64 = if rx { 16 } else { 8 };
+  return ((mmio_read_u32(NET_PROF + bo + 4) as i64) << 32) | (mmio_read_u32(NET_PROF + bo) as i64);
+}
+#[inline]
 fn netif_send_frame(buf: mut ref i64, frame_len: i64) -> i64 {
+  let r: i64 = netif_send_frame_inner(buf, frame_len);
+  if (r == 0) && (frame_len > 0) { let _ = net_prof_add(false, frame_len); }
+  return r;
+}
+#[inline]
+fn netif_recv_frame(out_buf: mut ref i64, max_len: i64) -> i64 {
+  let r: i64 = netif_recv_frame_inner(out_buf, max_len);
+  if r > 0 { let _ = net_prof_add(true, r); }
+  return r;
+}
+fn netif_send_frame_inner(buf: mut ref i64, frame_len: i64) -> i64 {
   if frame_len > netif_frame_slot_size() {
     return 0 - 1;
   }
@@ -250,7 +282,7 @@ fn netif_maybe_auto_answer_arp(frame: mut ref i64, frame_len: i64) -> i64 {
   return 1;
 }
 
-fn netif_recv_frame(out_buf: mut ref i64, max_len: i64) -> i64 {
+fn netif_recv_frame_inner(out_buf: mut ref i64, max_len: i64) -> i64 {
   // 2026-11-26: WiFi backend (see netif_send_frame's matching branch).
   if wifi_link_is_up() == 1 {
     let wlen: i64 = wifi_link_recv_eth(out_buf, max_len);

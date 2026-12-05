@@ -544,6 +544,51 @@ fn dhruva_alloc_stack_guarded(n: i64) -> mut ref i64 {
   return u32_to_ptr(base + usable_off);
 }
 
+// 2026-12-05: stack high-water marks. Every tid stack (kernel-mode and
+// user-mode, per tid) is filled with STACK_PAINT at creation and its
+// base/size recorded; services/profile.vani finds the deepest word ever
+// overwritten (scan frm the low end; stacks grow down).
+const STACK_PAINT: u32 = 0x5A5AA5A5;
+static STACK_REG: [u8; 512];   // 16 tasks x 2 stacks x (base, size, hwm bytes, scan state)
+fn stack_reg(tid: u32, which: u32) -> i64 { return STACK_REG + (((tid & (15 as u32)) * (2 as u32) + (which & (1 as u32))) as i64) * 16; }
+fn stack_paint_register(tid: u32, which: u32, base: u32, n: u32) -> i64 {
+  let w: u32 = n / (4 as u32);
+  let i: u32 = 0 as u32;
+  while i < w { let _ = mmio_write_u32((base + i * (4 as u32)) as i64, STACK_PAINT); i = i + (1 as u32); }
+  let e: i64 = stack_reg(tid, which);
+  let _ = mmio_write_u32(e, base);
+  let _ = mmio_write_u32(e + 4, n);
+  let _ = mmio_write_u32(e + 8, 0 as u32);
+  return mmio_write_u32(e + 12, 0 as u32);
+}
+fn stack_reg_base(tid: u32, which: u32) -> u32 { return mmio_read_u32(stack_reg(tid, which)); }
+fn stack_reg_size(tid: u32, which: u32) -> u32 { return mmio_read_u32(stack_reg(tid, which) + 4); }
+fn stack_reg_hwm(tid: u32, which: u32) -> u32 { return mmio_read_u32(stack_reg(tid, which) + 8); }
+// privileged (SWI #15 or direct): scan up to 1024 words of a tid stack
+// frm word `frm`, opening every MMU domain for the duration (tid stacks
+// are reachable only by their own tid otherwise). Returns the index of
+// the first overwritten word in the chunk, -1 if all still painted, -2 bad
+// arguments.
+#[no_mangle]
+fn stack_scan_impl(tid: u32, which: u32, frm: u32, nwords: u32) -> i64 {
+  if (tid > (15 as u32)) || (which > (1 as u32)) || (nwords > (1024 as u32)) { return 0 - 2; }
+  let base: u32 = stack_reg_base(tid, which);
+  let size_w: u32 = stack_reg_size(tid, which) / (4 as u32);
+  if (base == (0 as u32)) || (frm >= size_w) { return 0 - 2; }
+  let end: u32 = if frm + nwords > size_w { size_w } else { frm + nwords };
+  let tok: u32 = cpu_mask_if();
+  let dacr: u32 = mem_domains_open_save();
+  let i: u32 = frm;
+  let found: i64 = 0 - 1;
+  while (i < end) && (found < 0) {
+    if mmio_read_u32((base + i * (4 as u32)) as i64) != STACK_PAINT { found = i as i64; }
+    i = i + (1 as u32);
+  }
+  let _ = mem_domains_restore(dacr);
+  let _ = cpu_restore_if(tok);
+  return found;
+}
+
 // Per-task 1 MB domain (0x00A00000 + i MB): SVC stack at +0x1000 with its
 // guard page at +0; tasks 15+ fall back to the shared guarded heap.
 fn dhruva_alloc_stack_domain(n: u32, task_index: u32) -> mut ref i64 {
@@ -555,7 +600,7 @@ fn dhruva_alloc_stack_domain(n: u32, task_index: u32) -> mut ref i64 {
     let _ = rt_oom_fatal(n, 0 as u32, 0 as u32);
   }
   let _ = mmu_guard_page_install_domain(domain_base, task_index);
-  let _ = rt_zero(domain_base + (4096 as u32), n);
+  let _ = stack_paint_register(task_index, 0 as u32, domain_base + (4096 as u32), n);
   return u32_to_ptr(domain_base + (4096 as u32));
 }
 
@@ -569,7 +614,7 @@ fn dhruva_alloc_usrstack_domain(n: u32, task_index: u32) -> mut ref i64 {
     let _ = rt_oom_fatal(n, 0 as u32, 0 as u32);
   }
   let _ = mmu_guard_page_install_domain(guard, task_index);
-  let _ = rt_zero(guard + (4096 as u32), n);
+  let _ = stack_paint_register(task_index, 1 as u32, guard + (4096 as u32), n);
   return u32_to_ptr(guard + (4096 as u32));
 }
 

@@ -1141,6 +1141,39 @@ scheduler_pick_next:
  * unrestricted access, matching domain 0's own permanent-Client
  * status), only TASK BODY code running between scheduling decisions is
  * domain-restricted. */
+/* u32 mem_domains_open_save(void) / i64 mem_domains_restore(u32): open
+ * every MMU domain (Client) for a privileged scan of another task's stack
+ * and put the previous DACR back afterwards (2026-12-05, stack high-water
+ * marks; IRQs must be masked around the pair). */
+.global mem_domains_open_save
+mem_domains_open_save:
+    mrc p15, 0, r0, c3, c0, 0
+    ldr r1, =0x55555555
+    mcr p15, 0, r1, c3, c0, 0
+    bx lr
+.global mem_domains_restore
+mem_domains_restore:
+    mcr p15, 0, r0, c3, c0, 0
+    mov r0, #0
+    mov r1, #0
+    bx lr
+
+/* i64 stack_scan_call(task, which, from, nwords): privileged callers run
+ * the implementation directly; USR-mode tasks go through SWI #15. */
+.global stack_scan_call
+stack_scan_call:
+    mrs r12, cpsr
+    and r12, r12, #0x1F
+    cmp r12, #0x10
+    bne stack_scan_impl
+    push {r4, r7}
+    mov r4, lr
+    mov r7, #15
+    swi #0
+    mov lr, r4
+    pop {r4, r7}
+    bx lr
+
 .global dacr_open_all
 dacr_open_all:
     ldr r0, =0x55555555

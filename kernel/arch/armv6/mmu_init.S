@@ -1146,7 +1146,8 @@ dcache_inval_range:
  * 4 KB-aligned in section 5 (board link.ld):
  *   0/1 .kpriv  start/end  MMU tables              -> user: no access
  *   2/3 .kuro   start/end  credential table        -> user: read-only
- *   4/5 stacks  start/end  IRQ/FIQ/Abort stacks    -> user: no access */
+ *   4/5 stacks  start/end  IRQ/FIQ/Abort stacks    -> user: no access
+ *   6   code end (__data_load): [MEM_KERNEL_BASE, this) is code + rodata */
 .global kmem_range
 kmem_range:
     cmp r0, #0
@@ -1163,6 +1164,9 @@ kmem_range:
     bxeq lr
     cmp r0, #4
     ldreq r0, =__kstack_start
+    bxeq lr
+    cmp r0, #6
+    ldreq r0, =__data_load       /* 6: end of code + read-only data (2026-12-05) */
     bxeq lr
     ldr r0, =__kstack_end
     bx lr

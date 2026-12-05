@@ -38,6 +38,7 @@ fn mem_cache_sections() -> u32 { return mmio_read_u32(MEM_CACHE_STATE + 4); }
 fn mem_cache_pages() -> u32 { return mmio_read_u32(MEM_CACHE_STATE + 8); }
 fn mem_cache_apply_result() -> u32 { return mmio_read_u32(MEM_CACHE_STATE + 12); }
 
+#[inline]
 fn armv6_ranges_overlap(a0: i64, a1: i64, b0: i64, b1: i64) -> bool {
   return (a0 < b1) && (b0 < a1);
 }
@@ -187,4 +188,102 @@ fn mem_protect_set(on: u32) -> i64 {
 fn mem_protect_apply() -> i64 {
   if CONFIG_MEM_PROTECT == 0 { return 0; }
   return mem_protect_set(1 as u32);
+}
+
+// ---- 2026-12-05: system-call buffer checks and fault explanation ----------
+// uaccess_ok: may the CURRENT task (the caller of a supervisor call) have
+// the kernel read (wr = 0) or write (wr = 1) [addr, addr+len) on its
+// behalf? Mirrors what the task could touch itself in user mode: kernel
+// data, heap and DMA pool (plus code/constants for reads), and its own
+// stack domain -- never the MMU tables, exception stacks, the persistent
+// black box, another task's stacks, or (for writes) code or the read-only
+// credential table. Without this a supervisor call taking a pointer was a
+// way around every memory protection (the privileged side writes anywhere).
+#[no_mangle]
+fn uaccess_ok(addr: u32, len: u32, wr: u32) -> u32 {
+  let a: i64 = addr as i64;
+  let e: i64 = a + (len as i64);
+  if (len == (0 as u32)) || (len > (0x100000 as u32)) { return 0 as u32; }
+  let lo: i64 = if wr == (1 as u32) { MEM_CACHED_BASE } else { MEM_KERNEL_BASE };
+  let in_ram: bool = ((a >= lo) && (e <= MEM_CACHED_END)) || ((a >= MEM_DMA_POOL_BASE) && (e <= MEM_DMA_POOL_END));
+  if !in_ram { return 0 as u32; }
+  if armv6_ranges_overlap(a, e, kmem_range(0 as u32) as i64, kmem_range(1 as u32) as i64) { return 0 as u32; }
+  if armv6_ranges_overlap(a, e, kmem_range(4 as u32) as i64, kmem_range(5 as u32) as i64) { return 0 as u32; }
+  if (wr == (1 as u32)) && armv6_ranges_overlap(a, e, kmem_range(2 as u32) as i64, kmem_range(3 as u32) as i64) { return 0 as u32; }
+  if armv6_ranges_overlap(a, e, MEM_PERSIST_BASE, MEM_PERSIST_END) { return 0 as u32; }
+  let td_end: i64 = MEM_TASK_DOMAINS + MEM_TASK_DOMAIN_COUNT * ARMV6_SECTION_BYTES;
+  if armv6_ranges_overlap(a, e, MEM_TASK_DOMAINS, td_end) {
+    let me: i64 = current_task_get() as i64;
+    let mine0: i64 = MEM_TASK_DOMAINS + me * ARMV6_SECTION_BYTES;
+    if (me >= MEM_TASK_DOMAIN_COUNT) || (a < mine0) || (e > mine0 + ARMV6_SECTION_BYTES) { return 0 as u32; }
+  }
+  return 1 as u32;
+}
+static UACCESS_DENIED: [u8; 12];   // +0 count, +4 last syscall number, +8 last address
+#[no_mangle]
+fn uaccess_denied_note(num: u32, addr: u32) -> i64 {
+  let _ = mmio_write_u32(UACCESS_DENIED, wrapping_add(mmio_read_u32(UACCESS_DENIED), 1 as u32));
+  let _ = mmio_write_u32(UACCESS_DENIED + 4, num);
+  return mmio_write_u32(UACCESS_DENIED + 8, addr);   // audited later by uaccess_audit_flush (task_e): keeps this path shallow
+}
+fn uaccess_denied_count() -> u32 { return mmio_read_u32(UACCESS_DENIED); }
+fn uaccess_denied_last_num() -> u32 { return mmio_read_u32(UACCESS_DENIED + 4); }
+fn uaccess_denied_last_addr() -> u32 { return mmio_read_u32(UACCESS_DENIED + 8); }
+
+// ARMv6 fault status (DFSR/IFSR): kind of fault
+fn mem_fault_kind(status: u32) -> Str {
+  let fs: u32 = (status & (0xF as u32)) | ((status >> (6 as u32)) & (0x10 as u32));
+  if fs == (0x1 as u32) { return "alignment fault"; }
+  if (fs == (0x5 as u32)) || (fs == (0x7 as u32)) { return "translation fault (unmapped)"; }
+  if (fs == (0x9 as u32)) || (fs == (0xB as u32)) { return "domain fault (another task's memory)"; }
+  if (fs == (0xD as u32)) || (fs == (0xF as u32)) { return "permission fault (protected memory)"; }
+  if (fs == (0x8 as u32)) || (fs == (0x16 as u32)) { return "external abort (bus error)"; }
+  if fs == (0x2 as u32) { return "debug event"; }
+  return "other fault";
+}
+// what lives at addr, for fault reports
+fn mem_region_describe(addr: u32) -> i64 {
+  let a: i64 = addr as i64;
+  if a < 0x1000 { return uart_puts("the null page (a null or near-null pointer)"); }
+  if a < MEM_KERNEL_BASE { return uart_puts("exception vectors / boot area"); }
+  if a < (kmem_range(6 as u32) as i64) { return uart_puts("kernel code / read-only data"); }
+  if (a >= (kmem_range(0 as u32) as i64)) && (a < (kmem_range(1 as u32) as i64)) { return uart_puts("MMU page tables (kernel-private)"); }
+  if (a >= (kmem_range(2 as u32) as i64)) && (a < (kmem_range(3 as u32) as i64)) { return uart_puts("credential table (read-only to tasks)"); }
+  if (a >= (kmem_range(4 as u32) as i64)) && (a < (kmem_range(5 as u32) as i64)) { return uart_puts("IRQ/FIQ/abort stacks (kernel-private)"); }
+  if (a >= MEM_PERSIST_BASE) && (a < MEM_PERSIST_END) { return uart_puts("persistent black-box region"); }
+  let td_end: i64 = MEM_TASK_DOMAINS + MEM_TASK_DOMAIN_COUNT * ARMV6_SECTION_BYTES;
+  if (a >= MEM_TASK_DOMAINS) && (a < td_end) {
+    let t: i64 = (a - MEM_TASK_DOMAINS) / ARMV6_SECTION_BYTES;
+    let off: i64 = (a - MEM_TASK_DOMAINS) % ARMV6_SECTION_BYTES;
+    let _ = uart_puts("task ");
+    let _ = uart_put_i64(t);
+    if off < 0x1000 { return uart_puts("'s kernel-stack GUARD PAGE (kernel stack overflow)"); }
+    if (off >= 0x80000) && (off < 0x81000) { return uart_puts("'s user-stack GUARD PAGE (stack overflow)"); }
+    return uart_puts(if off < 0x80000 { "'s kernel stack" } else { "'s user stack" });
+  }
+  if (a >= MEM_DMA_POOL_BASE) && (a < MEM_DMA_POOL_END) { return uart_puts("DMA pool"); }
+  if (a >= MEM_CACHED_BASE) && (a < MEM_CACHED_END) { return uart_puts("kernel data / heap"); }
+  if (a >= 0x20000000) && (a < 0x21000000) { return uart_puts("peripheral registers"); }
+  return uart_puts("unmapped address space");
+}
+fn mem_fault_explain(addr: u32, status: u32, tid: u32) -> i64 {
+  let _ = uart_puts("  cause: ");
+  let _ = uart_puts(mem_fault_kind(status));
+  let _ = uart_puts(if (status & (0x800 as u32)) != (0 as u32) { ", WRITE to " } else { ", read of " });
+  let _ = mem_region_describe(addr);
+  if tid < (16 as u32) { let _ = uart_puts(", by task "); let _ = uart_put_i64(tid as i64); }
+  return uart_puts("\n");
+}
+// end of kernel code + read-only data (start: MEM_KERNEL_BASE)
+fn mem_code_end() -> u32 { return kmem_range(6 as u32); }
+// `fault uaccess`: from a task, ask the SD read call (SWI #6, data-only:
+// no card command) to write into sshd's stack region and into kernel
+// code. Returns how many were refused (2 = both, as they must be).
+fn uaccess_probe() -> i64 {
+  // counted by the buffer check itself: a data-only drain with nothing to
+  // read can also return -1, so the return value alone proves nothing
+  let before: u32 = uaccess_denied_count();
+  let _ = sdhost_drain_fifo_to_buffer(addr_ref(MEM_TASK_DOMAINS + 13 * ARMV6_SECTION_BYTES + 0x1000), 0x80000000 as u32, 0 as u32);
+  let _ = sdhost_drain_fifo_to_buffer(addr_ref(MEM_KERNEL_BASE + 0x1000), 0x80000000 as u32, 0 as u32);
+  return wrapping_sub(uaccess_denied_count(), before) as i64;
 }

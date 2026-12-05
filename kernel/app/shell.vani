@@ -187,6 +187,8 @@ fn shell_dispatch_crashlog() -> i64 {
       let _ = uart_puts(" irqs=");
       let _ = uart_put_i64(buf_read_u32(rec, 52 as u32) as i64);
       let _ = uart_puts("\n");
+      // 2026-12-05: decoded (the record has no task id)
+      let _ = mem_fault_explain(buf_read_u32(rec, 16 as u32), buf_read_u32(rec, 20 as u32), 0xFFFF as u32);
     }
     s = s + (1 as u32);
   }
@@ -3178,6 +3180,32 @@ fn shell_dispatch_fault(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i
   // 2026-12-04: `fault kprot` -- prove kernel memory protection: a store
   // from this (user-mode) task into the read-only credential page must take
   // a permission Data Abort (the board then halts; watchdog resets it)
+  // 2026-12-05: supervisor-call buffer checks -- ask the SD read call to
+  // write into sshd's stack region and into kernel code; both refused
+  if shell_word_matches(line_buf, sub_start, sub_end, "uaccess") == 1 {
+    let _ = uart_puts(if uaccess_probe() == 2 { "fault uaccess: both refused (another task's stack, kernel code) -- OK\n" } else { "fault uaccess: NOT refused -- buffer checks are OFF\n" });
+    return 0;
+  }
+  // 2026-12-05: a task that is not the shell or sshd tries to become root
+  if shell_word_matches(line_buf, sub_start, sub_end, "credraise") == 1 {
+    let _ = dhruva_prio_unlock(3);   // the probe task (lower priority) must be able to run while we wait
+    let _ = mmio_write_u32(FAULT_CR, 0xFFFFFFFF as u32);
+    // a plain heap stack: installing a guard page writes the MMU tables,
+    // which task code may not do since memory protection (needs a
+    // privileged path -- stage 2)
+    let stk: mut ref i64 = dhruva_alloc_bytes(8192);
+    let ustk: mut ref i64 = dhruva_alloc_bytes(8192);
+    let crit: u32 = dhruva_crit_enter();   // the task must not run before its user stack is set
+    let tid: u32 = task_create_usr(fault_credraise_body, stk, 8192 as u32, 3 as u32);
+    if tid < (16 as u32) { let _ = usr_sp_table_set_at(tid, addr_ref((ref_addr(ustk) + 8192) & (0 - 8))); }   // top, 8-byte aligned
+    let _ = dhruva_crit_exit(crit);
+    let w: i64 = 0;
+    while (w < 50) && (mmio_read_u32(FAULT_CR) == (0xFFFFFFFF as u32)) { let _ = task_sleep_ms(20); w = w + 1; }
+    let _ = uart_puts("fault credraise: task ");
+    let _ = uart_put_i64(tid as i64);
+    let _ = uart_puts(if mmio_read_u32(FAULT_CR) == (1 as u32) { " could NOT raise itself to root -- OK\n" } else { " RAISED itself to root -- lockdown is OFF\n" });
+    return 0;
+  }
   if shell_word_matches(line_buf, sub_start, sub_end, "kprot") == 1 {
     let _ = uart_puts("fault kprot: writing the credential table from task code (expect a permission Data Abort)...\n");
     let _ = mmio_write_u32(cred_table_base() as i64, 0 as u32);
@@ -3786,6 +3814,7 @@ fn shell_dispatch() -> i64 {
 // to nobody. Only the UART path goes through here; SSH authenticates itself.
 // Off on rpi1: its UART is the remote recovery path (see config/rpi1.conf).
 static CONSOLE_LOGIN: [u8; 12];   // +0 initialised, +4 logged in, +8 last command us
+static SHELL_CFG_PATH: [u8; 32];   // config file paths for date/timezone/ntp
 static TTY1_LOGIN: [u8; 12];      // same layout, tty1 (HDMI keyboard)
 static TTY_CUR: [u8; 4];          // terminal whose line the console shell task is running: 0 tty0 (UART), 1 tty1
 fn tty_cur() -> u32 { return mmio_read_u32(TTY_CUR); }
@@ -3997,7 +4026,7 @@ fn shell_cmd_required_cap(line_buf: mut ref i64, cmd_end: i64, line_len: i64) ->
      || shell_cmd_is(line_buf, cmd_end, "mqttecho") || shell_cmd_is(line_buf, cmd_end, "udpecho") || shell_cmd_is(line_buf, cmd_end, "tcprtx") { return CAP_NET_ADMIN; }
   if (shell_cmd_is(line_buf, cmd_end, "fw") || shell_cmd_is(line_buf, cmd_end, "wifi") || shell_cmd_is(line_buf, cmd_end, "ble")) && (!ro) { return CAP_NET_ADMIN; }
   if shell_cmd_is(line_buf, cmd_end, "fsrepair") || shell_cmd_is(line_buf, cmd_end, "chown") || shell_cmd_is(line_buf, cmd_end, "sdcheck") { return CAP_FS_ADMIN; }
-  if shell_cmd_is(line_buf, cmd_end, "seclog") || shell_cmd_is(line_buf, cmd_end, "crashlog") || shell_cmd_is(line_buf, cmd_end, "blackbox") { return CAP_AUDIT; }
+  if shell_cmd_is(line_buf, cmd_end, "seclog") || shell_cmd_is(line_buf, cmd_end, "crashlog") || shell_cmd_is(line_buf, cmd_end, "blackbox") || shell_cmd_is(line_buf, cmd_end, "incident") { return CAP_AUDIT; }
   return 0 as u32;
 }
 fn shell_lowest_cap(caps: u32) -> u32 { return caps & wrapping_sub(0 as u32, caps); }
@@ -4008,7 +4037,7 @@ fn shell_lowest_cap(caps: u32) -> u32 { return caps & wrapping_sub(0 as u32, cap
 // idle sshd listener does not swallow their replies.
 fn shell_exec_line(line_buf: mut ref i64, line_len: i64) -> i64 {
   let ce: i64 = shell_find_space(line_buf, 0, line_len);
-  let netcmd: bool = (shell_word_matches(line_buf, 0, ce, "ping") == 1) || (shell_word_matches(line_buf, 0, ce, "nslookup") == 1);
+  let netcmd: bool = (shell_word_matches(line_buf, 0, ce, "ping") == 1) || (shell_word_matches(line_buf, 0, ce, "nslookup") == 1) || (shell_word_matches(line_buf, 0, ce, "ntp") == 1);
   let had: bool = netif_owner_is_me();
   if netcmd && (!had) { let _ = netif_fg_session_set(1 as u32); }
   let r: i64 = shell_exec_line_body(line_buf, line_len);
@@ -4085,6 +4114,12 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
       let _ = uart_puts(" s\n");
     }
     return 0;
+  }
+  if shell_cmd_is(line_buf, cmd_end, "incident") {
+    return incident_report();     // 2026-12-05: services/integrity.vani
+  }
+  if shell_cmd_is(line_buf, cmd_end, "uptime") || shell_cmd_is(line_buf, cmd_end, "date") || shell_cmd_is(line_buf, cmd_end, "timezone") || shell_cmd_is(line_buf, cmd_end, "ntp") || shell_cmd_is(line_buf, cmd_end, "profile") {
+    return shell_dispatch_clock_cmds(line_buf, cmd_end, line_len);   // own frame: keeps this dispatcher's stack small
   }
   if shell_cmd_is(line_buf, cmd_end, "budget") {
     // 2026-12-04: CPU budgets (core/sched_pick.vani): budget <task> <ms> <period_ms> | budget <task> off | budget
@@ -7630,3 +7665,129 @@ fn shell_dispatch_tlsd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i6
   return tlsd_usage();
 }
 
+// 2026-12-05: uptime / date / timezone / ntp / profile (core/clock.vani,
+// net/ntp.vani, services/profile.vani)
+fn shell_dispatch_clock_cmds(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  if shell_cmd_is(line_buf, cmd_end, "uptime") {
+    let _ = uart_puts("up ");
+    let _ = clock_print_uptime(uptime_us64());
+    let _ = uart_puts("\n");
+    return 0;
+  }
+  if shell_cmd_is(line_buf, cmd_end, "date") {
+    // 2026-12-05: date | date set YYYY-MM-DD HH:MM:SS (UTC) | date utc <unix s>
+    let s1: i64 = cmd_end + 1;
+    let e1: i64 = shell_find_space(line_buf, s1, line_len);
+    if (cmd_end < line_len) && (shell_word_matches(line_buf, s1, e1, "utc") == 1) {
+      let t: i64 = shell_parse_decimal(line_buf, e1 + 1, shell_find_space(line_buf, e1 + 1, line_len));
+      if t < 0 { let _ = uart_puts("usage: date utc <unix seconds>\n"); return 0; }
+      let _ = clock_print_local(t);
+      let _ = uart_puts("\n");
+      return 0;
+    }
+    if (cmd_end < line_len) && (shell_word_matches(line_buf, s1, e1, "set") == 1) {
+      if !cred_has_cap(CAP_SYS) { let _ = uart_puts("date set: needs CAP_SYS\n"); return 0; }
+      // YYYY-MM-DD HH:MM:SS at e1+1 (UTC)
+      let p: i64 = e1 + 1;
+      let y: i64 = shell_parse_decimal(line_buf, p, p + 4);
+      let mo: i64 = shell_parse_decimal(line_buf, p + 5, p + 7);
+      let d: i64 = shell_parse_decimal(line_buf, p + 8, p + 10);
+      let h: i64 = shell_parse_decimal(line_buf, p + 11, p + 13);
+      let mi: i64 = shell_parse_decimal(line_buf, p + 14, p + 16);
+      let se: i64 = shell_parse_decimal(line_buf, p + 17, p + 19);
+      if (line_len < p + 19) || (y < 2026) || (y > 2099) || (mo < 1) || (mo > 12) || (d < 1) || (d > days_in_month(y, mo)) || (h < 0) || (h > 23) || (mi < 0) || (mi > 59) || (se < 0) || (se > 59) {
+        let _ = uart_puts("usage: date set YYYY-MM-DD HH:MM:SS  (UTC, 2026-2099; NTP corrects it when reachable)\n");
+        return 0;
+      }
+      let t2: i64 = days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se;
+      let _ = wall_set_unix_us(t2 * 1000000, CLK_SRC_MANUAL);
+      if rtc_present() { let _ = rtc_write_unix(t2); }
+    }
+    let w: i64 = wall_unix_s();
+    if w < 0 {
+      let _ = uart_puts("date: clock not set (no NTP sync yet; `ntp sync`, or `date set`) -- uptime ");
+    } else {
+      let _ = clock_print_local(w);
+      let _ = uart_puts("  [");
+      let _ = uart_puts(clock_source_name(wall_source()));
+      let _ = uart_puts("] uptime ");
+    }
+    let _ = clock_print_uptime(uptime_us64());
+    let _ = uart_puts("\n");
+    return 0;
+  }
+  if shell_cmd_is(line_buf, cmd_end, "timezone") {
+    if cmd_end >= line_len {
+      let _ = uart_puts("timezone: ");
+      let _ = tz_print_text();
+      let _ = uart_puts("  (set: timezone <Region/City | POSIX rule>, e.g. Asia/Kolkata, America/New_York, EST5EDT,M3.2.0,M11.1.0)\n");
+      return 0;
+    }
+    if !cred_has_cap(CAP_SYS) { let _ = uart_puts("timezone: needs CAP_SYS\n"); return 0; }
+    let ts: i64 = cmd_end + 1;
+    let te: i64 = shell_find_space(line_buf, ts, line_len);
+    if (te - ts > 46) || (!tz_set_from(line_buf, ts, te)) {
+      let _ = uart_puts("timezone: not understood (a built-in name, or a POSIX rule like IST-5:30 or EST5EDT,M3.2.0,M11.1.0); unchanged\n");
+      let _ = tz_boot_load();
+      return 0;
+    }
+    let pb: mut ref i64 = addr_ref(SHELL_CFG_PATH);
+    let _ = str_copy_to_buf("/config/timezone", pb);
+    let db: mut ref i64 = dharafs_data_scratch_get();
+    let _ = shell_copy_range(line_buf, ts, te, db);
+    let r: i64 = dharafs_append_raw(pb, 16, db, te - ts, 0 as u32, 0 as u32, 0x1A4 as u32);
+    let _ = seclog_event(SEC_CONFIG_CHANGE, 14 as u32, 0 as u32);
+    let _ = uart_puts(if r == 0 { "ok: " } else { "set (not saved: write failed): " });
+    let w2: i64 = wall_unix_s();
+    if w2 >= 0 { let _ = clock_print_local(w2); } else { let _ = tz_print_text(); }
+    let _ = uart_puts("\n");
+    return 0;
+  }
+  if shell_cmd_is(line_buf, cmd_end, "ntp") {
+    let s1: i64 = cmd_end + 1;
+    let e1: i64 = shell_find_space(line_buf, s1, line_len);
+    if cmd_end >= line_len { return ntp_status_print(); }
+    if !cred_has_cap(CAP_NET_ADMIN) { let _ = uart_puts("ntp: needs CAP_NET_ADMIN\n"); return 0; }
+    if shell_word_matches(line_buf, s1, e1, "sync") == 1 {
+      let _ = dhruva_prio_unlock(3);   // network phases take their own locks (as ping)
+      let r: i64 = ntp_sync_once(true);
+      if r != 1 { let _ = uart_puts("ntp: no server answered acceptably (see above); retrying in the background\n"); }
+      return 0;
+    }
+    if (shell_word_matches(line_buf, s1, e1, "servers") == 1) && (e1 < line_len) {
+      let _ = ntp_cfg_parse(line_buf, e1 + 1, line_len);
+      let pb: mut ref i64 = addr_ref(SHELL_CFG_PATH);
+      let _ = str_copy_to_buf("/config/ntp", pb);
+      let db: mut ref i64 = dharafs_data_scratch_get();
+      let _ = shell_copy_range(line_buf, e1 + 1, line_len, db);
+      let _ = dharafs_append_raw(pb, 11, db, line_len - e1 - 1, 0 as u32, 0 as u32, 0x1A4 as u32);
+      let _ = seclog_event(SEC_CONFIG_CHANGE, 15 as u32, 0 as u32);
+      return ntp_status_print();
+    }
+    let _ = uart_puts("usage: ntp | ntp sync | ntp servers <host[:port]> ... (up to 4; none = built-in list)\n");
+    return 0;
+  }
+  if shell_cmd_is(line_buf, cmd_end, "profile") {
+    let s1: i64 = cmd_end + 1;
+    let e1: i64 = shell_find_space(line_buf, s1, line_len);
+    if (cmd_end < line_len) && (shell_word_matches(line_buf, s1, e1, "now") == 1) { let _ = profile_sample(); }
+    if (cmd_end < line_len) && (shell_word_matches(line_buf, s1, e1, "period") == 1) {
+      if !cred_has_cap(CAP_SYS) { let _ = uart_puts("profile period: needs CAP_SYS\n"); return 0; }
+      let v: i64 = shell_parse_decimal(line_buf, e1 + 1, shell_find_space(line_buf, e1 + 1, line_len));
+      if (v < 5) || (v > 86400) { let _ = uart_puts("usage: profile period <5..86400 s>\n"); return 0; }
+      let _ = profile_set_period(v as u32);
+    }
+    return profile_print();
+  }
+  return 0;
+}
+
+// `fault credraise` probe task: drop to nobody, try to become root, report
+static FAULT_CR: [u8; 4];   // 0xFFFFFFFF pending, 1 refused, 0 raised
+fn fault_credraise_body() -> i64 {
+  let _ = cred_set_current(UID_NOBODY, UID_NOBODY);
+  let r: i64 = cred_set_current(0 as u32, 0 as u32);
+  let _ = mmio_write_u32(FAULT_CR, if (r != 0) && (cred_current_uid() == UID_NOBODY) { 1 as u32 } else { 0 as u32 });
+  while true { let _ = task_sleep_ms(60000); }
+  return 0;
+}

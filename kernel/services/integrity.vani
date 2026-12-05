@@ -1,0 +1,141 @@
+// kernel/services/integrity.vani -- kernel code integrity and incident
+// reports (2026-12-05).
+//
+// Code integrity: at boot the kernel's code + read-only data
+// ([MEM_KERNEL_BASE, mem_code_end())) is fingerprinted per 16 KB chunk
+// (CRC-32); task_e re-checks one chunk a second, so the whole image is
+// re-verified every few minutes. Code is mapped read-only, so a change
+// means a privileged-mode stray write, a memory fault or tampering; it is
+// reported (UART, security log CODE_INTEGRITY, `incident`) naming the
+// chunk and its address range. Detection, not prevention: the fingerprints
+// live in kernel memory too.
+//
+// `incident`: one report for diagnosing after the fact -- time and
+// uptime, slot and last reset reason, crash records (decoded), the
+// previous boot's black box, the security log, memory/stack/network
+// profile, and the protection counters. Collect it over SSH:
+//   dhruva-ssh incident > incident-$(date +%F-%H%M).txt
+
+const KCODE_CHUNK: i64 = 16384;
+static KCODE: [u8; 32];        // +0 chunks, +4 next chunk to check, +8 mismatches, +12 last bad chunk, +16 full passes
+static KCODE_CRC: [u8; 1024];  // up to 256 chunks (4 MB of code)
+
+fn kcode_chunks() -> i64 { return mmio_read_u32(KCODE) as i64; }
+fn kcode_chunk_len(i: i64) -> i64 {
+  let end: i64 = mem_code_end() as i64;
+  let a: i64 = MEM_KERNEL_BASE + i * KCODE_CHUNK;
+  return if a + KCODE_CHUNK > end { end - a } else { KCODE_CHUNK };
+}
+fn kcode_crc(i: i64) -> u32 { return kernelslot_crc32(addr_ref(MEM_KERNEL_BASE + i * KCODE_CHUNK), kcode_chunk_len(i)); }
+
+fn integrity_boot() -> i64 {
+  let total: i64 = (mem_code_end() as i64) - MEM_KERNEL_BASE;
+  let n: i64 = (total + KCODE_CHUNK - 1) / KCODE_CHUNK;
+  let m: i64 = if n > 256 { 256 } else { n };
+  let i: i64 = 0;
+  while i < m { let _ = mmio_write_u32(KCODE_CRC + i * 4, kcode_crc(i)); i = i + 1; }
+  let _ = mmio_write_u32(KCODE, m as u32);
+  let _ = uart_puts("INTEGRITY: kernel code fingerprinted (");
+  let _ = uart_put_i64(total / 1024);
+  let _ = uart_puts(" KB in ");
+  let _ = uart_put_i64(m);
+  let _ = uart_puts(" chunks), re-checked continuously\n");
+  return m;
+}
+// task_e: one chunk per call (called about once a second)
+static KCODE_LAST: [u8; 4];
+fn integrity_tick() -> i64 {
+  let n: i64 = kcode_chunks();
+  if n == 0 { return 0; }
+  let now: u32 = (uptime_us64() / 1000000) as u32;
+  if now == mmio_read_u32(KCODE_LAST) { return 0; }
+  let _ = mmio_write_u32(KCODE_LAST, now);
+  let i: i64 = (mmio_read_u32(KCODE + 4) as i64) % n;
+  let c: u32 = kcode_crc(i);
+  if c != mmio_read_u32(KCODE_CRC + i * 4) {
+    let _ = mmio_write_u32(KCODE + 8, wrapping_add(mmio_read_u32(KCODE + 8), 1 as u32));
+    let _ = mmio_write_u32(KCODE + 12, i as u32);
+    let a: i64 = MEM_KERNEL_BASE + i * KCODE_CHUNK;
+    let _ = seclog_event(SEC_CODE_INTEGRITY, i as u32, a as u32);
+    let _ = uart_puts("INTEGRITY: kernel code changed in RAM -- chunk ");
+    let _ = uart_put_i64(i);
+    let _ = uart_puts(" (0x");
+    let _ = uart_put_hex32(a as u32);
+    let _ = uart_puts("-0x");
+    let _ = uart_put_hex32((a + kcode_chunk_len(i)) as u32);
+    let _ = uart_puts("); see `incident`. A reboot reloads clean code from the card.\n");
+    let _ = mmio_write_u32(KCODE_CRC + i * 4, c);   // report each change once
+  }
+  if i + 1 >= n { let _ = mmio_write_u32(KCODE + 16, wrapping_add(mmio_read_u32(KCODE + 16), 1 as u32)); }
+  return mmio_write_u32(KCODE + 4, ((i + 1) % n) as u32);
+}
+
+// task_e: audit syscall-buffer refusals recorded since the last pass (the
+// refusal path itself only counts: it runs inside uart_puts and SD I/O)
+static UACCESS_AUDITED: [u8; 4];
+fn uaccess_audit_flush() -> i64 {
+  let n: u32 = uaccess_denied_count();
+  if n == mmio_read_u32(UACCESS_AUDITED) { return 0; }
+  let _ = mmio_write_u32(UACCESS_AUDITED, n);
+  return seclog_event(SEC_UACCESS, uaccess_denied_last_num(), uaccess_denied_last_addr());
+}
+
+fn incident_section(t: Str) -> i64 {
+  let _ = uart_puts("\n==== ");
+  let _ = uart_puts(t);
+  return uart_puts(" ====\n");
+}
+fn incident_report() -> i64 {
+  let _ = uart_puts("==== DhruvaOS incident report, ");
+  let _ = clock_print_stamp();
+  let _ = uart_puts(" (uptime ");
+  let _ = clock_print_uptime(uptime_us64());
+  let _ = uart_puts(") ====\n");
+  let _ = incident_section("boot");
+  let lk: KernelSlotRecord = kernelslot_lookup();
+  if lk.valid == 1 {
+    let _ = uart_puts("active slot ");
+    let _ = uart_puts(if lk.active_slot == (0 as u8) { "A" } else { "B" });
+    let _ = uart_puts(", last reset: ");
+    let _ = uart_puts(kernelslot_reset_reason_name(lk.last_reset_reason));
+    let _ = uart_puts(", attempts ");
+    let _ = uart_put_i64(lk.attempt_count as i64);
+    let _ = uart_puts("\n");
+  }
+  let _ = incident_section("protection");
+  let _ = uart_puts("memory protection: ");
+  let _ = uart_puts(if mem_protect_on() == (1 as u32) { "ON, " } else { "OFF, " });
+  let _ = uart_put_i64(mem_protect_pages() as i64);
+  let _ = uart_puts(" pages; privilege raising locked to shell/sshd: ");
+  let _ = uart_puts(if cred_locked() { "yes" } else { "NO" });
+  let _ = uart_puts("\nsyscall buffer refusals: ");
+  let _ = uart_put_i64(uaccess_denied_count() as i64);
+  if uaccess_denied_count() != (0 as u32) {
+    let _ = uart_puts(" (last: syscall ");
+    let _ = uart_put_i64(uaccess_denied_last_num() as i64);
+    let _ = uart_puts(", address 0x");
+    let _ = uart_put_hex32(uaccess_denied_last_addr());
+    let _ = uart_puts(" = ");
+    let _ = mem_region_describe(uaccess_denied_last_addr());
+    let _ = uart_puts(")");
+  }
+  let _ = uart_puts("\ncode integrity: ");
+  let _ = uart_put_i64(mmio_read_u32(KCODE + 16) as i64);
+  let _ = uart_puts(" full passes, ");
+  let _ = uart_put_i64(mmio_read_u32(KCODE + 8) as i64);
+  let _ = uart_puts(" changes detected");
+  if mmio_read_u32(KCODE + 8) != (0 as u32) { let _ = uart_puts(" (last chunk "); let _ = uart_put_i64(mmio_read_u32(KCODE + 12) as i64); let _ = uart_puts(")"); }
+  let _ = uart_puts("\n");
+  let _ = fw_status_print();
+  let _ = uaccess_audit_flush();
+  let _ = incident_section("crash records (persisted)");
+  let _ = shell_dispatch_crashlog();
+  let _ = incident_section("black box (previous boot)");
+  let _ = blackbox_print(0, 32);
+  let _ = incident_section("security log (most recent)");
+  let _ = seclog_print(40 as u32);
+  let _ = incident_section("memory / stacks / network");
+  let _ = profile_print();
+  let _ = alloc_late_print();
+  return uart_puts("\n==== end of incident report ====\n");
+}

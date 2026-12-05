@@ -63,6 +63,16 @@ fn cred_tty_uid(t: u32) -> u32 {
   if t >= CRED_TTY_AREAS { return UID_NOBODY; }
   return if mmio_read_u32(cred_tty_area(t) + 48) == (1 as u32) { mmio_read_u32(cred_tty_area(t)) } else { UID_NOBODY };
 }
+// 2026-12-05: privilege-raising lockdown (cred_op_impl): word +1280 in the
+// read-only credential page, set once before multitasking
+fn cred_locked() -> bool { return mmio_read_u32(cred_table_base() as i64 + 1280) == (1 as u32); }
+fn cred_lockdown() -> i64 { return cred_op(8 as u32, 0 as u32, 0 as u32); }
+const CRED_AUTH_TASK_SHELL: u32 = 5;
+const CRED_AUTH_TASK_SSHD: u32 = 13;
+fn cred_may_raise() -> bool {
+  let t: u32 = current_task_get();
+  return (t == CRED_AUTH_TASK_SHELL) || (t == CRED_AUTH_TASK_SSHD);
+}
 // console shell task only: save the current identity as terminal `from`'s,
 // take terminal `to`'s (nobody if it has none yet)
 fn cred_tty_switch(frm: u32, tyo: u32) -> i64 { return cred_op(7 as u32, frm, tyo); }
@@ -146,6 +156,23 @@ fn cred_cap_name(cap: u32) -> Str {
 // protection on/off (a; needs CAP_SYS). Every uid change is audited.
 #[no_mangle]
 fn cred_op_impl(op: u32, a: u32, b: u32) -> i64 {
+  // 2026-12-05: after boot, raising a task's privilege (a uid with
+  // capabilities the task does not have now) is reserved to the tasks that
+  // authenticate users: the console shell (task_f) and sshd. Any other task
+  // -- e.g. one whose memory a network bug let an attacker steer -- may only
+  // keep or lower its identity. Boot-time setup (before cred_lockdown) is
+  // unrestricted.
+  if ((op == (1 as u32)) || (op == (5 as u32))) && cred_locked() && (!cred_may_raise()) {
+    let want: u32 = cred_granted_caps(a);
+    if (want & (cred_current_caps() ^ (0xFFFFFFFF as u32))) != (0 as u32) {
+      let _ = seclog_event(SEC_CAP_DENIED, want, 0xC0 as u32);
+      return 0 - 1;
+    }
+  }
+  if op == (8 as u32) {
+    // lockdown: set once, just before multitasking; can never be cleared
+    return mmio_write_u32(cred_table_base() as i64 + 1280, 1 as u32);
+  }
   if op == (1 as u32) {
     let old: u32 = cred_current_uid();
     let _ = cred_set_current_raw(a, b);
