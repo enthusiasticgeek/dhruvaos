@@ -74,9 +74,28 @@ and the elapsed time.
   receive FIFO holds ~1.4 ms of console input at 115200 baud (more than the
   cap), and USB transfers are retried by the device, so nothing is lost --
   WiFi throughput simply dips while programs run back to back.
-* Delays count CPU cycles at the clock the governor last applied (or the
-  measured boot clock). The reported elapsed time comes from the
-  independent 1 MHz system timer, so any drift is visible.
+* Delays run on a **timeline**: each `delay t` ends exactly `t` after the
+  previous delay ended (or the program start, or the last `wait`), counted
+  in CPU cycles at the clock the governor last applied. The cost of the
+  `set`/`clr`/`sample` statements between delays is absorbed, so periods
+  are cycle-accurate as long as those statements fit inside the delays.
+  The reported elapsed time comes from the independent 1 MHz system timer.
+  (Without a working cycle counter, e.g. under QEMU, delays fall back to
+  the 1 MHz timer.)
+
+Measured on the Pi 1 B at 700 MHz (2026-12-05):
+
+| Program | Expected | Measured |
+|---|---|---|
+| precise `loop 20; delay 2us; end` | 40 us | 40 us |
+| precise `loop 40; set 17; delay 500ns; clr 17; delay 500ns; end` (1 MHz square wave) | 40 us | 44 us (incl. ~4 us fixed setup) |
+| `loop 100; set 17; delay 1us; clr 17; delay 1us; end` (FIQ on) | 200 us | 201 us |
+| `delay 400us` | 400 us | 401 us |
+| `loop 200; set 17; clr 17; end` (no delays) | -- | 96 us (~2 MHz toggling) |
+
+Each statement costs ~0.1-0.2 us, so the shortest exact half-period is
+~0.5 us (a ~1 MHz square wave); asking for less (e.g. 300 ns halves) runs
+at the statement rate instead.
 
 ### From kernel code
 
