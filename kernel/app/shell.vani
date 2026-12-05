@@ -1170,19 +1170,16 @@ fn shell_dispatch_su(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 
   // caller gets gid = uid (it may not pick a group). This changes only the
   // CURRENT task's credentials (core/cred.vani).
   if cmd_end >= line_len {
-    let _ = uart_puts("usage: su <uid> <gid> [password]\n");
+    let _ = uart_puts("usage: su <user> [<gid> <password>]\n");
     return 0;
   }
   let uid_start: i64 = cmd_end + 1;
   let uid_end: i64 = shell_find_space(line_buf, uid_start, line_len);
-  if uid_end >= line_len {
-    let _ = uart_puts("usage: su <uid> <gid> [password]\n");
-    return 0;
-  }
+  // 2026-12-04: `su <user>` alone (root only: no password) = gid = uid
   let gid_start: i64 = uid_end + 1;
-  let gid_end: i64 = shell_find_space(line_buf, gid_start, line_len);
+  let gid_end: i64 = if uid_end >= line_len { line_len } else { shell_find_space(line_buf, gid_start, line_len) };
   let uid: i64 = user_parse(line_buf, uid_start, uid_end);
-  let gid: i64 = shell_parse_decimal(line_buf, gid_start, gid_end);
+  let gid: i64 = if uid_end >= line_len { uid } else { shell_parse_decimal(line_buf, gid_start, gid_end) };
   if (uid < 0) || (gid < 0) {
     let _ = uart_puts("usage: su <uid> <gid> [password] (uid/gid non-negative integers)\n");
     return 0;
@@ -1213,7 +1210,9 @@ fn shell_dispatch_su(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 
     return 0;
   }
   if v == (0 - 1) {
-    let _ = uart_puts("su: account locked, try again later\n");
+    let _ = uart_puts("su: account locked, try again in ");
+    let _ = uart_put_i64(auth_lockout_left_s(uid as u32) as i64);
+    let _ = uart_puts(" s\n");
     return 0;
   }
   if v != 1 {
@@ -3322,7 +3321,7 @@ fn shell_dispatch_heap() -> i64 {
   let _ = uart_puts("  allocations: ");
   let _ = uart_put_i64(dhruva_alloc_count_get());
   let _ = uart_puts(" total (never-freed bump allocator)\n");
-  return 0;
+  return alloc_late_print();
 }
 
 // User-requested (2026-10-17, real-HW SD-corruption investigation,
@@ -3950,7 +3949,20 @@ fn console_login_gate(line_buf: mut ref i64, line_len: i64) -> i64 {
     return 1;
   }
   if v == (0 - 2) { let _ = seclog_event(SEC_AUTH_FAIL, tty_src(), uid as u32); }
-  let _ = uart_puts(if v == (0 - 1) { "login: account locked, try again later\n" } else { "login incorrect\n" });
+  if v == (0 - 1) {
+    // machine-readable for the host tools' backoff: "... try again in <n> s"
+    let _ = uart_puts("login: account locked, try again in ");
+    let _ = uart_put_i64(auth_lockout_left_s(uid as u32) as i64);
+    let _ = uart_puts(" s\n");
+  } else {
+    let left: u32 = auth_lockout_left_s(uid as u32);
+    let _ = uart_puts("login incorrect\n");
+    if left != (0 as u32) {
+      let _ = uart_puts("login: too many failures, account locked for ");
+      let _ = uart_put_i64(left as i64);
+      let _ = uart_puts(" s\n");
+    }
+  }
   return 1;
 }
 
@@ -5178,7 +5190,7 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
     let _ = uart_puts(" caps=0x");
     let _ = uart_put_hex32(cred_current_caps());
     let cb: u32 = 1 as u32;
-    while cb <= CAP_AUDIT {
+    while cb <= CAP_GPIO {
       if (cred_current_caps() & cb) != (0 as u32) { let _ = uart_puts(" "); let _ = uart_puts(cred_cap_name(cb)); }
       cb = cb << (1 as u32);
     }
@@ -6440,7 +6452,7 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
     let server_port: u32 = 7777 as u32;
 
     let _ = tcp_conn_passive_open(server_id, loop_ip, server_port);
-    let isn: u32 = scheduler_get_tick_count() + (1000 as u32);
+    let isn: u32 = tcp_random_isn();   // RFC 6528: unpredictable, and no tick arithmetic to overflow
     // 2026-10-23: USB_HC_MUTEX_ID -- see sshtest's own matching comment.
     let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
     let open_status: i64 = tcp_conn_active_open(client_id, my_mac, my_mac, loop_ip, loop_ip, client_port, server_port, isn);
@@ -6533,7 +6545,7 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
     let server_port: u32 = 8443 as u32;
 
     let _ = tcp_conn_passive_open(server_id, loop_ip, server_port);
-    let isn: u32 = scheduler_get_tick_count() + (2000 as u32);
+    let isn: u32 = tcp_random_isn();   // RFC 6528: unpredictable, and no tick arithmetic to overflow
     // 2026-10-23: USB_HC_MUTEX_ID -- see sshtest's own matching comment.
     let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
     let open_status: i64 = tcp_conn_active_open(client_id, my_mac, my_mac, loop_ip, loop_ip, client_port, server_port, isn);
@@ -6753,7 +6765,7 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
     let server_port: u32 = 8444 as u32;
 
     let _ = tcp_conn_passive_open(server_id, loop_ip, server_port);
-    let isn: u32 = scheduler_get_tick_count() + (3000 as u32);
+    let isn: u32 = tcp_random_isn();   // RFC 6528: unpredictable, and no tick arithmetic to overflow
     // 2026-10-23: USB_HC_MUTEX_ID -- see sshtest's own matching comment.
     let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
     let open_status: i64 = tcp_conn_active_open(client_id, my_mac, my_mac, loop_ip, loop_ip, client_port, server_port, isn);
@@ -6950,7 +6962,7 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
     let server_port: u32 = 8445 as u32;
 
     let _ = tcp_conn_passive_open(server_id, loop_ip, server_port);
-    let isn: u32 = scheduler_get_tick_count() + (4000 as u32);
+    let isn: u32 = tcp_random_isn();   // RFC 6528: unpredictable, and no tick arithmetic to overflow
     // 2026-10-23: USB_HC_MUTEX_ID -- see sshtest's own matching comment.
     let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
     let open_status: i64 = tcp_conn_active_open(client_id, my_mac, my_mac, loop_ip, loop_ip, client_port, server_port, isn);
@@ -7273,7 +7285,7 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
     let server_port: u32 = 7779 as u32;
 
     let _ = tcp_conn_passive_open(server_id, loop_ip, server_port);
-    let isn: u32 = scheduler_get_tick_count() + (2000 as u32);
+    let isn: u32 = tcp_random_isn();   // RFC 6528: unpredictable, and no tick arithmetic to overflow
     // 2026-10-23: USB_HC_MUTEX_ID -- see sshtest's own matching comment.
     let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
     let open_status: i64 = tcp_conn_active_open(client_id, my_mac, my_mac, loop_ip, loop_ip, client_port, server_port, isn);

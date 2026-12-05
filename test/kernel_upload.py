@@ -390,6 +390,8 @@ def main() -> int:
                          "board, and the retry needlessly re-streamed the full image twice)")
     ap.add_argument("--ready-timeout", type=float, default=30, help="seconds to wait for the board to answer 'ready' at all")
     ap.add_argument("--log", default="/tmp/kernel_upload_full.log", help="path to write the raw captured serial log")
+    ap.add_argument("--login-wait-max", type=float, default=180,
+                    help="longest total time to wait out a lockout of the root account before giving up")
     ap.add_argument("--password-file", default="~/.config/dhruva/console_root_pw",
                     help="root console password (file, first line); used when the board has console login on")
     ap.add_argument("--sig", default=None,
@@ -481,6 +483,8 @@ def main() -> int:
             status = _attempt_upload(args, data, real_len, real_sha256)
             if status == 0:
                 return 0
+            if status == AUTH_FAILED:
+                return 1                        # never retried (see console_login)
             if attempt >= args.retries:
                 print(f"[FAIL] giving up after {attempt} attempt(s) -- see --retries to change this")
                 return status
@@ -494,12 +498,72 @@ def main() -> int:
             # every other post-hardware-action wait in this project, not a fixed
             # guess at how long recovery takes (there's nothing here TO recover
             # from on the board's side -- it already self-cleaned).
-            time.sleep(2)
+            # 2026-12-04: exponential backoff (2, 4, 8 ... capped at 30 s)
+            # instead of a flat 2 s: a link that keeps stalling gets more
+            # time to settle each round.
+            time.sleep(min(2 * (2 ** (attempt - 1)), 30))
             attempt += 1
     finally:
         if stopped_logger:
             print(f"restarting {UART_LOGGER_UNIT}...")
             subprocess.run(["systemctl", "--user", "start", UART_LOGGER_UNIT], timeout=10)
+
+
+# _attempt_upload's result when the console login failed: never retried by
+# main's upload-retry loop (a wrong password stays wrong, and every further
+# try lengthens the board's escalating lockout).
+AUTH_FAILED = 2
+LOCKED_RE = re.compile(rb"locked(?: for|, try again in) (\d+) s")
+
+
+def console_login(session, pw: str, wait_max: float) -> int:
+    """Log in as root. Wrong password: fail at once (no retry). Account
+    locked: wait the time the board reports ("try again in <n> s"; doubling
+    from 10 s if it reports none) and try again, until wait_max seconds of
+    waiting are used up."""
+    waited = 0.0
+    backoff = 10.0
+    while True:
+        with session.lock:
+            mark = len(session.buf)
+
+        def snap():
+            with session.lock:
+                return bytes(session.buf[mark:])
+        session.send(f"login root {pw}")
+        end = time.time() + 30
+        out = b""
+        while time.time() < end:
+            out = snap()
+            if b"login ok" in out or b"login incorrect" in out or b"locked" in out:
+                break
+            time.sleep(0.1)
+        time.sleep(0.3)
+        out = snap()
+        if b"login ok" in out:
+            with session.lock:
+                session.consumed = len(session.buf)
+            return 0
+        if b"login incorrect" in out:
+            print("[FAIL] console login as root: wrong password -- not retrying (each failure lengthens "
+                  "the board's lockout). Check --password-file.")
+            return AUTH_FAILED
+        if b"locked" in out:
+            m = LOCKED_RE.search(out)
+            wait = float(m.group(1)) + 1 if m else backoff
+            backoff = min(backoff * 2, 300.0)
+            if waited + wait > wait_max:
+                print(f"[FAIL] root account locked on the board for another {wait:.0f} s "
+                      f"(more than --login-wait-max {wait_max:.0f} s left); not waiting")
+                return AUTH_FAILED
+            print(f"[root account locked on the board; waiting {wait:.0f} s as it asks]")
+            time.sleep(wait)
+            waited += wait
+            continue
+        print("[FAIL] no answer to the console login")
+        print("---last output---")
+        print(session.tail_text())
+        return AUTH_FAILED
 
 
 def _attempt_upload(args, data: bytes, real_len: int, real_sha256: str) -> int:
@@ -519,14 +583,9 @@ def _attempt_upload(args, data: bytes, real_len: int, real_sha256: str) -> int:
         # 0600, never in the repo); the board does not echo it.
         pwf = os.path.expanduser(args.password_file)
         if os.path.exists(pwf):
-            pw = open(pwf).read().strip()
-            session.send(f"login root {pw}")
-            if not session.read_until("login ok", timeout=30):
-                print("[FAIL] console login as root was refused (wrong password, or locked) -- "
-                      "the upload needs a logged-in root console")
-                print("---last output---")
-                print(session.tail_text())
-                return 1
+            r = console_login(session, open(pwf).read().strip(), args.login_wait_max)
+            if r != 0:
+                return r
             print("[logged in as root]")
 
         print(f"sending 'kernelupload stream {real_len}'...")

@@ -10,6 +10,7 @@ protection is enforced, not just configured.
 Usage: python3 test/qemu_security_test.py build/dhruva.elf
 """
 import os
+import re
 import sys
 import tempfile
 
@@ -34,9 +35,12 @@ def main():
     try:
         cmd("", b"zz", 5)
         boot = st["buf"].decode(errors="replace")
-        check("kernel memory protection: 12 pages" in boot, "memory protection applied at boot (12 pages)")
+        # page count depends on where the protected sections fall in .bss
+        # (12-16 for 3 windows); what matters is that it is applied
+        mp = re.search(r"kernel memory protection: (\d+) pages", boot)
+        check(mp is not None and 12 <= int(mp.group(1)) <= 16, f"memory protection applied at boot ({mp.group(1) if mp else '?'} pages)")
         out = cmd("id", b"task=", 20)
-        check("uid=0" in out and "caps=0x0000003F" in out, "console: root with all capabilities")
+        check("uid=0" in out and "caps=0x0000007F" in out, "console: root with all capabilities")
         out = cmd("fw status", b"allowed by state", 20)
         check("default DENY" in out, "firewall: default deny (stateful)")
         out = cmd("kernelslot version", b"board minimum", 20)
@@ -46,7 +50,7 @@ def main():
         out = cmd("crypto on", b"crypto", 20) + cmd("", b"zz", 2)
         check("refusing" in out, "media encryption refuses the legacy key")
         out = cmd("memprot", b"usage: memprot", 20)
-        check("ON, 12 pages" in out, "memprot status ON")
+        check(re.search(r"ON, 1[2-6] pages", out) is not None, "memprot status ON")
 
         out = cmd("passwd 1000 Secretpw1x", b"ok", 120)
         check("ok" in out, "root sets a password for uid 1000")
@@ -69,7 +73,7 @@ def main():
         out = cmd("exit", b"ok, uid", 20) + cmd("", b"zz", 3)
         check("ok, uid" in out and "not in an su session" not in out, "exit returns to the previous user")
         out = cmd("id", b"task=", 20)
-        check("uid=0" in out and "caps=0x0000003F" in out, "back to root with all capabilities")
+        check("uid=0" in out and "caps=0x0000007F" in out, "back to root with all capabilities")
         out = cmd("seclog", b"lost to ring overflow", 20) + cmd("", b"zz", 3)
         check("CAP_DENIED" in out and "AUTH_FAIL" in out and "CRED_CHANGE" in out and "PASSWD_CHANGE" in out,
               "audit log has the denials, failures, credential and password changes")

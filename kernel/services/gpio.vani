@@ -1,0 +1,556 @@
+// kernel/services/gpio.vani -- GPIO access for users and protocol drivers
+// (2026-12-04). Portable: pins and registers come from the GPIO HAL
+// contract (hal/gpio.vani), the board's pin facts from its gpio_map.
+//
+// Access policy (every path: shell, SSH, /dev, kernel drivers):
+//   * only pins the board marks as user pins (gpio_pin_user_ok) -- never
+//     the console UART, the SD card or other board-internal lines;
+//   * reading a user pin: any logged-in session;
+//   * driving / configuring one: CAP_GPIO (root has it; grant it to other
+//     uids in /config/capabilities), and -- if /config/gpio names a group
+//     for that pin -- membership of that group;
+//   * a pin claimed by a user (`gpio claim`) or a driver is off limits to
+//     everyone else until released.
+// /config/gpio: lines "<pin> <gid>"; trusted only if owned by root and not
+// group/other-writable (same rule as /config/capabilities).
+//
+// Bit-bang engine: a small program of fixed operations runs with IRQs
+// masked (FIQ too in precise mode) so its timing is not disturbed:
+//   set/clr <pins>, delay <t>, sample <pins>, wait <pin> high|low <timeout>,
+//   loop <n> ... end (one level).
+// Every program is validated first (pins, structure, a worst-case time
+// bound) and then runs inside a hard time cap -- CONFIG-free defaults:
+// GPIO_BB_MAX_US (500 us) normally, GPIO_BB_PRECISE_MAX_US (100 us) with
+// FIQ masked -- so the scheduler's real-time guarantees still hold. Longer
+// protocols are split into several programs. Programs can be typed
+// (`gpio bb ...`) or kept as DharaFS files (`gpio run <path>`, subject to
+// the file's permissions). Kernel drivers build the encoded words
+// themselves and call gpio_bb_run.
+
+const GPIO_BB_MAX_US: i64 = 500;
+const GPIO_BB_PRECISE_MAX_US: i64 = 100;
+const GPIO_BB_MAX_WORDS: i64 = 256;
+const GPIO_BB_MAX_SAMPLES: i64 = 128;
+const GPIO_BB_OP_NS: i64 = 150;          // worst-case cost of one operation, for the static bound
+const GPIO_BB_FLAG_PRECISE: u32 = 1;
+
+// op codes (word = op << 24 | arg; mask ops carry the mask in the next word)
+const GBB_STOP: u32 = 0;
+const GBB_SET: u32 = 1;
+const GBB_CLR: u32 = 2;
+const GBB_DELAY: u32 = 3;                // arg = ns (< 2^24)
+const GBB_SAMPLE: u32 = 4;
+const GBB_WAIT: u32 = 5;                 // arg = pin | level << 8; next word = timeout ns
+const GBB_LOOP: u32 = 6;                 // arg = count
+const GBB_END: u32 = 7;
+
+// results per task slot: [0] status, [1] elapsed us, [2] samples, [3..] samples
+const GBB_RES_WORDS: i64 = 132;
+static GPIO_BB_RES: [u8; 8448];          // 16 x 132 x 4
+static GPIO_CLAIM: [u8; 256];            // pin -> owner uid + 1 (0 free)
+static GPIO_GROUP: [u8; 256];            // pin -> required gid + 1 (0 any)
+static GPIO_ASM: [u8; 2048];             // 2 shell assemblers (console, SSH) x 256 words
+static GPIO_POLICY: [u8; 8];             // +0 loaded entries, +4 buffers allocated
+
+fn gpio_claim_owner(pin: u32) -> u32 { return if pin < (64 as u32) { mmio_read_u32(GPIO_CLAIM + (pin as i64) * 4) } else { 0 as u32 }; }
+fn gpio_group_req(pin: u32) -> u32 { return if pin < (64 as u32) { mmio_read_u32(GPIO_GROUP + (pin as i64) * 4) } else { 0 as u32 }; }
+
+// 0 ok; -1 not a user pin; -2 needs CAP_GPIO; -3 group; -4 claimed by someone else
+fn gpio_pin_access(pin: u32, wr: bool) -> i64 {
+  if (pin >= gpio_pin_count()) || (!gpio_pin_user_ok(pin)) { return 0 - 1; }
+  if !wr { return 0; }
+  if !cred_has_cap(CAP_GPIO) { return 0 - 2; }
+  let uid: u32 = cred_current_uid();
+  let g: u32 = gpio_group_req(pin);
+  if (g != (0 as u32)) && (uid != (0 as u32)) && (!cred_in_group(wrapping_sub(g, 1 as u32))) { return 0 - 3; }
+  let c: u32 = gpio_claim_owner(pin);
+  if (c != (0 as u32)) && (c != wrapping_add(uid, 1 as u32)) { return 0 - 4; }
+  return 0;
+}
+fn gpio_access_msg(r: i64) -> Str {
+  if r == (0 - 1) { return "not a user pin (reserved by the board)"; }
+  if r == (0 - 2) { return "needs CAP_GPIO"; }
+  if r == (0 - 3) { return "pin restricted to a group by /config/gpio"; }
+  return "pin claimed by another user or driver";
+}
+// bank-0 pins the current credentials may drive / read
+fn gpio_write_mask0() -> u32 {
+  let m: u32 = 0 as u32;
+  for i from 0 to 32 { if gpio_pin_access(i as u32, true) == 0 { m = m | ((1 as u32) << (i as u32)); } }
+  return m;
+}
+fn gpio_read_mask0() -> u32 {
+  let m: u32 = 0 as u32;
+  for i from 0 to 32 { if gpio_pin_access(i as u32, false) == 0 { m = m | ((1 as u32) << (i as u32)); } }
+  return m;
+}
+
+// claims (users via `gpio claim`, drivers via gpio_claim_for)
+fn gpio_claim_for(pin: u32, uid: u32) -> i64 {
+  let r: i64 = gpio_pin_access(pin, true);
+  if r != 0 { return r; }
+  let _ = mmio_write_u32(GPIO_CLAIM + (pin as i64) * 4, wrapping_add(uid, 1 as u32));
+  return 0;
+}
+fn gpio_release(pin: u32) -> i64 {
+  if pin >= (64 as u32) { return 0 - 1; }
+  let c: u32 = gpio_claim_owner(pin);
+  if c == (0 as u32) { return 0; }
+  if (c != wrapping_add(cred_current_uid(), 1 as u32)) && (cred_current_uid() != (0 as u32)) { return 0 - 4; }
+  return mmio_write_u32(GPIO_CLAIM + (pin as i64) * 4, 0 as u32);
+}
+
+// boot: /config/gpio ("<pin> <gid>" per line)
+fn gpio_policy_load() -> i64 {
+  if mmio_read_u32(GPIO_POLICY + 4) != (0 as u32) { return 0; }   // once: buffers are never freed
+  let _ = mmio_write_u32(GPIO_POLICY + 4, 1 as u32);
+  let meta: mut ref i64 = dhruva_alloc_bytes(16);
+  if !cred_policy_file_trusted("/config/gpio", meta) {
+    if dharafs_stat("/config/gpio", meta) == 0 {
+      let _ = uart_puts("gpio: /config/gpio ignored (must be owned by root, not group/other-writable)\n");
+      let _ = seclog_event(SEC_CONFIG_CHANGE, 13 as u32, 1 as u32);
+    }
+    return 0;
+  }
+  let buf: mut ref i64 = dhruva_alloc_bytes(dharafs_file_max_len());
+  let pos: mut ref i64 = dhruva_alloc_bytes(4);
+  let len: i64 = dharafs_read("/config/gpio", buf);
+  let n: i64 = 0;
+  let _ = buf_write_u32(pos, 0 as u32, 0 as u32);
+  while (len > 0) && ((buf_read_u32(pos, 0 as u32) as i64) < len) && (n < 64) {
+    let pin: i64 = cred_parse_u32(buf, len, pos);
+    let gid: i64 = cred_parse_u32(buf, len, pos);
+    if (pin >= 0) && (gid >= 0) && (pin < (gpio_pin_count() as i64)) {
+      let _ = mmio_write_u32(GPIO_GROUP + pin * 4, wrapping_add(gid as u32, 1 as u32));
+      n = n + 1;
+    }
+    let p: i64 = buf_read_u32(pos, 0 as u32) as i64;
+    while (p < len) && (buf_read_byte(buf, p as u32) != (10 as u32)) { p = p + 1; }
+    let _ = buf_write_u32(pos, 0 as u32, (p + 1) as u32);
+  }
+  let _ = mmio_write_u32(GPIO_POLICY, n as u32);
+  return n;
+}
+
+// ---- engine (privileged: SWI #14 or direct) -------------------------------
+fn gbb_res(t: u32) -> i64 { return GPIO_BB_RES + ((t & (15 as u32)) as i64) * GBB_RES_WORDS * 4; }
+fn gbb_word(prog: mut ref i64, i: i64) -> u32 { return buf_read_u32(prog, (i * 4) as u32); }
+
+// worst-case ns of a valid program; -1 malformed, -2 pin not permitted, -3 too many samples
+fn gbb_validate(prog: mut ref i64, n: i64, wmask: u32, rmask: u32) -> i64 {
+  let i: i64 = 0;
+  let in_loop: bool = false;
+  let mult: i64 = 1;
+  let total: i64 = 0;
+  let samples: i64 = 0;
+  while i < n {
+    let w: u32 = gbb_word(prog, i);
+    let op: u32 = w >> (24 as u32);
+    let arg: u32 = w & (0xFFFFFF as u32);
+    if op == GBB_STOP { return total; }
+    if (op == GBB_SET) || (op == GBB_CLR) || (op == GBB_SAMPLE) || (op == GBB_WAIT) {
+      if i + 1 >= n { return 0 - 1; }
+      let m: u32 = gbb_word(prog, i + 1);
+      if (op == GBB_SET) || (op == GBB_CLR) {
+        if (m & (wmask ^ (0xFFFFFFFF as u32))) != (0 as u32) { return 0 - 2; }
+      }
+      if op == GBB_SAMPLE {
+        if (m & (rmask ^ (0xFFFFFFFF as u32))) != (0 as u32) { return 0 - 2; }
+        samples = samples + mult;
+      }
+      if op == GBB_WAIT {
+        let pin: u32 = arg & (0xFF as u32);
+        if (pin >= (32 as u32)) || (((rmask >> pin) & (1 as u32)) == (0 as u32)) || ((arg >> (8 as u32)) > (1 as u32)) { return 0 - 2; }
+        total = total + (m as i64) * mult;
+      }
+      total = total + GPIO_BB_OP_NS * mult;
+      i = i + 2;
+    } else if op == GBB_DELAY {
+      total = total + ((arg as i64) + GPIO_BB_OP_NS) * mult;
+      i = i + 1;
+    } else if op == GBB_LOOP {
+      if in_loop || (arg == (0 as u32)) { return 0 - 1; }
+      in_loop = true;
+      mult = arg as i64;
+      i = i + 1;
+    } else if op == GBB_END {
+      if !in_loop { return 0 - 1; }
+      in_loop = false;
+      mult = 1;
+      i = i + 1;
+    } else {
+      return 0 - 1;
+    }
+    if (samples > GPIO_BB_MAX_SAMPLES) { return 0 - 3; }
+    if total > 1000000000 { return total; }   // stop counting; the caller refuses it
+  }
+  if in_loop { return 0 - 1; }
+  return total;
+}
+
+fn gbb_cycles_for_ns(ns: u32, hz: u32) -> u32 {
+  return (((ns as i64) * ((hz / (1000 as u32)) as i64)) / 1000000) as u32;
+}
+
+// Result codes (slot word 0 and the return value): >= 0 samples taken;
+// -1 malformed program, -2 pin not permitted, -3 over the time cap or too
+// many samples, -4 a wait timed out (samples so far are valid), -5 bad
+// program address, -6 aborted at the hard time cap.
+#[no_mangle]
+fn gpio_bb_impl(prog: mut ref i64, nwords: u32, flags: u32, _z: u32) -> i64 {
+  let res: i64 = gbb_res(current_task_get());
+  let _ = mmio_write_u32(res + 4, 0 as u32);
+  let _ = mmio_write_u32(res + 8, 0 as u32);
+  let n: i64 = nwords as i64;
+  let a: i64 = ref_addr(prog);
+  if (n < 1) || (n > GPIO_BB_MAX_WORDS) || ((a & 3) != 0) || (a < MEM_KERNEL_BASE) || ((a + n * 4) > MEM_CACHED_END) {
+    let _ = mmio_write_u32(res, (0 - 5) as u32);
+    return 0 - 5;
+  }
+  let precise: bool = (flags & GPIO_BB_FLAG_PRECISE) != (0 as u32);
+  let cap_us: i64 = if precise { GPIO_BB_PRECISE_MAX_US } else { GPIO_BB_MAX_US };
+  let bound: i64 = gbb_validate(prog, n, gpio_write_mask0(), gpio_read_mask0());
+  if bound < 0 { let _ = mmio_write_u32(res, bound as u32); return bound; }
+  if bound > cap_us * 1000 { let _ = mmio_write_u32(res, (0 - 3) as u32); return 0 - 3; }
+  let hz: u32 = cpu_clock_hz();
+  let tok: u32 = cpu_mask_if();                       // IRQ + FIQ off ...
+  if !precise { let _ = cpu_restore_if(0x80 as u32); } // ... FIQ back on unless precise
+  let t0: u32 = timer_now_us();
+  let hard_us: u32 = (cap_us + 50) as u32;
+  let status: i64 = 0;
+  let ns: i64 = 0;
+  let i: i64 = 0;
+  let loop_pc: i64 = 0 - 1;
+  let left: i64 = 0;
+  while (i < n) && (status == 0) {
+    let w: u32 = gbb_word(prog, i);
+    let op: u32 = w >> (24 as u32);
+    let arg: u32 = w & (0xFFFFFF as u32);
+    if op == GBB_STOP { i = n; }
+    else if op == GBB_SET { let _ = gpio_bank_set(0 as u32, gbb_word(prog, i + 1)); i = i + 2; }
+    else if op == GBB_CLR { let _ = gpio_bank_clr(0 as u32, gbb_word(prog, i + 1)); i = i + 2; }
+    else if op == GBB_DELAY {
+      // cycles for precision; the 1 MHz system timer bounds it
+      // independently (a stopped cycle counter or a wrong clock value can
+      // never stretch a delay -- with interrupts masked -- past t + 2 us)
+      let c0: u32 = cpu_cycle_count();
+      let cyc: u32 = gbb_cycles_for_ns(arg, hz);
+      let td0: u32 = timer_now_us();
+      let lim: u32 = arg / (1000 as u32) + (2 as u32);
+      while (wrapping_sub(cpu_cycle_count(), c0) < cyc) && (wrapping_sub(timer_now_us(), td0) < lim) { }
+      i = i + 1;
+    } else if op == GBB_SAMPLE {
+      if ns < GPIO_BB_MAX_SAMPLES {
+        let _ = mmio_write_u32(res + 12 + ns * 4, gpio_bank_read(0 as u32) & gbb_word(prog, i + 1));
+        ns = ns + 1;
+      }
+      i = i + 2;
+    } else if op == GBB_WAIT {
+      let pin: u32 = arg & (0xFF as u32);
+      let want: u32 = (arg >> (8 as u32)) & (1 as u32);
+      let c0w: u32 = cpu_cycle_count();
+      let cycw: u32 = gbb_cycles_for_ns(gbb_word(prog, i + 1), hz);
+      let tw0: u32 = timer_now_us();
+      let limw: u32 = gbb_word(prog, i + 1) / (1000 as u32) + (2 as u32);
+      let met: bool = false;
+      while (!met) && (wrapping_sub(cpu_cycle_count(), c0w) < cycw) && (wrapping_sub(timer_now_us(), tw0) < limw) {
+        if ((gpio_bank_read(0 as u32) >> pin) & (1 as u32)) == want { met = true; }
+      }
+      if !met { status = 0 - 4; }
+      i = i + 2;
+    } else if op == GBB_LOOP { loop_pc = i + 1; left = arg as i64; i = i + 1; }
+    else if op == GBB_END {
+      left = left - 1;
+      if left > 0 { i = loop_pc; } else { i = i + 1; }
+    } else { status = 0 - 1; }
+    if wrapping_sub(timer_now_us(), t0) > hard_us { status = 0 - 6; }   // safety net (validated bound should hold)
+  }
+  let el: u32 = wrapping_sub(timer_now_us(), t0);
+  let _ = cpu_restore_if(tok);
+  let _ = mmio_write_u32(res + 4, el);
+  let _ = mmio_write_u32(res + 8, ns as u32);
+  let r: i64 = if status == 0 { ns } else { status };
+  let _ = mmio_write_u32(res, r as u32);
+  return r;
+}
+
+// task-side API: run, then read results from this task's slot
+fn gpio_bb_run(prog: mut ref i64, nwords: i64, precise: bool) -> i64 {
+  let r: i64 = gpio_bb_call(prog, nwords as u32, if precise { GPIO_BB_FLAG_PRECISE } else { 0 as u32 }, 0 as u32);
+  if r == (0 - 2) { let _ = seclog_event(SEC_CAP_DENIED, CAP_GPIO, 14 as u32); }
+  return r;
+}
+fn gpio_bb_elapsed_us() -> u32 { return mmio_read_u32(gbb_res(current_task_get()) + 4); }
+fn gpio_bb_sample(k: i64) -> u32 { return if (k >= 0) && (k < GPIO_BB_MAX_SAMPLES) { mmio_read_u32(gbb_res(current_task_get()) + 12 + k * 4) } else { 0 as u32 }; }
+
+// ---- assembler: text -> words ---------------------------------------------
+// statements separated by ';' or newline; '#' starts a comment
+fn gasm_buf() -> mut ref i64 { return addr_ref(GPIO_ASM + (if current_task_get() == (13 as u32) { 1024 } else { 0 })); }
+fn gasm_is_sep(c: u32) -> bool { return (c == (59 as u32)) || (c == (10 as u32)) || (c == (13 as u32)); }
+fn gasm_skip_sp(b: mut ref i64, p: i64, e: i64) -> i64 {
+  let q: i64 = p;
+  while (q < e) && ((buf_read_byte(b, q as u32) == (32 as u32)) || (buf_read_byte(b, q as u32) == (9 as u32))) { q = q + 1; }
+  return q;
+}
+fn gasm_word_end(b: mut ref i64, p: i64, e: i64) -> i64 {
+  let q: i64 = p;
+  while (q < e) && (buf_read_byte(b, q as u32) != (32 as u32)) && (buf_read_byte(b, q as u32) != (9 as u32)) && (!gasm_is_sep(buf_read_byte(b, q as u32))) && (buf_read_byte(b, q as u32) != (35 as u32)) { q = q + 1; }
+  return q;
+}
+// "17,18,4" -> mask (pins < 32); 0 on error
+fn gasm_pins(b: mut ref i64, s: i64, e: i64) -> u32 {
+  let m: u32 = 0 as u32;
+  let v: i64 = 0 - 1;
+  let p: i64 = s;
+  while p <= e {
+    let c: u32 = if p < e { buf_read_byte(b, p as u32) } else { 44 as u32 };
+    if (c >= (48 as u32)) && (c <= (57 as u32)) {
+      v = (if v < 0 { 0 } else { v }) * 10 + ((c - (48 as u32)) as i64);
+      if v > 31 { return 0 as u32; }
+    } else if c == (44 as u32) {
+      if v < 0 { return 0 as u32; }
+      m = m | ((1 as u32) << ((v & 31) as u32));   // v <= 31 (checked above)
+      v = 0 - 1;
+    } else { return 0 as u32; }
+    p = p + 1;
+  }
+  return m;
+}
+// "500ns" / "3us" / "2ms" -> ns (< 2^24); -1 on error
+fn gasm_time(b: mut ref i64, s: i64, e: i64) -> i64 {
+  let v: i64 = 0;
+  let p: i64 = s;
+  let digits: i64 = 0;
+  while (p < e) && (buf_read_byte(b, p as u32) >= (48 as u32)) && (buf_read_byte(b, p as u32) <= (57 as u32)) && (digits < 9) {
+    v = v * 10 + ((buf_read_byte(b, p as u32) - (48 as u32)) as i64);
+    p = p + 1;
+    digits = digits + 1;
+  }
+  if digits == 0 { return 0 - 1; }
+  let mul: i64 = if shell_word_matches(b, p, e, "ns") == 1 { 1 } else { if shell_word_matches(b, p, e, "us") == 1 { 1000 } else { if shell_word_matches(b, p, e, "ms") == 1 { 1000000 } else { 0 - 1 } } };
+  if mul < 0 { return 0 - 1; }
+  let ns: i64 = v * mul;
+  return if ns > 0xFFFFFF { 0 - 1 } else { ns };
+}
+// assembles [s, e) into gasm_buf(); returns the word count, or -(statement
+// number) of the first bad statement
+fn gpio_bb_assemble(b: mut ref i64, s: i64, e: i64) -> i64 {
+  let out: mut ref i64 = gasm_buf();
+  let n: i64 = 0;
+  let stmt: i64 = 0;
+  let p: i64 = s;
+  while p < e {
+    stmt = stmt + 1;
+    let ws: i64 = gasm_skip_sp(b, p, e);
+    let we: i64 = gasm_word_end(b, ws, e);
+    let as1: i64 = gasm_skip_sp(b, we, e);
+    let ae1: i64 = gasm_word_end(b, as1, e);
+    let as2: i64 = gasm_skip_sp(b, ae1, e);
+    let ae2: i64 = gasm_word_end(b, as2, e);
+    let as3: i64 = gasm_skip_sp(b, ae2, e);
+    let ae3: i64 = gasm_word_end(b, as3, e);
+    let w0: u32 = 0 as u32;
+    let w1: u32 = 0 as u32;
+    let nw: i64 = 0;
+    if we == ws {
+      nw = 0;                                     // empty statement / comment only
+    } else if (shell_word_matches(b, ws, we, "set") == 1) || (shell_word_matches(b, ws, we, "clr") == 1) || (shell_word_matches(b, ws, we, "sample") == 1) {
+      let m: u32 = gasm_pins(b, as1, ae1);
+      if m == (0 as u32) { return 0 - stmt; }
+      w0 = (if shell_word_matches(b, ws, we, "set") == 1 { GBB_SET } else { if shell_word_matches(b, ws, we, "clr") == 1 { GBB_CLR } else { GBB_SAMPLE } }) << (24 as u32);
+      w1 = m;
+      nw = 2;
+    } else if shell_word_matches(b, ws, we, "delay") == 1 {
+      let t: i64 = gasm_time(b, as1, ae1);
+      if t < 0 { return 0 - stmt; }
+      w0 = (GBB_DELAY << (24 as u32)) | (t as u32);
+      nw = 1;
+    } else if shell_word_matches(b, ws, we, "wait") == 1 {
+      let pm: u32 = gasm_pins(b, as1, ae1);
+      let lvl: i64 = if shell_word_matches(b, as2, ae2, "high") == 1 { 1 } else { if shell_word_matches(b, as2, ae2, "low") == 1 { 0 } else { 0 - 1 } };
+      let t: i64 = gasm_time(b, as3, ae3);
+      if (pm == (0 as u32)) || ((pm & wrapping_sub(pm, 1 as u32)) != (0 as u32)) || (lvl < 0) || (t < 0) { return 0 - stmt; }
+      let pin: u32 = 0 as u32;
+      while ((pm >> pin) & (1 as u32)) == (0 as u32) { pin = pin + (1 as u32); }
+      w0 = (GBB_WAIT << (24 as u32)) | pin | ((lvl as u32) << (8 as u32));
+      w1 = t as u32;
+      nw = 2;
+    } else if shell_word_matches(b, ws, we, "loop") == 1 {
+      let c: i64 = shell_parse_decimal(b, as1, ae1);
+      if (c < 1) || (c > 0xFFFFFF) { return 0 - stmt; }
+      w0 = (GBB_LOOP << (24 as u32)) | (c as u32);
+      nw = 1;
+    } else if shell_word_matches(b, ws, we, "end") == 1 {
+      w0 = GBB_END << (24 as u32);
+      nw = 1;
+    } else {
+      return 0 - stmt;
+    }
+    if n + nw > GPIO_BB_MAX_WORDS { return 0 - stmt; }
+    if nw >= 1 { let _ = buf_write_u32(out, (n * 4) as u32, w0); }
+    if nw == 2 { let _ = buf_write_u32(out, ((n + 1) * 4) as u32, w1); }
+    n = n + nw;
+    // next statement
+    let q: i64 = ws;
+    while (q < e) && (!gasm_is_sep(buf_read_byte(b, q as u32))) { q = q + 1; }
+    p = q + 1;
+  }
+  return n;
+}
+
+// ---- shell / /dev ----------------------------------------------------------
+fn gpio_func_name(f: u32) -> Str {
+  if f == (0 as u32) { return "in "; }
+  if f == (1 as u32) { return "out"; }
+  return "alt";
+}
+// `gpio` with no arguments and `cat /dev/gpio`: user pins, mode, level, claims
+fn gpio_status_print() -> i64 {
+  let _ = uart_puts("pin mode lvl owner  what\n");
+  for i from 0 to 32 {
+    let pin: u32 = i as u32;
+    if gpio_pin_user_ok(pin) {
+      let _ = uart_puts(if pin < (10 as u32) { " " } else { "" });
+      let _ = uart_put_i64(pin as i64);
+      let _ = uart_puts("  ");
+      let _ = uart_puts(gpio_func_name(gpio_get_function(pin as i64)));
+      let _ = uart_puts("  ");
+      let _ = uart_put_i64(gpio_read(pin as i64) as i64);
+      let _ = uart_puts("  ");
+      let c: u32 = gpio_claim_owner(pin);
+      if c == (0 as u32) { let _ = uart_puts("-     "); } else { let _ = user_print_name(wrapping_sub(c, 1 as u32)); let _ = uart_puts("  "); }
+      let _ = uart_puts(gpio_pin_label(pin));
+      let g: u32 = gpio_group_req(pin);
+      if g != (0 as u32) { let _ = uart_puts(" [group "); let _ = uart_put_i64(wrapping_sub(g, 1 as u32) as i64); let _ = uart_puts("]"); }
+      let _ = uart_puts("\n");
+    }
+  }
+  let _ = uart_puts("reserved: 14/15 UART console, 46-53 HDMI/SD, others board-internal\n");
+  return 0;
+}
+
+fn gpio_denied(pin: i64, r: i64) -> i64 {
+  let _ = uart_puts("gpio ");
+  let _ = uart_put_i64(pin);
+  let _ = uart_puts(": ");
+  let _ = uart_puts(gpio_access_msg(r));
+  let _ = uart_puts("\n");
+  if r != (0 - 1) { let _ = seclog_event(SEC_CAP_DENIED, CAP_GPIO, pin as u32); }
+  return 0;
+}
+
+fn gpio_bb_report(r: i64) -> i64 {
+  if r < 0 {
+    let _ = uart_puts("gpio bb: ");
+    let _ = uart_puts(if r == (0 - 1) { "malformed program" } else { if r == (0 - 2) { "program uses a pin you may not drive/read (see `gpio`)" } else { if r == (0 - 3) { "over the time cap (500 us; 100 us precise) or > 128 samples -- split it" } else { if r == (0 - 4) { "wait timed out" } else { if r == (0 - 6) { "aborted at the hard time cap" } else { "bad program address" } } } } });
+    let _ = uart_puts("\n");
+    if r != (0 - 4) { return 0; }
+  }
+  let ns: i64 = mmio_read_u32(gbb_res(current_task_get()) + 8) as i64;
+  let _ = uart_puts(if r >= 0 { "gpio bb: ok, " } else { "  " });
+  let _ = uart_put_i64(ns);
+  let _ = uart_puts(" sample(s), ");
+  let _ = uart_put_i64(gpio_bb_elapsed_us() as i64);
+  let _ = uart_puts(" us\n");
+  let k: i64 = 0;
+  while k < ns {
+    let _ = uart_puts("  s");
+    let _ = uart_put_i64(k);
+    let _ = uart_puts("=0x");
+    let _ = uart_put_hex32(gpio_bb_sample(k));
+    let _ = uart_puts("\n");
+    k = k + 1;
+  }
+  return 0;
+}
+
+fn gpio_bb_from_text(b: mut ref i64, s: i64, e: i64, precise: bool) -> i64 {
+  let n: i64 = gpio_bb_assemble(b, s, e);
+  if n <= 0 {
+    let _ = uart_puts(if n == 0 { "gpio bb: empty program\n" } else { "gpio bb: cannot parse statement " });
+    if n < 0 { let _ = uart_put_i64(0 - n); let _ = uart_puts(" (set|clr|sample <pins>, delay <n>ns|us|ms, wait <pin> high|low <t>, loop <n> ... end)\n"); }
+    return 0;
+  }
+  return gpio_bb_report(gpio_bb_run(gasm_buf(), n, precise));
+}
+
+fn shell_dispatch_gpio(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  let usage: Str = "usage: gpio | gpio <pin> in|out|read|write <0|1>|pull none|up|down | gpio claim|release <pin> | gpio bb [precise] <program> | gpio run [precise] <file>\n";
+  if cmd_end >= line_len { return gpio_status_print(); }
+  let s1: i64 = cmd_end + 1;
+  let e1: i64 = shell_find_space(line_buf, s1, line_len);
+  if (shell_word_matches(line_buf, s1, e1, "bb") == 1) || (shell_word_matches(line_buf, s1, e1, "run") == 1) {
+    let is_run: bool = shell_word_matches(line_buf, s1, e1, "run") == 1;
+    let s2: i64 = e1 + 1;
+    let e2: i64 = shell_find_space(line_buf, s2, line_len);
+    let precise: bool = (s2 < line_len) && (shell_word_matches(line_buf, s2, e2, "precise") == 1);
+    let ps: i64 = if precise { e2 + 1 } else { s2 };
+    if ps >= line_len { let _ = uart_puts(usage); return 0; }
+    if !is_run { return gpio_bb_from_text(line_buf, ps, line_len, precise); }
+    // a program kept in DharaFS: the file's own permissions apply
+    let pe: i64 = shell_find_space(line_buf, ps, line_len);
+    if (pe - ps) > 32 { let _ = uart_puts("gpio run: path too long\n"); return 0; }
+    let path_buf: mut ref i64 = dharafs_path_scratch_get();
+    let _ = shell_copy_range(line_buf, ps, pe, path_buf);
+    let data: mut ref i64 = dharafs_data_scratch_get();
+    let dl: i64 = dharafs_read_raw_checked(path_buf, pe - ps, data, dharafs_user_get_uid(), dharafs_user_get_gid());
+    if dl == (0 - 2) { let _ = uart_puts("gpio run: permission denied\n"); return 0; }
+    if dl < 0 { let _ = uart_puts("gpio run: (not found)\n"); return 0; }
+    return gpio_bb_from_text(data, 0, dl, precise);
+  }
+  if (shell_word_matches(line_buf, s1, e1, "claim") == 1) || (shell_word_matches(line_buf, s1, e1, "release") == 1) {
+    let s2: i64 = e1 + 1;
+    let e2: i64 = shell_find_space(line_buf, s2, line_len);
+    let pin: i64 = if s2 < line_len { shell_parse_decimal(line_buf, s2, e2) } else { 0 - 1 };
+    if pin < 0 { let _ = uart_puts(usage); return 0; }
+    let r: i64 = if shell_word_matches(line_buf, s1, e1, "claim") == 1 { gpio_claim_for(pin as u32, cred_current_uid()) } else { gpio_release(pin as u32) };
+    if r != 0 { return gpio_denied(pin, r); }
+    let _ = seclog_event(SEC_CONFIG_CHANGE, 13 as u32, pin as u32);
+    let _ = uart_puts("ok\n");
+    return 0;
+  }
+  let pin: i64 = shell_parse_decimal(line_buf, s1, e1);
+  if (pin < 0) || (e1 >= line_len) { let _ = uart_puts(usage); return 0; }
+  let s2: i64 = e1 + 1;
+  let e2: i64 = shell_find_space(line_buf, s2, line_len);
+  let is_read: bool = shell_word_matches(line_buf, s2, e2, "read") == 1;
+  let r: i64 = gpio_pin_access(pin as u32, !is_read);
+  if r != 0 { return gpio_denied(pin, r); }
+  if is_read {
+    let _ = uart_puts("gpio ");
+    let _ = uart_put_i64(pin);
+    let _ = uart_puts(" = ");
+    let _ = uart_put_i64(gpio_read(pin) as i64);
+    let _ = uart_puts("\n");
+    return 0;
+  }
+  if shell_word_matches(line_buf, s2, e2, "in") == 1 { let _ = gpio_set_function(pin, 0 as u32); let _ = uart_puts("ok\n"); return 0; }
+  if shell_word_matches(line_buf, s2, e2, "out") == 1 { let _ = gpio_set_function(pin, 1 as u32); let _ = uart_puts("ok\n"); return 0; }
+  let s3: i64 = e2 + 1;
+  let e3: i64 = shell_find_space(line_buf, s3, line_len);
+  if (shell_word_matches(line_buf, s2, e2, "write") == 1) && (s3 < line_len) {
+    let _ = gpio_write(pin, if shell_parse_decimal(line_buf, s3, e3) != 0 { 1 as u32 } else { 0 as u32 });
+    let _ = uart_puts("ok\n");
+    return 0;
+  }
+  if (shell_word_matches(line_buf, s2, e2, "pull") == 1) && (s3 < line_len) {
+    let k: u32 = if shell_word_matches(line_buf, s3, e3, "up") == 1 { 2 as u32 } else { if shell_word_matches(line_buf, s3, e3, "down") == 1 { 1 as u32 } else { 0 as u32 } };
+    let _ = gpio_set_pull(pin, gpio_pull_code(k));
+    let _ = uart_puts("ok\n");
+    return 0;
+  }
+  let _ = uart_puts(usage);
+  return 0;
+}
+
+// boot self-check: the board map must never offer the console UART or the
+// SD card to users, and the assembler/validator agree on a known program
+fn gpio_map_self_check() -> i64 {
+  let bad: i64 = 0;
+  if gpio_pin_user_ok(14 as u32) || gpio_pin_user_ok(15 as u32) { bad = bad + 1; }
+  for p from 46 to 54 { if gpio_pin_user_ok(p as u32) { bad = bad + 1; } }
+  if gpio_pin_user_ok(gpio_pin_count()) { bad = bad + 1; }
+  if !gpio_pin_user_ok(17 as u32) { bad = bad + 1; }
+  let _ = uart_puts(if bad == 0 { "GPIO: board pin map: PASS (UART 14/15 and SD 46-53 reserved)\n" } else { "GPIO: board pin map: FAIL -- user mask offers a reserved pin\n" });
+  return bad;
+}

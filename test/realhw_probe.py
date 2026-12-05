@@ -24,6 +24,7 @@ Usage:
   python3 test/realhw_probe.py "kernelslot status" 5
 """
 import os
+import re
 import sys
 import termios
 import time
@@ -81,6 +82,7 @@ def drain_quiet(fd, quiet_s, max_total_s):
 # reading the serial port (which would steal bytes from the logger).
 UART_LOG = os.path.expanduser("~/dhruva_uart.log")
 ROOT_PW = os.path.expanduser("~/.config/dhruva/console_root_pw")
+LOGIN_WAIT_MAX = 120.0
 
 
 def log_size():
@@ -118,10 +120,29 @@ def send_with_login(fd, cmd):
     if wait_log(off, [b"login required"], 1.5) is None:
         return
     pw = open(ROOT_PW).read().strip()
-    off = log_size()
-    send_verified(fd, ("login root " + pw + "\r").encode())
-    if wait_log(off, [b"login ok", b"login incorrect", b"locked"], 20) == b"login ok":
-        send_verified(fd, (cmd + "\r").encode())
+    # 2026-12-04: wrong password -> stop (retrying only lengthens the
+    # board's escalating lockout); locked -> wait the time the board
+    # reports ("try again in <n> s"), at most LOGIN_WAIT_MAX in total
+    waited = 0.0
+    while True:
+        off = log_size()
+        send_verified(fd, ("login root " + pw + "\r").encode())
+        r = wait_log(off, [b"login ok", b"login incorrect", b"locked"], 20)
+        time.sleep(0.3)
+        if r == b"login ok":
+            send_verified(fd, (cmd + "\r").encode())
+            return
+        if r == b"locked":
+            m = re.search(rb"locked(?: for|, try again in) (\d+) s", log_since(off))
+            wait = float(m.group(1)) + 1 if m else 10.0
+            if waited + wait <= LOGIN_WAIT_MAX:
+                sys.stderr.write(f"realhw_probe: root locked on the board, waiting {wait:.0f} s\n")
+                time.sleep(wait)
+                waited += wait
+                continue
+        sys.stderr.write("realhw_probe: console login failed (%s) -- command not sent\n"
+                         % (r.decode() if r else "no answer"))
+        return
 
 
 if __name__ == "__main__":

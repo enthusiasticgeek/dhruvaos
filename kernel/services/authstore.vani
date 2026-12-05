@@ -116,6 +116,26 @@ fn authstore_boot_load() -> i64 {
   return restored;
 }
 
+const AUTH_LOCKOUT_MAX_SHIFT: u32 = 7;
+// ticks until slot's lockout ends (0 = not locked). A deadline more than
+// the longest possible lockout ahead is stale (wrapped past) = not locked.
+fn auth_lockout_left_ticks(slot: i64) -> u32 {
+  let until: u32 = auth_get_lockout_until(slot as u32);
+  if until == (0 as u32) { return 0 as u32; }
+  let left: u32 = wrapping_sub(until, scheduler_get_tick_count());
+  if (left == (0 as u32)) || (left > (auth_lockout_ticks() << AUTH_LOCKOUT_MAX_SHIFT)) { return 0 as u32; }
+  return left;
+}
+// seconds left on uid's lockout, rounded up (0 = not locked)
+fn auth_lockout_left_s(uid: u32) -> u32 {
+  let slot: i64 = auth_find_slot(uid);
+  if slot < 0 { return 0 as u32; }
+  let left: u32 = auth_lockout_left_ticks(slot);
+  if left == (0 as u32) { return 0 as u32; }
+  let tick_us: u32 = scheduler_tick_interval_us();
+  let per_s: u32 = if tick_us >= (1000000 as u32) { 1 as u32 } else { (1000000 as u32) / tick_us };
+  return (left + per_s - (1 as u32)) / per_s;
+}
 // verify uid's password; 1 ok, 0 wrong, -1 locked out, -2 no password set.
 // Failed attempts count toward the per-account lockout; every outcome is
 // in the security log. source: 1 console login, 2 su, 3 ssh.
@@ -123,7 +143,7 @@ fn auth_verify_password(uid: u32, pw_buf: mut ref i64, pw_len: i64, source: u32)
   let slot: i64 = auth_find_slot(uid);
   if slot < 0 { return 0 - 2; }
   let now: u32 = scheduler_get_tick_count();
-  if now < auth_get_lockout_until(slot as u32) {
+  if auth_lockout_left_ticks(slot) != (0 as u32) {
     let _ = seclog_event(SEC_AUTH_LOCKOUT, source, uid);
     return 0 - 1;
   }
@@ -134,7 +154,13 @@ fn auth_verify_password(uid: u32, pw_buf: mut ref i64, pw_len: i64, source: u32)
     let _ = auth_set_fail_count(slot as u32, fails);
     let _ = seclog_event(SEC_AUTH_FAIL, source, uid);
     if fails >= auth_max_fail_attempts() {
-      let _ = auth_set_lockout_until(slot as u32, now + auth_lockout_ticks());
+      // 2026-12-04: escalating lockout -- 10 s after the 3rd failure in a
+      // row, doubling with each further one up to 128x (~21 min); only a
+      // correct password resets it. Wrap-safe (the 1 kHz tick wraps every
+      // 49.7 days): the deadline is compared by wrapping difference.
+      let shift: u32 = if (fails - auth_max_fail_attempts()) > AUTH_LOCKOUT_MAX_SHIFT { AUTH_LOCKOUT_MAX_SHIFT } else { fails - auth_max_fail_attempts() };
+      let until: u32 = wrapping_add(now, auth_lockout_ticks() << shift);
+      let _ = auth_set_lockout_until(slot as u32, if until == (0 as u32) { 1 as u32 } else { until });
       let _ = seclog_event(SEC_AUTH_LOCKOUT, source, uid);
     }
     return 0;

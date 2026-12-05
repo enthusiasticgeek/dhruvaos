@@ -44,10 +44,46 @@ fn sp_addr(table: i64, t: u32) -> i64 { return wrapping_add(table, ((t & (15 as 
 #[inline]
 fn sp_word(table: i64, t: u32) -> u32 { return mmio_read_u32(sp_addr(table, t)); }
 
-// the asm's signed 32-bit view of a table word (`bgt`, `movlt`, `bge`)
+// 2026-12-04 (long-uptime audit): wrap-safe readiness. sleep_until is
+// SLEEP_READY (0, "runnable now"), SLEEP_BLOCKED (0x7FFFFFFF, parked on a
+// mutex/blocking wait until explicitly woken), or a deadline tick compared
+// by WRAPPING difference. The old test compared absolute values as signed
+// numbers (the asm's `cmp; bgt`): when the tick crossed 2^31 (day 24.8 at
+// 1 kHz, then every 49.7 days) every task that was runnable but not
+// sleeping -- idle included -- looked asleep for another 24.8 days, and at
+// tick 0x7FFFFFFF every mutex-blocked task woke as if handed the lock.
+// Sleeps are far shorter than 2^31 ticks; a deadline left behind by a task
+// that has run without sleeping is refreshed to SLEEP_READY by the picker
+// (sp_refresh_stale) long before it could look like a future one.
+const SLEEP_READY: u32 = 0;
+const SLEEP_BLOCKED: u32 = 0x7FFFFFFF;
+#[inline]
+fn sched_until_ready(su: u32, tick: u32) -> bool {
+  if su == SLEEP_READY { return true; }
+  if su == SLEEP_BLOCKED { return false; }
+  return (wrapping_sub(su, tick) as i32) <= (0 as i32);
+}
+// deadline `ticks` from `tick`, never landing on a marker value
+#[inline]
+fn sched_until_from(tick: u32, ticks: u32) -> u32 {
+  let v: u32 = wrapping_add(tick, ticks);
+  return if (v == SLEEP_READY) || (v == SLEEP_BLOCKED) { wrapping_add(v, 1 as u32) } else { v };
+}
 #[inline]
 fn sp_ready(t: u32, tick: i32) -> bool {
-  return (sp_word(sleep_until_table, t) as i32) <= tick;
+  return sched_until_ready(sp_word(sleep_until_table, t), tick as u32);
+}
+// a past deadline more than 2^30 ticks old becomes SLEEP_READY
+#[inline]
+fn sp_refresh_stale(tick: u32) -> i64 {
+  for i from 0 to 16 {
+    let su: u32 = sp_word(sleep_until_table, i as u32);
+    let age: u32 = wrapping_sub(tick, su);
+    if (su != SLEEP_READY) && (su != SLEEP_BLOCKED) && (age >= (0x40000000 as u32)) && (age < (0x80000000 as u32)) {
+      let _ = mmio_write_u32(sp_addr(sleep_until_table, i as u32), SLEEP_READY);
+    }
+  }
+  return 0;
 }
 
 // ---- CPU budgets (2026-12-04) -------------------------------------------
@@ -137,6 +173,7 @@ fn sched_pick_next() -> u32 {
                          wrapping_add(sp_word(task_run_ticks_table, cur), 1 as u32));
   let _ = sp_budget_charge(cur, tick_u);   // 2026-12-04: CPU budgets
   let _ = sp_budget_expire(tick_u);
+  let _ = sp_refresh_stale(tick_u);
 
   let best: u32 = cur;
   let decided: bool = false;
@@ -303,9 +340,14 @@ fn spt_rand() -> u32 {   // xorshift32
 fn spt_pick(choices: u32) -> u32 { return spt_rand() % choices; }
 fn spt_random_state(buf: i64) -> i64 {
   let k: u32 = spt_pick(3 as u32);
+  // 2026-12-04: ticks in [0, 2^30) and deadlines within a few ticks (plus
+  // both markers): the domain where the asm reference's absolute signed
+  // compare and the wrap-safe rule must agree. The wrap cases themselves
+  // are checked by sched_wrap_selftest (the asm reference never handled
+  // them).
   let tick: u32 = if k == (0 as u32) { spt_rand() & (0xFFFF as u32) }
-                  else if k == (1 as u32) { wrapping_add(0x7FFFFFF0 as u32, spt_rand() & (31 as u32)) }
-                  else { spt_rand() };
+                  else if k == (1 as u32) { (0x3FFFFFF0 as u32) + (spt_rand() & (7 as u32)) }
+                  else { spt_rand() & (0x3FFFFFFF as u32) };
   for i from 0 to 16 {
     let e: u32 = spt_pick(17 as u32);
     let _ = mmio_write_u32(buf + i * 4, if e == (16 as u32) { 255 as u32 } else { e });
@@ -313,10 +355,10 @@ fn spt_random_state(buf: i64) -> i64 {
     let su: u32 = if sk == (0 as u32) { wrapping_sub(tick, spt_rand() & (3 as u32)) }
                   else if sk == (1 as u32) { tick }
                   else if sk == (2 as u32) { wrapping_add(tick, (1 as u32) + (spt_rand() & (3 as u32))) }
-                  else if sk == (3 as u32) { 0 as u32 }
-                  else if sk == (4 as u32) { 0xFFFFFFFF as u32 }
-                  else if sk == (5 as u32) { wrapping_add(0x80000000 as u32, spt_rand() & (3 as u32)) }
-                  else { spt_rand() };
+                  else if sk == (3 as u32) { SLEEP_READY }
+                  else if sk == (4 as u32) { SLEEP_BLOCKED }
+                  else if sk == (5 as u32) { wrapping_sub(tick, 4 as u32) }
+                  else { wrapping_add(tick, 1000 as u32) };
     let _ = mmio_write_u32(buf + 64 + i * 4, su);
     let _ = mmio_write_u32(buf + 128 + i * 4, if spt_pick(4 as u32) == (0 as u32) { (1 as u32) + spt_pick(2 as u32) } else { 0 as u32 });
     let wk: u32 = spt_pick(7 as u32);
@@ -401,5 +443,27 @@ fn sched_pick_selftest(cases: i64) -> i64 {
     let _ = uart_put_i64(first_word);
     let _ = uart_puts(")\n");
   }
+  return bad;
+}
+
+// 2026-12-04: the wrap cases the boot self-test above cannot compare
+// against the asm reference. Returns the number of failed checks.
+fn sched_wrap_selftest() -> i64 {
+  let bad: i64 = 0;
+  // 2^31 crossing: an old deadline stays ready; a near-future one is not
+  if !sched_until_ready(0x7FFFFF00 as u32, 0x80000010 as u32) { bad = bad + 1; }
+  if sched_until_ready(0x80000020 as u32, 0x7FFFFFF0 as u32) { bad = bad + 1; }
+  // 2^32 wrap
+  if !sched_until_ready(0xFFFFFFF0 as u32, 0x00000010 as u32) { bad = bad + 1; }
+  if sched_until_ready(0x00000010 as u32, 0xFFFFFFF0 as u32) { bad = bad + 1; }
+  // markers at every tick, including 0x7FFFFFFF itself
+  if sched_until_ready(SLEEP_BLOCKED, 0x7FFFFFFF as u32) { bad = bad + 1; }
+  if sched_until_ready(SLEEP_BLOCKED, 0x80000000 as u32) { bad = bad + 1; }
+  if !sched_until_ready(SLEEP_READY, 0x90000000 as u32) { bad = bad + 1; }
+  // deadlines never land on a marker
+  if sched_until_from(0x7FFFFFFE as u32, 1 as u32) == SLEEP_BLOCKED { bad = bad + 1; }
+  if sched_until_from(0xFFFFFFFF as u32, 1 as u32) == SLEEP_READY { bad = bad + 1; }
+  if sched_until_from(5 as u32, 10 as u32) != (15 as u32) { bad = bad + 1; }
+  let _ = uart_puts(if bad == 0 { "SCHED: wrap-safe sleep deadlines: PASS (2^31 and 2^32 crossings, markers)\n" } else { "SCHED: wrap-safe sleep deadlines: FAIL\n" });
   return bad;
 }

@@ -51,9 +51,34 @@ def main():
         log = st["buf"].decode(errors="replace")
         check("Rootpass1x" not in log and "wrongpass9" not in log, "typed passwords never echoed (login, passwd)")
         out = cmd("id", b"task=", 20)
-        check("uid=0" in out and "caps=0x0000003F" in out, "root again, all capabilities")
+        check("uid=0" in out and "caps=0x0000007F" in out, "root again, all capabilities")
         out = cmd("seclog", b"lost to ring overflow", 20) + cmd("", b"zz", 3)
         check("AUTH_OK" in out and "AUTH_FAIL" in out and "LOGOUT" in out, "audit: login, failure, logout")
+        # 2026-12-04: escalating lockout (10 s after the 3rd failure in a
+        # row, doubling after each further one), per account, with the time
+        # left reported for the host tools' backoff
+        import re, time
+        cmd("useradd bob 1001", b"ok", 30)
+        cmd("passwd bob Bobpass123", b"ok", 120)
+
+        def login(user, pw):
+            return cmd(f"login {user} {pw}", b"\n", 120) + cmd("", b"zz", 3)
+        login("bob", "nope1111")
+        login("bob", "nope2222")
+        out = login("bob", "nope3333")
+        m = re.search(r"locked for (\d+) s", out)
+        check(m is not None and 8 <= int(m.group(1)) <= 10, f"3rd failure locks ~10 s ({m.group(0) if m else out[-120:]})")
+        out = login("bob", "Bobpass123")
+        check("try again in" in out and "login ok" not in out, "right password refused while locked, time left reported")
+        out = login("root", "Rootpass1x")
+        check("login ok" in out, "the lockout is per account (root unaffected)")
+        time.sleep(12)                      # past the 10 s lockout
+        out = login("bob", "nope4444")
+        m = re.search(r"locked for (\d+) s", out)
+        check(m is not None and 17 <= int(m.group(1)) <= 20, f"next failure doubles it to ~20 s ({m.group(0) if m else out[-120:]})")
+        time.sleep(22)
+        out = login("bob", "Bobpass123")
+        check("login ok" in out, "lockout ends; right password accepted (resets the count)")
     finally:
         q.kill()
         q.wait()

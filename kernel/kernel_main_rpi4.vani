@@ -2172,7 +2172,7 @@ fn tcp_conn_active_open_rpi4(conn_id: u32, my_mac: ref [u8; 6], dst_mac: ref [u8
   let _ = tcp_conn_set_rtx_seq(conn_id, initial_seq);
   let _ = tcp_conn_set_rtx_len(conn_id, 0 as u32);
   let _ = tcp_conn_set_rtx_count(conn_id, 0 as u32);
-  let _ = tcp_conn_set_rtx_deadline(conn_id, (rpi4_timer_tick_count_get() as u32) + tcp_rtx_timeout_ticks_rpi4());
+  let _ = tcp_conn_set_rtx_deadline(conn_id, tcp_rtx_deadline_from_now_rpi4());
   let empty_payload: [u8; 512] = netif_zero_frame_rpi4();
   return tcp_send_segment_rpi4(my_mac, dst_mac, local_ip, remote_ip, local_port, remote_port, initial_seq, 0 as u32, tcp_flag_syn_rpi4(), 65535 as u32, ref empty_payload, 0);
 }
@@ -2414,7 +2414,7 @@ fn tcp_conn_send_data_rpi4(conn_id: u32, my_mac: ref [u8; 6], dst_mac: ref [u8; 
     let _ = tcp_conn_set_rtx_seq(conn_id, seq_before);
     let _ = tcp_conn_set_rtx_len(conn_id, payload_len as u32);
     let _ = tcp_conn_set_rtx_count(conn_id, 0 as u32);
-    let _ = tcp_conn_set_rtx_deadline(conn_id, (rpi4_timer_tick_count_get() as u32) + tcp_rtx_timeout_ticks_rpi4());
+    let _ = tcp_conn_set_rtx_deadline(conn_id, tcp_rtx_deadline_from_now_rpi4());
   }
   return status;
 }
@@ -2437,13 +2437,18 @@ fn tcp_conn_close_rpi4(conn_id: u32, my_mac: ref [u8; 6], dst_mac: ref [u8; 6]) 
 // sent, -1 if this connection just gave up (exceeded
 // tcp_rtx_max_retries_rpi4) -- a SYN give-up resets to CLOSED; a data
 // give-up leaves the connection's own state alone.
+// 2026-12-04: wrap-safe retransmit deadline (0 means "none", never produced)
+fn tcp_rtx_deadline_from_now_rpi4() -> u32 {
+  let d: u32 = wrapping_add(rpi4_timer_tick_count_get() as u32, tcp_rtx_timeout_ticks_rpi4());
+  return if d == (0 as u32) { 1 as u32 } else { d };
+}
 fn tcp_conn_check_retransmit_rpi4(conn_id: u32, my_mac: ref [u8; 6], dst_mac: ref [u8; 6]) -> i64 {
   let deadline: u32 = tcp_conn_get_rtx_deadline(conn_id);
   if deadline == (0 as u32) {
     return 0;
   }
-  if (rpi4_timer_tick_count_get() as u32) < deadline {
-    return 0;
+  if (wrapping_sub(rpi4_timer_tick_count_get() as u32, deadline) as i32) < (0 as i32) {
+    return 0;   // not due (wrap-safe)
   }
   let count: u32 = tcp_conn_get_rtx_count(conn_id);
   if count >= tcp_rtx_max_retries_rpi4() {
@@ -2478,7 +2483,7 @@ fn tcp_conn_check_retransmit_rpi4(conn_id: u32, my_mac: ref [u8; 6], dst_mac: re
     let _ = tcp_send_segment_rpi4(my_mac, dst_mac, local_ip, remote_ip, local_port, remote_port, rtx_seq, tcp_conn_get_remote_seq(conn_id), tcp_flag_psh_rpi4() | tcp_flag_ack_rpi4(), 65535 as u32, ref rtx_payload, rtx_len);
   }
   let _ = tcp_conn_set_rtx_count(conn_id, count + (1 as u32));
-  let _ = tcp_conn_set_rtx_deadline(conn_id, (rpi4_timer_tick_count_get() as u32) + tcp_rtx_timeout_ticks_rpi4());
+  let _ = tcp_conn_set_rtx_deadline(conn_id, tcp_rtx_deadline_from_now_rpi4());
   return 1;
 }
 
@@ -3429,10 +3434,13 @@ fn dhcp_client_check_lease_rpi4(my_mac: ref [u8; 6]) -> i64 {
   }
 
   let ticks_per_second: i64 = 2;
-  let lease_ticks: i64 = (lease_time as i64) * ticks_per_second;
+  // 2026-12-04: ticks are compared by wrapping difference, which spans at
+  // most 2^31 ticks (24.8 days at 1 kHz): longer leases (or infinite,
+  // 0xFFFFFFFF s) are timed as 24.8 days -- renewing early is harmless.
+  let lease_ticks: i64 = if ((lease_time as i64) * ticks_per_second) > 0x7FFFFFFF { 0x7FFFFFFF } else { (lease_time as i64) * ticks_per_second };
   let t1_ticks: i64 = lease_ticks / 2;
   let t2_ticks: i64 = (lease_ticks * 7) / 8;
-  let elapsed_ticks: i64 = rpi4_timer_tick_count_get() - (dhcp_state_get_lease_start_tick() as i64);
+  let elapsed_ticks: i64 = wrapping_sub(rpi4_timer_tick_count_get() as u32, dhcp_state_get_lease_start_tick()) as i64;
 
   // Note: the T1 (renew) and T2 (rebind) branches below deliberately
   // use distinctly-named locals throughout (renew_* / rebind_*)

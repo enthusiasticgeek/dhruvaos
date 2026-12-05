@@ -374,8 +374,10 @@ fn dhruva_wake_task(id: u32) -> i64 {
   }
   let su: u32 = sleep_until_table_get_at(id);
   let tick: u32 = scheduler_get_tick_count();
-  if (su != (0x7FFFFFFF as u32)) && ((su ^ (0x80000000 as u32)) > (tick ^ (0x80000000 as u32))) {
-    let _ = sleep_until_table_set_at(id, tick);
+  // parked (BLOCKED) or already runnable (READY): nothing to do; otherwise
+  // wake only a deadline still in the future (wrap-safe difference)
+  if (su != SLEEP_BLOCKED) && (su != SLEEP_READY) && ((wrapping_sub(su, tick) as i32) > (0 as i32)) {
+    let _ = sleep_until_table_set_at(id, SLEEP_READY);
     return 1;
   }
   return 0;
@@ -429,6 +431,30 @@ fn rt_zero(a: u32, n: u32) -> i64 {
   return 0;
 }
 
+static ALLOC_LATE: [u8; 104];   // +0 count, +8 ring of 8 x (tick, task, bytes)
+fn alloc_late_count() -> u32 { return mmio_read_u32(ALLOC_LATE); }
+fn alloc_late_print() -> i64 {
+  let n: u32 = mmio_read_u32(ALLOC_LATE);
+  let _ = uart_puts("  after boot, by tasks: ");
+  let _ = uart_put_i64(n as i64);
+  let _ = uart_puts(if n == (0 as u32) { " (none)\n" } else { " -- most recent (tick task bytes):\n" });
+  let shown: u32 = if n > (8 as u32) { 8 as u32 } else { n };
+  let j: u32 = 0 as u32;
+  while j < shown {
+    let k: u32 = wrapping_sub(n, j + (1 as u32)) & (7 as u32);
+    let e: i64 = ALLOC_LATE + 8 + (k as i64) * 12;
+    let _ = uart_puts("    ");
+    let _ = uart_put_i64(mmio_read_u32(e) as i64);
+    let _ = uart_puts(" task ");
+    let _ = uart_put_i64(mmio_read_u32(e + 4) as i64);
+    let _ = uart_puts(" ");
+    let _ = uart_put_i64(mmio_read_u32(e + 8) as i64);
+    let _ = uart_puts("\n");
+    j = j + (1 as u32);
+  }
+  return 0;
+}
+
 fn dhruva_alloc_bytes(n: i64) -> mut ref i64 {
   let need: u32 = (n & 0xFFFFFFFF) as u32;
   let crit: u32 = dhruva_crit_enter();
@@ -448,6 +474,18 @@ fn dhruva_alloc_bytes(n: i64) -> mut ref i64 {
   let p: u32 = rt_heap_base() + aligned;
   let _ = rt_w(V_HEAP_USED, aligned + need);
   let _ = rt_w(V_ALLOC_COUNT, wrapping_add(rt_r(V_ALLOC_COUNT), 1 as u32));
+  if uart_cpu_is_usr() == (1 as u32) {
+    // 2026-12-04 (long-uptime audit): every allocation is meant to happen
+    // once; ones made by tasks after boot are recorded (tick, task, size,
+    // the last 8) so a repeating one -- a leak that would exhaust the heap
+    // after weeks -- names its task in `heap`
+    let k: u32 = mmio_read_u32(ALLOC_LATE) & (7 as u32);
+    let e: i64 = ALLOC_LATE + 8 + (k as i64) * 12;
+    let _ = mmio_write_u32(e, scheduler_get_tick_count());
+    let _ = mmio_write_u32(e + 4, current_task_get());
+    let _ = mmio_write_u32(e + 8, need);
+    let _ = mmio_write_u32(ALLOC_LATE, wrapping_add(mmio_read_u32(ALLOC_LATE), 1 as u32));
+  }
   let _ = dhruva_crit_exit(crit);
   let _ = rt_zero(p, need);
   return u32_to_ptr(p);

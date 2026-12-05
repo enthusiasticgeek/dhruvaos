@@ -252,6 +252,8 @@ swi_entry_skip_usr_sp_capture:
     beq swi_do_uart_txq_puts
     cmp r7, #13
     beq swi_do_cred_op
+    cmp r7, #14
+    beq swi_do_gpio_bb
     b swi_return_to_usr        /* unknown syscall number -- no-op,
                                * fall straight through to the restore
                                * rather than doing anything undefined */
@@ -329,6 +331,14 @@ swi_do_sd_drain_fifo:
  * read (core/cred.vani, arch/armv6/cache_policy.vani). */
 swi_do_cred_op:
     bl cred_op_impl
+    b swi_return_to_usr
+
+/* Syscall #14 (2026-12-04): gpio_bb_call(prog, nwords, flags, 0) -- run a
+ * validated GPIO bit-bang program with IRQs masked (services/gpio.vani
+ * gpio_bb_impl; it may unmask FIQ for the run and masks it again before
+ * returning here). */
+swi_do_gpio_bb:
+    bl gpio_bb_impl
     b swi_return_to_usr
 
 /* Syscall #8 (2026-11-27): dhruva_stack_cache_set -- toggles data
@@ -1096,6 +1106,22 @@ cred_op:
     push {r4, r7}
     mov r4, lr
     mov r7, #13
+    swi #0
+    mov lr, r4
+    pop {r4, r7}
+    bx lr
+
+/* i64 gpio_bb_call(prog, nwords, flags, z): privileged callers run the
+ * implementation directly; USR-mode tasks go through SWI #14. */
+.global gpio_bb_call
+gpio_bb_call:
+    mrs r12, cpsr
+    and r12, r12, #0x1F
+    cmp r12, #0x10
+    bne gpio_bb_impl
+    push {r4, r7}
+    mov r4, lr
+    mov r7, #14
     swi #0
     mov lr, r4
     pop {r4, r7}
