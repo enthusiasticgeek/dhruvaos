@@ -3,7 +3,8 @@
 //
 // dhruva_mutex_lock_impl / dhruva_mutex_unlock_impl
 // (kernel/arch/armv6/context_switch.S) dispatch here once
-// sched_mutex_selftest has proven these identical to the original asm, which
+// (2026-12-05: the original asm reference and its boot cross-check are retired;
+// these are the only implementation.) Originally: proven identical to the asm, which
 // stays as the fallback (mutex_block_reference_asm, mutex_unlock_reference_
 // asm, and the lock's own fast path). The asm keeps the CPU mechanics: the
 // blocking path's register frame, the scheduler pick, the stack switch and
@@ -24,9 +25,6 @@
 
 const SCHED_MUTEXES: u32 = 4;
 
-// 1 once sched_mutex_selftest passed; read by the asm dispatchers
-#[no_mangle]
-static sched_mutex_use_vani: [u8; 16];
 
 #[inline]
 fn sm_slot(table: i64, i: u32) -> i64 { return wrapping_add(table, ((i & (15 as u32)) as i64) << 2); }
@@ -120,127 +118,3 @@ fn sched_mutex_unlock(id: u32) -> i64 {
   return 0;
 }
 
-// ---------------------------------------------------------------------
-// Boot-time differential test against the original asm
-// ---------------------------------------------------------------------
-// State blob (u32 words): 0-3 owner, 4-7 waiters, 8-23 eff_prio, 24-39
-// base_prio, 40-55 ceiling depth, 56-71 sleep_until, 72-87 block start,
-// 88-103 heartbeat, 104-119 sp_table, 120 current, 121 tick, 122
-// contention count, 123 worst wait, 124 syscall reschedule count.
-// (irq_mask_start_us is a clock read, so it is not compared.)
-static SMT_LIVE: [u8; 512];
-static SMT_INPUT: [u8; 512];
-static SMT_REF: [u8; 512];
-static SMT_NEW: [u8; 512];
-
-fn smt_copy(dst: i64, src: i64, words: i64) -> i64 {
-  for i from 0 to 16 {
-    if i >= words { break; }
-    let _ = mmio_write_u32(dst + i * 4, mmio_read_u32(src + i * 4));
-  }
-  return 0;
-}
-// direction 0: tables -> buf, 1: buf -> tables
-fn smt_xfer(buf: i64, dir: i64) -> i64 {
-  let tabs: [i64; 9] = [mutex_owner_table, mutex_waiters_table, eff_prio_table, base_prio_table,
-                        ceiling_depth_table, sleep_until_table, mutex_block_start_tick_table,
-                        task_heartbeat_last_tick_table, sp_table];
-  let offs: [i64; 9] = [0, 16, 32, 96, 160, 224, 288, 352, 416];
-  let lens: [i64; 9] = [4, 4, 16, 16, 16, 16, 16, 16, 16];
-  for k from 0 to 9 {
-    if dir == 0 { let _ = smt_copy(buf + offs[k], tabs[k], lens[k]); }
-    else { let _ = smt_copy(tabs[k], buf + offs[k], lens[k]); }
-  }
-  let words: [i64; 5] = [current_task, tick_count, mutex_contention_count, mutex_wait_worst_ticks, syscall_reschedule_count];
-  for k from 0 to 5 {
-    let a: i64 = buf + 480 + k * 4;
-    if dir == 0 { let _ = mmio_write_u32(a, mmio_read_u32(words[k])); }
-    else { let _ = mmio_write_u32(words[k], mmio_read_u32(a)); }
-  }
-  return 0;
-}
-fn smt_diff(a: i64, b: i64) -> i64 {
-  for w from 0 to 125 {
-    if mmio_read_u32(a + w * 4) != mmio_read_u32(b + w * 4) { return w; }
-  }
-  return 0 - 1;
-}
-fn smt_random_state(buf: i64) -> i64 {
-  for m from 0 to 4 {
-    let _ = mmio_write_u32(buf + m * 4, if spt_pick(3 as u32) == (0 as u32) { 255 as u32 } else { spt_pick(16 as u32) });
-    let _ = mmio_write_u32(buf + 16 + m * 4, if spt_pick(3 as u32) == (0 as u32) { 0 as u32 } else { spt_rand() & (0xFFFF as u32) });
-  }
-  for i from 0 to 16 {
-    let _ = mmio_write_u32(buf + 32 + i * 4, spt_pick(16 as u32));                 // eff
-    let _ = mmio_write_u32(buf + 96 + i * 4, spt_pick(16 as u32));                 // base (a waiter always has a real one)
-    let _ = mmio_write_u32(buf + 160 + i * 4, if spt_pick(4 as u32) == (0 as u32) { (1 as u32) + spt_pick(2 as u32) } else { 0 as u32 });
-    let _ = mmio_write_u32(buf + 224 + i * 4, spt_rand());
-    let _ = mmio_write_u32(buf + 288 + i * 4, spt_rand());
-    let _ = mmio_write_u32(buf + 352 + i * 4, spt_rand());
-    let _ = mmio_write_u32(buf + 416 + i * 4, spt_rand());
-  }
-  let _ = mmio_write_u32(buf + 480, spt_pick(16 as u32));
-  for k from 1 to 5 { let _ = mmio_write_u32(buf + 480 + k * 4, spt_rand()); }
-  return 0;
-}
-
-// Sets sched_mutex_use_vani to 1 only if, for every case, unlock and the
-// blocking bookkeeping left identical state in vani and in the asm.
-fn sched_mutex_selftest(cases: i64) -> i64 {
-  let tok: u32 = dhruva_crit_enter();
-  let _ = smt_xfer(SMT_LIVE, 0);
-  let _ = mmio_write_u32(SPT_RNG, 0x1B873593 as u32);
-  let bad: i64 = 0;
-  let first_case: i64 = 0 - 1;
-  let first_kind: i64 = 0;
-  let first_word: i64 = 0 - 1;
-  for c from 0 to 100000 {
-    if c >= cases { break; }
-    let _ = smt_random_state(SMT_INPUT);
-    let id: u32 = spt_pick(4 as u32);
-    // unlock
-    let _ = smt_xfer(SMT_INPUT, 1);
-    let _ = mutex_unlock_reference_asm(id);
-    let _ = smt_xfer(SMT_REF, 0);
-    let _ = smt_xfer(SMT_INPUT, 1);
-    let _ = sched_mutex_unlock(id);
-    let _ = smt_xfer(SMT_NEW, 0);
-    let w1: i64 = smt_diff(SMT_REF, SMT_NEW);
-    // blocking bookkeeping (the mutex is held by someone)
-    let _ = mmio_write_u32(SMT_INPUT + (id as i64) * 4, spt_pick(16 as u32));
-    let frame: u32 = spt_rand() & (0xFFFFFFF8 as u32);
-    let _ = smt_xfer(SMT_INPUT, 1);
-    let _ = mutex_block_reference_asm(id, mmio_read_u32(SMT_INPUT + (id as i64) * 4), frame);
-    let _ = smt_xfer(SMT_REF, 0);
-    let _ = smt_xfer(SMT_INPUT, 1);
-    let _ = sched_mutex_block(id, frame);
-    let _ = smt_xfer(SMT_NEW, 0);
-    let w2: i64 = smt_diff(SMT_REF, SMT_NEW);
-    if (w1 >= 0) || (w2 >= 0) {
-      if bad == 0 {
-        first_case = c;
-        first_kind = if w1 >= 0 { 1 } else { 2 };
-        first_word = if w1 >= 0 { w1 } else { w2 };
-      }
-      bad = bad + 1;
-    }
-  }
-  let _ = smt_xfer(SMT_LIVE, 1);
-  let _ = mmio_write_u32(sched_mutex_use_vani, if bad == 0 { 1 as u32 } else { 0 as u32 });
-  let _ = dhruva_crit_exit(tok);
-  let _ = uart_puts("SCHED: vani mutexes vs asm reference: ");
-  let _ = uart_put_i64(cases);
-  let _ = uart_puts(" random states x (unlock, block), ");
-  let _ = uart_put_i64(bad);
-  if bad == 0 {
-    let _ = uart_puts(" mismatches -- vani mutexes ACTIVE\n");
-  } else {
-    let _ = uart_puts(" mismatches -- keeping the asm mutexes (first: case ");
-    let _ = uart_put_i64(first_case);
-    let _ = uart_puts(if first_kind == 1 { ", unlock" } else { ", block" });
-    let _ = uart_puts(", state word ");
-    let _ = uart_put_i64(first_word);
-    let _ = uart_puts(")\n");
-  }
-  return bad;
-}

@@ -131,7 +131,9 @@ def main():
         log = state["buf"].decode(errors="replace")
         check("CLOCK: calendar self-test: PASS" in log, "boot: calendar self-test")
         out = cmd("date", "uptime")
-        check("clock not set" in out, "`date` before any sync: not set (uptime only)", out)
+        # with internet on this PC the background sync (~20 s after boot,
+        # through QEMU's NAT) may already have set the clock
+        check(("clock not set" in out) or ("[NTP]" in out), "`date` at boot: not set yet, or already set by the background NTP sync", out)
         out = cmd("uptime", "up ")
         check(re.search(r"up \d\d:\d\d:\d\d\.\d{3}", out) is not None, "`uptime` with milliseconds", out)
 
