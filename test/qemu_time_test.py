@@ -242,9 +242,31 @@ def main():
         cmd("", "zz", 3)
         out = cmd("ls /logs", "\n", 20) + cmd("", "zz", 2)
         check("profile" in out, "profile log persisted under /logs", out)
+        # 2026-12-05: settings survive a reboot (read after DharaFS recovery)
+        cmd("timezone Asia/Kolkata", "\n")
+        cmd("sync", "\n", 20)
+        time.sleep(3)
     finally:
         state["run"] = False
         srv1.run_flag = srv2.run_flag = False
+        q.kill()
+        q.wait()
+    q = subprocess.Popen([p4.QEMU_BIN, "-M", p4.MACHINE, "-nographic", "-kernel", elf,
+                          "-drive", f"file={sd},if=sd,format=raw,cache=writethrough",
+                          "-device", "usb-net,netdev=n0", "-netdev", "user,id=n0"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        buf = p4._wait_for_boot_ready(q, p4.BOOT_READY_TIMEOUT_S)
+        buf = p4._wait_for_recovery_complete(q, buf, p4.BOOT_READY_TIMEOUT_S)
+        state = {"buf": buf, "run": True}
+        threading.Thread(target=reader, daemon=True).start()
+        out = cmd("", "config:", 60)
+        log = state["buf"].decode(errors="replace")
+        check("time zone IST-5:30" in log, "after a reboot: /config/timezone loaded once storage is ready", log[-400:])
+        out = cmd("date utc 0", ")")
+        check("1970-01-01 05:30:00 IST (UTC+05:30)" in out, "  ... and in effect", out)
+    finally:
+        state["run"] = False
         q.kill()
         q.wait()
     print("PASS" if ok else "FAIL")
