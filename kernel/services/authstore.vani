@@ -142,3 +142,123 @@ fn auth_verify_password(uid: u32, pw_buf: mut ref i64, pw_len: i64, source: u32)
   let _ = auth_set_fail_count(slot as u32, 0 as u32);
   return 1;
 }
+
+// ---- user names (2026-12-04) -----------------------------------------------
+// Up to 8 named users (besides "root" = uid 0, always present): name (1-15
+// chars, [a-z0-9_-], starting with a letter) -> uid. Persisted as the
+// critconfig record "users" (8 x 20 bytes: uid u32 LE, name[16]), encrypted
+// like the password table. login, su, passwd, sshkey and SSH user names
+// accept a name, "root" or a decimal uid.
+const USERS_SLOTS: i64 = 8;
+static USERS_TAB: [u8; 160];
+static USERS_KEY: [u8; 8];
+fn users_entry(i: i64) -> i64 { return USERS_TAB + i * 20; }
+fn users_init() -> i64 {
+  for i from 0 to 8 { let _ = mmio_write_u32(users_entry(i as i64), 0xFFFFFFFF as u32); }
+  return 0;
+}
+fn users_key() -> i64 {
+  let kb: mut ref i64 = addr_ref(USERS_KEY);
+  let _ = str_copy_to_buf("users", kb);
+  return 5;
+}
+fn users_save() -> i64 {
+  let kl: i64 = users_key();
+  return critical_config_write_raw(addr_ref(USERS_KEY), kl, addr_ref(USERS_TAB), 160, 1 as u32);
+}
+fn users_load() -> i64 {
+  let _ = users_init();
+  let kl: i64 = users_key();
+  let n: i64 = critical_config_read_raw(addr_ref(USERS_KEY), kl, addr_ref(USERS_TAB));
+  if n != 160 { let _ = users_init(); return 0; }
+  let c: i64 = 0;
+  for i from 0 to 8 { if mmio_read_u32(users_entry(i as i64)) != (0xFFFFFFFF as u32) { c = c + 1; } }
+  return c;
+}
+fn users_name_eq(i: i64, buf: mut ref i64, s: i64, e: i64) -> bool {
+  let n: i64 = e - s;
+  if (n < 1) || (n > 15) { return false; }
+  let k: i64 = 0;
+  while k < 16 {
+    let want: u32 = if k < n { buf_read_byte(buf, (s + k) as u32) } else { 0 as u32 };
+    if mmio_read_u8(users_entry(i) + 4 + k) as u32 != want { return false; }
+    k = k + 1;
+  }
+  return true;
+}
+// "root" -> 0, a decimal uid, or a stored name; -1 if none
+fn user_parse(buf: mut ref i64, s: i64, e: i64) -> i64 {
+  if e <= s { return 0 - 1; }
+  if shell_word_matches(buf, s, e, "root") == 1 { return 0; }
+  let c0: u32 = buf_read_byte(buf, s as u32);
+  if (c0 >= (48 as u32)) && (c0 <= (57 as u32)) { return shell_parse_decimal(buf, s, e); }
+  for i from 0 to 8 {
+    let u: u32 = mmio_read_u32(users_entry(i as i64));
+    if (u != (0xFFFFFFFF as u32)) && users_name_eq(i as i64, buf, s, e) { return u as i64; }
+  }
+  return 0 - 1;
+}
+fn user_print_name(uid: u32) -> i64 {
+  if uid == (0 as u32) { return uart_puts("root"); }
+  for i from 0 to 8 {
+    if mmio_read_u32(users_entry(i as i64)) == uid {
+      let k: i64 = 0;
+      while (k < 16) && (mmio_read_u8(users_entry(i as i64) + 4 + k) != (0 as u8)) { let _ = uart_putc(mmio_read_u8(users_entry(i as i64) + 4 + k) as i64); k = k + 1; }
+      return 0;
+    }
+  }
+  return uart_put_i64(uid as i64);
+}
+fn user_name_valid(buf: mut ref i64, s: i64, e: i64) -> bool {
+  let n: i64 = e - s;
+  if (n < 1) || (n > 15) { return false; }
+  let k: i64 = 0;
+  while k < n {
+    let c: u32 = buf_read_byte(buf, (s + k) as u32);
+    let lower: bool = (c >= (97 as u32)) && (c <= (122 as u32));
+    let digit: bool = (c >= (48 as u32)) && (c <= (57 as u32));
+    if (k == 0) && (!lower) { return false; }
+    if !(lower || digit || (c == (95 as u32)) || (c == (45 as u32))) { return false; }
+    k = k + 1;
+  }
+  return shell_word_matches(buf, s, e, "root") != 1;
+}
+// 0 ok, -1 bad name, -2 name or uid taken, -3 table full
+fn user_add(buf: mut ref i64, s: i64, e: i64, uid: u32) -> i64 {
+  if (!user_name_valid(buf, s, e)) || (uid == (0 as u32)) || (uid == (0xFFFFFFFF as u32)) { return 0 - 1; }
+  if user_parse(buf, s, e) >= 0 { return 0 - 2; }
+  let free: i64 = 0 - 1;
+  for i from 0 to 8 {
+    let u: u32 = mmio_read_u32(users_entry(i as i64));
+    if u == uid { return 0 - 2; }
+    if (u == (0xFFFFFFFF as u32)) && (free < 0) { free = i as i64; }
+  }
+  if free < 0 { return 0 - 3; }
+  let _ = mmio_write_u32(users_entry(free), uid);
+  let k: i64 = 0;
+  while k < 16 { let _ = mmio_write_u8(users_entry(free) + 4 + k, (if k < (e - s) { buf_read_byte(buf, (s + k) as u32) } else { 0 as u32 }) as u8); k = k + 1; }
+  return 0;
+}
+fn user_del(buf: mut ref i64, s: i64, e: i64) -> i64 {
+  for i from 0 to 8 {
+    if (mmio_read_u32(users_entry(i as i64)) != (0xFFFFFFFF as u32)) && users_name_eq(i as i64, buf, s, e) {
+      let _ = mmio_write_u32(users_entry(i as i64), 0xFFFFFFFF as u32);
+      return 0;
+    }
+  }
+  return 0 - 1;
+}
+fn users_print() -> i64 {
+  let _ = uart_puts("users: root=0");
+  for i from 0 to 8 {
+    let u: u32 = mmio_read_u32(users_entry(i as i64));
+    if u != (0xFFFFFFFF as u32) {
+      let _ = uart_puts(" ");
+      let _ = user_print_name(u);
+      let _ = uart_puts("=");
+      let _ = uart_put_i64(u as i64);
+    }
+  }
+  let _ = uart_puts("\n");
+  return 0;
+}

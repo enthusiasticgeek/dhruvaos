@@ -115,12 +115,14 @@ const SV_KS_LEN: i64 = 32;
 const SV_ACTIVE: i64 = 33;
 const SV_TASK: i64 = 34;
 const SV_STARTED_US: i64 = 35;
+const SV_PK_UID: i64 = 37;    // after a good publickey: the uid now owing its password (-1 none)
 const SV_ECHO: i64 = 36;      // console echo matcher state (shell_echo_advance): passwords never echoed
 
 static SSHD_STATE: [u8; 160];   // 40 words
 static SSHD_MEMP: [u8; 4];
 
-fn sv(i: i64) -> i64 { return mmio_read_u32(SSHD_STATE + i * 4) as i64; }
+// sign-extended: -1 ("none") must read back as -1, not 4294967295
+fn sv(i: i64) -> i64 { return (mmio_read_u32(SSHD_STATE + i * 4) as i32) as i64; }
 fn sv_set(i: i64, v: i64) -> i64 { return mmio_write_u32(SSHD_STATE + i * 4, (v & 0xFFFFFFFF) as u32); }
 fn sm() -> i64 { return mmio_read_u32(SSHD_MEMP) as i64; }
 fn smp(off: i64) -> mut ref i64 { return addr_ref(sm() + off); }
@@ -468,24 +470,30 @@ fn sshd_handshake(my_mac: mut ref i64) -> i64 {
 // ---- authentication ------------------------------------------------------
 // "root" or a decimal uid; -1 otherwise
 fn sshd_user_uid(off: i64, n: i64) -> i64 {
-  if pin_streq(off, n, "root") { return 0; }
-  if (n < 1) || (n > 9) { return 0 - 1; }
-  let v: i64 = 0;
-  let i: i64 = 0;
-  while i < n {
-    let c: u32 = pin_u8(off + i);
-    if (c < (48 as u32)) || (c > (57 as u32)) { return 0 - 1; }
-    v = v * 10 + ((c - (48 as u32)) as i64);
-    i = i + 1;
-  }
-  return v;
+  if (n < 1) || (n > 15) || (!pin_ok(off, n)) { return 0 - 1; }
+  return user_parse(smp(SM_PAY), off, off + n);   // "root", a name or a decimal uid
 }
 
+// 2026-12-04: two factors. A user with a password must give the key AND
+// the password (OpenSSH: "publickey" then "password", partial success);
+// root always needs both (no root password = no SSH root login). A user
+// without a password logs in with the key alone.
 fn sshd_auth_failure(my_mac: mut ref i64) -> i64 {
   let o: i64 = po_u8(0, 51 as u32);
-  o = po_str(o, "publickey");
-  o = po_u8(o, 0 as u32);
+  o = po_str(o, if sv(SV_PK_UID) >= 0 { "password" } else { "publickey" });
+  o = po_u8(o, if sv(SV_PK_UID) >= 0 { 1 as u32 } else { 0 as u32 });
   return sshd_send(my_mac, o);
+}
+fn sshd_auth_success(my_mac: mut ref i64, uid: i64) -> i64 {
+  let _ = sv_set(SV_UID, uid);
+  let _ = po_u8(0, 52 as u32);
+  let _ = sshd_send(my_mac, 1);
+  let _ = cred_set_current(uid as u32, uid as u32);
+  let _ = seclog_event(SEC_AUTH_OK, 3 as u32, uid as u32);
+  let _ = uart_puts("sshd: user ");
+  let _ = user_print_name(uid as u32);
+  let _ = uart_puts(" logged in\n");
+  return 1;
 }
 
 // USERAUTH_REQUEST (50) in SM_PAY. 1 = authenticated, 0 = keep going
@@ -500,7 +508,23 @@ fn sshd_userauth(my_mac: mut ref i64) -> i64 {
   let ml: i64 = pin_strlen(mo);
   if ml < 0 { return 0; }
   if !pin_streq(so + 4, sl, "ssh-connection") { let _ = sshd_auth_failure(my_mac); return 0; }
-  if !pin_streq(mo + 4, ml, "publickey") { let _ = sshd_auth_failure(my_mac); return 0; }   // none, password, ...: publickey only
+  if pin_streq(mo + 4, ml, "password") && (sv(SV_PK_UID) >= 0) {
+    // second factor: bool FALSE, string password
+    let pp: i64 = mo + 4 + ml;
+    let pl: i64 = pin_strlen(pp + 1);
+    let puid: i64 = sshd_user_uid(5, ul);
+    let _ = sv_set(SV_AUTH_TRIES, sv(SV_AUTH_TRIES) + 1);
+    if (pl < 1) || (pl > 64) || (puid != sv(SV_PK_UID)) || (pin_u8(pp) != (0 as u32)) { let _ = sshd_auth_failure(my_mac); return 0; }
+    let pw: mut ref i64 = sss(SS_KSRC);
+    let _ = ssh_copy(pw, 0, smp(SM_PAY), pp + 5, pl);
+    let v: i64 = auth_verify_password(puid as u32, pw, pl, 3 as u32);
+    let z: i64 = 0;
+    while z < 64 { let _ = buf_write_byte(pw, z as u32, 0 as u32); z = z + 1; }
+    if v == 1 { return sshd_auth_success(my_mac, puid); }
+    let _ = sshd_auth_failure(my_mac);
+    return 0;
+  }
+  if !pin_streq(mo + 4, ml, "publickey") { let _ = sshd_auth_failure(my_mac); return 0; }   // none, password-first, ...
   let p: i64 = mo + 4 + ml;
   let has_sig: u32 = pin_u8(p);
   let al: i64 = pin_strlen(p + 1);
@@ -547,15 +571,19 @@ fn sshd_userauth(my_mac: mut ref i64) -> i64 {
     sig_ok = ed25519_verify_heap(key, msg, ml2, sg) == 1;
   }
   if sig_ok {
-    let _ = sv_set(SV_UID, uid);
-    let _ = po_u8(0, 52 as u32);
-    let _ = sshd_send(my_mac, 1);
-    let _ = cred_set_current(uid as u32, uid as u32);
-    let _ = seclog_event(SEC_AUTH_OK, 3 as u32, uid as u32);
-    let _ = uart_puts("sshd: user ");
-    let _ = uart_put_i64(uid);
-    let _ = uart_puts(" logged in (publickey ssh-ed25519)\n");
-    return 1;
+    let has_pw: bool = auth_find_slot(uid as u32) >= 0;
+    if (uid == 0) && (!has_pw) {
+      let _ = uart_puts("sshd: root login refused -- set a root password first (root needs key AND password)\n");
+      let _ = seclog_event(SEC_AUTH_FAIL, 3 as u32, 0 as u32);
+      let _ = sshd_auth_failure(my_mac);
+      return 0;
+    }
+    if has_pw {
+      let _ = sv_set(SV_PK_UID, uid);       // key accepted: now the password
+      let _ = sshd_auth_failure(my_mac);
+      return 0;
+    }
+    return sshd_auth_success(my_mac, uid);
   }
   let _ = seclog_event(SEC_AUTH_FAIL, 3 as u32, uid as u32);
   let _ = sshd_auth_failure(my_mac);
@@ -823,6 +851,7 @@ fn sshd_session(my_mac: mut ref i64) -> i64 {
   let i: i64 = 0;
   while i < 36 { if (i != SV_ENABLED) && (i != SV_SESSIONS) && (i != SV_STOP) && (i != SV_TASK) && (i != SV_STARTED_US) { let _ = sv_set(i, 0); } i = i + 1; }
   let _ = sv_set(SV_UID, 0 - 1);
+  let _ = sv_set(SV_PK_UID, 0 - 1);
   let _ = sv_set(SV_ACTIVE, 1);
   let _ = sv_set(SV_LAST_RX_US, timer_now_us() as i64);
   let hs: i64 = sshd_handshake(my_mac);
@@ -897,6 +926,11 @@ fn sshd_set_enabled(on: i64) -> i64 {
   let _ = sv_set(SV_STOP, if on == 1 { 0 } else { 1 });
   return 0;
 }
+// for `who`: -1 = no logged-in session
+fn sshd_session_uid() -> i64 { return if sv(SV_ACTIVE) == 1 { sv(SV_UID) } else { 0 - 1 }; }
+fn sshd_session_peer() -> u32 { return tcp_conn_get_remote_ip(TLSD_CONN); }
+fn sshd_session_idle_us() -> u32 { return wrapping_sub(timer_now_us(), sv(SV_LAST_RX_US) as u32); }
+
 fn sshd_status_print() -> i64 {
   let _ = uart_puts("sshd: ");
   let _ = uart_puts(if sshd_enabled() { "running" } else { "stopped" });

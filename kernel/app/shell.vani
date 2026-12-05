@@ -1181,7 +1181,7 @@ fn shell_dispatch_su(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 
   }
   let gid_start: i64 = uid_end + 1;
   let gid_end: i64 = shell_find_space(line_buf, gid_start, line_len);
-  let uid: i64 = shell_parse_decimal(line_buf, uid_start, uid_end);
+  let uid: i64 = user_parse(line_buf, uid_start, uid_end);
   let gid: i64 = shell_parse_decimal(line_buf, gid_start, gid_end);
   if (uid < 0) || (gid < 0) {
     let _ = uart_puts("usage: su <uid> <gid> [password] (uid/gid non-negative integers)\n");
@@ -1249,7 +1249,7 @@ fn shell_dispatch_passwd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> 
     let _ = uart_puts("usage: passwd <uid> <new_password>\n");
     return 0;
   }
-  let uid: i64 = shell_parse_decimal(line_buf, uid_start, uid_end);
+  let uid: i64 = user_parse(line_buf, uid_start, uid_end);
   if uid < 0 {
     let _ = uart_puts("usage: passwd <uid> <new_password> (uid a non-negative integer)\n");
     return 0;
@@ -1401,7 +1401,7 @@ fn shell_dispatch_sshkey(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> 
     }
     let uid_start: i64 = sub_end + 1;
     let uid_end: i64 = shell_find_space(line_buf, uid_start, line_len);
-    let uid: i64 = shell_parse_decimal(line_buf, uid_start, uid_end);
+    let uid: i64 = user_parse(line_buf, uid_start, uid_end);
     if uid < 0 {
       let _ = uart_puts("usage: sshkey rm <uid> (uid a non-negative integer)\n");
       return 0;
@@ -1435,7 +1435,7 @@ fn shell_dispatch_sshkey(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> 
       let _ = uart_puts("usage: sshkey add <uid> <64-hex-char-ed25519-pubkey>\n");
       return 0;
     }
-    let uid: i64 = shell_parse_decimal(line_buf, uid_start, uid_end);
+    let uid: i64 = user_parse(line_buf, uid_start, uid_end);
     if uid < 0 {
       let _ = uart_puts("usage: sshkey add <uid> <64-hex-char-ed25519-pubkey> (uid a non-negative integer)\n");
       return 0;
@@ -3784,6 +3784,7 @@ fn shell_dispatch() -> i64 {
 // Off on rpi1: its UART is the remote recovery path (see config/rpi1.conf).
 static CONSOLE_LOGIN: [u8; 12];   // +0 initialised, +4 logged in, +8 last command us
 fn console_logged_in() -> bool { return mmio_read_u32(CONSOLE_LOGIN + 4) == (1 as u32); }
+fn task_is_console() -> bool { return current_task_get() == (5 as u32); }   // task_f runs the console shell
 fn console_to_nobody() -> i64 {
   let _ = cred_set_current(UID_NOBODY, UID_NOBODY);
   return mmio_write_u32(CONSOLE_LOGIN + 4, 0 as u32);
@@ -3793,15 +3794,32 @@ fn console_login_gate(line_buf: mut ref i64, line_len: i64) -> i64 {
   // first boot: with no root password there is nothing to log in with --
   // the console stays root (and says so) until `passwd 0 <password>`
   if auth_find_slot(0 as u32) < 0 {
+    // real hardware: nothing but setting the root password until there is
+    // one (no shared default password exists to fall back on -- the
+    // person at the console chooses it). QEMU stays open (every test boots
+    // a blank card), with a warning.
+    let ce0: i64 = shell_find_space(line_buf, 0, line_len);
+    if hardware_is_real_hw_get() == (1 as u32) {
+      let ts0: i64 = ce0 + 1;
+      let te0: i64 = shell_find_space(line_buf, ts0, line_len);
+      let is_root_pw: bool = (shell_word_matches(line_buf, 0, ce0, "passwd") == 1) && (ce0 < line_len) && (user_parse(line_buf, ts0, te0) == 0);
+      if is_root_pw || (shell_word_matches(line_buf, 0, ce0, "id") == 1) || (shell_word_matches(line_buf, 0, ce0, "ready") == 1) { return 0; }
+      let _ = uart_puts("first boot: choose the root password first -- passwd root <password> (8+ characters; nothing you type after `passwd ` is shown)\n");
+      return 1;
+    }
     if mmio_read_u32(CONSOLE_LOGIN) == (0 as u32) {
       let _ = mmio_write_u32(CONSOLE_LOGIN, 2 as u32);
-      let _ = uart_puts("console: WARNING no root password set -- the console is open as root; `passwd 0 <password>` enables login\n");
+      let _ = uart_puts("console: WARNING no root password set -- the console is open as root; `passwd root <password>` enables login\n");
     }
     return 0;
   }
   if mmio_read_u32(CONSOLE_LOGIN) != (1 as u32) {
+    // the console was open (no root password) and one now exists: whoever
+    // just chose it stays logged in as root; login applies from the next
+    // logout or idle timeout. At boot (state 0) it starts logged out.
+    let was_open: bool = mmio_read_u32(CONSOLE_LOGIN) == (2 as u32);
     let _ = mmio_write_u32(CONSOLE_LOGIN, 1 as u32);
-    let _ = console_to_nobody();
+    if was_open { let _ = mmio_write_u32(CONSOLE_LOGIN + 4, 1 as u32); } else { let _ = console_to_nobody(); }
   }
   let ce: i64 = shell_find_space(line_buf, 0, line_len);
   if console_logged_in() && (wrapping_sub(timer_now_us(), mmio_read_u32(CONSOLE_LOGIN + 8)) > ((CONFIG_CONSOLE_IDLE_S as u32) * (1000000 as u32))) {
@@ -3828,7 +3846,7 @@ fn console_login_gate(line_buf: mut ref i64, line_len: i64) -> i64 {
   let ue: i64 = shell_find_space(line_buf, us, line_len);
   let ps: i64 = ue + 1;
   let pe: i64 = shell_find_space(line_buf, ps, line_len);
-  let uid: i64 = if shell_word_matches(line_buf, us, ue, "root") == 1 { 0 } else { shell_parse_decimal(line_buf, us, ue) };
+  let uid: i64 = user_parse(line_buf, us, ue);
   if (ce >= line_len) || (ue >= line_len) || (uid < 0) || ((pe - ps) < 1) || ((pe - ps) > 64) {
     let _ = uart_puts("usage: login <root|uid> <password>\n");
     return 1;
@@ -3870,6 +3888,7 @@ fn shell_cmd_required_cap(line_buf: mut ref i64, cmd_end: i64, line_len: i64) ->
      || shell_cmd_is(line_buf, cmd_end, "eval") || shell_cmd_is(line_buf, cmd_end, "dhdl") || shell_cmd_is(line_buf, cmd_end, "sdmb") { return CAP_SYS; }
   if (shell_cmd_is(line_buf, cmd_end, "cachectl") || shell_cmd_is(line_buf, cmd_end, "latency") || shell_cmd_is(line_buf, cmd_end, "ui") || shell_cmd_is(line_buf, cmd_end, "memprot")) && (!ro) { return CAP_SYS; }
   if shell_cmd_is(line_buf, cmd_end, "budget") && (cmd_end < line_len) { return CAP_SYS; }
+  if shell_cmd_is(line_buf, cmd_end, "useradd") || shell_cmd_is(line_buf, cmd_end, "userdel") { return CAP_KEYS; }
   if shell_cmd_is(line_buf, cmd_end, "kernelupload") || shell_cmd_is(line_buf, cmd_end, "wifikey") { return CAP_UPDATE; }
   if (shell_cmd_is(line_buf, cmd_end, "kernelslot") || shell_cmd_is(line_buf, cmd_end, "stage0") || shell_cmd_is(line_buf, cmd_end, "kernelsig")) && (!ro) { return CAP_UPDATE; }
   if shell_cmd_is(line_buf, cmd_end, "critconfig") || shell_cmd_is(line_buf, cmd_end, "wificreds") { return CAP_KEYS; }
@@ -3910,6 +3929,57 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
   }
   if shell_cmd_is(line_buf, cmd_end, "seclog") {
     return seclog_print(32 as u32);
+  }
+  if shell_cmd_is(line_buf, cmd_end, "useradd") || shell_cmd_is(line_buf, cmd_end, "userdel") || shell_cmd_is(line_buf, cmd_end, "users") {
+    // 2026-12-04: user names (services/authstore.vani). useradd <name> <uid> | userdel <name> | users
+    let ns: i64 = cmd_end + 1;
+    let ne: i64 = shell_find_space(line_buf, ns, line_len);
+    if shell_cmd_is(line_buf, cmd_end, "useradd") {
+      let us2: i64 = ne + 1;
+      let ue2: i64 = shell_find_space(line_buf, us2, line_len);
+      let nu: i64 = if (cmd_end < line_len) && (ne < line_len) { shell_parse_decimal(line_buf, us2, ue2) } else { 0 - 1 };
+      let r: i64 = if nu > 0 { user_add(line_buf, ns, ne, nu as u32) } else { 0 - 1 };
+      if r == 0 {
+        let _ = seclog_event(SEC_CONFIG_CHANGE, 12 as u32, nu as u32);
+        let _ = uart_puts(if users_save() >= 0 { "ok -- set its password with `passwd <name> <password>`\n" } else { "ok (RAM only -- not persisted: no device key)\n" });
+      } else {
+        let _ = uart_puts(if r == (0 - 2) { "useradd: name or uid already in use\n" } else { if r == (0 - 3) { "useradd: user table full (8)\n" } else { "usage: useradd <name: a-z0-9_- , max 15, starts with a letter> <uid > 0>\n" } });
+      }
+      return 0;
+    }
+    if shell_cmd_is(line_buf, cmd_end, "userdel") {
+      if (cmd_end < line_len) && (user_del(line_buf, ns, ne) == 0) {
+        let _ = users_save();
+        let _ = seclog_event(SEC_CONFIG_CHANGE, 12 as u32, 0 as u32);
+        let _ = uart_puts("ok (its password and SSH keys stay until `passwd`/`sshkey rm` for its uid)\n");
+      } else {
+        let _ = uart_puts("usage: userdel <name>\n");
+      }
+      return 0;
+    }
+    return users_print();
+  }
+  if shell_cmd_is(line_buf, cmd_end, "who") {
+    // 2026-12-04: logged-in sessions. tty0 = the console (UART; the HDMI
+    // keyboard feeds the same line), ssh0 = the SSH session
+    let _ = uart_puts("tty0 (console)  ");
+    if (CONFIG_CONSOLE_LOGIN == 1) && (auth_find_slot(0 as u32) >= 0) && (!console_logged_in()) {
+      let _ = uart_puts("-- logged out\n");
+    } else {
+      let _ = user_print_name(if task_is_console() { dharafs_user_get_uid() } else { cred_task_uid(5 as u32) });
+      let _ = uart_puts(if CONFIG_CONSOLE_LOGIN == 1 { "\n" } else { " (no console login on this build)\n" });
+    }
+    let su: i64 = sshd_session_uid();
+    if su >= 0 {
+      let _ = uart_puts("ssh0            ");
+      let _ = user_print_name(su as u32);
+      let _ = uart_puts(" from ");
+      let _ = uart_put_ip(sshd_session_peer());
+      let _ = uart_puts(", idle ");
+      let _ = uart_put_i64((sshd_session_idle_us() / (1000000 as u32)) as i64);
+      let _ = uart_puts(" s\n");
+    }
+    return 0;
   }
   if shell_cmd_is(line_buf, cmd_end, "budget") {
     // 2026-12-04: CPU budgets (core/sched_pick.vani): budget <task> <ms> <period_ms> | budget <task> off | budget

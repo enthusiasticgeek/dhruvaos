@@ -88,11 +88,25 @@ def main():
         with lock:
             return state["buf"][mark:].decode(errors="replace")
 
-    def ssh(user, key, *args, stdin=None, extra=()):
+    # 2026-12-04: root needs key AND password -- the password comes from an
+    # SSH_ASKPASS script (no tty); users without a password use the key only
+    askpass = os.path.join(tmp, "askpass.sh")
+    state_pw = {"pw": "Rootpw12345"}
+
+    def ssh(user, key, *args, stdin=None, extra=(), password=None):
+        env = dict(os.environ)
         c = ["ssh", "-p", str(PORT), "-i", key, "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-             "-o", "BatchMode=yes", "-o", "ConnectTimeout=120", "-o", "IdentitiesOnly=yes", "-v", *extra,
-             f"{user}@127.0.0.1", *args]
-        r = subprocess.run(c, input=stdin, capture_output=True, text=True, timeout=600)
+             "-o", "ConnectTimeout=120", "-o", "IdentitiesOnly=yes", "-o", "NumberOfPasswordPrompts=1", "-v"]
+        if password is None:
+            c += ["-o", "BatchMode=yes"]
+        else:
+            with open(askpass, "w") as f:
+                f.write("#!/bin/sh\necho '%s'\n" % password)
+            os.chmod(askpass, 0o700)
+            env.update({"SSH_ASKPASS": askpass, "SSH_ASKPASS_REQUIRE": "force", "DISPLAY": ":0"})
+        c += [*extra, f"{user}@127.0.0.1", *args]
+        r = subprocess.run(c, input=stdin, capture_output=True, text=True, timeout=600, env=env,
+                           stdin=None if stdin is not None else subprocess.DEVNULL)
         return r.returncode, r.stdout, r.stderr
 
     try:
@@ -112,7 +126,17 @@ def main():
         check(board_fp is not None, f"board prints its host key fingerprint ({board_fp})")
 
         rc, so, se = ssh("root", keys["root"][0], "id")
-        check(rc == 0 and "uid=0" in so and "CAP_UPDATE" in so, f"ssh root@ id (rc={rc}): {so.strip()[:80]}")
+        check(rc != 0, "root without a password: SSH root login refused (root needs key AND password)")
+        out = cmd("passwd root Rootpw12345", "ok", 120)
+        out = cmd("useradd alice 1000", "ok", 30)
+        check("ok" in out, "useradd alice 1000")
+        rc, so, se = ssh("root", keys["root"][0], "id", password="wrongpass99")
+        check(rc != 0, "root: right key + WRONG password refused")
+        rc, so, se = ssh("root", keys["root"][0], "id", password="Rootpw12345")
+        check(rc == 0 and "uid=0" in so and "CAP_UPDATE" in so, f"ssh root@ id with key + password (rc={rc}): {so.strip()[:80]}")
+        if rc != 0:
+            print("---- 2FA client stderr ----\n" + "\n".join(se.splitlines()[-14:]))
+        check("Authenticated using \"password\"" in se or "partial success" in se.lower() or "Authenticated to" in se, "two factors: publickey then password")
         if rc != 0:
             print("---- client stderr (tail) ----\n" + "\n".join(se.splitlines()[-25:]))
             with lock:
@@ -124,10 +148,10 @@ def main():
         check(seen and board_fp and seen.group(1) == board_fp, "host key the client saw == `sshd fingerprint`")
         check("resetting send seqnr" in se and "resetting read seqnr" in se, "strict KEX in effect: sequence numbers reset at NEWKEYS (Terrapin countermeasure)")
 
-        rc, so, se = ssh("root", keys["root"][0], "kernelslot version", extra=("-o", "KexAlgorithms=curve25519-sha256"))
+        rc, so, se = ssh("root", keys["root"][0], "kernelslot version", extra=("-o", "KexAlgorithms=curve25519-sha256"), password="Rootpw12345")
         check(rc == 0 and "security version" in so, f"curve25519-sha256 works too (rc={rc})")
 
-        rc, so, se = ssh("1000", keys["user"][0], "id")
+        rc, so, se = ssh("alice", keys["user"][0], "id")
         check(rc == 0 and "uid=1000" in so and "caps=0x00000000" in so, f"uid 1000 logs in without capabilities: {so.strip()[:60]}")
         rc, so, se = ssh("1000", keys["user"][0], "reboot")
         check("permission denied" in so and "CAP_SYS" in so, "uid 1000: reboot denied over SSH")
@@ -137,10 +161,11 @@ def main():
         rc, so, se = ssh("root", keys["user"][0], "id")
         check(rc != 0, "uid 1000's key does not log in as root")
 
-        rc, so, se = ssh("root", keys["root"][0], stdin="id\nlogout\n", extra=("-tt",))
+        rc, so, se = ssh("root", keys["root"][0], stdin="id\nwho\nlogout\n", extra=("-tt",), password="Rootpw12345")
         check(rc == 0 and "uid=0" in so and "dhruva#" in so, f"interactive pty session, clean exit (rc={rc})")
+        check("ssh0" in so and "root from" in so, "`who` lists the SSH session")
 
-        rc, so, se = ssh("root", keys["root"][0], "ping 10.0.2.2")
+        rc, so, se = ssh("root", keys["root"][0], "ping 10.0.2.2", password="Rootpw12345")
         check("takes over the network" in so, "network-owning commands refused inside a session")
 
         # the console needs the network while a session is open: the session
@@ -149,9 +174,13 @@ def main():
             logins0 = state["buf"].count(b"logged in")
         hold = None
         for attempt in range(3):
+            with open(askpass, "w") as f:
+                f.write("#!/bin/sh\necho 'Rootpw12345'\n")
+            os.chmod(askpass, 0o700)
+            henv = dict(os.environ, SSH_ASKPASS=askpass, SSH_ASKPASS_REQUIRE="force", DISPLAY=":0")
             hold = subprocess.Popen(["ssh", "-p", str(PORT), "-i", keys["root"][0], "-o", "StrictHostKeyChecking=no",
                                      "-o", "UserKnownHostsFile=/dev/null", "-o", "IdentitiesOnly=yes", "-tt", "root@127.0.0.1"],
-                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=henv)
             t_end = time.time() + 120
             up = False
             while time.time() < t_end and hold.poll() is None:
