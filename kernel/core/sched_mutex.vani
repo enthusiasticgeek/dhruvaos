@@ -40,6 +40,37 @@ fn sm_mslot(table: i64, id: u32) -> i64 { return wrapping_add(table, ((id & (3 a
 // Lock, fast path (IRQ+FIQ already masked by the caller): 0 = taken,
 // 1 = held by another task (the asm then builds the frame and calls
 // sched_mutex_block), 2 = id out of range.
+// 2026-12-06: hold times. Per mutex: when the current owner took it, and
+// the longest hold seen with its holder and when it ended (`tasks`). A
+// task that sleeps holding the USB host mutex stalls every network user
+// (found chasing a 6.8 s sshd stall).
+static MX_T0: [u8; 16];          // per mutex: timer_now_us() at acquisition
+static MX_WORST_US: [u8; 16];    // per mutex: longest hold
+static MX_WORST_TASK: [u8; 16];  // per mutex: who held it then
+static MX_WORST_END: [u8; 16];   // per mutex: scheduler tick the longest hold ended
+#[inline]
+fn mx_acquired(id: u32) -> i64 { return mmio_write_u32(MX_T0 + (id as i64) * 4, timer_now_us()); }
+#[inline]
+fn mx_released(id: u32, owner: u32) -> i64 {
+  let now: u32 = timer_now_us();
+  let held: u32 = wrapping_sub(now, mmio_read_u32(MX_T0 + (id as i64) * 4));
+  if held > mmio_read_u32(MX_WORST_US + (id as i64) * 4) {
+    let _ = mmio_write_u32(MX_WORST_US + (id as i64) * 4, held);
+    let _ = mmio_write_u32(MX_WORST_TASK + (id as i64) * 4, owner);
+    let _ = mmio_write_u32(MX_WORST_END + (id as i64) * 4, mmio_read_u32(tick_count));   // ticks (1 ms at the default 1 kHz)
+  }
+  return 0;
+}
+static MX_NEST: [u8; 16];      // +0 count, +4 held<<8|wanted, +8 task<<8|owner of wanted, +12 caller lr
+fn mx_nest_get(i: u32) -> u32 { return mmio_read_u32(MX_NEST + ((i & (3 as u32)) as i64) * 4); }
+static MX_SELF: [u8; 16];      // per mutex: times a task locked it while already holding it
+static MX_SELF_LR: [u8; 16];   // per mutex: the last such caller's return address
+fn mx_self_count(id: u32) -> u32 { return if id < SCHED_MUTEXES { mmio_read_u32(MX_SELF + (id as i64) * 4) } else { 0 as u32 }; }
+fn mx_self_lr(id: u32) -> u32 { return if id < SCHED_MUTEXES { mmio_read_u32(MX_SELF_LR + (id as i64) * 4) } else { 0 as u32 }; }
+fn mx_worst_us(id: u32) -> u32 { return if id < SCHED_MUTEXES { mmio_read_u32(MX_WORST_US + (id as i64) * 4) } else { 0 as u32 }; }
+fn mx_worst_task(id: u32) -> u32 { return if id < SCHED_MUTEXES { mmio_read_u32(MX_WORST_TASK + (id as i64) * 4) } else { 0 as u32 }; }
+fn mx_worst_end_tick(id: u32) -> u32 { return if id < SCHED_MUTEXES { mmio_read_u32(MX_WORST_END + (id as i64) * 4) } else { 0 as u32 }; }
+
 #[no_mangle]
 #[no_heap]
 #[bounded_stack(bytes = 192)]
@@ -48,6 +79,7 @@ fn sched_mutex_try_lock(id: u32) -> u32 {
   let o: i64 = sm_mslot(mutex_owner_table, id);
   if mmio_read_u32(o) != (255 as u32) { return 1 as u32; }
   let _ = mmio_write_u32(o, mmio_read_u32(current_task));
+  let _ = mx_acquired(id);
   return 0 as u32;
 }
 
@@ -58,6 +90,24 @@ fn sched_mutex_try_lock(id: u32) -> u32 {
 fn sched_mutex_block(id: u32, frame_sp: u32) -> i64 {
   let cur: u32 = mmio_read_u32(current_task) & TASK_IDX_MASK;
   let owner: u32 = mmio_read_u32(sm_mslot(mutex_owner_table, id));
+  // 2026-12-06: lock-order record -- blocking on mutex `id` while holding
+  // another one is how two tasks deadlock (A holds X wants Y, B holds Y
+  // wants X). Keep the pair, the blocked task, its caller, and the owner.
+  for hm from 0 to 4 {
+    if ((hm as u32) != id) && (mmio_read_u32(sm_mslot(mutex_owner_table, hm as u32)) == cur) {
+      let _ = mmio_write_u32(MX_NEST, wrapping_add(mmio_read_u32(MX_NEST), 1 as u32));
+      let _ = mmio_write_u32(MX_NEST + 4, ((hm as u32) << (8 as u32)) | id);
+      let _ = mmio_write_u32(MX_NEST + 8, (cur << (8 as u32)) | owner);
+      let _ = mmio_write_u32(MX_NEST + 12, mmio_read_u32((frame_sp + (60 as u32)) as i64));
+    }
+  }
+  if owner == cur {
+    // 2026-12-06: a task locking a mutex it already holds blocks on itself
+    // (these mutexes are not recursive). Record it with the caller's
+    // return address (frame: spsr, pad, r0-r12, true_lr, resume_pc).
+    let _ = mmio_write_u32(MX_SELF + (id as i64) * 4, wrapping_add(mmio_read_u32(MX_SELF + (id as i64) * 4), 1 as u32));
+    let _ = mmio_write_u32(MX_SELF_LR + (id as i64) * 4, mmio_read_u32((frame_sp + (60 as u32)) as i64));
+  }
   let _ = mmio_write_u32(sm_slot(sp_table, cur), frame_sp);
   // priority inheritance: the owner runs at least at the waiter's priority
   let e_cur: u32 = mmio_read_u32(sm_slot(eff_prio_table, cur));
@@ -88,6 +138,7 @@ fn sched_mutex_unlock(id: u32) -> i64 {
   if mmio_read_u32(sm_slot(ceiling_depth_table, cur)) == (0 as u32) {
     let _ = mmio_write_u32(sm_slot(eff_prio_table, cur), mmio_read_u32(sm_slot(base_prio_table, cur)));
   }
+  let _ = mx_released(id, mmio_read_u32(sm_mslot(mutex_owner_table, id)));
   let any: u32 = 0 as u32;
   for wi from 0 to TASK_SET_WORDS { any = any | mmio_read_u32(sm_wword(id, (wi as u32) << (5 as u32))); }
   if any == (0 as u32) {
@@ -115,6 +166,7 @@ fn sched_mutex_unlock(id: u32) -> i64 {
     let ww: i64 = sm_wword(id, winner);
     let _ = mmio_write_u32(ww, mmio_read_u32(ww) & (sm_wbit(winner) ^ (0xFFFFFFFF as u32)));   // clear the winner's bit
     let _ = mmio_write_u32(sm_mslot(mutex_owner_table, id), winner);
+    let _ = mx_acquired(id);
     let _ = mmio_write_u32(sm_slot(sleep_until_table, winner), 0 as u32);    // ready now
     let waited: u32 = wrapping_sub(mmio_read_u32(tick_count), mmio_read_u32(sm_slot(mutex_block_start_tick_table, winner)));
     if (waited as i32) > (mmio_read_u32(mutex_wait_worst_ticks) as i32) {

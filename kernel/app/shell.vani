@@ -4111,16 +4111,30 @@ fn shell_cmd_required_cap(line_buf: mut ref i64, cmd_end: i64, line_len: i64) ->
 fn shell_lowest_cap(caps: u32) -> u32 { return caps & wrapping_sub(0 as u32, caps); }
 
 // One command line, from the UART shell or an SSH session (2026-12-04).
-// ping/nslookup read frames themselves: they take the network for their
-// duration (net owner token, kernel/core/state/scratch_state.vani) so an
-// idle sshd listener does not swallow their replies.
+// 2026-12-06: ping/nslookup/ntp no longer take the whole network (the
+// owner token pushed sshd off the link for their duration). Each binds an
+// endpoint instead -- ping its ICMP echo id here, DNS and NTP their UDP
+// client ports (dns_resolve, ntp_exchange) -- and sshd keeps serving.
+// The loopback TCP demos use connection slots 0 and 1 -- slot 1 is
+// TLSD_CONN, an open SSH session's connection. They take the network
+// exclusively, so a session hands over (gracefully) before its connection
+// state is reused; they used to overwrite it (2026-12-06, found with
+// tcpsink, which had the same order bug).
+const SHELL_PING_ECHO_ID: u32 = 0x0042;
+fn shell_uses_tcp_slots(line_buf: mut ref i64, ce: i64) -> bool {
+  return (shell_word_matches(line_buf, 0, ce, "tcpecho") == 1) || (shell_word_matches(line_buf, 0, ce, "tlsecho") == 1)
+      || (shell_word_matches(line_buf, 0, ce, "httpecho") == 1) || (shell_word_matches(line_buf, 0, ce, "mqttecho") == 1)
+      || (shell_word_matches(line_buf, 0, ce, "tcprtx") == 1) || (shell_word_matches(line_buf, 0, ce, "sshtest") == 1);
+}
 fn shell_exec_line(line_buf: mut ref i64, line_len: i64) -> i64 {
   let ce: i64 = shell_find_space(line_buf, 0, line_len);
-  let netcmd: bool = (shell_word_matches(line_buf, 0, ce, "ping") == 1) || (shell_word_matches(line_buf, 0, ce, "nslookup") == 1) || (shell_word_matches(line_buf, 0, ce, "ntp") == 1);
-  let had: bool = netif_owner_is_me();
-  if netcmd && (!had) { let _ = netif_fg_session_set(1 as u32); }
+  let ping: bool = shell_word_matches(line_buf, 0, ce, "ping") == 1;
+  let ep: i64 = if ping { netep_bind(NETEP_PROTO_ICMP, SHELL_PING_ECHO_ID) } else { 0 - 1 };
+  let excl: bool = shell_uses_tcp_slots(line_buf, ce) && (!netif_owner_is_me());
+  if excl { let _ = netif_fg_session_set(1 as u32); }
   let r: i64 = shell_exec_line_body(line_buf, line_len);
-  if netcmd && (!had) { let _ = netif_fg_session_set(0 as u32); }
+  if excl { let _ = netif_fg_session_set(0 as u32); }
+  if ep >= 0 { let _ = netep_release(ep); }
   return r;
 }
 fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
@@ -5750,9 +5764,8 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
       // comment), not the DharaFS ceiling -- a mutex, not a ceiling,
       // so an unrelated kernelupload SD write is never blocked by
       // however long this phase takes.
-      let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
+      // 2026-12-06: dns_resolve takes USB_HC_MUTEX_ID per step itself
       let resolved_ip: u32 = dns_resolve(my_mac, my_ip, dns_server_ip, hostname_buf, ip_len);
-      let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
       if resolved_ip == (0 as u32) {
         let _ = uart_puts("ping: invalid IP address or could not resolve hostname\n");
         return 0;
@@ -5779,78 +5792,12 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
       }
       resolved = 1;
     } else {
-      if arp_cache_lookup(dst_ip, dst_mac) == 1 {
+      // 2026-12-06: through the next hop (an address beyond the local
+      // network is reached via the router; this used to ARP for the
+      // destination itself), with USB_HC_MUTEX_ID taken per step and
+      // released while waiting (was up to 1.3 s of busy wait holding it)
+      if net_resolve_mac(my_mac, my_ip, dst_ip, dst_mac) == 1 {
         resolved = 1;
-      } else {
-        // Correct by design for real hardware, not verifiable under
-        // QEMU (same honest-limitation category rounds 23/24 already
-        // established) -- nothing will ever answer this request under
-        // QEMU's loopback-only netif, so this bounded wait always
-        // runs its full course and reports "could not resolve" for
-        // any dst_ip other than my_ip when tested here. Bounded (not
-        // `while true`), matching every other poll loop in this
-        // codebase.
-        //
-        // 2026-10-23 (critical-section WCET audit): phase-scoped lock
-        // (this command's own entry-point comment above) -- held only
-        // for this ARP phase, released once it's done. Iteration cap
-        // reduced 20->8 the SAME round: with delay(161000) confirmed
-        // at ~50ms real (not the ~15.5ms a since-fixed miscalibration
-        // gave), the OLD 20-iteration cap meant this phase alone could
-        // hold ceiling=2 for ~1s -- never entered into test/
-        // schedulability_analysis.py's own blocking-term model until
-        // this round, and proven (by that same model) to blow LOW's
-        // own 1000ms deadline on its own, let alone combined with the
-        // DNS/ICMP phases. 8 iterations (~400ms worst case) keeps a
-        // real, still-generous resolve window while actually fitting
-        // the budget other candidate blocking terms already respect.
-        // 2026-10-23: USB_HC_MUTEX_ID, not the DharaFS ceiling -- see
-        // that constant's own header comment.
-        let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
-        let _ = arp_resolve_start(my_mac, my_ip, dst_ip);
-        let arp_iter: i64 = 0;
-        while (arp_iter < 8) && (resolved == 0) {
-          // 2026-10-25 fix (defensive consistency with every sibling
-          // real-peer-wait loop fixed this same audit): this one
-          // already uses USB_HC_MUTEX_ID rather than the ceiling, so it
-          // does not block unrelated tasks the way wifi_real_join's
-          // own shell-command context did -- lower risk, but the same
-          // cheap kick costs nothing and matches this file's own
-          // established convention for every other real-hardware-wait
-          // loop.
-          if hardware_is_real_hw_get() == (1 as u32) {
-            let _ = watchdog_kick();
-          }
-          let arp_result: i64 = arp_resolve_poll(dst_ip);
-          if arp_result == 1 {
-            if arp_cache_lookup(dst_ip, dst_mac) == 1 {
-              resolved = 1;
-            }
-          } else {
-            // 161000, not 50000 -- see dwc2_core_soft_reset's own
-            // comment on delay(N)'s real, platform-dependent duration.
-            // Found during the session-wide delay() sweep: this was
-            // producing ~15.5ms real per retry instead of the intended
-            // ~50ms.
-            let _ = delay(161000);
-            // Protocol audit: this loop used to poll off a SINGLE
-            // arp_resolve_start call above -- a real request lost on
-            // the wire (plausible on this project's own RTL8188CU WiFi
-            // path) meant the entire window was spent waiting on a
-            // reply that was never actually going to arrive, since
-            // nothing ever asked again. u-boot's arp_timeout_check
-            // (net/arp.c) and Linux's arp_solicit() both resend
-            // periodically rather than asking once and only polling --
-            // resend once partway through this now-shorter window
-            // (2026-10-23: iter==3 of 8, roughly the same relative
-            // position the old iter%5==4 check landed at within 20).
-            if arp_iter == (3 as i64) {
-              let _ = arp_resolve_start(my_mac, my_ip, dst_ip);
-            }
-          }
-          arp_iter = arp_iter + 1;
-        }
-        let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
       }
     }
     if resolved == 0 {
@@ -5860,7 +5807,7 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
       return 0;
     }
 
-    let identifier: u32 = 0x0042 as u32;
+    let identifier: u32 = SHELL_PING_ECHO_ID;   // the endpoint shell_exec_line bound
     let seq: u32 = 1 as u32;
     let payload: mut ref i64 = shell_ping_payload_scratch_get();
     let _ = buf_write_byte(payload, 0 as u32, 112 as u32); // "ping"
@@ -5885,6 +5832,7 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
       let _ = uart_puts("ping: send failed\n");
       return 0;
     }
+    let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
     let _ = uart_puts("PING ");
     let _ = uart_put_ip(dst_ip);
     let _ = uart_puts("\n");
@@ -5903,7 +5851,11 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
     let recv_meta: mut ref i64 = shell_ping_recv_meta_scratch_get();
     let got_reply: i64 = 0;
     let poll_iter: i64 = 0;
-    while (poll_iter < 8) && (got_reply == 0) {
+    // 2026-12-06: 2 s window, USB_HC_MUTEX_ID per poll and released while
+    // sleeping (was held across 8 x 161 ms of busy wait, stalling sshd and
+    // every other network user); the reply reaches us through the ICMP
+    // endpoint shell_exec_line bound even if another task pulls it
+    while (poll_iter < 100) && (got_reply == 0) {
       // 2026-10-25 fix (same audit as wifi_real_join's own fix -- see
       // wifi_scan_for_ssid's header comment for the full "why"): the
       // `ping` shell command runs under the same shell_dispatch outer
@@ -5913,7 +5865,9 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
       if hardware_is_real_hw_get() == (1 as u32) {
         let _ = watchdog_kick();
       }
+      let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
       let poll_result: i64 = icmp_poll(my_mac, my_ip, recv_payload, 4, recv_meta);
+      let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
       if poll_result >= 0 {
         let reply_identifier: u32 = buf_read_u16_be(recv_meta, 4);
         let reply_seq: u32 = buf_read_u16_be(recv_meta, 6);
@@ -5922,14 +5876,10 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
         }
       }
       if got_reply == 0 {
-        // 161000, not 50000 -- same real-hardware recalibration as the
-        // ARP-resolve retry above; this was ~15.5ms real per retry
-        // instead of the intended ~50ms.
-        let _ = delay(161000);
+        let _ = task_sleep_ms(20);
       }
       poll_iter = poll_iter + 1;
     }
-    let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
     if got_reply == 1 {
       let _ = uart_puts("reply from ");
       let _ = uart_put_ip(buf_read_u32_be(recv_meta, 0));
@@ -6064,6 +6014,7 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
   // what's already there, don't add new protocol plumbing" shape as
   // ifconfig above.
   if shell_word_matches(line_buf, 0, cmd_end, "netstat") == 1 {
+    let _ = netep_print();   // 2026-12-06: receive endpoints (net/endpoint.vani)
     let _ = uart_puts("ARP cache:\n");
     let arp_count: u32 = arp_cache_get_count();
     let ai: u32 = 0 as u32;
@@ -7931,6 +7882,38 @@ fn shell_tasks_print() -> i64 {
       let _ = uart_puts("\n");
     }
   }
+  if idle_snap_get(0 as u32) != (0 as u32) {
+    let _ = uart_puts("long hold: USB host mutex held ");
+    let _ = uart_put_i64(idle_snap_get(6 as u32) as i64);
+    let _ = uart_puts(" ms by task ");
+    let _ = uart_put_i64(idle_snap_get(1 as u32) as i64);
+    let _ = uart_puts(" (user pc=0x");
+    let _ = uart_put_hex32(idle_snap_get(2 as u32));
+    let _ = uart_puts(" eff/ceil/demoted 0x");
+    let _ = uart_put_hex32(idle_snap_get(3 as u32));
+    let _ = uart_puts(" idle eff/ceil 0x");
+    let _ = uart_put_hex32(idle_snap_get(7 as u32));
+    let _ = uart_puts(" sleep_until ");
+    let _ = uart_put_i64(idle_snap_get(4 as u32) as i64);
+    let _ = uart_puts(" at tick ");
+    let _ = uart_put_i64(idle_snap_get(5 as u32) as i64);
+    let _ = uart_puts(")\n");
+  }
+  if mx_nest_get(0 as u32) != (0 as u32) {
+    let _ = uart_puts("lock order: blocked while holding another mutex ");
+    let _ = uart_put_i64(mx_nest_get(0 as u32) as i64);
+    let _ = uart_puts("x; last: task ");
+    let _ = uart_put_i64((mx_nest_get(2 as u32) >> (8 as u32)) as i64);
+    let _ = uart_puts(" held mutex ");
+    let _ = uart_put_i64((mx_nest_get(1 as u32) >> (8 as u32)) as i64);
+    let _ = uart_puts(", wanted mutex ");
+    let _ = uart_put_i64((mx_nest_get(1 as u32) & (0xFF as u32)) as i64);
+    let _ = uart_puts(" (owner task ");
+    let _ = uart_put_i64((mx_nest_get(2 as u32) & (0xFF as u32)) as i64);
+    let _ = uart_puts(") from lr=0x");
+    let _ = uart_put_hex32(mx_nest_get(3 as u32));
+    let _ = uart_puts("\n");
+  }
   for m from 0 to 4 {
     let o: u32 = mutex_owner_get_at(m as u32);
     let _ = uart_puts("mutex ");
@@ -7942,7 +7925,34 @@ fn shell_tasks_print() -> i64 {
     for t2 from 0 to TASK_SLOTS {
       if sched_mutex_is_waiting(m as u32, t2 as u32) { let _ = uart_puts(" "); let _ = uart_put_i64(t2 as i64); any = true; }
     }
-    let _ = uart_puts(if any { "\n" } else { " none\n" });
+    let _ = uart_puts(if any { "" } else { " none" });
+    // 2026-12-06: longest hold (core/sched_mutex.vani mx_released)
+    if mx_worst_us(m as u32) != (0 as u32) {
+      let _ = uart_puts("; longest hold ");
+      let _ = uart_put_i64((mx_worst_us(m as u32) / (1000 as u32)) as i64);
+      let _ = uart_puts(" ms by task ");
+      let _ = uart_put_i64(mx_worst_task(m as u32) as i64);
+      let _ = uart_puts(" (ended at tick ");
+      let _ = uart_put_i64(mx_worst_end_tick(m as u32) as i64);
+      let _ = uart_puts(")");
+    }
+    if (m == 2) && (sleep_held_get(0 as u32) != (0 as u32)) {
+      let _ = uart_puts("; SLEPT HOLDING IT ");
+      let _ = uart_put_i64(sleep_held_get(0 as u32) as i64);
+      let _ = uart_puts("x, last task ");
+      let _ = uart_put_i64(sleep_held_get(3 as u32) as i64);
+      let _ = uart_puts(" for ");
+      let _ = uart_put_i64(sleep_held_get(2 as u32) as i64);
+      let _ = uart_puts(" ticks from lr=0x");
+      let _ = uart_put_hex32(sleep_held_get(1 as u32));
+    }
+    if mx_self_count(m as u32) != (0 as u32) {
+      let _ = uart_puts("; LOCKED BY ITS OWN HOLDER ");
+      let _ = uart_put_i64(mx_self_count(m as u32) as i64);
+      let _ = uart_puts("x, last from lr=0x");
+      let _ = uart_put_hex32(mx_self_lr(m as u32));
+    }
+    let _ = uart_puts("\n");
   }
   return 0;
 }

@@ -1357,9 +1357,30 @@ fn task_c() -> i64 {
 // than spinning, so it costs ~0 analyzable cycles even though the
 // real wall-clock wait until the next interrupt is unbounded by
 // design, exactly what IDLE is supposed to do).
+// 2026-12-06: the idle task runs exactly when a mutex holder is stuck and
+// nothing else wants the CPU. If the USB host mutex has been held over 2 s,
+// record where its holder is: user PC at its last kernel entry and its
+// sleep state (`tasks` prints it).
+static IDLE_SNAP: [u8; 32];   // +0 count, +4 holder, +8 user pc, +12 unused, +16 sleep_until, +20 tick, +24 held ms
+fn idle_snap_get(i: u32) -> u32 { return mmio_read_u32(IDLE_SNAP + ((i & (7 as u32)) as i64) * 4); }
+fn idle_holder_check() -> i64 {
+  let o: u32 = mutex_owner_get_at(USB_HC_MUTEX_ID);
+  if o >= TASK_SLOTS_U { return 0; }
+  let held: u32 = wrapping_sub(timer_now_us(), mmio_read_u32(MX_T0 + (USB_HC_MUTEX_ID as i64) * 4));
+  if (held < (2000000 as u32)) || (held < mmio_read_u32(IDLE_SNAP + 24) * (1000 as u32)) { return 0; }
+  let _ = mmio_write_u32(IDLE_SNAP, wrapping_add(mmio_read_u32(IDLE_SNAP), 1 as u32));
+  let _ = mmio_write_u32(IDLE_SNAP + 4, o);
+  let _ = mmio_write_u32(IDLE_SNAP + 8, mmio_read_u32(usr_resume_pc_table + (o as i64) * 4));
+  let _ = mmio_write_u32(IDLE_SNAP + 12, (eff_prio_table_get_at(o) << (16 as u32)) | (ceiling_depth_table_get_at(o) << (8 as u32)) | sched_budget_get(o, 3 as u32));
+  let _ = mmio_write_u32(IDLE_SNAP + 28, (eff_prio_table_get_at(3 as u32) << (8 as u32)) | ceiling_depth_table_get_at(3 as u32));
+  let _ = mmio_write_u32(IDLE_SNAP + 16, sleep_until_table_get_at(o));
+  let _ = mmio_write_u32(IDLE_SNAP + 20, scheduler_get_tick_count());
+  return mmio_write_u32(IDLE_SNAP + 24, held / (1000 as u32));
+}
 #[no_heap]
 #[wcet(cycles=100000)]
 fn task_d_wake_body() -> i64 {
+  let _ = idle_holder_check();
   // 2026-10-23: also require the stream to be inactive -- see
   // task_mutex_demo_high_wake_body's own matching comment.
   if ((log_state_get_mask() & (4 as u32)) != (0 as u32)) && (kernelupload_stream_active_get() == (0 as u32)) { // LOG_CAT_DEMO

@@ -51,6 +51,30 @@ Not isolated yet:
 
 ## 2. Network isolation: kernel demultiplexing instead of an owner token
 
+**Step 1 done 2026-12-06** (kernel/net/endpoint.vani):
+- Every `netif_recv_frame` goes through `netep_recv`. A frame for another
+  task's endpoint is queued for it (8 frames per endpoint, drops counted)
+  instead of being dropped. Unclaimed frames go to the caller, as before.
+- Endpoints: sshd TCP 22 while listening; NTP UDP 50123 and DNS UDP 50053
+  for each exchange; `ping` its ICMP echo id. A task's "current" endpoint
+  decides which of its own frames it takes directly, so a `ping` inside an
+  SSH session leaves the session's segments queued.
+- ping, nslookup and NTP no longer take the owner token: sshd keeps
+  listening and sessions stay up while they run. `ping`/`nslookup` work
+  inside an SSH session. Exclusive users (kernelupload net, tlsd, tcpsink)
+  still take the token, and an idle or active sshd hands over gracefully.
+- ARP replies are cached in the receive funnel whichever task pulls them,
+  only for addresses with a request outstanding (no unsolicited entries).
+- DNS, ping and ARP resolution take USB_HC_MUTEX_ID per step and sleep
+  between polls (they held it across up to 1.3 s of busy wait). DNS waits
+  3 s with two resends; ping resolves via the next hop.
+- `netstat` lists the endpoints with queued/delivered/dropped counts.
+
+Still open (later steps): wake-ups instead of polling, RST / ICMP
+port-unreachable for unclaimed frames, send-side ownership checks, and
+moving the remaining private receive loops (DHCP, TLS, tcpsink) onto
+endpoints so the owner token can go entirely.
+
 Replace "one task owns the NIC and reads raw frames" with the model every
 production stack uses (Linux sockets, Zephyr net_context, lwIP PCBs):
 

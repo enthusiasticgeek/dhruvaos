@@ -635,12 +635,14 @@ fn sshd_prompt(my_mac: mut ref i64) -> i64 {
 }
 
 // commands that take over the network cannot run inside a session (they
-// would release the network the session is using)
+// would release the network the session is using). 2026-12-06: ping and
+// nslookup are allowed -- they bind their own endpoints (net/endpoint.vani)
+// and the session's segments wait in its queue meanwhile.
 fn sshd_is(line: mut ref i64, ce: i64, name: Str) -> bool { return shell_word_matches(line, 0, ce, name) == 1; }
 fn sshd_cmd_refused(line: mut ref i64, len: i64) -> bool {
   let ce: i64 = shell_find_space(line, 0, len);
   return sshd_is(line, ce, "kernelupload") || sshd_is(line, ce, "stage0") || sshd_is(line, ce, "tlsd") || sshd_is(line, ce, "sshd")
-      || sshd_is(line, ce, "sshtest") || sshd_is(line, ce, "ping") || sshd_is(line, ce, "nslookup") || sshd_is(line, ce, "tcpecho")
+      || sshd_is(line, ce, "sshtest") || sshd_is(line, ce, "tcpecho")
       || sshd_is(line, ce, "tlsecho") || sshd_is(line, ce, "httpecho") || sshd_is(line, ce, "mqttecho") || sshd_is(line, ce, "udpecho")
       || sshd_is(line, ce, "tcprtx") || sshd_is(line, ce, "tcpsink") || sshd_is(line, ce, "wifi") || sshd_is(line, ce, "usbpowercycle")
       || sshd_is(line, ce, "usbhubpowercycle") || sshd_is(line, ce, "wificreds");
@@ -955,10 +957,9 @@ fn sshd_set_enabled(on: i64) -> i64 {
   let _ = sv_set(SV_STOP, if on == 1 { 0 } else { 1 });
   return 0;
 }
+// the task sshd runs as (ntp_background_run lets NTP share the link with it)
+fn sshd_task_id() -> i64 { return sv(SV_TASK); }   // 0 until task_sshd has started (task 0 never owns the network)
 // for `who`: -1 = no logged-in session
-// the network is held by sshd only as an idle listener (no session): it
-// hands it over gracefully when someone asks (netif_fg_session_set)
-fn sshd_holds_net_idle() -> bool { return (netif_owner_task() == (sv(SV_TASK) as u32)) && (sv(SV_ACTIVE) != 1); }
 fn sshd_session_uid() -> i64 { return if sv(SV_ACTIVE) == 1 { sv(SV_UID) } else { 0 - 1 }; }
 fn sshd_session_peer() -> u32 { return tcp_conn_get_remote_ip(TLSD_CONN); }
 fn sshd_session_idle_us() -> u32 { return wrapping_sub(timer_now_us(), sv(SV_LAST_RX_US) as u32); }
@@ -1007,6 +1008,9 @@ fn task_sshd() -> i64 {
 // runs); one session at a time
 fn sshd_listen_once(my_mac: mut ref i64) -> i64 {
   let _ = netif_get_mac(my_mac);
+  // 2026-12-06: port 22 is our endpoint while we listen: segments another
+  // task pulls off the interface (a console ping, NTP) are queued for us
+  let ep: i64 = netep_bind(NETEP_PROTO_TCP, SSHD_PORT);
   let r: i64 = 0 - 1;
   while sshd_enabled() && netif_owner_is_me() && (!netif_owner_wanted()) {
     let _ = dhcp_client_check_lease(my_mac);   // the background poll is paused while we listen
@@ -1023,6 +1027,7 @@ fn sshd_listen_once(my_mac: mut ref i64) -> i64 {
       let _ = uart_puts("sshd: session ended\n");
     }
   }
+  let _ = netep_release(ep);
   let _ = netif_fg_session_set(0 as u32);
   let _ = task_sleep_ms(300);
   return r;

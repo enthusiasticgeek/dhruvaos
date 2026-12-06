@@ -1,0 +1,315 @@
+// Network endpoints: kernel demultiplexing of received frames (2026-12-06).
+// docs/ISOLATION_AND_MEMORY_PLAN.md section 2.
+//
+// Before this, every receive loop (sshd, NTP, DNS, ping, DHCP, ARP) pulled
+// raw frames off the interface and dropped what it did not want, so one
+// service running ate another's traffic (NTP or a console ping swallowing
+// sshd's segments). Now a task binds an endpoint -- (protocol, local port),
+// or (ICMP, echo identifier) for ping -- and becomes its owner:
+//
+//  - netif_recv_frame returns the caller's own queued frames first;
+//  - a frame pulled off the interface that belongs to ANOTHER endpoint is
+//    copied into that endpoint's bounded queue instead of being dropped
+//    (queue full -> dropped and counted for that endpoint only);
+//  - a frame no endpoint claims goes to the caller exactly as before, so
+//    ARP, DHCP, the self-tests and every unconverted caller are unchanged.
+//
+// Each task has a "current" endpoint (the last one it bound and has not
+// released). While it is set, the task's other endpoints keep their frames
+// queued: a `ping` run inside an SSH session -- same task as sshd -- leaves
+// the session's TCP segments queued instead of eating them.
+//
+// Protection: the table is kernel data like the rest of the network state.
+// Ownership is enforced on this code path (current_task_get), which stops
+// accidental cross-service delivery; making it unforgeable by a hostile
+// task needs the stage-3 compartment (network stack behind supervisor
+// calls), PORTABILITY_AUDIT step 3.
+//
+// Cost: a classify (a few header reads) and a scan of NETEP_MAX entries per
+// frame; a queued frame costs one word copy in and one out. The device pull
+// per call is bounded (NETEP_PULL_MAX frames), so the WCET stays bounded.
+
+const NETEP_MAX: u32 = 8;            // endpoints
+const NETEP_QSLOTS: u32 = 8;         // frames queued per endpoint
+const NETEP_SLOT: u32 = 1520;        // 4-byte length + 1514 frame, word-rounded
+const NETEP_PULL_MAX: i64 = 8;       // device frames examined per receive call
+const NETEP_E: i64 = 32;             // bytes per table entry
+
+const NETEP_PROTO_ICMP: u32 = 1;
+const NETEP_PROTO_TCP: u32 = 6;
+const NETEP_PROTO_UDP: u32 = 17;
+
+// entry: +0 key ((proto << 16) | port, 0 = free), +4 owner task, +8 the
+// owner's previous current endpoint (id + 1, 0 none), +12 head, +16 count,
+// +20 queue buffer address, +24 frames dropped (queue full), +28 frames queued
+static NETEP_TAB: [u8; 256];
+static NETEP_CUR: [u8; TASK_TABLE_BYTES];      // per task: current endpoint id + 1 (0 none)
+static NETEP_SCR: [u8; TASK_TABLE_BYTES];      // per task: full-size pull buffer (lazy)
+static NETEP_STAT: [u8; 16];                   // +0 unmatched oversize drops, +4 binds refused
+
+fn netep_r(ep: u32, off: i64) -> u32 { return mmio_read_u32(NETEP_TAB + (ep as i64) * NETEP_E + off); }
+fn netep_w(ep: u32, off: i64, v: u32) -> i64 { return mmio_write_u32(NETEP_TAB + (ep as i64) * NETEP_E + off, v); }
+fn netep_cur_get(t: u32) -> u32 { return if (t as i64) < TASK_SLOTS { mmio_read_u32(NETEP_CUR + (t as i64) * 4) } else { 0 as u32 }; }
+fn netep_cur_set(t: u32, v: u32) -> i64 { if (t as i64) < TASK_SLOTS { let _ = mmio_write_u32(NETEP_CUR + (t as i64) * 4, v); } return 0; }
+
+// word copy with a byte tail (frame lengths are rarely multiples of 4)
+fn netep_copy(d: u32, s: u32, n: u32) -> i64 {
+  let w: u32 = n & (0xFFFFFFFC as u32);
+  let _ = rt_copy(d, s, w);
+  let i: u32 = w;
+  while i < n {
+    let _ = mmio_write_u8((d + i) as i64, mmio_read_u8((s + i) as i64));
+    i = i + (1 as u32);
+  }
+  return 0;
+}
+
+// The endpoint key a received frame belongs to, or 0 (none: not IPv4, a
+// fragment without the L4 header, or a protocol endpoints do not cover).
+fn netep_classify(f: mut ref i64, n: i64) -> u32 {
+  if n < 34 { return 0 as u32; }
+  if buf_read_u16_be(f, 12) != (0x0800 as u32) { return 0 as u32; }
+  let ihl: i64 = ((buf_read_byte(f, 14 as u32) & (0x0F as u32)) as i64) * 4;
+  if ihl < 20 { return 0 as u32; }
+  if (buf_read_u16_be(f, 20) & (0x1FFF as u32)) != (0 as u32) { return 0 as u32; }   // not the first fragment
+  let l4: i64 = 14 + ihl;
+  let p: u32 = buf_read_byte(f, 23 as u32);
+  if (p == NETEP_PROTO_TCP) || (p == NETEP_PROTO_UDP) {
+    if n < l4 + 4 { return 0 as u32; }
+    return (p << (16 as u32)) | buf_read_u16_be(f, l4 + 2);
+  }
+  if p == NETEP_PROTO_ICMP {
+    if n < l4 + 8 { return 0 as u32; }
+    if buf_read_byte(f, l4 as u32) != (0 as u32) { return 0 as u32; }        // echo replies only
+    return (p << (16 as u32)) | buf_read_u16_be(f, l4 + 4);
+  }
+  return 0 as u32;
+}
+
+fn netep_find(key: u32) -> i64 {
+  if key == (0 as u32) { return 0 - 1; }
+  let e: u32 = 0 as u32;
+  while e < NETEP_MAX {
+    if netep_r(e, 0) == key { return e as i64; }
+    e = e + (1 as u32);
+  }
+  return 0 - 1;
+}
+
+// Bind (proto, port) to the calling task and make it the task's current
+// endpoint. Returns the endpoint id, or -1: already bound by another task,
+// or the table is full. Binding a key the caller already owns returns it.
+fn netep_bind(proto: u32, port: u32) -> i64 {
+  let key: u32 = (proto << (16 as u32)) | (port & (0xFFFF as u32));
+  if (port == (0 as u32)) || (proto == (0 as u32)) { return 0 - 1; }
+  let me: u32 = current_task_get();
+  // queue memory is taken before the critical section (the allocator has
+  // its own) and kept: an endpoint slot reuses it on the next bind
+  let crit: u32 = dhruva_crit_enter();
+  let found: i64 = netep_find(key);
+  let ep: i64 = 0 - 1;
+  if found >= 0 {
+    if netep_r(found as u32, 4) == me { ep = found; }
+  } else {
+    let e: u32 = 0 as u32;
+    while (e < NETEP_MAX) && (ep < 0) {
+      if netep_r(e, 0) == (0 as u32) { ep = e as i64; }
+      e = e + (1 as u32);
+    }
+    if ep >= 0 {
+      let u: u32 = ep as u32;
+      let _ = netep_w(u, 0, key);
+      let _ = netep_w(u, 4, me);
+      let _ = netep_w(u, 8, netep_cur_get(me));
+      let _ = netep_w(u, 12, 0 as u32);
+      let _ = netep_w(u, 16, 0 as u32);
+      let _ = netep_w(u, 24, 0 as u32);
+      let _ = netep_w(u, 28, 0 as u32);
+    }
+  }
+  if ep >= 0 { let _ = netep_cur_set(me, wrapping_add(ep as u32, 1 as u32)); }
+  else { let _ = mmio_write_u32(NETEP_STAT + 4, wrapping_add(mmio_read_u32(NETEP_STAT + 4), 1 as u32)); }
+  let _ = dhruva_crit_exit(crit);
+  if (ep >= 0) && (netep_r(ep as u32, 20) == (0 as u32)) {
+    let qb: mut ref i64 = dhruva_alloc_bytes((NETEP_QSLOTS * NETEP_SLOT) as i64);
+    let _ = netep_w(ep as u32, 20, ptr_to_u32(qb));
+  }
+  return ep;
+}
+
+// Release an endpoint the caller owns: its queued frames are discarded and
+// the task's previous current endpoint is restored.
+fn netep_release(ep: i64) -> i64 {
+  if (ep < 0) || (ep >= (NETEP_MAX as i64)) { return 0 - 1; }
+  let u: u32 = ep as u32;
+  let me: u32 = current_task_get();
+  let crit: u32 = dhruva_crit_enter();
+  let ok: bool = (netep_r(u, 0) != (0 as u32)) && (netep_r(u, 4) == me);
+  if ok {
+    if netep_cur_get(me) == wrapping_add(u, 1 as u32) { let _ = netep_cur_set(me, netep_r(u, 8)); }
+    // an endpoint bound after this one may name it as "previous": skip it
+    let e: u32 = 0 as u32;
+    while e < NETEP_MAX {
+      if (netep_r(e, 0) != (0 as u32)) && (netep_r(e, 4) == me) && (netep_r(e, 8) == wrapping_add(u, 1 as u32)) { let _ = netep_w(e, 8, netep_r(u, 8)); }
+      e = e + (1 as u32);
+    }
+    let _ = netep_w(u, 0, 0 as u32);
+    let _ = netep_w(u, 16, 0 as u32);
+  }
+  let _ = dhruva_crit_exit(crit);
+  return if ok { 0 } else { 0 - 1 };
+}
+
+// Should the calling task (me) take a frame of endpoint ep directly?
+fn netep_wants(ep: u32, me: u32) -> bool {
+  if netep_r(ep, 4) != me { return false; }
+  let cur: u32 = netep_cur_get(me);
+  return (cur == (0 as u32)) || (cur == wrapping_add(ep, 1 as u32));
+}
+
+// Queue a frame for its owner (another task, or one of the caller's
+// endpoints that is not current). Full queue: drop and count.
+fn netep_enqueue(ep: u32, f: mut ref i64, n: i64) -> i64 {
+  let crit: u32 = dhruva_crit_enter();
+  let qb: u32 = netep_r(ep, 20);
+  let cnt: u32 = netep_r(ep, 16);
+  let r: i64 = 0;
+  if (qb == (0 as u32)) || (netep_r(ep, 0) == (0 as u32)) || (n > 1514) || (n <= 0) {
+    r = 0 - 1;
+  } else if cnt >= NETEP_QSLOTS {
+    let _ = netep_w(ep, 24, wrapping_add(netep_r(ep, 24), 1 as u32));
+    r = 0 - 1;
+  } else {
+    let slot: u32 = (netep_r(ep, 12) + cnt) % NETEP_QSLOTS;
+    let sa: u32 = qb + slot * NETEP_SLOT;
+    let _ = mmio_write_u32(sa as i64, n as u32);
+    let _ = netep_copy(sa + (4 as u32), ptr_to_u32(f), n as u32);
+    let _ = netep_w(ep, 16, cnt + (1 as u32));
+    let _ = netep_w(ep, 28, wrapping_add(netep_r(ep, 28), 1 as u32));
+  }
+  let _ = dhruva_crit_exit(crit);
+  return r;
+}
+
+// Pop the oldest queued frame of ep into out if it fits. -1: none (or the
+// head frame does not fit this caller's buffer: it stays queued).
+fn netep_pop(ep: u32, out: mut ref i64, max_len: i64) -> i64 {
+  let crit: u32 = dhruva_crit_enter();
+  let r: i64 = 0 - 1;
+  if netep_r(ep, 16) > (0 as u32) {
+    let h: u32 = netep_r(ep, 12);
+    let sa: u32 = netep_r(ep, 20) + h * NETEP_SLOT;
+    let n: i64 = mmio_read_u32(sa as i64) as i64;
+    if n <= max_len {
+      let _ = netep_copy(ptr_to_u32(out), sa + (4 as u32), n as u32);
+      let _ = netep_w(ep, 12, (h + (1 as u32)) % NETEP_QSLOTS);
+      let _ = netep_w(ep, 16, netep_r(ep, 16) - (1 as u32));
+      r = n;
+    }
+  }
+  let _ = dhruva_crit_exit(crit);
+  return r;
+}
+
+// The caller's queued frames: its current endpoint's, or with none current,
+// any endpoint it owns.
+fn netep_pop_mine(me: u32, out: mut ref i64, max_len: i64) -> i64 {
+  let cur: u32 = netep_cur_get(me);
+  if cur != (0 as u32) { return netep_pop(wrapping_sub(cur, 1 as u32), out, max_len); }
+  let e: u32 = 0 as u32;
+  while e < NETEP_MAX {
+    if (netep_r(e, 0) != (0 as u32)) && (netep_r(e, 4) == me) && (netep_r(e, 16) > (0 as u32)) {
+      let r: i64 = netep_pop(e, out, max_len);
+      if r > 0 { return r; }
+    }
+    e = e + (1 as u32);
+  }
+  return 0 - 1;
+}
+
+fn netep_any_bound() -> bool {
+  let e: u32 = 0 as u32;
+  while e < NETEP_MAX {
+    if netep_r(e, 0) != (0 as u32) { return true; }
+    e = e + (1 as u32);
+  }
+  return false;
+}
+
+// The caller's full-size pull buffer (a small caller buffer must not make
+// another endpoint's frame too big to keep).
+fn netep_scratch(me: u32) -> mut ref i64 {
+  let o: i64 = (me as i64) * 4;
+  if mmio_read_u32(NETEP_SCR + o) == (0 as u32) {
+    let b: mut ref i64 = dhruva_alloc_bytes(1516);
+    let _ = mmio_write_u32(NETEP_SCR + o, ptr_to_u32(b));
+  }
+  return u32_to_ptr(mmio_read_u32(NETEP_SCR + o));
+}
+
+// netif_recv_frame's body (see the header). Returns the frame length, or
+// -1 when nothing for the caller arrived.
+fn netep_recv(out_buf: mut ref i64, max_len: i64) -> i64 {
+  // no endpoint bound anywhere (boot, self-tests): the old direct path
+  if !netep_any_bound() { return netif_recv_frame_dev(out_buf, max_len); }
+  let me: u32 = current_task_get();
+  if (me as i64) >= TASK_SLOTS { return netif_recv_frame_dev(out_buf, max_len); }
+  let q: i64 = netep_pop_mine(me, out_buf, max_len);
+  if q > 0 { return q; }
+  let small: bool = max_len < 1514;
+  let buf: mut ref i64 = if small { netep_scratch(me) } else { out_buf };
+  let k: i64 = 0;
+  while k < NETEP_PULL_MAX {
+    let n: i64 = netif_recv_frame_dev(buf, 1514);
+    if n <= 0 { return 0 - 1; }
+    let ep: i64 = netep_find(netep_classify(buf, n));
+    if (ep < 0) || netep_wants(ep as u32, me) {
+      if !small { return n; }
+      if n > max_len {
+        let _ = mmio_write_u32(NETEP_STAT, wrapping_add(mmio_read_u32(NETEP_STAT), 1 as u32));
+        return 0 - 1;   // too big for this caller, as before
+      }
+      let _ = netep_copy(ptr_to_u32(out_buf), ptr_to_u32(buf), n as u32);
+      return n;
+    }
+    let _ = netep_enqueue(ep as u32, buf, n);
+    k = k + 1;
+  }
+  return 0 - 1;
+}
+
+// `net endpoints`
+fn netep_print() -> i64 {
+  let _ = uart_puts("endpoints (proto port  task  queued  delivered-via-queue  dropped):\n");
+  let e: u32 = 0 as u32;
+  let any: i64 = 0;
+  while e < NETEP_MAX {
+    let key: u32 = netep_r(e, 0);
+    if key != (0 as u32) {
+      any = 1;
+      let p: u32 = key >> (16 as u32);
+      let _ = uart_puts("  ");
+      let _ = uart_puts(if p == NETEP_PROTO_TCP { "tcp " } else if p == NETEP_PROTO_UDP { "udp " } else { "icmp" });
+      let _ = uart_puts(" ");
+      let _ = uart_put_i64((key & (0xFFFF as u32)) as i64);
+      let _ = uart_puts(if p == NETEP_PROTO_ICMP { " (echo id)" } else { "" });
+      let _ = uart_puts("  task ");
+      let _ = uart_put_i64(netep_r(e, 4) as i64);
+      let _ = uart_puts("  ");
+      let _ = uart_put_i64(netep_r(e, 16) as i64);
+      let _ = uart_puts("  ");
+      let _ = uart_put_i64(netep_r(e, 28) as i64);
+      let _ = uart_puts("  ");
+      let _ = uart_put_i64(netep_r(e, 24) as i64);
+      let _ = uart_puts("\n");
+    }
+    e = e + (1 as u32);
+  }
+  if any == 0 { let _ = uart_puts("  (none bound)\n"); }
+  let _ = uart_puts("unclaimed frames too big for the caller's buffer: ");
+  let _ = uart_put_i64(mmio_read_u32(NETEP_STAT) as i64);
+  let _ = uart_puts("; binds refused: ");
+  let _ = uart_put_i64(mmio_read_u32(NETEP_STAT + 4) as i64);
+  let _ = uart_puts("\n");
+  return 0;
+}

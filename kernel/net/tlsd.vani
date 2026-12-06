@@ -895,7 +895,61 @@ fn tlsd_handshake(my_mac: mut ref i64) -> i64 {
 // stream_accept: 0 = established, -1 = timeout, -2 = another task wants
 // the network (the caller should release it).
 const TLSD_HANDSHAKE_US: u32 = 10000000;   // SYN_RCVD -> ESTABLISHED must finish within 10 s
+// 2026-12-06: scheduling-gap detector for the accept loop. A listener
+// not run for over 1.5 s leaves a client's SYN unanswered; report the gap,
+// which tasks used the CPU meanwhile, and the USB host mutex's longest
+// hold. (Found this way: the round-robin pass only scanned 16 of the 64
+// task slots, so a lone ready task lost the CPU to idle for 5-8 s.)
+static SA_GAP: [u8; TASK_TABLE_BYTES];   // per-task run ticks at the last pass
+static SA_GAP_T: [u8; 4];                // time of the last pass (0 = none)
+static SA_GAP_EV: [u8; 4];               // the listener's CPU-budget demotions at the last pass
+fn stream_accept_gap_check() -> i64 {
+  let now: u32 = timer_now_us();
+  let last: u32 = mmio_read_u32(SA_GAP_T);
+  let gap: u32 = wrapping_sub(now, last);
+  if (last != (0 as u32)) && (gap > (1500000 as u32)) {   // the loop itself sleeps up to 1 s when idle
+    let _ = uart_puts("net: listener not run for ");
+    let _ = uart_put_i64((gap / (1000 as u32)) as i64);
+    let _ = uart_puts(" ms");
+    let _ = uart_puts("; CPU went to (task ticks):");
+    let k: u32 = 0 as u32;
+    while k < (3 as u32) {   // the three biggest users
+      let best: u32 = 0 as u32;
+      let bt: u32 = 0xFFFFFFFF as u32;
+      let t: u32 = 0 as u32;
+      while t < TASK_SLOTS_U {
+        let d: u32 = wrapping_sub(task_run_ticks_get_at(t), mmio_read_u32(SA_GAP + (t as i64) * 4));
+        if (d > best) && (d != (0xFFFFFFFF as u32)) { best = d; bt = t; }
+        t = t + (1 as u32);
+      }
+      if bt != (0xFFFFFFFF as u32) {
+        let _ = uart_puts(" ");
+        let _ = uart_put_i64(bt as i64);
+        let _ = uart_puts("=");
+        let _ = uart_put_i64(best as i64);
+        let _ = mmio_write_u32(SA_GAP + (bt as i64) * 4, task_run_ticks_get_at(bt));   // exclude from the next pick
+      }
+      k = k + (1 as u32);
+    }
+    let me: u32 = current_task_get();
+    let _ = uart_puts("; demoted ");
+    let _ = uart_put_i64(wrapping_sub(sched_budget_get(me, 4 as u32), mmio_read_u32(SA_GAP_EV)) as i64);
+    let _ = uart_puts(" time(s) meanwhile, now ");
+    let _ = uart_puts(if sched_budget_get(me, 3 as u32) != (0 as u32) { "demoted" } else { "normal" });
+    let _ = uart_puts("; USB host mutex longest hold ");
+    let _ = uart_put_i64((mx_worst_us(USB_HC_MUTEX_ID) / (1000 as u32)) as i64);
+    let _ = uart_puts(" ms by task ");
+    let _ = uart_put_i64(mx_worst_task(USB_HC_MUTEX_ID) as i64);
+    let _ = uart_puts("\n");
+  }
+  let _ = mmio_write_u32(SA_GAP_EV, sched_budget_get(current_task_get(), 4 as u32));
+  let t2: u32 = 0 as u32;
+  while t2 < TASK_SLOTS_U { let _ = mmio_write_u32(SA_GAP + (t2 as i64) * 4, task_run_ticks_get_at(t2)); t2 = t2 + (1 as u32); }
+  return mmio_write_u32(SA_GAP_T, if now == (0 as u32) { 1 as u32 } else { now });
+}
+
 fn stream_accept(my_mac: mut ref i64, port: u32, accept_timeout_us: u32) -> i64 {
+  let _ = mmio_write_u32(SA_GAP_T, 0 as u32);   // gaps between calls are the caller's business
   let _ = tlsd_st_set(TST_RX_START, 0);
   let _ = tlsd_st_set(TST_RX_END, 0);
   let _ = tlsd_st_set(TST_CLOSED, 0);
@@ -918,6 +972,7 @@ fn stream_accept(my_mac: mut ref i64, port: u32, accept_timeout_us: u32) -> i64 
   let hs_t0: u32 = 0 as u32;
   while (timed_out == 0) && (tcp_conn_get_state(TLSD_CONN) != tcp_state_established()) {
     let _ = watchdog_kick();
+    let _ = stream_accept_gap_check();
     let got: i64 = tlsd_pump_once(my_mac);
     if got < 0 { timed_out = 2; }   // no longer the network owner
     // 2026-12-05: never abandon a handshake already in progress. A SYN

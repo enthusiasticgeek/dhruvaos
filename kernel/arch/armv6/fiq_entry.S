@@ -195,7 +195,19 @@ fiq_entry_not_irq_race:
      * FIQ stays pending and is taken as soon as the SWI returns to USR.
      * (Every SVC context with FIQ enabled after scheduler start is that
      * one-instruction SWI-entry window; all other SVC code runs with FIQ
-     * masked.) */
+     * masked.)
+     * 2026-12-06: the same window exists at the Data Abort and Undefined
+     * vectors: exception entry masks IRQ but not FIQ, so a tick landing on
+     * the vector's first instruction came down the task-switch path below
+     * and staged an Abort-mode resume frame for the current task (FATAL
+     * "corrupt resume ... cpsr=0x60000197 at pc=0x10" instead of the
+     * explained fault; 2 in 6 runs of qemu_protect_test's `fault kprot`
+     * under load). Defer exactly like SVC: F masked in the interrupted
+     * context, back to the handler; the tick is taken when it returns. */
+    cmp r2, #0x17                     /* Abort */
+    beq fiq_entry_defer_exc
+    cmp r2, #0x1B                     /* Undefined */
+    beq fiq_entry_defer_exc
     cmp r2, #0x13
     bne fiq_entry_not_svc
     ldr r1, =context_switch_count
@@ -210,6 +222,15 @@ fiq_entry_not_irq_race:
     str r2, [r1]
     ldmia sp!, {r0-r7}
     movs pc, lr                    /* back to the SWI entry, in SVC, F masked */
+fiq_entry_defer_exc:
+    orr r0, r0, #0x40
+    msr spsr_cxsf, r0              /* spsr_fiq: the Abort/Undefined handler, F now masked */
+    ldr r1, =fiq_exc_deferred_count
+    ldr r2, [r1]
+    add r2, r2, #1
+    str r2, [r1]
+    ldmia sp!, {r0-r7}
+    movs pc, lr
 fiq_entry_not_svc:
     mov r1, lr                        /* r1 = resume pc -- same reasoning,
                                         * r1's real value already staged */
@@ -581,3 +602,5 @@ fiq_resume_diag_msg:
 .align 2
 .global fiq_irq_race_deferred_count
 fiq_irq_race_deferred_count: .word 0
+.global fiq_exc_deferred_count       /* ticks deferred out of the Abort/Undefined vectors */
+fiq_exc_deferred_count: .word 0

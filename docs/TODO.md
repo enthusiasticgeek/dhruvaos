@@ -43,7 +43,10 @@ checksum check; 4 boot self-tests already failing before 2026-11-26
 
 ## Isolation + memory expansion (2026-12-05 -- planned; see ISOLATION_AND_MEMORY_PLAN.md)
 
-- [ ] Network demultiplexing: per-task endpoints with bounded queues replace the network-owner token (fixes NTP/DNS swallowing sshd frames)
+- [x] Network demultiplexing step 1 (2026-12-06, kernel/net/endpoint.vani): per-task endpoints with bounded queues; sshd, NTP, DNS and ping bound; ping/nslookup/NTP no longer take the owner token (sessions survive them, both work inside SSH); ARP replies cached centrally for pending requests only. See ISOLATION_AND_MEMORY_PLAN.md section 2.
+- [ ] Scheduler: priority-bitmap picker (O(1) in the slot count). The vani picker sweeps every slot each tick (one pass since 2026-12-06, within its 76000-cycle WCET at 64 slots); more slots, or a faster tick, need per-priority ready queues. 2026-12-06 bug that motivated it: the round-robin pass still covered only 16 slots after the move to 64, so a lone ready task picked last lost the CPU to idle for 5-8 s (network stalls).
+- [ ] Network demultiplexing step 2: wake-ups instead of polling; RST / rate-limited ICMP port-unreachable for unclaimed frames; send-side ownership checks; move DHCP, TLS and tcpsink receive loops onto endpoints and retire the owner token
+- [ ] TCP connection slots: tcpsink and the loopback demos (tcpecho/tlsecho/httpecho/mqttecho/tcprtx/sshtest) reuse fixed slots 0/1, slot 1 being the SSH session's -- they now take the network first (2026-12-06), but slots should be allocated per user
 - [x] Heap out of .bss into its own 32 MB board-map region (2026-12-06: `CONFIG_HEAP_MB`, guard sections, on-demand section split for guard pages, boot self-test)
 - [ ] Guard pages for stacks of tasks created at RUN time (slot 15+): the page tables are kernel-only and tasks run in user mode, so this needs a supervisor call (today only boot-time stacks get guards; `fault spawn` stacks have none)
 - [ ] BLE event waits (bt/central.vani, bt/gatt.vani): sample the deadline before each poll (same false-timeout shape fixed in the SD driver 2026-12-06); do with the BLE stack rewrite

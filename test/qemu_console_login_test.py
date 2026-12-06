@@ -61,8 +61,29 @@ def main():
         cmd("useradd bob 1001", b"ok", 30)
         cmd("passwd bob Bobpass123", b"ok", 120)
 
+        import select
+
         def login(user, pw):
-            return cmd(f"login {user} {pw}", b"\n", 120) + cmd("", b"zz", 3)
+            # wait for the verdict itself, not the echo: under load (the
+            # suite runs 3 QEMUs at once) it can take longer than a fixed
+            # pause. "login incorrect" may be followed by the lockout line.
+            mark = len(st["buf"])
+            q.stdin.write(f"login {user} {pw}\r".encode())
+            q.stdin.flush()
+
+            def wait_any(keys, sec):
+                end = time.time() + sec
+                while time.time() < end:
+                    if any(k in st["buf"][mark:] for k in keys):
+                        return True
+                    r, _, _ = select.select([q.stdout], [], [], 0.2)
+                    if r:
+                        st["buf"] += q.stdout.read1(4096)
+                return False
+            wait_any([b"login ok\r\n", b" s\r\n", b"login incorrect\r\n"], 120)
+            if b"login incorrect" in st["buf"][mark:]:
+                wait_any([b" s\r\n"], 3)
+            return st["buf"][mark:].decode(errors="replace")
         login("bob", "nope1111")
         login("bob", "nope2222")
         out = login("bob", "nope3333")

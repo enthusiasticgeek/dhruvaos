@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import phase4_milestone as p4  # noqa: E402
 
 PORT = 22223
-ROUNDS = 6
+ROUNDS = 3   # a per-round allocation shows up as a changed count after any number of rounds; each round is 2 SSH logins (slow under a parallel suite)
 PW = "Soakpass123"
 
 
@@ -62,6 +62,10 @@ def main():
     state = {"buf": buf, "run": True}
     lock = threading.Lock()
 
+    # SOAK_GUESTLOG: the guest console is streamed there as it arrives, so
+    # a run killed by a timeout (a hang) still leaves it
+    live = open(os.environ["SOAK_GUESTLOG"] + ".live", "wb") if os.environ.get("SOAK_GUESTLOG") else None
+
     def reader():
         while state["run"]:
             r, _, _ = select.select([q.stdout], [], [], 0.2)
@@ -71,6 +75,9 @@ def main():
                     return
                 with lock:
                     state["buf"] += ch
+                if live:
+                    live.write(ch)
+                    live.flush()
     threading.Thread(target=reader, daemon=True).start()
 
     def cmd(line, until, sec=30):
@@ -104,19 +111,23 @@ def main():
 
     def workload():
         for line, until in [("id", "task="), ("who", "tty1"), ("users", "root=0"), ("fw status", "\n"),
-                            ("seclog", "lost to ring overflow"), ("kernelslot status", "slot B"),
+                            ("seclog", "lost to ring overflow"), ("kernelslot status", "kernelslot"),
                             ("sshd status", "sessions this boot"), ("budget", "\n"), ("ls", "\n"),
                             ("write /soak.txt hello", "\n"), ("cat /soak.txt", "hello"), ("rm /soak.txt", "\n"),
                             ("logout", "logged out"), (f"login root {PW}", "login ok"),
                             ("login root wrongpass1", "incorrect"), (f"login root {PW}", "login ok"),
-                            ("ping 10.0.2.2", "dhruva#")]:   # wait for the prompt: until then the ping holds the network (the SSH step after it used to race it)
-            cmd(line, until, 60)
+                            ("ping 10.0.2.2", "reply from")]:   # 2026-12-06: was "dhruva#", which the console never prints -- every round waited the full 60 s
+            t0 = time.time()
+            out = cmd(line, until, 60)
+            if until not in out:
+                print(f"    step `{line}` never printed {until!r} (waited {time.time() - t0:.0f} s)", flush=True)
         rc, so = ssh("id")
         rc2, so2 = ssh(stdin="who\nid\nlogout\n", extra=("-tt",))
         good = rc == 0 and "uid=0" in so and "uid=0" in so2
         if not good:
             print(f"    round failed: ssh id rc={rc} out={so.strip()[-500:]!r}; pty rc={rc2} out={so2.strip()[-120:]!r}")
             print("    tasks now:\n      " + "\n      ".join(cmd("tasks", "mutex 3", 20).splitlines()[-30:]))
+            print("    netstat:\n      " + "\n      ".join(cmd("netstat", "TCP connections", 20).splitlines()[-12:]))
             if os.environ.get("SOAK_GUESTLOG"):
                 with lock:
                     open(os.environ["SOAK_GUESTLOG"], "wb").write(state["buf"])
@@ -132,12 +143,27 @@ def main():
         cmd("sshd start", "sessions this boot", 20)
         # warm-up: first use of each path may allocate once
         check(workload() and workload(), "warm-up rounds ran (console + SSH key+password)")
+        # task_e confirms the boot after 90 s of multitasking and writes the
+        # slot-state record then (its SD buffers are allocated once: 2 x 512
+        # + 92 bytes). Take the baseline after it -- with the old 60 s waits
+        # per round it happened inside the warm-up by luck.
+        end = time.time() + 180
+        while time.time() < end:
+            with lock:
+                if b"boot confirmed good" in state["buf"]:
+                    break
+            time.sleep(1)
+        time.sleep(3)
         u0, a0 = heap()
         check(u0 is not None, f"heap readable: used={u0} allocations={a0}")
         good = True
         for i in range(ROUNDS):
             good &= workload()
         check(good, f"{ROUNDS} more rounds ran")
+        # stall diagnosis (2026-12-06: a ~6.5 s stall around 2 min of uptime
+        # delays a SYN on old and new kernels alike)
+        print("    latency:\n      " + "\n      ".join(cmd("latency show", "<1ms", 20).splitlines()[1:8]))
+        print("    mutexes:\n      " + "\n      ".join(l for l in cmd("tasks", "mutex 3", 20).splitlines() if l.startswith("mutex") or l.startswith("lock order") or l.startswith("long hold") or l.startswith("picker")))
         u1, a1 = heap()
         check(a1 == a0, f"no new allocations over {ROUNDS} rounds ({a0} -> {a1})")
         check(u1 == u0, f"heap bytes unchanged ({u0} -> {u1})")

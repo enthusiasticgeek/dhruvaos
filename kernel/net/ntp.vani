@@ -110,30 +110,21 @@ fn ntp_ts_unix_us(b: mut ref i64, off: i64) -> i64 {
   return s * 1000000 + ((frac * 1000000) >> 32);
 }
 
-// the MAC to send to for ip (via its next hop); 1 ok
-fn ntp_resolve_mac(my_mac: mut ref i64, my_ip: u32, ip: u32, out: mut ref i64) -> i64 {
-  let hop: u32 = net_next_hop(ip);
-  if arp_cache_lookup(hop, out) == 1 { return 1; }
-  let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
-  let _ = arp_resolve_start(my_mac, my_ip, hop);
-  let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
-  let it: i64 = 0;
-  while it < 40 {
-    let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
-    let r: i64 = arp_resolve_poll(hop);
-    let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
-    if (r == 1) && (arp_cache_lookup(hop, out) == 1) { return 1; }
-    let _ = task_sleep_ms(10);
-    it = it + 1;
-  }
-  return 0;
-}
 
 // Result codes: 1 ok (offset into NTP_TMP+8, rtt into NTP+32), 0 no reply,
 // -1 no route/ARP, -2 rejected reply (LI/stratum/origin/plausibility)
+// 2026-12-06: the client port is a bound endpoint for the exchange, so a
+// reply pulled off the interface by another task (sshd, the console) is
+// queued for us instead of being dropped -- no need to own the network.
 fn ntp_exchange(my_mac: mut ref i64, my_ip: u32, server: u32, port: u32) -> i64 {
+  let ep: i64 = netep_bind(NETEP_PROTO_UDP, NTP_CLIENT_PORT);
+  let r: i64 = ntp_exchange_body(my_mac, my_ip, server, port);
+  let _ = netep_release(ep);
+  return r;
+}
+fn ntp_exchange_body(my_mac: mut ref i64, my_ip: u32, server: u32, port: u32) -> i64 {
   let dst_mac: mut ref i64 = addr_ref(NTP_TMP + 32);
-  if ntp_resolve_mac(my_mac, my_ip, server, dst_mac) != 1 { return 0 - 1; }
+  if net_resolve_mac(my_mac, my_ip, server, dst_mac) != 1 { return 0 - 1; }
   let pkt: mut ref i64 = addr_ref(NTP_PKT);
   let k: i64 = 0;
   while k < 48 { let _ = buf_write_byte(pkt, k as u32, 0 as u32); k = k + 1; }
@@ -214,15 +205,9 @@ fn ntp_server_ip(my_mac: mut ref i64, my_ip: u32, i: i64) -> u32 {
   if n == 0 { return 0 as u32; }
   let lit: i64 = ip_parse_dotted_quad(hb, 0, n);
   if lit >= 0 { return lit as u32; }
-  // the DNS client only sends when the DNS server's MAC is already in the
-  // ARP cache (soon after boot it often is not): resolve it first
   let dns: u32 = dhcp_state_get_dns_server();
   if dns == (0 as u32) { return 0 as u32; }
-  if ntp_resolve_mac(my_mac, my_ip, dns, addr_ref(NTP_TMP + 24)) != 1 { return 0 as u32; }
-  let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
-  let ip: u32 = dns_resolve(my_mac, my_ip, dhcp_state_get_dns_server(), hb, n);
-  let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
-  return ip;
+  return dns_resolve(my_mac, my_ip, dns, hb, n);   // locks per step itself
 }
 
 // ---- policy --------------------------------------------------------------------
@@ -335,22 +320,18 @@ fn ntp_sync_once(verbose: bool) -> i64 {
   return ok;
 }
 
-// task_f idle hook: runs a due sync when the network is free. Never
-// interrupts an SSH session in progress (retries a minute later).
+// task_f idle hook: runs a due sync. 2026-12-06: runs alongside sshd
+// (listening or in a session) -- its replies arrive on its own endpoint
+// (ntp_exchange). It still waits (a minute) while another task holds the
+// network exclusively (kernelupload net, tlsd), which want a quiet link.
 fn ntp_background_run() -> i64 {
   if !ntp_due() { return 0; }
-  // defer for an SSH session in progress or a foreground network command;
-  // an idle sshd listener (which always holds the network) hands it over
   let owner: u32 = netif_owner_task();
-  let busy: bool = (sshd_session_uid() >= 0) || ((owner != (0xFFFFFFFF as u32)) && (owner != current_task_get()) && (!sshd_holds_net_idle()));
+  let busy: bool = (owner != (0xFFFFFFFF as u32)) && (owner != current_task_get()) && (owner != (sshd_task_id() as u32));
   if busy {
     return ntp_w(8, ntp_now_s() + (60 as u32));
   }
-  let had: bool = netif_owner_is_me();
-  if !had { let _ = netif_fg_session_set(1 as u32); }
-  let r: i64 = ntp_sync_once(false);
-  if !had { let _ = netif_fg_session_set(0 as u32); }
-  return r;
+  return ntp_sync_once(false);
 }
 
 fn ntp_status_print() -> i64 {

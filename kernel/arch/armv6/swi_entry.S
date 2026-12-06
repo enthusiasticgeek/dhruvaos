@@ -904,6 +904,16 @@ dhruva_prio_unlock:
  * header comment). */
 .global sdhost_fill_fifo_from_buffer
 sdhost_fill_fifo_from_buffer:
+    /* 2026-12-06: a privileged caller (the fatal-fault handler writing its
+     * crash record, in Abort/Undefined mode) cannot make a supervisor
+     * call -- swi_entry treats that as a nested exception, so a data
+     * abort's crash record was never saved. Call the implementation
+     * directly: it saves CPSR and masks IRQ/FIQ itself. Tasks (USR) keep
+     * the SWI path with its uaccess check. */
+    mrs r12, cpsr
+    and r12, r12, #0x1F
+    cmp r12, #0x10
+    bne sdhost_fill_fifo_from_buffer_impl
     push {r4, r7}
     mov r4, lr
     mov r7, #5
@@ -921,6 +931,16 @@ sdhost_fill_fifo_from_buffer:
  * here either. */
 .global sdhost_drain_fifo_to_buffer
 sdhost_drain_fifo_to_buffer:
+    /* 2026-12-06: a privileged caller (the fatal-fault handler writing its
+     * crash record, in Abort/Undefined mode) cannot make a supervisor
+     * call -- swi_entry treats that as a nested exception, so a data
+     * abort's crash record was never saved. Call the implementation
+     * directly: it saves CPSR and masks IRQ/FIQ itself. Tasks (USR) keep
+     * the SWI path with its uaccess check. */
+    mrs r12, cpsr
+    and r12, r12, #0x1F
+    cmp r12, #0x10
+    bne sdhost_drain_fifo_to_buffer_impl
     push {r4, r7}
     mov r4, lr
     mov r7, #6

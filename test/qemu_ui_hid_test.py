@@ -23,6 +23,7 @@ Usage: python3 test/qemu_ui_hid_test.py build/dhruva.elf
 """
 import json
 import os
+import re
 import select
 import socket
 import subprocess
@@ -131,6 +132,12 @@ def main() -> int:
             time.sleep(0.12)
             pump(4)
 
+        # `cat` printed exactly this content as a line of its own (a bare
+        # "c" in the output also matched background lines like "DharaFS
+        # compact", ending the wait before the login had finished)
+        def catline(out, content):
+            return re.search(r"(^|\n)" + re.escape(content) + r"\r?\n", out) is not None
+
         def cmdw(line, sec=5):
             m = len(state["buf"])
             q.stdin.write((line + "\r").encode())
@@ -141,12 +148,12 @@ def main() -> int:
         mark = len(state["buf"])
         kbd("write /kbone a")
         out = cmdw("cat /kbone")
-        results.append(("USB keyboard lines run on tty1 (file written from the keyboard)", "a" in out and "not found" not in out.lower(), out))
+        results.append(("USB keyboard lines run on tty1 (file written from the keyboard)", catline(out, "a"), out))
         out = cmd("passwd root Rootpass1x", b"ok", 120)
         cmd("id", b"uid=", 20)
         kbd("write /kbtwo b")
         out = cmdw("cat /kbtwo")
-        results.append(("tty1 logged out once a root password exists (set from tty0)", "b" not in out.split("cat /kbtwo")[-1].replace("kbtwo", ""), out))
+        results.append(("tty1 logged out once a root password exists (set from tty0)", not catline(out, "b"), out))
         # typed straight after `login`, without waiting: a tty1 line runs
         # under the DharaFS lock and can wait behind a compaction pass, so
         # the write is typeahead (queued, 2026-12-06) -- poll for its file
@@ -155,9 +162,9 @@ def main() -> int:
         end = time.time() + 60
         while True:
             out = cmdw("cat /kbthree", 3)
-            if "c" in out.split("cat /kbthree")[-1].replace("kbthree", "") or time.time() > end:
+            if catline(out, "c") or time.time() > end:
                 break
-        results.append(("tty1 login works, typeahead kept (file written after login)", "c" in out.split("cat /kbthree")[-1].replace("kbthree", ""), out))
+        results.append(("tty1 login works, typeahead kept (file written after login)", catline(out, "c"), out))
         out = cmdw("who")
         results.append(("`who` lists tty0 and tty1 with their users", "tty0 (UART)     root" in out and "tty1 (keyboard) root" in out, out))
         kbd("logout")
@@ -214,6 +221,8 @@ def main() -> int:
                         [l.split("polls=")[1].split()[0] for l in st.splitlines() if "polls=" in l], st))
         cmd("ui display console", b"split control:", 60)
     finally:
+        if os.environ.get("UI_GUESTLOG"):   # full guest console, for diagnosis
+            open(os.environ["UI_GUESTLOG"], "wb").write(state["buf"])
         q.kill()
         q.wait()
 

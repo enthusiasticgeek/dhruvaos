@@ -125,6 +125,7 @@ def main():
              f'const HEAP_SECTIONS: u32 = {hmb};            // 1 MB units (page-table split pool size)',
              '']
     sdst = os.path.join(ROOT, 'kernel', 'config', 'config_sizes.vani')
+    os.makedirs(os.path.dirname(sdst), exist_ok=True)   # generated-only directory: absent in a fresh clone
     stext = '\n'.join(sizes)
     if not os.path.exists(sdst) or open(sdst).read() != stext:
         open(sdst, 'w').write(stext)

@@ -171,8 +171,15 @@ fn netif_send_frame(buf: mut ref i64, frame_len: i64) -> i64 {
   if (r == 0) && (frame_len > 0) { let _ = net_prof_add(false, frame_len); }
   return r;
 }
+// 2026-12-06: every receive goes through the endpoint demultiplexer
+// (net/endpoint.vani): the caller gets its own frames, frames of other
+// bound endpoints are queued for their owners instead of being dropped.
 #[inline]
 fn netif_recv_frame(out_buf: mut ref i64, max_len: i64) -> i64 {
+  return netep_recv(out_buf, max_len);
+}
+// one frame off the device (filtered, ARP requests answered), counted
+fn netif_recv_frame_dev(out_buf: mut ref i64, max_len: i64) -> i64 {
   let r: i64 = netif_recv_frame_inner(out_buf, max_len);
   if r > 0 { let _ = net_prof_add(true, r); }
   return r;
@@ -261,10 +268,21 @@ fn netif_maybe_auto_answer_arp(frame: mut ref i64, frame_len: i64) -> i64 {
   if arp_is_arp_frame(frame) != 1 {
     return 0;
   }
-  if arp_get_operation(frame) != (1 as u32) {
-    return 0; // only intercept REQUESTs; replies still go to arp_resolve_poll
-  }
   let my_ip: u32 = dhcp_state_get_leased_ip();
+  if arp_get_operation(frame) == (2 as u32) {
+    // 2026-12-06: a reply to a request of ours is cached here, whichever
+    // task pulled it (it used to reach the cache only if the resolving
+    // task itself read it). Delivered as before.
+    if ((my_ip == (0 as u32)) || (arp_get_target_ip(frame) == my_ip)) && arp_pending_take(arp_get_sender_ip(frame)) {
+      let rmac: mut ref i64 = netif_arp_autoanswer_sender_mac_scratch_get();
+      let _ = arp_get_sender_mac(frame, rmac);
+      let _ = arp_cache_insert(arp_get_sender_ip(frame), rmac);
+    }
+    return 0;
+  }
+  if arp_get_operation(frame) != (1 as u32) {
+    return 0;
+  }
   if my_ip == (0 as u32) {
     return 0; // no lease: never answer ARP for any address (LAN safety)
   }
@@ -916,8 +934,12 @@ fn tcpsink_cmd(port: u32) -> i64 {
   let dst_mac: mut ref i64 = ssh_dst_mac_get();
   let frame: mut ref i64 = tcpsink_frame_scratch_get();
   let payload: mut ref i64 = tcpsink_payload_scratch_get();
-  let _ = tcp_conn_passive_open(conn_id, dhcp_state_get_leased_ip(), port);
+  // the network first: connection slot 1 is TLSD_CONN, which an open SSH
+  // session is using until it hands the network over. Opening it before
+  // (as until 2026-12-06) overwrote the live session's TCP state, so its
+  // goodbye never went out and the handover ran into the 15 s takeover.
   let _ = netif_fg_session_set(1 as u32);
+  let _ = tcp_conn_passive_open(conn_id, dhcp_state_get_leased_ip(), port);
   let _ = uart_puts("tcpsink: listening on ");
   let _ = uart_put_ip(dhcp_state_get_leased_ip());
   let _ = uart_puts(":");

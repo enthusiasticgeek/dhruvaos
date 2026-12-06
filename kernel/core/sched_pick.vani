@@ -202,13 +202,25 @@ fn sched_pick_next() -> u32 {
   }
 
   if !decided {
-    // pass 1: the lowest aged priority among ready tasks
+    // One sweep of the ring from the slot after the last round-robin pick,
+    // ending with that slot itself: the lowest aged priority among ready
+    // tasks, and the first task at that priority in round-robin order.
+    // 2026-12-06: replaces two passes (minimum, then a round-robin search
+    // over only k = 1..16 -- the 16-slot ring; with 64 slots a lone ready
+    // task picked last was never a candidate and lost the CPU to idle for
+    // seconds, stalling the network). One pass over every slot is also
+    // the cheaper of the two at 64 slots (WCET).
+    let last: u32 = mmio_read_u32(rr_last_picked);
     let min_aged: i32 = 255;
-    for i from 0 to TASK_SLOTS {
-      let t: u32 = i as u32;
-      if sp_ready(t, tick) {
-        let a: i32 = sp_aged_prio(t);
-        if a < min_aged { min_aged = a; }
+    let rr_best: u32 = SCHED_IDLE_TASK;   // idle is always ready, so the sweep always finds one
+    for k from 0 to TASK_SLOTS {
+      let cand: u32 = wrapping_add(last, wrapping_add(k as u32, 1 as u32)) & TASK_IDX_MASK;
+      if sp_ready(cand, tick) {
+        let a: i32 = sp_aged_prio(cand);
+        if a < min_aged {
+          min_aged = a;
+          rr_best = cand;
+        }
       }
     }
     // the incumbent keeps the CPU while tied for best and inside its quantum
@@ -216,16 +228,7 @@ fn sched_pick_next() -> u32 {
         && (wrapping_sub(tick_u, mmio_read_u32(rr_slice_start_tick)) < mmio_read_u32(rr_quantum_ticks)) {
       best = cur;
     } else {
-      // pass 2: the next tied task after the last round-robin pick
-      let last: u32 = mmio_read_u32(rr_last_picked);
-      best = SCHED_IDLE_TASK;            // unreachable in practice: idle is always ready
-      for k from 1 to 17 {
-        let cand: u32 = wrapping_add(last, k as u32) & TASK_IDX_MASK;
-        if sp_ready(cand, tick) && (sp_aged_prio(cand) == min_aged) {
-          best = cand;
-          break;
-        }
-      }
+      best = rr_best;
       let _ = mmio_write_u32(rr_last_picked, best);
     }
   }

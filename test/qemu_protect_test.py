@@ -72,7 +72,8 @@ def main():
         check(m is not None and int(m.group(1)) == 32 and int(m.group(2)) > 0, "heap at its own region (32 MB) and guard pages installed inside it", out)
         out = c("fault kprot", b"cause:", 30)
         check("permission fault (protected memory), WRITE to credential table (read-only to tasks), by task 5" in out,
-              "protection fault explained: kind, write, region, task", out)
+              "protection fault explained: kind, write, region, task",
+              "\n".join(l for l in out.splitlines() if "FATAL" in l or "cause:" in l or "fault kprot" in l or "Abort" in l) or out)
     finally:
         if os.environ.get("PROTECT_GUESTLOG"):   # full guest output, for diagnosis
             with open(os.environ["PROTECT_GUESTLOG"], "wb") as f:

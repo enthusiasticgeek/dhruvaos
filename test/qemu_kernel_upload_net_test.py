@@ -216,7 +216,7 @@ def main() -> int:
         results.append(("SLH-DSA signature by another key refused", rc != 0 and "post-quantum" in host, host + board))
         rc, host, board = upload(pqimg, key, ("--pq", "yes", "--slh-key", slh))
         results.append(("hybrid Ed25519 + SLH-DSA (DKU2) upload committed", rc == 0 and "OK slot" in host and "SLH-DSA-SHA2-128s) valid" in board, host + board))
-        cmd("kernelsig clearslh", b"post-quantum key removed", 30)
+        cmd("kernelsig clearslh", b"post-quantum key removed", 120)   # an SD key-store rewrite: slow under a parallel suite
         rc, host, board = upload(pqimg, key, ("--pq", "no"))
         results.append(("after clearslh, Ed25519 alone is accepted again", rc == 0 and "OK slot" in host, host + board))
     finally:

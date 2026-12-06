@@ -21,6 +21,7 @@ a commit that changes the kernel; --quick is for the edit-build loop.
 import argparse
 import concurrent.futures
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -31,7 +32,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # (test, extra args after the ELF, minutes measured 2026-12-06 with -j 3) --
 # ordered longest first so the long ones do not end up running alone.
 TESTS = [
-    ("qemu_heap_soak_test", [], 18.2),   # 5 min alone; slowest under parallel load (SSH rounds)
+    ("qemu_heap_soak_test", [], 10.0),   # 5 min alone; slowest under parallel load (SSH logins)
     ("qemu_dharafs_compact_crash_test", [], 6.4),
     ("phase4_milestone", [], 4.0),
     ("qemu_gpio_test", [], 3.9),
@@ -53,12 +54,35 @@ TESTS = [
     ("qemu_tcpsink_test", [], 0.6),
     ("qemu_stage0_fallback_test", [], 0.3),
 ]
+# tests that save the full guest console when asked (some only on failure):
+# set for every test, so a failure in a parallel run can be diagnosed
+GUESTLOG_VARS = ("SOAK_GUESTLOG", "UI_GUESTLOG", "SSHD_GUESTLOG", "PROTECT_GUESTLOG")
 # fast, broad: boot + shell + SD/DharaFS + security + network/SSH
 QUICK = {"phase4_milestone", "qemu_shell_input_queue_test", "qemu_boot_count_test",
          "qemu_security_test", "qemu_protect_test", "qemu_sshd_test", "qemu_tcpsink_test"}
 
 
+# per-test time limits beyond --timeout (minutes)
+LONG_TIMEOUT = {"qemu_heap_soak_test": 40}
+
+
+RUNNING = set()   # process-group ids of tests in flight
+
+
+def _stop_all(signum, frame):
+    # the runner itself stopped (Ctrl-C, timeout, kill): take the tests and
+    # their QEMUs down too -- each runs in its own session, so nothing else
+    # would, and an orphaned QEMU keeps its host port
+    for pg in list(RUNNING):
+        try:
+            os.killpg(pg, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    os._exit(130)
+
+
 def run_one(name, extra, elf, logdir, timeout_s):
+    timeout_s = max(timeout_s, LONG_TIMEOUT.get(name, 0) * 60)
     if name == "qemu_stage0_fallback_test":
         argv = ["build/stage0.elf", "build/dhruva_real_hw.img"]
     else:
@@ -66,12 +90,23 @@ def run_one(name, extra, elf, logdir, timeout_s):
     log = os.path.join(logdir, name + ".log")
     t0 = time.time()
     with open(log, "wb") as f:
+        # own process group: on a timeout the test's QEMU dies with it (an
+        # orphaned QEMU kept its host port and broke the next run's test)
+        p = subprocess.Popen([sys.executable, os.path.join("test", name + ".py")] + argv, cwd=ROOT,
+                             stdout=f, stderr=subprocess.STDOUT, start_new_session=True,
+                             env=dict(os.environ, DHRUVA_TEST_TMP=tempfile.mkdtemp(prefix=name + "_"),
+                                      **{k: os.path.join(logdir, name + ".guest.log") for k in GUESTLOG_VARS}))
+        RUNNING.add(p.pid)
         try:
-            rc = subprocess.run([sys.executable, os.path.join("test", name + ".py")] + argv, cwd=ROOT,
-                                stdout=f, stderr=subprocess.STDOUT, timeout=timeout_s,
-                                env=dict(os.environ, DHRUVA_TEST_TMP=tempfile.mkdtemp(prefix=name + "_"))).returncode
+            rc = p.wait(timeout=timeout_s)
         except subprocess.TimeoutExpired:
             rc = 124
+        try:
+            os.killpg(p.pid, signal.SIGKILL)   # leftovers, also after a normal exit
+        except ProcessLookupError:
+            pass
+        p.wait()
+        RUNNING.discard(p.pid)
     took = time.time() - t0
     text = open(log, errors="replace").read()
     fails = [l for l in text.splitlines() if l.startswith("[FAIL]")]
@@ -93,6 +128,8 @@ def main():
     if unknown:
         print("unknown test(s): " + ", ".join(sorted(unknown)))
         return 2
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, _stop_all)
     logdir = a.logs or tempfile.mkdtemp(prefix="qemu_suite_")
     os.makedirs(logdir, exist_ok=True)
     # the stage0 fallback test boots the raw kernel image: keep it current

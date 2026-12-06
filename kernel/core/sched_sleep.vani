@@ -16,6 +16,10 @@ static irq_mask_start_us: [u8; 16];
 #[no_mangle]
 static sleep_ticks_diag_last_outgoing: [u8; 16];
 
+// 2026-12-06: sleeping while holding the USB host mutex stalls every
+// network user (a 7 s sshd stall). Count it and keep the caller.
+static SLEEP_HELD: [u8; 16];   // +0 count, +4 caller lr, +8 ticks asked, +12 task
+fn sleep_held_get(i: u32) -> u32 { return mmio_read_u32(SLEEP_HELD + ((i & (3 as u32)) as i64) * 4); }
 // Before the pick: the sleeping task's wake time, its saved frame, a
 // heartbeat stamp; count the reschedule; start the masked-time clock.
 #[no_mangle]
@@ -23,6 +27,12 @@ static sleep_ticks_diag_last_outgoing: [u8; 16];
 #[bounded_stack(bytes = 128)]
 fn sched_sleep_prepare(ticks: u32, frame_sp: u32) -> i64 {
   let cur: u32 = mmio_read_u32(current_task) & TASK_IDX_MASK;   // always < 16
+  if mmio_read_u32(sm_mslot(mutex_owner_table, USB_HC_MUTEX_ID)) == cur {
+    let _ = mmio_write_u32(SLEEP_HELD, wrapping_add(mmio_read_u32(SLEEP_HELD), 1 as u32));
+    let _ = mmio_write_u32(SLEEP_HELD + 4, mmio_read_u32((frame_sp + (60 as u32)) as i64));
+    let _ = mmio_write_u32(SLEEP_HELD + 8, ticks);
+    let _ = mmio_write_u32(SLEEP_HELD + 12, cur);
+  }
   let tick: u32 = mmio_read_u32(tick_count);
   let slot: i64 = ((cur as i64) << 2);
   let _ = mmio_write_u32(wrapping_add(sleep_until_table, slot), sched_until_from(tick, ticks));

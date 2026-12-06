@@ -94,7 +94,15 @@ fn dns_resolve_poll(expect_xid: u32, out_ip: mut ref i64) -> i64 {
 // for real-HW timing in ping's own resolve loop. Returns the resolved
 // IP, or 0 on failure (0.0.0.0 is never a valid DNS answer, so this
 // doubles as a clean failure sentinel without a separate out-param).
+// 2026-12-06: the client port is a bound endpoint for the lookup (see
+// ntp_exchange): replies pulled by another task are queued for us.
 fn dns_resolve(my_mac: mut ref i64, my_ip: u32, dns_server_ip: u32, hostname: mut ref i64, hostname_len: i64) -> u32 {
+  let ep: i64 = netep_bind(NETEP_PROTO_UDP, dns_client_port());
+  let r: u32 = dns_resolve_body(my_mac, my_ip, dns_server_ip, hostname, hostname_len);
+  let _ = netep_release(ep);
+  return r;
+}
+fn dns_resolve_body(my_mac: mut ref i64, my_ip: u32, dns_server_ip: u32, hostname: mut ref i64, hostname_len: i64) -> u32 {
   if dns_server_ip == (0 as u32) {
     return 0 as u32;
   }
@@ -105,41 +113,38 @@ fn dns_resolve(my_mac: mut ref i64, my_ip: u32, dns_server_ip: u32, hostname: mu
   let xb: mut ref i64 = dns_xid_scratch();
   let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), xb, 2);
   let xid: u32 = (buf_read_byte(xb, 0 as u32) << (8 as u32)) | buf_read_byte(xb, 1 as u32);
+  // 2026-12-06: the server's MAC first (dns_resolve_start sends only on an
+  // ARP-cache hit), then a 3 s window with resends at 1 s and 2 s -- a
+  // router's first recursive lookup of a name can take over a second (the
+  // old 8 x 161 ms busy wait failed it). USB_HC_MUTEX_ID is taken per step
+  // and released while sleeping, so sshd and the rest of the network keep
+  // running; callers must not hold it.
+  if net_resolve_mac(my_mac, my_ip, dns_server_ip, dns_server_mac_scratch_get()) != 1 {
+    return 0 as u32;
+  }
+  let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
   let start_status: i64 = dns_resolve_start(my_mac, my_ip, dns_server_ip, hostname, hostname_len, xid);
+  let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
   if start_status != 0 {
     return 0 as u32;
   }
   let resolved_scratch: mut ref i64 = dhruva_scratch_slot(1, 4)   ;  // persistent slot 1 (was a per-call leak)
   let iter: i64 = 0;
   let resolved: i64 = 0;
-  // 2026-10-23 (critical-section WCET audit, user request): was 20 --
-  // dns_resolve_poll calls netif_recv_frame directly (same shared
-  // DWC2 channel-0 hazard dhcp_client_poll/sshd already need ceiling=2
-  // against), and every caller of this function runs under some
-  // ceiling=2 holder (shell_dispatch's own outer wrap, directly for
-  // `nslookup`, or ping's own phase-scoped lock around this call --
-  // see that command's own header comment). At the real ~50ms per
-  // delay(161000) (confirmed via dwc2_core_soft_reset's own comment,
-  // not the ~15.5ms an earlier miscalibration gave), 20 iterations
-  // alone -- just THIS one function -- already blows LOW's own
-  // 1000ms deadline per test/schedulability_analysis.py's corrected
-  // model. Reduced to 8 (~400ms worst case), matching the same budget
-  // every other candidate blocking term in that model respects.
-  // 2026-12-05 note: delay() is wall-clock MICROSECONDS since 2026-11-06
-  // (hal/timer.vani); delay(161000) below is 161 ms, not the ~50 ms the
-  // older comments in this file and in `ping` describe (CPU-cycle era).
-  while (iter < 8) && (resolved == 0) {
-    // 2026-10-25 fix (same audit as wifi_real_join's own fix -- see
-    // wifi_scan_for_ssid's header comment for the full "why"): waiting
-    // on a real external peer's (here, a DNS server's) reply with no
-    // dedicated kick of its own.
+  while (iter < 150) && (resolved == 0) {   // 150 x 20 ms
     if hardware_is_real_hw_get() == (1 as u32) {
       let _ = watchdog_kick();
     }
-    if dns_resolve_poll(xid, resolved_scratch) == 1 {
+    let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
+    let got: i64 = dns_resolve_poll(xid, resolved_scratch);
+    if (got != 1) && ((iter == 50) || (iter == 100)) {
+      let _ = dns_resolve_start(my_mac, my_ip, dns_server_ip, hostname, hostname_len, xid);
+    }
+    let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
+    if got == 1 {
       resolved = 1;
     } else {
-      let _ = delay(161000);
+      let _ = task_sleep_ms(20);
     }
     iter = iter + 1;
   }

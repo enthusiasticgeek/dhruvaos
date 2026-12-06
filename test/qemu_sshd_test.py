@@ -10,6 +10,11 @@ two authorized Ed25519 keys (root and uid 1000), starts sshd and checks:
   - uid 1000 logs in without capabilities: `reboot` is denied
   - a key that was never added is refused
   - an interactive pty session runs commands and ends on `logout`
+  - 2026-12-06 (network endpoints, net/endpoint.vani): `ping` works inside a
+    session; with a session open, a console `ping` and `ntp sync` work AND
+    the session keeps answering (they used to take the whole network and
+    end it); a console command that does take the network exclusively
+    (`tcpsink`) still ends the session gracefully, not by the 15 s takeover
   - `sshd stop` stops it
 Needs ssh/ssh-keygen (OpenSSH >= 9.9 for mlkem768x25519-sha256).
 
@@ -27,8 +32,11 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import phase4_milestone as p4  # noqa: E402
+from qemu_time_test import FakeNtp  # noqa: E402
 
 PORT = 22222
+SINK_PORT = 22224
+NTP_PORT = 12311
 
 
 def main():
@@ -54,7 +62,7 @@ def main():
     q = subprocess.Popen([p4.QEMU_BIN, "-M", p4.MACHINE, "-nographic", "-kernel", elf,
                           "-drive", f"file={sd},if=sd,format=raw,cache=writethrough",
                           "-device", "usb-net,netdev=n0",
-                          "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{PORT}-:22"],
+                          "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{PORT}-:22,hostfwd=tcp:127.0.0.1:{SINK_PORT}-:{SINK_PORT}"],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     buf = p4._wait_for_boot_ready(q, p4.BOOT_READY_TIMEOUT_S)
     buf = p4._wait_for_recovery_complete(q, buf, p4.BOOT_READY_TIMEOUT_S)
@@ -174,10 +182,15 @@ def main():
         check("ssh0" in so and "root from" in so, "`who` lists the SSH session")
 
         rc, so, se = ssh("root", keys["root"][0], "ping 10.0.2.2", password="Rootpw12345")
-        check("takes over the network" in so, "network-owning commands refused inside a session")
+        check("reply from" in so, "ping works inside a session (its own ICMP endpoint)")
+        rc, so, se = ssh("root", keys["root"][0], "tcpsink 5000", password="Rootpw12345")
+        check("takes over the network" in so, "commands that take the whole network are still refused inside a session")
 
-        # the console needs the network while a session is open: the session
-        # must hand it over (graceful disconnect), not after the 15 s takeover
+        ntp = FakeNtp(NTP_PORT)
+        ntp.start()
+        cmd(f"ntp servers 10.0.2.2:{NTP_PORT}", "servers:", 20)
+
+        # a session stays open while the console uses the network
         with lock:
             logins0 = state["buf"].count(b"logged in")
         hold = None
@@ -200,15 +213,75 @@ def main():
             if up:
                 break
         check(up, "a second session is held open")
+        hold_buf = bytearray()
+
+        def hold_reader():
+            while True:
+                b = hold.stdout.read1(4096) if hold.stdout else b""
+                if not b:
+                    return
+                hold_buf.extend(b)
+        threading.Thread(target=hold_reader, daemon=True).start()
+
+        def hold_cmd(line, want, sec=60):
+            mark = len(hold_buf)
+            hold.stdin.write((line + "\n").encode())
+            hold.stdin.flush()
+            end = time.time() + sec
+            while time.time() < end and want.encode() not in bytes(hold_buf[mark:]):
+                time.sleep(0.2)
+            return bytes(hold_buf[mark:]).decode(errors="replace")
+
         t0 = time.time()
         out = cmd("ping 10.0.2.2", "reply from", 60)
         took = time.time() - t0
+        check("reply from" in out and took < 12, f"console ping with a session open: replies in {took:.1f} s")
+        out = cmd("ntp sync", "ntp:", 60) + cmd("", "zz", 2)
+        check("clock set" in out, "console `ntp sync` with a session open")
+        if "clock set" not in out:
+            print("---- ntp ----\n" + out[-600:])
+        hs = hold_cmd("id", "uid=0")
+        check("uid=0" in hs and hold.poll() is None, "... and the session is still open and answering")
+        hs = hold_cmd("ping 10.0.2.2", "reply from")
+        check("reply from" in hs, "ping inside the held session")
+        out = cmd("netstat", "ARP cache", 20)
+        check(re.search(r"tcp\s+22\s+task 13", out) is not None, "`netstat` lists sshd's endpoint (tcp 22, task 13)")
+        with lock:
+            log = state["buf"].decode(errors="replace")
+        check("taking it over" not in log and "console needs the network" not in hs, "nothing took the network from the session")
+
+        # a console command that does take the whole network: the session
+        # hands it over (graceful disconnect), not after the 15 s takeover
+        t0 = time.time()
+        with lock:
+            mark = len(state["buf"])
+        q.stdin.write(f"tcpsink {SINK_PORT}\r".encode())
+        q.stdin.flush()
+        listening = False
+        while time.time() - t0 < 60 and not listening:
+            with lock:
+                listening = b"tcpsink: listening" in state["buf"][mark:]
+            time.sleep(0.2)
+        took = time.time() - t0
+        if listening:
+            import socket
+            s = socket.create_connection(("127.0.0.1", SINK_PORT), timeout=30)
+            s.sendall(b"x" * 1000)
+            s.close()
+            end = time.time() + 60
+            while time.time() < end:
+                with lock:
+                    if b"tcpsink: received" in state["buf"][mark:]:
+                        break
+                time.sleep(0.2)
         try:
-            hold_out = hold.communicate(timeout=30)[0].decode(errors="replace")
+            hold.wait(timeout=30)
         except subprocess.TimeoutExpired:
             hold.kill()
-            hold_out = hold.communicate()[0].decode(errors="replace")
-        check("reply from" in out and took < 12, f"console ping gets the network from an open session in {took:.1f} s")
+            hold.wait()
+        time.sleep(0.5)
+        hold_out = bytes(hold_buf).decode(errors="replace")
+        check(listening and took < 12, f"console tcpsink gets the network from an open session in {took:.1f} s")
         check("console needs the network" in hold_out, "the session was told why it ended")
         if "console needs the network" not in hold_out:
             print("---- held session output ----\n" + hold_out[-800:])
@@ -227,6 +300,9 @@ def main():
         check("stopped" in out, "sshd stop")
     finally:
         state["run"] = False
+        if os.environ.get("SSHD_GUESTLOG"):   # full guest console, for diagnosis
+            with lock:
+                open(os.environ["SSHD_GUESTLOG"], "wb").write(state["buf"])
         q.kill()
         q.wait()
     print("PASS" if ok else "FAIL")

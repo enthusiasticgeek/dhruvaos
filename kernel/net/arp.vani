@@ -288,7 +288,45 @@ fn arp_self_test() -> i64 {
 // it learns the server's MAC for free from the ACK frame it already
 // received, sidestepping the need for a live round trip for that
 // specific, narrower case.
+// 2026-12-06: addresses with a request outstanding. Only a reply for one
+// of these is cached centrally (netif_maybe_auto_answer_arp), so an
+// unsolicited reply cannot plant an entry.
+const ARP_PENDING_N: u32 = 4;
+static ARP_PENDING: [u8; 20];   // 4 addresses, +16 next slot
+fn arp_pending_add(ip: u32) -> i64 {
+  let crit: u32 = dhruva_crit_enter();
+  let i: u32 = 0 as u32;
+  let have: bool = false;
+  while i < ARP_PENDING_N {
+    if mmio_read_u32(ARP_PENDING + (i as i64) * 4) == ip { have = true; }
+    i = i + (1 as u32);
+  }
+  if !have {
+    let n: u32 = mmio_read_u32(ARP_PENDING + 16) % ARP_PENDING_N;
+    let _ = mmio_write_u32(ARP_PENDING + (n as i64) * 4, ip);
+    let _ = mmio_write_u32(ARP_PENDING + 16, (n + (1 as u32)) % ARP_PENDING_N);
+  }
+  return dhruva_crit_exit(crit);
+}
+// true (and forgotten) if ip had a request outstanding
+fn arp_pending_take(ip: u32) -> bool {
+  if ip == (0 as u32) { return false; }
+  let crit: u32 = dhruva_crit_enter();
+  let i: u32 = 0 as u32;
+  let found: bool = false;
+  while i < ARP_PENDING_N {
+    if mmio_read_u32(ARP_PENDING + (i as i64) * 4) == ip {
+      let _ = mmio_write_u32(ARP_PENDING + (i as i64) * 4, 0 as u32);
+      found = true;
+    }
+    i = i + (1 as u32);
+  }
+  let _ = dhruva_crit_exit(crit);
+  return found;
+}
+
 fn arp_resolve_start(my_mac: mut ref i64, my_ip: u32, target_ip: u32) -> i64 {
+  let _ = arp_pending_add(target_ip);
   let req_frame: mut ref i64 = arp_resolve_scratch_get();
   let req_len: i64 = arp_build_request(req_frame, my_mac, my_ip, target_ip);
   return netif_send_frame(req_frame, req_len);
@@ -307,6 +345,10 @@ fn arp_resolve_start(my_mac: mut ref i64, my_ip: u32, target_ip: u32) -> i64 {
 // comment: "no per-port binding/filtering table exists yet"), not a
 // new limitation introduced here.
 fn arp_resolve_poll(target_ip: u32) -> i64 {
+  // 2026-12-06: another task may have pulled the reply; the receive path
+  // cached it (netif_maybe_auto_answer_arp)
+  let have: mut ref i64 = arp_resolve_mac_scratch_get();
+  if arp_cache_lookup(target_ip, have) == 1 { return 1; }
   let frame: mut ref i64 = arp_resolve_scratch_get();
   let frame_len: i64 = netif_recv_frame(frame, 64);
   if frame_len < 0 {
@@ -394,3 +436,23 @@ fn arp_resolve_self_test() -> i64 {
   return 0;
 }
 
+// The MAC to send to for ip (via its next hop); 1 ok. Takes USB_HC_MUTEX_ID
+// per step itself (callers must not hold it); ~400 ms at most.
+// (2026-12-06: was ntp_resolve_mac; DNS uses it too.)
+fn net_resolve_mac(my_mac: mut ref i64, my_ip: u32, ip: u32, out: mut ref i64) -> i64 {
+  let hop: u32 = net_next_hop(ip);
+  if arp_cache_lookup(hop, out) == 1 { return 1; }
+  let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
+  let _ = arp_resolve_start(my_mac, my_ip, hop);
+  let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
+  let it: i64 = 0;
+  while it < 40 {
+    let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
+    let r: i64 = arp_resolve_poll(hop);
+    let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
+    if (r == 1) && (arp_cache_lookup(hop, out) == 1) { return 1; }
+    let _ = task_sleep_ms(10);
+    it = it + 1;
+  }
+  return 0;
+}
