@@ -34,7 +34,7 @@ fn timer_oneshot_ack() -> u32 {
 }
 // hal/timer contract: the scheduler tick uses system-timer compare 1
 #[inline]
-fn timer_tick_program(deadline_us: u32) -> i64 { return mmio_write_u32(TIMER_C1, deadline_us); }
+fn timer_tick_program(deadline_us: u32) -> i64 { return timer_c1_program(deadline_us); }   // 2026-12-06: never a compare in the past
 
 #[mmio(size=4)]
 const TIMER_C1: i64 = 0x20003010;
@@ -424,7 +424,7 @@ fn timer_ic_init() -> i64 {
   // (2026-11-06) -- `now` is a raw TIMER_CLO microsecond snapshot and
   // legitimately wraps near 0xFFFFFFFF; plain `+` traps in vani.
   let first: u32 = wrapping_add(now, interval);
-  let _ = mmio_write_u32(timer_c1, first);
+  let _ = timer_c1_program(first);
 
   // Clear any stale match flag for channel 1 before enabling its IRQ.
   let _ = mmio_write_u32(timer_cs, 2 as u32);
@@ -528,7 +528,7 @@ fn timer_clear_stale_match_before_handoff() -> i64 {
   // (2026-11-06) -- `now` is a raw TIMER_CLO microsecond snapshot and
   // legitimately wraps near 0xFFFFFFFF; plain `+` traps in vani.
   let fresh: u32 = wrapping_add(now, interval);
-  let _ = mmio_write_u32(timer_c1, fresh);
+  let _ = timer_c1_program(fresh);
   let _ = mmio_write_u32(timer_cs, 2 as u32);
   let _ = mem_barrier();
   return 0;
@@ -669,6 +669,30 @@ fn watchdog_disable() -> i64 {
   return 0;
 }
 
+
+// 2026-12-06: the system timer compares for EQUALITY: a compare value the
+// counter has already passed does not match again until the 32-bit
+// counter wraps (71 minutes). The tick handler computes its next compare
+// from the time it started; if the handler (or, under QEMU, the host)
+// took longer than the distance to that compare, the tick stopped and the
+// system advanced only on other interrupts (seen as uptime 12 s after
+// minutes of a loaded QEMU run). After writing, check the target is still
+// ahead by a margin; if not, aim just ahead of the counter instead (the
+// clockevents min_delta rule).
+const TIMER_MIN_DELTA_US: u32 = 20;
+static TIMER_LATE: [u8; 4];   // compares that would have been in the past (`diagnose`)
+fn timer_late_count() -> u32 { return mmio_read_u32(TIMER_LATE); }
+#[inline]
+fn timer_c1_program(target: u32) -> i64 {
+  let _ = mmio_write_u32(TIMER_C1, target);
+  let now: u32 = mmio_read_u32(TIMER_CLO);
+  if (wrapping_sub(target, now) as i32) < (TIMER_MIN_DELTA_US as i32) {
+    let _ = mmio_write_u32(TIMER_C1, wrapping_add(now, TIMER_MIN_DELTA_US));
+    let _ = mmio_write_u32(TIMER_LATE, wrapping_add(mmio_read_u32(TIMER_LATE), 1 as u32));
+  }
+  return 0;
+}
+
 // ROUND 2026-09-18 (task #246): the timer tick's own dispatch,
 // extracted from irq_dispatch's former `if (pending & 2)` branch and
 // called EXCLUSIVELY from kernel/arch/armv6/fiq_entry.S now that the timer is
@@ -738,7 +762,7 @@ fn timer_tick_dispatch() -> i64 {
   // both resolving to this exact LR after rebuilding the exact commit
   // the board was running.
   let next: u32 = wrapping_add(now, interval);
-  let _ = mmio_write_u32(timer_c1, next);
+  let _ = timer_c1_program(next);
   let was_skip: u32 = mmio_read_u32(TICKLESS_ACTIVE);
   let _ = mmio_write_u32(TICKLESS_ACTIVE, 0 as u32);   // 2026-12-01: a skip (if any) ended here
   // 2026-11-30: start the next due HID interrupt-IN poll on DWC2 channel 2
@@ -1017,7 +1041,7 @@ fn timer_tick_dispatch() -> i64 {
   let _ = mmio_write_u32(TL_CU, 0 as u32);
   let _ = mmio_write_u32(TL_PROG, skip);
   if skip >= (2 as u32) {
-    let _ = mmio_write_u32(timer_c1, wrapping_add(now, skip * interval));
+    let _ = timer_c1_program(wrapping_add(now, skip * interval));
     let _ = mmio_write_u32(TICKLESS_ACTIVE, 1 as u32);
     let _ = mmio_write_u32(TICKLESS_SKIPS, wrapping_add(mmio_read_u32(TICKLESS_SKIPS), 1 as u32));
     let _ = mmio_write_u32(TICKLESS_SKIPPED, wrapping_add(mmio_read_u32(TICKLESS_SKIPPED), skip - (1 as u32)));

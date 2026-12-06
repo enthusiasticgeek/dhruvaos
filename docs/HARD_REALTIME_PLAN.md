@@ -75,6 +75,23 @@ non-empty levels, and a round-robin cursor per level.
 
 ### 2. Bounded critical sections
 
+**Started 2026-12-06.** Measured first (`tasks` per-mutex longest hold,
+`latency show`): priority 0-1 tasks see at most ~10-15 us of masked
+interrupts and a ~25 us worst interrupt handler, and are not blocked by
+the DharaFS ceiling. The long blocking was in the service band: the shell
+held the DharaFS mutex and ceiling 2 around every command (6.6 s for a
+WiFi join; seconds for ping, DNS, tcpsink).
+- Done: commands that never touch DharaFS (ping, nslookup, tcpsink, id,
+  who, tasks, sched, uptime, ifconfig, netstat, eval, ntp/ntp sync/kick)
+  run without the mutex and the ceiling (shell_exec_line).
+- Done: a lock assertion in the SD driver (as Linux lockdep_assert_held):
+  every SD transfer after boot must come from the task holding the
+  DharaFS mutex; violations are counted and shown by `tasks`. Checked by
+  qemu_sched_test and qemu_kernel_upload_net_test: 0.
+- Next: DharaFS takes its own lock around each operation (fine-grained,
+  recursive for nested calls), so no caller holds it across non-FS work;
+  then remove the command-wide lock entirely.
+
 - DharaFS compaction, erase and checkpoint run in steps with a fixed
   per-step bound; the priority ceiling is released between steps
   (preemption points), so the worst blocking time of a priority-2 task is
@@ -126,4 +143,5 @@ non-empty levels, and a round-robin cursor per level.
 | Step | State |
 |---|---|
 | 1 | done 2026-12-06: core/sched_rq.vani; `sched`, `sched picker linear` / `o1`; test/qemu_sched_test.py |
-| 2-6 | planned |
+| 2 | in progress: shell lock narrowed, SD lock assertion |
+| 3-6 | planned |

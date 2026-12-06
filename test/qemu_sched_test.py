@@ -81,6 +81,9 @@ def main():
         check(checks2 is not None and checks2 > checks and bad2 == 0,
               f"still no mismatches after the round trip ({checks2} checks, {bad2} repaired)", out)
 
+        out = cmd("tasks", b"mutex 3", 20)
+        check("lock assert" not in out, "no SD transfer without the DharaFS mutex (lock assertion)", out[-400:])
+
         def window(a_prev, n_prev, a, n):
             if None in (a_prev, n_prev, a, n) or n <= n_prev:
                 return None

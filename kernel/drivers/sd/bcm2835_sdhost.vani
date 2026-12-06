@@ -2436,6 +2436,7 @@ fn sd_wedge_checkpoint(block_num: i64, tag: u32, attempt: u32, result: u32) -> i
 }
 
 fn sdhost_read_block(block_num: i64, buf: mut ref i64) -> i64 {
+  let _ = sd_lock_assert(block_num);
   let prev: u32 = sd_busy_enter();
   let r: i64 = sdhost_read_block_body(block_num, buf);
   let _ = sd_busy_exit(prev);
@@ -3073,6 +3074,7 @@ fn sdhost_write_multi_once(block_num: i64, nblocks: i64) -> i64 {
 // (ECC parity is per single-block write); otherwise, or after a multi-block
 // failure, plain single-block writes -- the proven path.
 fn sdhost_write_batch(block_num: i64, nblocks: i64) -> i64 {
+  let _ = sd_lock_assert(block_num);   // 2026-12-06
   if (nblocks <= 0) || (nblocks > 16) { return 0 - 1; }
   let in_ecc: i64 = dharafs_ecc_in_scope(block_num) + dharafs_ecc_in_scope(block_num + nblocks - 1);
   if (nblocks >= 2) && (sd_mb_enabled_get() == (1 as u32)) && (in_ecc == 0) && (fault_write_maybe_inject() == (0 as u32)) {
@@ -3138,6 +3140,20 @@ fn sd_busy_enter() -> u32 {
   return prev;
 }
 fn sd_busy_exit(prev: u32) -> i64 { return mmio_write_u32(SD_BUSY, prev); }
+// 2026-12-06: lock assertion (as Linux's lockdep_assert_held): once tasks
+// run, every SD transfer must come from the task holding the DharaFS mutex.
+// A violation is counted with the task (`tasks` prints it); it is how the
+// shell's narrower locking (shell_exec_line) is proven safe.
+static SD_LOCKCHK: [u8; 12];   // +0 violations, +4 last task, +8 last block
+fn storage_lockchk_get(i: u32) -> u32 { return mmio_read_u32(SD_LOCKCHK + ((i % (3 as u32)) as i64) * 4); }
+fn sd_lock_assert(block: i64) -> i64 {
+  if mmio_read_u32(context_switch_count) == (0 as u32) { return 0; }   // boot: single-threaded
+  let me: u32 = current_task_get();
+  if mutex_owner_get_at(FS_MUTEX_ID) == me { return 0; }
+  let _ = mmio_write_u32(SD_LOCKCHK, wrapping_add(mmio_read_u32(SD_LOCKCHK), 1 as u32));
+  let _ = mmio_write_u32(SD_LOCKCHK + 4, me);
+  return mmio_write_u32(SD_LOCKCHK + 8, block as u32);
+}
 fn sd_busy_overlaps() -> u32 { return mmio_read_u32(SD_BUSY + 4); }
 
 fn sdhost_read_multi_once(block_num: i64, nblocks: i64) -> i64 {
@@ -3171,6 +3187,7 @@ fn sdhost_read_multi_once(block_num: i64, nblocks: i64) -> i64 {
 // and outside the DharaFS ECC scope (ECC is verified per single read),
 // else -- or after a multi-block failure -- the proven single-block path.
 fn sdhost_read_batch(block_num: i64, nblocks: i64) -> i64 {
+  let _ = sd_lock_assert(block_num);   // 2026-12-06
   if (nblocks <= 0) || (nblocks > 16) { return 0 - 1; }
   let in_ecc: i64 = dharafs_ecc_in_scope(block_num) + dharafs_ecc_in_scope(block_num + nblocks - 1);
   if (nblocks >= 2) && (sd_mb_enabled_get() == (1 as u32)) && (in_ecc == 0) {
@@ -3235,6 +3252,7 @@ fn sdhost_wait_card_ready(timeout_us: u32) -> i64 {
 }
 
 fn sdhost_write_block(block_num: i64, buf: mut ref i64) -> i64 {
+  let _ = sd_lock_assert(block_num);
   let prev: u32 = sd_busy_enter();
   let r: i64 = sdhost_write_block_body(block_num, buf);
   let _ = sd_busy_exit(prev);

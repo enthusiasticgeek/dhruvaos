@@ -4127,8 +4127,41 @@ fn shell_uses_tcp_slots(line_buf: mut ref i64, ce: i64) -> bool {
       || (shell_word_matches(line_buf, 0, ce, "httpecho") == 1) || (shell_word_matches(line_buf, 0, ce, "mqttecho") == 1)
       || (shell_word_matches(line_buf, 0, ce, "tcprtx") == 1) || (shell_word_matches(line_buf, 0, ce, "sshtest") == 1);
 }
+// 2026-12-06 (docs/HARD_REALTIME_PLAN.md step 2): commands that never touch
+// DharaFS run without the DharaFS mutex and the priority ceiling their
+// caller (task_f's console/tty1 loop, sshd_run) holds around every command.
+// Held for a whole `ping` (2 s), a DNS lookup (3 s) or `tcpsink` (up to
+// 60 s), they blocked every DharaFS user and ran the shell above every
+// priority-3 task for that long. Conservative list; the SD driver's lock
+// assertion (`tasks`: "lock assert") reports any SD transfer made without
+// the mutex, so a wrong entry here cannot go unnoticed.
+fn shell_cmd_fs_free(line_buf: mut ref i64, ce: i64, line_len: i64) -> bool {
+  if (shell_word_matches(line_buf, 0, ce, "ping") == 1) || (shell_word_matches(line_buf, 0, ce, "nslookup") == 1)
+     || (shell_word_matches(line_buf, 0, ce, "tcpsink") == 1) || (shell_word_matches(line_buf, 0, ce, "id") == 1)
+     || (shell_word_matches(line_buf, 0, ce, "who") == 1) || (shell_word_matches(line_buf, 0, ce, "tasks") == 1)
+     || (shell_word_matches(line_buf, 0, ce, "sched") == 1) || (shell_word_matches(line_buf, 0, ce, "uptime") == 1)
+     || (shell_word_matches(line_buf, 0, ce, "ifconfig") == 1) || (shell_word_matches(line_buf, 0, ce, "netstat") == 1)
+     || (shell_word_matches(line_buf, 0, ce, "eval") == 1) {
+    return true;
+  }
+  if shell_word_matches(line_buf, 0, ce, "ntp") == 1 {
+    // `ntp`, `ntp sync`, `ntp kick`; `ntp servers ...` writes /config/ntp
+    if ce >= line_len { return true; }
+    let s1: i64 = ce + 1;
+    let e1: i64 = shell_find_space(line_buf, s1, line_len);
+    return (shell_word_matches(line_buf, s1, e1, "sync") == 1) || (shell_word_matches(line_buf, s1, e1, "kick") == 1);
+  }
+  return false;
+}
 fn shell_exec_line(line_buf: mut ref i64, line_len: i64) -> i64 {
   let ce: i64 = shell_find_space(line_buf, 0, line_len);
+  let me: u32 = current_task_get();
+  let drop_fs: bool = shell_cmd_fs_free(line_buf, ce, line_len) && (mutex_owner_get_at(FS_MUTEX_ID) == me)
+                      && (ceiling_depth_table_get_at(me) == (1 as u32));
+  if drop_fs {
+    let _ = dhruva_prio_unlock(base_prio_table_get_at(me) as i64);
+    let _ = fs_unlock();
+  }
   let ping: bool = shell_word_matches(line_buf, 0, ce, "ping") == 1;
   let ep: i64 = if ping { netep_bind(NETEP_PROTO_ICMP, SHELL_PING_ECHO_ID) } else { 0 - 1 };
   let excl: bool = shell_uses_tcp_slots(line_buf, ce) && (!netif_owner_is_me());
@@ -4136,6 +4169,10 @@ fn shell_exec_line(line_buf: mut ref i64, line_len: i64) -> i64 {
   let r: i64 = shell_exec_line_body(line_buf, line_len);
   if excl { let _ = netif_fg_session_set(0 as u32); }
   if ep >= 0 { let _ = netep_release(ep); }
+  if drop_fs {
+    let _ = fs_lock();
+    let _ = dhruva_prio_lock(2);
+  }
   return r;
 }
 fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
@@ -6316,6 +6353,9 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
     let _ = uart_puts(" us over ");
     let _ = uart_put_i64(tc_n as i64);
     let _ = uart_puts(" ticks (worst below)\n");
+    let _ = uart_puts("  timer compares re-aimed (would have been in the past): ");
+    let _ = uart_put_i64(timer_late_count() as i64);
+    let _ = uart_puts("\n");
     let _ = uart_puts("  tickless idle: ");
     let _ = uart_puts(if mmio_read_u32(TICKLESS_ON) == (1 as u32) { "on" } else { "off" });
     let _ = uart_puts(", ticks skipped ");
@@ -7932,6 +7972,15 @@ fn shell_tasks_print() -> i64 {
     let _ = uart_puts(" at tick ");
     let _ = uart_put_i64(idle_snap_get(5 as u32) as i64);
     let _ = uart_puts(")\n");
+  }
+  if storage_lockchk_get(0 as u32) != (0 as u32) {
+    let _ = uart_puts("lock assert: SD I/O without the DharaFS mutex ");
+    let _ = uart_put_i64(storage_lockchk_get(0 as u32) as i64);
+    let _ = uart_puts("x, last task ");
+    let _ = uart_put_i64(storage_lockchk_get(1 as u32) as i64);
+    let _ = uart_puts(" block ");
+    let _ = uart_put_i64(storage_lockchk_get(2 as u32) as i64);
+    let _ = uart_puts("\n");
   }
   if mx_nest_get(0 as u32) != (0 as u32) {
     let _ = uart_puts("lock order: blocked while holding another mutex ");

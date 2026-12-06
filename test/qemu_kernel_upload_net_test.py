@@ -219,6 +219,10 @@ def main() -> int:
         cmd("kernelsig clearslh", b"post-quantum key removed", 120)   # an SD key-store rewrite: slow under a parallel suite
         rc, host, board = upload(pqimg, key, ("--pq", "no"))
         results.append(("after clearslh, Ed25519 alone is accepted again", rc == 0 and "OK slot" in host, host + board))
+        # 2026-12-06: every SD transfer came from the task holding the
+        # DharaFS mutex (sd_lock_assert), uploads included
+        out = cmd("tasks", b"mutex 3", 20)
+        results.append(("no SD transfer without the DharaFS mutex (lock assertion)", "lock assert" not in out, out[-400:]))
     finally:
         q.kill()
         shutil.rmtree(tmp, ignore_errors=True)
@@ -227,7 +231,7 @@ def main() -> int:
         print(("[PASS] " if good else "[FAIL] ") + name)
         if not good:
             print("   ", "\n    ".join(detail.strip().splitlines()[-12:]))
-    ok = len(results) == 8 + ("--rxdrop" in sys.argv) + ("--sdmb" in sys.argv) and all(g for _, g, _ in results)
+    ok = len(results) == 9 + ("--rxdrop" in sys.argv) + ("--sdmb" in sys.argv) and all(g for _, g, _ in results)
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 
