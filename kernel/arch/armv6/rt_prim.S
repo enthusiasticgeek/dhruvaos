@@ -64,14 +64,6 @@ pmu_ccnt_read:
     mrc p15, 0, r0, c15, c12, 1
     bx lr
 
-/* u32 rt_heap_base(void): address of the bump-allocator arena */
-.global rt_heap_base
-rt_heap_base:
-    ldr r0, =rt_heap
-    bx lr
-.ltorg
-
-.section ".bss"
-.balign 8
-rt_heap:
-    .space 786432
+/* 2026-12-05: the heap is no longer a .bss block here -- it lives at the
+ * board's MEM_HEAP_BASE (CONFIG_HEAP_MB), mapped by cache_policy.vani;
+ * rt_heap_base() is defined there. */

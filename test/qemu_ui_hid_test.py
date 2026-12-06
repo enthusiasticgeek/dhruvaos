@@ -147,14 +147,25 @@ def main() -> int:
         kbd("write /kbtwo b")
         out = cmdw("cat /kbtwo")
         results.append(("tty1 logged out once a root password exists (set from tty0)", "b" not in out.split("cat /kbtwo")[-1].replace("kbtwo", ""), out))
+        # typed straight after `login`, without waiting: a tty1 line runs
+        # under the DharaFS lock and can wait behind a compaction pass, so
+        # the write is typeahead (queued, 2026-12-06) -- poll for its file
         kbd("login root Rootpass1x")
         kbd("write /kbthree c")
-        out = cmdw("cat /kbthree")
-        results.append(("tty1 login works (file written after login)", "c" in out.split("cat /kbthree")[-1].replace("kbthree", ""), out))
+        end = time.time() + 60
+        while True:
+            out = cmdw("cat /kbthree", 3)
+            if "c" in out.split("cat /kbthree")[-1].replace("kbthree", "") or time.time() > end:
+                break
+        results.append(("tty1 login works, typeahead kept (file written after login)", "c" in out.split("cat /kbthree")[-1].replace("kbthree", ""), out))
         out = cmdw("who")
         results.append(("`who` lists tty0 and tty1 with their users", "tty0 (UART)     root" in out and "tty1 (keyboard) root" in out, out))
         kbd("logout")
-        out = cmdw("who")
+        end = time.time() + 60
+        while True:
+            out = cmdw("who", 3)
+            if "tty1 (keyboard) -- logged out" in out or time.time() > end:
+                break
         results.append(("tty1 logout leaves tty0 logged in", "tty1 (keyboard) -- logged out" in out and "tty0 (UART)     root" in out, out))
         uart = state["buf"][mark:].decode(errors="replace")
         results.append(("nothing typed on the keyboard or shown on tty1 reaches the UART",

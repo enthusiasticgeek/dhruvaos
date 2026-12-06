@@ -63,7 +63,7 @@ def main() -> int:
     _, output = run(args.elf, timeout_s=args.timeout)
     print(output, end="")
 
-    if "PASS" in output:
+    if "\r\nPASS\r\n" in output:   # the standalone boot-complete line, not a self-test "(PASS)"
         print("\n[qemu_run.py] PASS marker found.", file=sys.stderr)
         return 0
     if "FAIL" in output:

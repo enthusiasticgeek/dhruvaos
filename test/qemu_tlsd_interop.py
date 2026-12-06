@@ -51,7 +51,10 @@ pump(120, b"background device0 probe complete")
 for _ in range(10):
     if "BOUND" in cmd("ifconfig", b"BOUND", 15):
         break
-import qemu_devkey_stub; qemu_devkey_stub.provision_stub(cmd)   # secrets need a device key (2026-12-04)
+def more(sec):
+    m0 = len(buf); pump(sec)
+    return buf[m0:].decode(errors="replace")
+import qemu_devkey_stub; qemu_devkey_stub.provision_stub(cmd, more=more)   # secrets need a device key (2026-12-04)
 out = cmd("tlsd keygen", b"tlsd pubkey ", 60)
 pump(3)
 out = buf[mark[0]:].decode(errors="replace")

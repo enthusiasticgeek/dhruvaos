@@ -195,6 +195,7 @@ fn sshd_send(my_mac: mut ref i64, plen: i64) -> i64 {
 
 // next packet's payload into SM_PAY (length SV_PLEN): payload length,
 // -1 timeout / closed, -2 protocol or integrity error
+static SSHD_DIAG: [u8; 12];   // last packet: claimed length, bytes available, failure (1 wait timeout, 2 bad length)
 fn sshd_recv(my_mac: mut ref i64, timeout_us: u32) -> i64 {
   if stream_wait(my_mac, 4, timeout_us) == 0 { return 0 - 1; }
   let pin: mut ref i64 = smp(SM_PIN);
@@ -211,11 +212,13 @@ fn sshd_recv(my_mac: mut ref i64, timeout_us: u32) -> i64 {
   }
   // chacha20-poly1305 aligns the packet length itself to 8 (the length
   // field is separate); raw packets align length field + packet
-  if (plen < 8) || (plen > (SSHD_MAX_PKT - 20)) { return 0 - 2; }
+  let _ = mmio_write_u32(SSHD_DIAG, plen as u32);
+  let _ = mmio_write_u32(SSHD_DIAG + 4, (stream_avail() & 0xFFFFFFFF) as u32);
+  if (plen < 8) || (plen > (SSHD_MAX_PKT - 20)) { let _ = mmio_write_u32(SSHD_DIAG + 8, 2 as u32); return 0 - 2; }
   if enc && ((plen % 8) != 0) { return 0 - 2; }
   if (!enc) && (((plen + 4) % 8) != 0) { return 0 - 2; }
   let total: i64 = 4 + plen + (if enc { 16 } else { 0 });
-  if stream_wait(my_mac, total, timeout_us) == 0 { return 0 - 1; }
+  if stream_wait(my_mac, total, timeout_us) == 0 { let _ = mmio_write_u32(SSHD_DIAG + 8, 1 as u32); return 0 - 1; }
   let _ = stream_take(pin, 0, total);
   let paylen: i64 = 0;
   if enc {
@@ -854,10 +857,36 @@ fn sshd_session(my_mac: mut ref i64) -> i64 {
   let _ = sv_set(SV_PK_UID, 0 - 1);
   let _ = sv_set(SV_ACTIVE, 1);
   let _ = sv_set(SV_LAST_RX_US, timer_now_us() as i64);
+  let rx0: u32 = net_prof_frames(true);
+  let tx0: u32 = net_prof_frames(false);
   let hs: i64 = sshd_handshake(my_mac);
   if hs != 0 {
     let _ = uart_puts("sshd: handshake failed, code=");
     let _ = uart_put_i64(hs);
+    // 2026-12-05: who held the network when it failed (diagnosis)
+    let _ = uart_puts(" (network owner task ");
+    let _ = uart_put_i64(netif_owner_task() as i64);
+    let _ = uart_puts(if netif_owner_wanted() { ", wanted by another task)" } else { ")" });
+    let _ = uart_puts(" frames rx ");
+    let _ = uart_put_i64(wrapping_sub(net_prof_frames(true), rx0) as i64);
+    let _ = uart_puts(" tx ");
+    let _ = uart_put_i64(wrapping_sub(net_prof_frames(false), tx0) as i64);
+    let _ = uart_puts(", stream bytes waiting ");
+    let _ = uart_put_i64(stream_avail());
+    let _ = uart_puts(", tcp state ");
+    let _ = uart_put_i64(tcp_conn_get_state(TLSD_CONN) as i64);
+    let _ = uart_puts(" rtx count ");
+    let _ = uart_put_i64(tcp_conn_get_rtx_count(TLSD_CONN) as i64);
+    let _ = uart_puts(" last pkt len ");
+    let _ = uart_put_i64(mmio_read_u32(SSHD_DIAG) as i64);
+    let _ = uart_puts(" avail ");
+    let _ = uart_put_i64(mmio_read_u32(SSHD_DIAG + 4) as i64);
+    let _ = uart_puts(" why ");
+    let _ = uart_put_i64(mmio_read_u32(SSHD_DIAG + 8) as i64);
+    let _ = uart_puts(" max ");
+    let _ = uart_put_i64(SSHD_MAX_PKT);
+    let _ = uart_puts(" remote win ");
+    let _ = uart_put_i64(tcp_conn_get_remote_window(TLSD_CONN) as i64);
     let _ = uart_puts("\n");
     return hs;
   }

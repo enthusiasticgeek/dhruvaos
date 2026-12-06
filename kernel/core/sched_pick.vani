@@ -27,7 +27,7 @@
 //
 // Runs from the IRQ and SWI paths with IRQ+FIQ masked, on the SVC stack.
 
-const SCHED_TASKS: u32 = 16;
+const SCHED_TASKS: u32 = TASK_SLOTS_U;
 const SCHED_IDLE_TASK: u32 = 3;
 const SCHED_AGING_SHIFT: u32 = 13;
 const SCHED_AGING_CAP: u32 = 524288;          // 64 << AGING_SHIFT, as context_switch.S
@@ -40,7 +40,7 @@ const SCHED_AGING_FLOOR: u32 = 3;             // bands 0-2 never age
 // (address arithmetic wraps like the asm's: t < 16, so it cannot overflow,
 // and no overflow-check code is generated in the loops)
 #[inline]
-fn sp_addr(table: i64, t: u32) -> i64 { return wrapping_add(table, ((t & (15 as u32)) as i64) << 2); }
+fn sp_addr(table: i64, t: u32) -> i64 { return wrapping_add(table, ((t & TASK_IDX_MASK) as i64) << 2); }
 #[inline]
 fn sp_word(table: i64, t: u32) -> u32 { return mmio_read_u32(sp_addr(table, t)); }
 
@@ -81,7 +81,7 @@ static SP_REFRESH_LAST: [u8; 4];
 fn sp_refresh_stale(tick: u32) -> i64 {
   if wrapping_sub(tick, mmio_read_u32(SP_REFRESH_LAST)) < (1024 as u32) { return 0; }
   let _ = mmio_write_u32(SP_REFRESH_LAST, tick);
-  for i from 0 to 16 {
+  for i from 0 to TASK_SLOTS {
     let su: u32 = sp_word(sleep_until_table, i as u32);
     let age: u32 = wrapping_sub(tick, su);
     if (su != SLEEP_READY) && (su != SLEEP_BLOCKED) && (age >= (0x40000000 as u32)) && (age < (0x80000000 as u32)) {
@@ -101,12 +101,12 @@ fn sp_refresh_stale(tick: u32) -> i64 {
 // priority-ceiling lock is never demoted (the ceiling protocol needs it to
 // finish its critical section). All zero = no budget, and the picker
 // behaves exactly as before (the boot differential test runs with none).
-static sched_budget_ticks: [u8; 64];    // per task: ticks allowed per period (0 = no budget)
-static sched_budget_period: [u8; 64];   // per task: period in ticks
-static sched_budget_used: [u8; 64];     // ticks used in the current window
-static sched_budget_win: [u8; 64];      // tick the current window started
-static sched_budget_thr: [u8; 64];      // 1 = demoted until the window ends
-static sched_budget_events: [u8; 64];   // times it was demoted
+static sched_budget_ticks: [u8; TASK_TABLE_BYTES];    // per task: ticks allowed per period (0 = no budget)
+static sched_budget_period: [u8; TASK_TABLE_BYTES];   // per task: period in ticks
+static sched_budget_used: [u8; TASK_TABLE_BYTES];     // ticks used in the current window
+static sched_budget_win: [u8; TASK_TABLE_BYTES];      // tick the current window started
+static sched_budget_thr: [u8; TASK_TABLE_BYTES];      // 1 = demoted until the window ends
+static sched_budget_events: [u8; TASK_TABLE_BYTES];   // times it was demoted
 static sched_budget_any: [u8; 4];       // number of tasks currently demoted
 #[inline]
 fn sp_budget_charge(cur: u32, tick: u32) -> i64 {
@@ -134,7 +134,7 @@ fn sp_budget_charge(cur: u32, tick: u32) -> i64 {
 #[inline]
 fn sp_budget_expire(tick: u32) -> i64 {
   if mmio_read_u32(sched_budget_any) == (0 as u32) { return 0; }
-  for i from 0 to 16 {
+  for i from 0 to TASK_SLOTS {
     let t: u32 = i as u32;
     if (sp_word(sched_budget_thr, t) != (0 as u32)) && (wrapping_sub(tick, sp_word(sched_budget_win, t)) >= sp_word(sched_budget_period, t)) {
       let _ = mmio_write_u32(sp_addr(sched_budget_thr, t), 0 as u32);
@@ -165,11 +165,16 @@ fn sp_aged_prio(t: u32) -> i32 {
 #[no_mangle]
 #[no_heap]
 #[bounded_stack(bytes = 256)]
-#[wcet(cycles = 30000)]
+// 2026-12-05: 30000 -> 76000 cycles for CONFIG_MAX_TASKS = 64: the picker
+// is linear in the slot count (~1150 estimated cycles per slot over its
+// passes). The estimate is the static worst case; a board configured with
+// more slots fails this check at build time, forcing a re-audit (or a
+// priority-bitmap picker) instead of silently stretching the tick.
+#[wcet(cycles = 76000)]
 fn sched_pick_next() -> u32 {
   let tick_u: u32 = mmio_read_u32(tick_count);
   let tick: i32 = tick_u as i32;
-  let cur: u32 = mmio_read_u32(current_task) & (15 as u32);   // always < 16; the mask makes it provable
+  let cur: u32 = mmio_read_u32(current_task) & TASK_IDX_MASK;   // always < 16; the mask makes it provable
   let _ = mmio_write_u32(sp_addr(task_run_ticks_table, cur),
                          wrapping_add(sp_word(task_run_ticks_table, cur), 1 as u32));
   let _ = sp_budget_charge(cur, tick_u);   // 2026-12-04: CPU budgets
@@ -183,7 +188,7 @@ fn sched_pick_next() -> u32 {
   if cur_ready && (sp_word(ceiling_depth_table, cur) != (0 as u32)) {
     // old algorithm: strictly lower effective priority than the holder
     let seed: i32 = sp_word(eff_prio_table, cur) as i32;
-    for i from 0 to 16 {
+    for i from 0 to TASK_SLOTS {
       let t: u32 = i as u32;
       if (t != cur) && sp_ready(t, tick) {
         let e: i32 = sp_word(eff_prio_table, t) as i32;
@@ -199,7 +204,7 @@ fn sched_pick_next() -> u32 {
   if !decided {
     // pass 1: the lowest aged priority among ready tasks
     let min_aged: i32 = 255;
-    for i from 0 to 16 {
+    for i from 0 to TASK_SLOTS {
       let t: u32 = i as u32;
       if sp_ready(t, tick) {
         let a: i32 = sp_aged_prio(t);
@@ -215,7 +220,7 @@ fn sched_pick_next() -> u32 {
       let last: u32 = mmio_read_u32(rr_last_picked);
       best = SCHED_IDLE_TASK;            // unreachable in practice: idle is always ready
       for k from 1 to 17 {
-        let cand: u32 = wrapping_add(last, k as u32) & (15 as u32);
+        let cand: u32 = wrapping_add(last, k as u32) & TASK_IDX_MASK;
         if sp_ready(cand, tick) && (sp_aged_prio(cand) == min_aged) {
           best = cand;
           break;
@@ -233,7 +238,7 @@ fn sched_pick_next() -> u32 {
   let _ = mmio_write_u32(current_task, best);
 
   // aging: every ready task waits one more tick, the picked one restarts
-  for i from 0 to 16 {
+  for i from 0 to TASK_SLOTS {
     let t: u32 = i as u32;
     if (t != SCHED_IDLE_TASK) && sp_ready(t, tick) {
       let a: i64 = sp_addr(ready_wait_ticks_table, t);

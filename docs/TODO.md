@@ -41,6 +41,17 @@ ISN is not random (no RNG200 driver yet) and there is no IPv4 header
 checksum check; 4 boot self-tests already failing before 2026-11-26
 (FW rule matching, FW egress, TCP header/SYN, TCP lifecycle).
 
+## Isolation + memory expansion (2026-12-05 -- planned; see ISOLATION_AND_MEMORY_PLAN.md)
+
+- [ ] Network demultiplexing: per-task endpoints with bounded queues replace the network-owner token (fixes NTP/DNS swallowing sshd frames)
+- [x] Heap out of .bss into its own 32 MB board-map region (2026-12-06: `CONFIG_HEAP_MB`, guard sections, on-demand section split for guard pages, boot self-test)
+- [ ] Guard pages for stacks of tasks created at RUN time (slot 15+): the page tables are kernel-only and tasks run in user mode, so this needs a supervisor call (today only boot-time stacks get guards; `fault spawn` stacks have none)
+- [ ] BLE event waits (bt/central.vani, bt/gatt.vani): sample the deadline before each poll (same false-timeout shape fixed in the SD driver 2026-12-06); do with the BLE stack rewrite
+- [ ] Per-subsystem arenas (core/net/ble/usb/cam) with budgets + per-arena profiling
+- [ ] DMA pool v2 allocator; camera frame pool (32 MB contiguous, never cached)
+- [ ] Per-task page tables + ASIDs; device-group domains (protection stage 2); per-subsystem DharaFS views
+- [ ] Then: SCP (streams 32 KB windows), USB mass storage (host, BOT/SCSI via hal/block), full BLE stack (L2CAP/ATT/GATT/SMP), MIPI CSI-2 camera
+
 ## Languages and locales (2026-12-05 -- planned, not started)
 
 Goal: every user-visible surface (shell messages, `date`, the HDMI console,

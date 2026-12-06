@@ -1868,7 +1868,13 @@ fn sdhost_wait_transfer_complete(alternate_idle: u32) -> i64 {
   let sdedm: i64 = SDEDM;
   let wtc_timeout_us: u32 = 1000000 as u32;
   let wtc_t0: u32 = sd_mmio_read_u32(TIMER_CLO);
-  while wrapping_sub(sd_mmio_read_u32(TIMER_CLO), wtc_t0) < wtc_timeout_us {
+  // 2026-12-06: the deadline is sampled BEFORE each poll, so the last
+  // poll always happens after the deadline. Testing it in the loop
+  // condition let a task preempted past the deadline give up without
+  // looking again (false "timeout" -> controller reset under load).
+  let wtc_last: i64 = 0;
+  while wtc_last == 0 {
+    if wrapping_sub(sd_mmio_read_u32(TIMER_CLO), wtc_t0) >= wtc_timeout_us { wtc_last = 1; }
     let edm: u32 = sd_mmio_read_u32(sdedm);
     let fsm: u32 = edm & (0xF as u32);
     if (fsm == (0 as u32)) || (fsm == (1 as u32)) {
@@ -2430,6 +2436,12 @@ fn sd_wedge_checkpoint(block_num: i64, tag: u32, attempt: u32, result: u32) -> i
 }
 
 fn sdhost_read_block(block_num: i64, buf: mut ref i64) -> i64 {
+  let prev: u32 = sd_busy_enter();
+  let r: i64 = sdhost_read_block_body(block_num, buf);
+  let _ = sd_busy_exit(prev);
+  return r;
+}
+fn sdhost_read_block_body(block_num: i64, buf: mut ref i64) -> i64 {
   // 2026-10-31: dharafs_badblock_is_marked's own "skip with no real
   // SD read at all" optimization (dharafs_init's comment on its own
   // scan-loop call site) was, until now, ONLY ever consulted by that
@@ -3100,6 +3112,34 @@ fn sdhost_write_batch(block_num: i64, nblocks: i64) -> i64 {
 // between-block busy wait: the controller stops the clock (READWAIT) while
 // the FIFO is full, and the drain polls from task mode, masking only each
 // burst copy (sdhost_drain_block).
+// 2026-12-06: the driver relies on its callers' lock (the DharaFS mutex)
+// for exclusive use of the controller. A second task issuing a command
+// while a block is mid-transfer leaves the card in a data state where it
+// ignores CMD13 -- report who overlapped whom instead of a bare "wedge".
+static SD_BUSY: [u8; 16];   // +0 task inside + 1 (0 none), +4 overlaps, +8 last (outer << 16 | inner)
+fn sd_busy_enter() -> u32 {
+  let me: u32 = wrapping_add(current_task_get(), 1 as u32);
+  let crit: u32 = dhruva_crit_enter();
+  let prev: u32 = mmio_read_u32(SD_BUSY);
+  let clash: bool = (prev != (0 as u32)) && (prev != me);
+  if clash {
+    let _ = mmio_write_u32(SD_BUSY + 4, wrapping_add(mmio_read_u32(SD_BUSY + 4), 1 as u32));
+    let _ = mmio_write_u32(SD_BUSY + 8, (wrapping_sub(prev, 1 as u32) << (16 as u32)) | wrapping_sub(me, 1 as u32));
+  }
+  let _ = mmio_write_u32(SD_BUSY, me);
+  let _ = dhruva_crit_exit(crit);
+  if clash {
+    let _ = uart_puts("SD DIAG: task ");
+    let _ = uart_put_i64(wrapping_sub(me, 1 as u32) as i64);
+    let _ = uart_puts(" entered the SD driver while task ");
+    let _ = uart_put_i64(wrapping_sub(prev, 1 as u32) as i64);
+    let _ = uart_puts(" was mid-transfer (callers must hold the DharaFS mutex)\n");
+  }
+  return prev;
+}
+fn sd_busy_exit(prev: u32) -> i64 { return mmio_write_u32(SD_BUSY, prev); }
+fn sd_busy_overlaps() -> u32 { return mmio_read_u32(SD_BUSY + 4); }
+
 fn sdhost_read_multi_once(block_num: i64, nblocks: i64) -> i64 {
   let addr: u32 = sdhost_card_addr(block_num);
   let _ = sdhost_fifo_check_before("CMD18", block_num);
@@ -3160,11 +3200,19 @@ fn sdhost_read_batch(block_num: i64, nblocks: i64) -> i64 {
 fn sdhost_wait_card_ready(timeout_us: u32) -> i64 {
   let t0: u32 = sd_mmio_read_u32(TIMER_CLO);
   let iter: i64 = 0;
-  while wrapping_sub(sd_mmio_read_u32(TIMER_CLO), t0) < timeout_us {
+  let st_last: u32 = 0 as u32;
+  // 2026-12-06: deadline sampled before each CMD13, so the last one is
+  // sent after the deadline (see sdhost_wait_transfer_complete). With 48
+  // busy tasks the writer was preempted past 500 ms and reported "never
+  // returned to TRAN" with R1=0x900 -- which IS TRAN + READY_FOR_DATA.
+  let last: i64 = 0;
+  while last == 0 {
+    if wrapping_sub(sd_mmio_read_u32(TIMER_CLO), t0) >= timeout_us { last = 1; }
     if (hardware_is_real_hw_get() == (1 as u32)) && ((iter & 63) == 0) {
       let _ = watchdog_kick();
     }
     let st: u32 = sdhost_cmd(13 as u32, sd_state_get_rca() as u32);
+    st_last = st;
     if (sdhost_cmd_timed_out(st) == 0) && (sdhost_cmd_failed(st) == 0) {
       let r1: u32 = sd_mmio_read_u32(SDRSP0);
       let state: u32 = (r1 >> (9 as u32)) & (0xF as u32);
@@ -3176,11 +3224,23 @@ fn sdhost_wait_card_ready(timeout_us: u32) -> i64 {
   }
   let _ = uart_puts("SD DIAG: card never returned to TRAN/READY_FOR_DATA after write (CMD13 R1=0x");
   let _ = uart_put_hex32(sd_mmio_read_u32(SDRSP0));
+  let _ = uart_puts(" SDCMD=0x");
+  let _ = uart_put_hex32(st_last);
+  let _ = uart_puts(" SDHSTS=0x");
+  let _ = uart_put_hex32(sd_mmio_read_u32(SDHSTS));
+  let _ = uart_puts(" polls ");
+  let _ = uart_put_i64(iter);
   let _ = uart_puts(")\n");
   return 1;
 }
 
 fn sdhost_write_block(block_num: i64, buf: mut ref i64) -> i64 {
+  let prev: u32 = sd_busy_enter();
+  let r: i64 = sdhost_write_block_body(block_num, buf);
+  let _ = sd_busy_exit(prev);
+  return r;
+}
+fn sdhost_write_block_body(block_num: i64, buf: mut ref i64) -> i64 {
   // 2026-10-31: captured ONCE, right here, before any early-return
   // path (fault injection below, a retry-exhausted give-up, etc.)
   // could ever skip past the one place (the result==0 success branch

@@ -206,6 +206,7 @@ fn task_ui() -> i64 {
       let _ = ui_stat_set(1 as u32, (scheduler_get_tick_count() / ((1000000 as u32) / SCHED_TICK_US)));
       let _ = ui_stat_set(2 as u32, dhcp_state_get_leased_ip());
       let _ = ui_stat_set(3 as u32, dhruva_heap_used_bytes() as u32);
+      if CONFIG_CONSOLE_LOGIN == 1 { let _ = ui_tty1_feed(); }   // tty1 typeahead once its line is free
       let ms: u32 = ui_step();
       let _ = task_sleep_ms(if ms == (0 as u32) { 1 } else { ms as i64 });
     }
@@ -373,7 +374,7 @@ fn spn_shadow_aged_prio(idx: u32) -> u32 {
 fn spn_shadow_old_algorithm(current: u32, current_eff: u32, tick: u32) -> u32 {
   let best_idx: u32 = current;
   let best_prio: u32 = current_eff;
-  for i from 0 to 16 {
+  for i from 0 to TASK_SLOTS {
     let idx: u32 = i as u32;
     if idx != current {
       let ready: i64 = spn_shadow_is_ready(idx, tick);
@@ -402,7 +403,7 @@ fn spn_shadow_old_algorithm(current: u32, current_eff: u32, tick: u32) -> u32 {
 #[no_heap]
 fn spn_shadow_new_algorithm(tick: u32) -> u32 {
   let min_aged: u32 = 255 as u32;
-  for i from 0 to 16 {
+  for i from 0 to TASK_SLOTS {
     let idx: u32 = i as u32;
     let ready: i64 = spn_shadow_is_ready(idx, tick);
     if ready == 1 {
@@ -416,10 +417,11 @@ fn spn_shadow_new_algorithm(tick: u32) -> u32 {
   let last: u32 = rr_last_picked_get();
   let result: u32 = SPN_SHADOW_IDLE_FALLBACK;
   let found: i64 = 0;
-  for offset from 1 to 17 {
+  for off0 from 0 to TASK_SLOTS {        // offsets 1..TASK_SLOTS (a const bound for the WCET check)
+    let offset: i64 = off0 + 1;
     if found == 0 {
       let off: u32 = offset as u32;
-      let candidate: u32 = (last + off) & (15 as u32);
+      let candidate: u32 = (last + off) & TASK_IDX_MASK;
       let ready2: i64 = spn_shadow_is_ready(candidate, tick);
       if ready2 == 1 {
         let aged2: u32 = spn_shadow_aged_prio(candidate);
@@ -465,7 +467,7 @@ fn scheduler_pick_next_shadow_predict() -> u32 {
   // round-robin quantum (mirrors spn_p1_done in context_switch.S)
   if current_ready == 1 {
     let min_aged: u32 = 255 as u32;
-    for i from 0 to 16 {
+    for i from 0 to TASK_SLOTS {
       let idx: u32 = i as u32;
       if spn_shadow_is_ready(idx, tick) == 1 {
         let a: u32 = spn_shadow_aged_prio(idx);
@@ -513,11 +515,11 @@ fn scheduler_16_levels_self_test() -> i64 {
   let ok: i64 = 1;
   let tick: u32 = scheduler_get_tick_count();
 
-  let saved_eff: [u32; 16] = [0 as u32; 16];
-  let saved_sleep: [u32; 16] = [0 as u32; 16];
-  let saved_wait: [u32; 16] = [0 as u32; 16];
+  let saved_eff: [u32; TASK_SLOTS] = [0 as u32; TASK_SLOTS];
+  let saved_sleep: [u32; TASK_SLOTS] = [0 as u32; TASK_SLOTS];
+  let saved_wait: [u32; TASK_SLOTS] = [0 as u32; TASK_SLOTS];
   let i: u32 = 0 as u32;
-  while i < (16 as u32) {
+  while i < TASK_SLOTS_U {
     saved_eff[i] = eff_prio_table_get_at(i);
     saved_sleep[i] = sleep_until_table_get_at(i);
     saved_wait[i] = ready_wait_ticks_table_get_at(i);
@@ -531,13 +533,13 @@ fn scheduler_16_levels_self_test() -> i64 {
   // about priority DISCRIMINATION, not aging, which task #184's own
   // live demo (LOW starved to tick 1053) already covers separately.
   let j: u32 = 0 as u32;
-  while j < (16 as u32) {
+  while j < TASK_SLOTS_U {
     let _ = eff_prio_table_set_at(j, j);
     let _ = sleep_until_table_set_at(j, tick);
     let _ = ready_wait_ticks_table_set_at(j, 0 as u32);
     j = j + (1 as u32);
   }
-  let _ = rr_last_picked_set(15 as u32);
+  let _ = rr_last_picked_set(TASK_SLOTS_U - (1 as u32));
 
   // Ladder sweep: priority 0's slot must be picked first (the unique
   // minimum among 16 distinct ready priorities), then with it removed
@@ -546,7 +548,7 @@ fn scheduler_16_levels_self_test() -> i64 {
   // algorithm genuinely orders all 16 distinct levels correctly, not
   // just discriminates a couple of them.
   let k: u32 = 0 as u32;
-  while k < (16 as u32) {
+  while k < TASK_SLOTS_U {
     let predicted: u32 = scheduler_pick_next_shadow_predict();
     if predicted != k {
       ok = 0;
@@ -557,7 +559,7 @@ fn scheduler_16_levels_self_test() -> i64 {
 
   // Restore -- exact original values, every table touched above.
   let m: u32 = 0 as u32;
-  while m < (16 as u32) {
+  while m < TASK_SLOTS_U {
     let _ = eff_prio_table_set_at(m, saved_eff[m]);
     let _ = sleep_until_table_set_at(m, saved_sleep[m]);
     let _ = ready_wait_ticks_table_set_at(m, saved_wait[m]);
@@ -787,7 +789,7 @@ fn task_heartbeat_init() -> i64 {
 #[no_heap]
 fn spn_shadow_compute_fingerprint() -> u32 {
   let fp: u32 = 0 as u32;
-  for i from 0 to 16 {
+  for i from 0 to TASK_SLOTS {
     let idx: u32 = i as u32;
     let eff: u32 = eff_prio_table_get_at(idx);
     let ceil: u32 = ceiling_depth_table_get_at(idx);
@@ -855,7 +857,7 @@ fn tickless_idle_ticks() -> u32 {
   }
   let tick: u32 = wrapping_add(scheduler_get_tick_count(), 1 as u32);   // value after this tick's increment
   let best: u32 = TICKLESS_MAX_TICKS;
-  for i from 0 to 16 {
+  for i from 0 to TASK_SLOTS {
     let p: u32 = eff_prio_table_get_at(i as u32);
     if ((i as u32) != (3 as u32)) && (p < (255 as u32)) {
       let su: u32 = sleep_until_table_get_at(i as u32);
@@ -907,108 +909,12 @@ const TICK_COST_COUNT: i64 = 0x006E1F4C;
 fn scheduling_decision_prelude() -> i64 {
   let _ = irq_count_increment();
 
-  let spn_valid: u32 = spn_shadow_prediction_valid_get();
-  if spn_valid == (1 as u32) {
-    let spn_pending: u32 = spn_shadow_predicted_task_get();
-    let spn_ctxsw_now: u32 = context_switch_count_get() as u32;
-    let spn_ctxsw_baseline: u32 = spn_shadow_ctxsw_baseline_get();
-    // BUG FIX (2026-11-01): same sibling bug class as the TIMER_CLO
-    // sites fixed this round, applied here too for consistency -- a
-    // plain `-` on a monotonically-growing u32 counter (context_
-    // switch_count) traps if the counter ever wraps between baseline
-    // and now. Called on every scheduling decision for the system's
-    // entire uptime; a ~4.29 billion-context-switch wrap is a much
-    // longer-period risk than the TIMER_CLO sites (plausible only
-    // after a very long deployment, not within any realistic test
-    // session), but this project's own standing policy is wrapping_sub
-    // for any such delta, not just the ones already observed to fail.
-    let spn_delta: u32 = wrapping_sub(spn_ctxsw_now, spn_ctxsw_baseline);
-    // ROUND 2026-09-20 (task #273): real, live-observed false-positive
-    // fixed here -- a genuine timer FIQ can preempt an in-progress
-    // irq_dispatch (UART RX) mid-flight, since taking an ordinary IRQ
-    // masks only further IRQ, never FIQ (task #246's own documented
-    // behavior). That nested FIQ runs its OWN full scheduling_decision_
-    // prelude call -- its own real scheduler_pick_next decision can
-    // change current_task/context_switch_count by exactly 1 (passing
-    // the ctxsw-delta<=1 guard below unchanged) while still silently
-    // invalidating THIS call's own already-stashed prediction, which
-    // was computed from state that existed before the nested tick.
-    // tick_count is the reliable second signal ctxsw_count alone can't
-    // provide here: a nested FIQ always advances it (that's what a
-    // timer tick IS), while an ordinary UART RX IRQ never does -- so
-    // requiring it to also match the baseline stamped at prediction
-    // time catches exactly this race without needing to touch
-    // scheduler_pick_next itself or add any new locking.
-    let spn_tick_now: u32 = scheduler_get_tick_count();
-    let spn_tick_baseline: u32 = spn_shadow_tick_baseline_get();
-    // TASK #352 SCHED SHADOW MISMATCH fix (2026-10-12): a THIRD guard,
-    // alongside the two above. Real, live-observed false-positive
-    // fixed here -- found while digging into "SCHED SHADOW MISMATCH
-    // p=00000002 a=00000004" firing repeatedly during a rapid UART RX
-    // IRQ burst (kernelupload). Root cause confirmed by reading boot/
-    // context_switch.S directly: this prelude's prediction only models
-    // scheduler_switch_from_irq's own tail-call into scheduler_pick_
-    // next (the IRQ/FIQ path) -- but task_sleep_ticks_impl and dhruva_
-    // mutex_lock_impl's block path ALSO call scheduler_pick_next
-    // directly, completely outside this path, and increment the SAME
-    // shared context_switch_count. The pre-existing ctxsw-delta<=1
-    // guard above assumed any single observed switch was "the IRQ
-    // path's own predicted one" -- true only if that predicted switch
-    // actually changes current_task. If it instead TIES (the picked
-    // task equals the already-current one, so context_switch.S's own
-    // spn_finish never increments the counter) WHILE a syscall-
-    // triggered switch happens in the same window, the total delta is
-    // still exactly 1 -- passing the old guard -- but that 1 came
-    // entirely from an unmodeled decision, not the predicted one.
-    // syscall_reschedule_count_get() is incremented unconditionally at
-    // both syscall-triggered call sites (whether or not they actually
-    // switch), so requiring ITS delta to be exactly 0 catches this
-    // regardless of tie/no-tie, closing the gap the ctxsw/tick guards
-    // above can't.
-    let spn_syscall_now: u32 = syscall_reschedule_count_get() as u32;
-    let spn_syscall_baseline: u32 = spn_shadow_syscall_baseline_get();
-    // TASK #356: fourth guard, see spn_shadow_compute_fingerprint's
-    // own header comment for the full "why this exists alongside the
-    // three above instead of yet another enumerated counter".
-    let spn_fp_now: u32 = spn_shadow_compute_fingerprint();
-    let spn_fp_baseline: u32 = spn_shadow_fingerprint_baseline_get();
-    if (spn_delta <= (1 as u32)) && (spn_tick_now == spn_tick_baseline) && (spn_syscall_now == spn_syscall_baseline) && (spn_fp_now == spn_fp_baseline) {
-      let spn_actual: u32 = current_task_get();
-      if spn_actual != spn_pending {
-        let _ = spn_shadow_report_mismatch(spn_pending, spn_actual, spn_tick_now);
-      }
-    }
-    // spn_delta > 1, spn_tick_now != spn_tick_baseline, spn_syscall_now
-    // != spn_syscall_baseline, or spn_fp_now != spn_fp_baseline: an
-    // intervening task_sleep_ticks/dhruva_mutex_lock-block decision, a
-    // nested real timer tick, or ANY other change to eff_prio_table/
-    // ceiling_depth_table/sleep_until_table (dhruva_prio_lock/_unlock,
-    // or anything else, present or future, that touches them outside
-    // the modeled IRQ path) happened between this prediction's own
-    // stash and this check -- too ambiguous (or, for the tick/syscall/
-    // fingerprint cases, provably stale/unmodeled) to compare against,
-    // skip honestly rather than risk a false report.
-  }
-  let _ = spn_shadow_prediction_valid_set(0 as u32);   // 2026-12-01: consumed (checked above, or stale)
-  // 2026-12-01 (tick/IRQ path diet): this prelude runs on EVERY tick and
-  // EVERY IRQ (USB, UART RX/TX ...). The shadow scheduler model -- a full
-  // second implementation of scheduler_pick_next plus two state
-  // fingerprints, kept to cross-check the assembly scheduler -- now runs
-  // on one prelude in 64 (still thousands of checks per minute), and the
-  // deadline / heartbeat bookkeeping, whose inputs only change per tick,
-  // once per tick instead of once per interrupt.
-  let pre_n: u32 = mmio_read_u32(PRELUDE_COUNTER) + (1 as u32);
+  // 2026-12-05: the per-tick shadow prediction (a second, simplified picker
+  // re-predicting each decision -- built to cross-check the assembly picker
+  // that was retired in step 2a) is no longer run from the interrupt path:
+  // its cost grew with CONFIG_MAX_TASKS and the vani picker is the only one.
+  let pre_n: u32 = wrapping_add(mmio_read_u32(PRELUDE_COUNTER), 1 as u32);   // was a checked +1: panicked after 2^32 interrupts
   let _ = mmio_write_u32(PRELUDE_COUNTER, pre_n);
-  if (pre_n & (63 as u32)) == (0 as u32) {
-  let spn_predicted: u32 = scheduler_pick_next_shadow_predict();
-  let spn_ctxsw_baseline_now: u32 = context_switch_count_get() as u32;
-  let _ = spn_shadow_predicted_task_set(spn_predicted);
-  let _ = spn_shadow_ctxsw_baseline_set(spn_ctxsw_baseline_now);
-  let _ = spn_shadow_tick_baseline_set(scheduler_get_tick_count());
-  let _ = spn_shadow_syscall_baseline_set(syscall_reschedule_count_get() as u32);
-  let _ = spn_shadow_fingerprint_baseline_set(spn_shadow_compute_fingerprint());
-  let _ = spn_shadow_prediction_valid_set(1 as u32);
-  }
   let pre_tick: u32 = scheduler_get_tick_count();
   if pre_tick == mmio_read_u32(PRELUDE_LAST_TICK) {
     return 0;

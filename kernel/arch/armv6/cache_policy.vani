@@ -49,9 +49,111 @@ fn armv6_section_never_cached(base: i64) -> bool {
 }
 fn armv6_section_aligned(a: i64) -> bool { return (a & (ARMV6_SECTION_BYTES - 1)) == 0; }
 
+// ---- 2026-12-05: the kernel heap at the board's MEM_HEAP_BASE ----------
+// Whole 1 MB sections, RW, never executable, domain 0 (the same
+// permissions the heap's pages in section 5 had), write-back cached when
+// CONFIG_DCACHE. Refuses (leaves it unmapped: the first allocation then
+// halts with a clear message from kernel_main) a heap that is not section
+// aligned, runs past MEM_RAM_END, or would cover anything already mapped.
+static HEAP_MAP: [u8; 8];   // +0 mapped (1) or refusal code; +4 L2 tables taken for guard pages
+fn mem_heap_end() -> i64 { return MEM_HEAP_BASE + HEAP_BYTES; }
+fn mem_heap_mapped() -> u32 { return if mmio_read_u32(HEAP_MAP) == (1 as u32) { 1 as u32 } else { 0 as u32 }; }
+fn mem_heap_map_result() -> u32 { return mmio_read_u32(HEAP_MAP); }
+fn rt_heap_base() -> u32 { return MEM_HEAP_BASE as u32; }
+fn mem_heap_map() -> i64 {
+  let l1: i64 = mmu_l1_table_addr() as i64;
+  let e: i64 = mem_heap_end();
+  if (!armv6_section_aligned(MEM_HEAP_BASE)) || (e > MEM_RAM_END) || (HEAP_BYTES <= 0) {
+    return mmio_write_u32(HEAP_MAP, 2 as u32);
+  }
+  let s: i64 = MEM_HEAP_BASE;
+  while s < e {
+    if mmio_read_u32(l1 + (s >> 20) * 4) != (0 as u32) { return mmio_write_u32(HEAP_MAP, 3 as u32); }
+    s = s + ARMV6_SECTION_BYTES;
+  }
+  let d: u32 = ARMV6_SECT_NORMAL_NC_RW_XN | (if CONFIG_DCACHE == 1 { ARMV6_CB_WRITE_BACK } else { 0 as u32 });
+  s = MEM_HEAP_BASE;
+  while s < e {
+    let _ = mmio_write_u32(l1 + (s >> 20) * 4, (s as u32) | d);
+    s = s + ARMV6_SECTION_BYTES;
+  }
+  let _ = dcache_clean_range((l1 + (MEM_HEAP_BASE >> 20) * 4) as u32, (HEAP_SECTIONS * (4 as u32)));
+  let _ = mmu_tlb_invalidate_all();
+  return mmio_write_u32(HEAP_MAP, 1 as u32);
+}
+
+// [a, a+n) wholly inside RAM a task's buffers may live in (kernel data and
+// stack domains, DMA pool, heap) -- the portable range check for
+// supervisor-call buffers (gpio bit-bang programs, uaccess_ok)
+fn mem_range_is_kernel_ram(a: i64, n: i64) -> bool {
+  let e: i64 = a + n;
+  if (n < 0) || (e < a) { return false; }
+  return ((a >= MEM_KERNEL_BASE) && (e <= MEM_CACHED_END))
+      || ((a >= MEM_DMA_POOL_BASE) && (e <= MEM_DMA_POOL_END))
+      || ((a >= MEM_HEAP_BASE) && (e <= mem_heap_end()));
+}
+
+// Guard page (no access) at addr, a 4 KB-aligned address in section 5 or
+// the heap. A heap section is split into a coarse (4 KB page) table the
+// first time one of its pages is guarded: same physical pages, same
+// permissions/cacheability/domain, one table per heap MB from a pool sized
+// by CONFIG_HEAP_MB (mmu_init.S mmu_l2_heap_pool), so it cannot run out.
+// 0 = done; -1 = address not guardable.
+fn mmu_guard_page_install(addr: u32) -> i64 {
+  let a: i64 = addr as i64;
+  if (a & (MEM_PAGE_BYTES - 1)) != 0 { return 0 - 1; }
+  if (a >= MEM_CACHED_BASE) && (a < MEM_CACHED_BASE + ARMV6_SECTION_BYTES) { return mmu_guard_page_install_s5(addr); }
+  if (a < MEM_HEAP_BASE) || (a >= mem_heap_end()) || (mem_heap_mapped() == (0 as u32)) { return 0 - 1; }
+  let tok: u32 = cpu_mask_if();
+  let l1: i64 = mmu_l1_table_addr() as i64;
+  let sec: i64 = a & (0 - ARMV6_SECTION_BYTES);
+  let ea: i64 = l1 + (sec >> 20) * 4;
+  let d: u32 = mmio_read_u32(ea);
+  let l2: i64 = 0;
+  if (d & (3 as u32)) == (2 as u32) {
+    let k: u32 = (((sec - MEM_HEAP_BASE) >> 20) & 0xFFFFFFFF) as u32;   // the table is this section's own: no allocation state to lose
+    l2 = (mmu_l2_heap_pool_addr() as i64) + (k as i64) * 1024;
+    // section -> small-page attributes: C/B stay at bits 3:2; AP 11:10 -> 5:4;
+    // TEX 14:12 -> 8:6; APX 15 -> 9; S 16 -> 10; nG 17 -> 11; XN 4 -> 0
+    let pd: u32 = (2 as u32) | (d & (0xC as u32)) | (((d >> (10 as u32)) & (3 as u32)) << (4 as u32))
+        | (((d >> (12 as u32)) & (7 as u32)) << (6 as u32)) | (((d >> (15 as u32)) & (7 as u32)) << (9 as u32))
+        | (if (d & (0x10 as u32)) != (0 as u32) { 1 as u32 } else { 0 as u32 });
+    for i from 0 to 256 {
+      let _ = mmio_write_u32(l2 + (i as i64) * 4, ((sec + (i as i64) * MEM_PAGE_BYTES) as u32) | pd);
+    }
+    let _ = dcache_clean_range(l2 as u32, 1024 as u32);
+    let _ = mmio_write_u32(ea, (l2 as u32) | (d & (0x1E0 as u32)) | (1 as u32));   // coarse table, same domain
+    let _ = mmio_write_u32(HEAP_MAP + 4, wrapping_add(mmio_read_u32(HEAP_MAP + 4), 1 as u32));
+  } else if (d & (3 as u32)) == (1 as u32) {
+    l2 = (d & (0xFFFFFC00 as u32)) as i64;
+  } else {
+    let _ = cpu_restore_if(tok);
+    return 0 - 1;
+  }
+  let pe: i64 = l2 + ((a - sec) >> 12) * 4;
+  let _ = mmio_write_u32(pe, 0 as u32);
+  let _ = dcache_clean_range((l2 + 0) as u32, 1024 as u32);
+  let _ = dcache_clean_range(ea as u32, 4 as u32);
+  let _ = mmu_tlb_invalidate_all();
+  let _ = cpu_restore_if(tok);
+  return 0;
+}
+fn mem_heap_split_sections() -> u32 { return mmio_read_u32(HEAP_MAP + 4); }
+// true when addr's 4 KB page has no mapping (a guard page): its section is
+// split into pages and the page entry is empty
+fn mem_page_unmapped(addr: u32) -> bool {
+  let l1: i64 = mmu_l1_table_addr() as i64;
+  let d: u32 = mmio_read_u32(l1 + ((addr >> (20 as u32)) as i64) * 4);
+  if (d & (3 as u32)) == (0 as u32) { return true; }
+  if (d & (3 as u32)) != (1 as u32) { return false; }
+  let l2: i64 = (d & (0xFFFFFC00 as u32)) as i64;
+  return mmio_read_u32(l2 + (((addr >> (12 as u32)) & (0xFF as u32)) as i64) * 4) == (0 as u32);
+}
+
 // 0 ok; 1 pool not whole sections; 2 pool collides with an existing
 // mapping; 3 cached range empty or reversed
 fn mem_cache_policy_apply() -> i64 {
+  let _ = mem_heap_map();   // first: every later step may allocate
   let l1: i64 = mmu_l1_table_addr() as i64;
   if (!armv6_section_aligned(MEM_DMA_POOL_BASE)) || (!armv6_section_aligned(MEM_DMA_POOL_END))
       || (MEM_DMA_POOL_END <= MEM_DMA_POOL_BASE) {
@@ -205,7 +307,8 @@ fn uaccess_ok(addr: u32, len: u32, wr: u32) -> u32 {
   let e: i64 = a + (len as i64);
   if (len == (0 as u32)) || (len > (0x100000 as u32)) { return 0 as u32; }
   let lo: i64 = if wr == (1 as u32) { MEM_CACHED_BASE } else { MEM_KERNEL_BASE };
-  let in_ram: bool = ((a >= lo) && (e <= MEM_CACHED_END)) || ((a >= MEM_DMA_POOL_BASE) && (e <= MEM_DMA_POOL_END));
+  let in_ram: bool = ((a >= lo) && (e <= MEM_CACHED_END)) || ((a >= MEM_DMA_POOL_BASE) && (e <= MEM_DMA_POOL_END))
+      || ((a >= MEM_HEAP_BASE) && (e <= mem_heap_end()));
   if !in_ram { return 0 as u32; }
   if armv6_ranges_overlap(a, e, kmem_range(0 as u32) as i64, kmem_range(1 as u32) as i64) { return 0 as u32; }
   if armv6_ranges_overlap(a, e, kmem_range(4 as u32) as i64, kmem_range(5 as u32) as i64) { return 0 as u32; }
@@ -262,7 +365,10 @@ fn mem_region_describe(addr: u32) -> i64 {
     return uart_puts(if off < 0x80000 { "'s kernel stack" } else { "'s user stack" });
   }
   if (a >= MEM_DMA_POOL_BASE) && (a < MEM_DMA_POOL_END) { return uart_puts("DMA pool"); }
-  if (a >= MEM_CACHED_BASE) && (a < MEM_CACHED_END) { return uart_puts("kernel data / heap"); }
+  if (a >= MEM_CACHED_BASE) && (a < MEM_CACHED_END) { return uart_puts("kernel data"); }
+  if (a >= MEM_HEAP_BASE) && (a < mem_heap_end()) { return uart_puts("kernel heap"); }
+  if (a >= MEM_DMA_POOL_END) && (a < MEM_HEAP_BASE) { return uart_puts("guard section between the DMA pool and the heap"); }
+  if (a >= mem_heap_end()) && (a < mem_heap_end() + ARMV6_SECTION_BYTES) { return uart_puts("guard section after the heap (heap overrun)"); }
   if (a >= 0x20000000) && (a < 0x21000000) { return uart_puts("peripheral registers"); }
   return uart_puts("unmapped address space");
 }

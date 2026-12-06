@@ -3206,6 +3206,41 @@ fn shell_dispatch_fault(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i
     let _ = uart_puts(if mmio_read_u32(FAULT_CR) == (1 as u32) { " could NOT raise itself to root -- OK\n" } else { " RAISED itself to root -- lockdown is OFF\n" });
     return 0;
   }
+  // 2026-12-05: CONFIG_MAX_TASKS -- start n small tasks that each count
+  // their own runs; report how many ran and the highest slot (test only:
+  // the tasks keep running)
+  if shell_word_matches(line_buf, sub_start, sub_end, "spawn") == 1 {
+    let ns: i64 = sub_end + 1;
+    let n: i64 = if sub_end < line_len { shell_parse_decimal(line_buf, ns, shell_find_space(line_buf, ns, line_len)) } else { 0 - 1 };
+    if (n < 1) || (n > TASK_SLOTS) { let _ = uart_puts("usage: fault spawn <n>\n"); return 0; }
+    let _ = dhruva_prio_unlock(3);
+    let made: i64 = 0;
+    let hi: u32 = 0 as u32;
+    let k: i64 = 0;
+    while k < n {
+      let stk: mut ref i64 = dhruva_alloc_bytes(2048);
+      let ustk: mut ref i64 = dhruva_alloc_bytes(2048);
+      let crit: u32 = dhruva_crit_enter();
+      let tid: u32 = task_create_usr(fault_spawn_body, stk, 2048 as u32, 3 as u32);
+      if tid < TASK_SLOTS_U { let _ = usr_sp_table_set_at(tid, addr_ref((ref_addr(ustk) + 2048) & (0 - 8))); }
+      let _ = dhruva_crit_exit(crit);
+      if tid < TASK_SLOTS_U { made = made + 1; if tid > hi { hi = tid; } }
+      k = k + 1;
+    }
+    let _ = task_sleep_ms(1500);
+    let ran: i64 = 0;
+    for t from 0 to TASK_SLOTS { if mmio_read_u32(FAULT_SPAWN + (t as i64) * 4) != (0 as u32) { ran = ran + 1; } }
+    let _ = uart_puts("fault spawn: created ");
+    let _ = uart_put_i64(made);
+    let _ = uart_puts(", running ");
+    let _ = uart_put_i64(ran);
+    let _ = uart_puts(", highest slot ");
+    let _ = uart_put_i64(hi as i64);
+    let _ = uart_puts(" of ");
+    let _ = uart_put_i64(TASK_SLOTS);
+    let _ = uart_puts("\n");
+    return 0;
+  }
   if shell_word_matches(line_buf, sub_start, sub_end, "kprot") == 1 {
     let _ = uart_puts("fault kprot: writing the credential table from task code (expect a permission Data Abort)...\n");
     let _ = mmio_write_u32(cred_table_base() as i64, 0 as u32);
@@ -3349,6 +3384,13 @@ fn shell_dispatch_heap() -> i64 {
   let _ = uart_puts("  allocations: ");
   let _ = uart_put_i64(dhruva_alloc_count_get());
   let _ = uart_puts(" total (never-freed bump allocator)\n");
+  let _ = uart_puts("  region: 0x");
+  let _ = uart_put_hex32(rt_heap_base());
+  let _ = uart_puts(" + ");
+  let _ = uart_put_i64(HEAP_BYTES >> 20);
+  let _ = uart_puts(" MB, guard sections either side; sections split for guard pages: ");
+  let _ = uart_put_i64(mem_heap_split_sections() as i64);
+  let _ = uart_puts("\n");
   return alloc_late_print();
 }
 
@@ -3867,6 +3909,43 @@ fn tty1_push_char(c: u32) -> u32 {
   let _ = mmio_write_u32(s + 136, shell_echo_advance(st, c));
   return if quiet { 0 as u32 } else { 1 as u32 };
 }
+// 2026-12-06: typeahead. tty1_push_char refuses input while the previous
+// line still runs, and the caller used to drop that key -- the bug tty0's
+// UART path had until 2026-11-29 (qemu_shell_input_queue_test). Typing
+// the next command during a slow one (a login that waits for the DharaFS
+// lock behind a compaction pass) lost its first characters. Keys that
+// arrive while a line runs wait here, in order, and go into the line
+// (with their normal echo) once it is free. Full queue: the key is
+// dropped and counted.
+const TTY1_AHEAD_CAP: u32 = 256;
+static TTY1_AHEAD: [u8; 272];     // +0 ring[256], +256 head, +260 count, +264 dropped
+fn tty1_ahead_count() -> u32 { return mmio_read_u32(TTY1_AHEAD + 260); }
+fn tty1_ahead_dropped() -> u32 { return mmio_read_u32(TTY1_AHEAD + 264); }
+// UI task, inside a critical section: queue c behind earlier keys.
+fn tty1_ahead_push(c: u32) -> i64 {
+  let n: u32 = mmio_read_u32(TTY1_AHEAD + 260);
+  if n >= TTY1_AHEAD_CAP {
+    let _ = mmio_write_u32(TTY1_AHEAD + 264, wrapping_add(mmio_read_u32(TTY1_AHEAD + 264), 1 as u32));
+    return 0 - 1;
+  }
+  let at: u32 = (mmio_read_u32(TTY1_AHEAD + 256) + n) % TTY1_AHEAD_CAP;
+  let _ = mmio_write_u8(TTY1_AHEAD + (at as i64), c as u8);
+  let _ = mmio_write_u32(TTY1_AHEAD + 260, n + (1 as u32));
+  return 0;
+}
+// UI task, inside a critical section: the oldest queued key, or 0xFFFFFFFF
+// when none is queued or the line is still busy.
+fn tty1_ahead_pop_if_free() -> u32 {
+  if mmio_read_u32(TTY1_LINE + 132) != (0 as u32) { return 0xFFFFFFFF as u32; }
+  let n: u32 = mmio_read_u32(TTY1_AHEAD + 260);
+  if n == (0 as u32) { return 0xFFFFFFFF as u32; }
+  let h: u32 = mmio_read_u32(TTY1_AHEAD + 256);
+  let c: u32 = mmio_read_u8(TTY1_AHEAD + (h as i64)) as u32;
+  let _ = mmio_write_u32(TTY1_AHEAD + 256, (h + (1 as u32)) % TTY1_AHEAD_CAP);
+  let _ = mmio_write_u32(TTY1_AHEAD + 260, n - (1 as u32));
+  return c;
+}
+
 // task_f, under fs_lock + prio_lock(2) like shell_dispatch
 fn tty1_dispatch() -> i64 {
   let line_buf: mut ref i64 = shell_line_scratch_get();
@@ -4115,6 +4194,9 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
     }
     return 0;
   }
+  if shell_cmd_is(line_buf, cmd_end, "tasks") {
+    return shell_tasks_print();   // 2026-12-05: ps-like task and mutex state
+  }
   if shell_cmd_is(line_buf, cmd_end, "incident") {
     return incident_report();     // 2026-12-05: services/integrity.vani
   }
@@ -4147,7 +4229,7 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
     let _ = uart_puts("CPU budgets (over budget = demoted to the idle band until the period ends):\n");
     let shown: i64 = 0;
     let bt: u32 = 0 as u32;
-    while bt < (16 as u32) {
+    while bt < TASK_SLOTS_U {
       if (sched_budget_get(bt, 0 as u32) != (0 as u32)) || (sched_budget_get(bt, 4 as u32) != (0 as u32)) {
         let _ = uart_puts("  task ");
         let _ = uart_put_i64(bt as i64);
@@ -6079,7 +6161,7 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
     let _ = uart_puts(" task(s)\n");
 
     let used: i64 = dhruva_heap_used_bytes();
-    let capacity: i64 = 786432; // DHRUVA_HEAP_BYTES, runtime_stubs.c (round 68: 256KB -> 768KB) -- same constant heap_usage_self_test uses
+    let capacity: i64 = HEAP_BYTES;   // CONFIG_HEAP_MB, as heap_usage_self_test
     let pct: i64 = (used * 100) / capacity;
     let _ = uart_puts("  heap: ");
     let _ = uart_put_i64(used);
@@ -7802,5 +7884,65 @@ fn fault_credraise_body() -> i64 {
   let r: i64 = cred_set_current(0 as u32, 0 as u32);
   let _ = mmio_write_u32(FAULT_CR, if (r != 0) && (cred_current_uid() == UID_NOBODY) { 1 as u32 } else { 0 as u32 });
   while true { let _ = task_sleep_ms(60000); }
+  return 0;
+}
+
+// `fault spawn` tasks: count runs in this task's slot, sleep, repeat
+static FAULT_SPAWN: [u8; TASK_TABLE_BYTES];
+fn fault_spawn_body() -> i64 {
+  let me: u32 = current_task_get() & TASK_IDX_MASK;
+  while true {
+    let a: i64 = FAULT_SPAWN + (me as i64) * 4;
+    let _ = mmio_write_u32(a, wrapping_add(mmio_read_u32(a), 1 as u32));
+    let _ = task_sleep_ms(20);
+  }
+  return 0;
+}
+
+// 2026-12-05: `tasks` -- every used slot: name, priorities, state, CPU
+// ticks, uid; then each mutex's owner and waiters (diagnosis: what is
+// blocked on what, right now)
+fn shell_tasks_print() -> i64 {
+  let tick: u32 = scheduler_get_tick_count();
+  let _ = uart_puts("slot name      base eff  state                 run_ticks  uid\n");
+  for t from 0 to TASK_SLOTS {
+    let tu: u32 = t as u32;
+    let eff: u32 = eff_prio_table_get_at(tu);
+    if eff != (255 as u32) {
+      let _ = uart_puts(if t < 10 { "  " } else { " " });
+      let _ = uart_put_i64(t as i64);
+      let _ = uart_puts("  ");
+      let nm: Str = task_label(t as i64);
+      let _ = uart_puts(nm);
+      let pad: i64 = 10 - str_len_bytes(nm);
+      while pad > 0 { let _ = uart_putc(32); pad = pad - 1; }
+      let _ = uart_put_i64(base_prio_table_get_at(tu) as i64);
+      let _ = uart_puts("    ");
+      let _ = uart_put_i64(eff as i64);
+      let _ = uart_puts("    ");
+      let su: u32 = sleep_until_table_get_at(tu);
+      if tu == current_task_get() { let _ = uart_puts("running              "); }
+      else if su == SLEEP_BLOCKED { let _ = uart_puts("BLOCKED (mutex/wait) "); }
+      else if sched_until_ready(su, tick) { let _ = uart_puts("ready                "); }
+      else { let _ = uart_puts("sleep "); let _ = uart_put_i64(wrapping_sub(su, tick) as i64); let _ = uart_puts(" ticks      "); }
+      let _ = uart_put_i64(task_run_ticks_get_at(tu) as i64);
+      let _ = uart_puts("  ");
+      let _ = uart_put_i64(cred_task_uid(tu) as i64);
+      let _ = uart_puts("\n");
+    }
+  }
+  for m from 0 to 4 {
+    let o: u32 = mutex_owner_get_at(m as u32);
+    let _ = uart_puts("mutex ");
+    let _ = uart_put_i64(m as i64);
+    let _ = uart_puts(": ");
+    if o == (255 as u32) { let _ = uart_puts("free"); } else { let _ = uart_puts("owner "); let _ = uart_put_i64(o as i64); }
+    let _ = uart_puts(", waiters");
+    let any: bool = false;
+    for t2 from 0 to TASK_SLOTS {
+      if sched_mutex_is_waiting(m as u32, t2 as u32) { let _ = uart_puts(" "); let _ = uart_put_i64(t2 as i64); any = true; }
+    }
+    let _ = uart_puts(if any { "\n" } else { " none\n" });
+  }
   return 0;
 }

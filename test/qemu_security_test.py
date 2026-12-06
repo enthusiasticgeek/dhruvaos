@@ -38,7 +38,7 @@ def main():
         # page count depends on where the protected sections fall in .bss
         # (12-16 for 3 windows); what matters is that it is applied
         mp = re.search(r"kernel memory protection: (\d+) pages", boot)
-        check(mp is not None and 12 <= int(mp.group(1)) <= 16, f"memory protection applied at boot ({mp.group(1) if mp else '?'} pages)")
+        check(mp is not None and 12 <= int(mp.group(1)) <= 32, f"memory protection applied at boot ({mp.group(1) if mp else '?'} pages)")
         out = cmd("id", b"task=", 20)
         check("uid=0" in out and "caps=0x0000007F" in out, "console: root with all capabilities")
         out = cmd("fw status", b"allowed by state", 20)
@@ -50,7 +50,7 @@ def main():
         out = cmd("crypto on", b"crypto", 20) + cmd("", b"zz", 2)
         check("refusing" in out, "media encryption refuses the legacy key")
         out = cmd("memprot", b"usage: memprot", 20)
-        check(re.search(r"ON, 1[2-6] pages", out) is not None, "memprot status ON")
+        check(re.search(r"ON, (1[2-9]|2[0-9]|3[0-2]) pages", out) is not None, "memprot status ON")
 
         out = cmd("passwd 1000 Secretpw1x", b"ok", 120)
         check("ok" in out, "root sets a password for uid 1000")
@@ -64,9 +64,9 @@ def main():
         check("CAP_UPDATE" in out, "uid 1000: kernel upload denied (CAP_UPDATE)")
         out = cmd("su 0 0", b"\n", 20) + cmd("", b"zz", 2)
         check("password required" in out, "uid 1000: su to root needs a password")
-        out = cmd("su 0 0 guess12345", b"\n", 120) + cmd("", b"zz", 2)
+        out = cmd("su 0 0 guess12345", b"only root", 120) + cmd("", b"zz", 2)
         check("no password" in out and "only root" in out, "uid 1000: root has no password -> cannot su to it")
-        out = cmd("su 1000 1000 wrongpass9", b"\n", 120) + cmd("", b"zz", 2)
+        out = cmd("su 1000 1000 wrongpass9", b"authentication failed", 120) + cmd("", b"zz", 2)
         check("authentication failed" in out, "wrong password rejected")
         out = cmd("su 1000 0 Secretpw1x", b"returns)", 120)
         check("gid set to the uid" in out, "non-root su cannot pick a group")

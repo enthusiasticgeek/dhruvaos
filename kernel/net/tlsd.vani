@@ -894,6 +894,7 @@ fn tlsd_handshake(my_mac: mut ref i64) -> i64 {
 // TLSD_CONN: the caller owns the network (netif_fg_session_set).
 // stream_accept: 0 = established, -1 = timeout, -2 = another task wants
 // the network (the caller should release it).
+const TLSD_HANDSHAKE_US: u32 = 10000000;   // SYN_RCVD -> ESTABLISHED must finish within 10 s
 fn stream_accept(my_mac: mut ref i64, port: u32, accept_timeout_us: u32) -> i64 {
   let _ = tlsd_st_set(TST_RX_START, 0);
   let _ = tlsd_st_set(TST_RX_END, 0);
@@ -913,11 +914,29 @@ fn stream_accept(my_mac: mut ref i64, port: u32, accept_timeout_us: u32) -> i64 
   // sleep.
   let _ = usb_rxq_fg_task_set(current_task_get());
   let timed_out: i64 = 0;
+  let hs_started: i64 = 0;
+  let hs_t0: u32 = 0 as u32;
   while (timed_out == 0) && (tcp_conn_get_state(TLSD_CONN) != tcp_state_established()) {
     let _ = watchdog_kick();
     let got: i64 = tlsd_pump_once(my_mac);
     if got < 0 { timed_out = 2; }   // no longer the network owner
-    if wrapping_sub(timer_now_us(), t0) > accept_timeout_us { timed_out = 1; }
+    // 2026-12-05: never abandon a handshake already in progress. A SYN
+    // handled just as the accept window ran out left the connection in
+    // SYN_RCVD with our SYN-ACK sent; returning then made the caller re-open
+    // the listener, which wiped that state, so the client's ACK and data hit
+    // a fresh listener and were dropped -- a dead connection ("timed out
+    // during banner exchange"). Once a SYN is in, the handshake gets its own
+    // bounded deadline instead.
+    let st_now: u32 = tcp_conn_get_state(TLSD_CONN);
+    if st_now == tcp_state_established() {
+      // connected: success, whatever the clock says (the loop ends now).
+      // Checking the accept window here first was the real bug: a SYN
+      // and its ACK handled late in the window returned "timed out" with
+      // the connection ESTABLISHED, and the caller then abandoned it.
+    } else if st_now == tcp_state_syn_rcvd() {
+      if hs_started == 0 { hs_started = 1; hs_t0 = timer_now_us(); }
+      if wrapping_sub(timer_now_us(), hs_t0) > TLSD_HANDSHAKE_US { timed_out = 1; }
+    } else if wrapping_sub(timer_now_us(), t0) > accept_timeout_us { timed_out = 1; }
     if (timed_out == 0) && netif_owner_wanted() && (tcp_conn_get_state(TLSD_CONN) == tcp_state_closed()) { timed_out = 2; }
     if (timed_out == 0) && (got == 0) && (usb_rxq_on_get() == (1 as u32)) && (usb_rxq_pending() == (0 as u32)) {
       let _ = task_sleep_ms(1000);

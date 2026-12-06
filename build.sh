@@ -43,6 +43,10 @@ CONFIG="${CONFIG:-${ROOT}/config/rpi1.conf}"
 python3 "${ROOT}/tools/genconfig.py" "${CONFIG}"
 CPU="$(python3 "${ROOT}/tools/genconfig.py" "${CONFIG}" --print CPU)"
 TRIPLE="$(python3 "${ROOT}/tools/genconfig.py" "${CONFIG}" --print TRIPLE)"
+# 2026-12-05: board config values the assembly needs too
+MAX_TASKS="$(python3 "${ROOT}/tools/genconfig.py" "${CONFIG}" --print CONFIG_MAX_TASKS)"
+HEAP_MB="$(python3 "${ROOT}/tools/genconfig.py" "${CONFIG}" --print CONFIG_HEAP_MB)"
+ASM_DEFS="-DCONFIG_MAX_TASKS=${MAX_TASKS} -DCONFIG_HEAP_MB=${HEAP_MB}"
 
 mkdir -p "${BUILD_DIR}"
 
@@ -130,31 +134,31 @@ python3 "${ROOT}/tools/storage_layout_check.py" "${CONFIG}"
 # above already uses), so this can never silently regress again.
 python3 "${ROOT}/test/task_stack_depth_check.py" "${VANIC}" "${ROOT}/kernel/kernel_main.vani"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
+arm-none-eabi-gcc -c -mcpu="${CPU}" -marm ${ASM_DEFS} \
   "${ROOT}/kernel/board/rpi1/boot.S" -o "${BUILD_DIR}/boot.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
+arm-none-eabi-gcc -c -mcpu="${CPU}" -marm ${ASM_DEFS} \
   "${ROOT}/kernel/arch/armv6/mmu_init.S" -o "${BUILD_DIR}/mmu_init.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
+arm-none-eabi-gcc -c -mcpu="${CPU}" -marm ${ASM_DEFS} \
   "${ROOT}/kernel/arch/armv6/context_switch.S" -o "${BUILD_DIR}/context_switch.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
+arm-none-eabi-gcc -c -mcpu="${CPU}" -marm ${ASM_DEFS} \
   "${ROOT}/kernel/arch/armv6/irq_entry.S" -o "${BUILD_DIR}/irq_entry.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
+arm-none-eabi-gcc -c -mcpu="${CPU}" -marm ${ASM_DEFS} \
   "${ROOT}/kernel/arch/armv6/fiq_entry.S" -o "${BUILD_DIR}/fiq_entry.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
+arm-none-eabi-gcc -c -mcpu="${CPU}" -marm ${ASM_DEFS} \
   "${ROOT}/kernel/arch/armv6/swi_entry.S" -o "${BUILD_DIR}/swi_entry.o"
 
 # 2026-12-04: the security version (anti-rollback) goes into the image's
 # identity block (vectors.S); genconfig gives vani the same number.
 SECURITY_VERSION="$(tr -dc '0-9' < "${ROOT}/kernel/SECURITY_VERSION")"
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm -DDHRUVA_SECURITY_VERSION="${SECURITY_VERSION}" \
+arm-none-eabi-gcc -c -mcpu="${CPU}" -marm ${ASM_DEFS} -DDHRUVA_SECURITY_VERSION="${SECURITY_VERSION}" \
   "${ROOT}/kernel/board/rpi1/vectors.S" -o "${BUILD_DIR}/vectors.o"
 
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
+arm-none-eabi-gcc -c -mcpu="${CPU}" -marm ${ASM_DEFS} \
   "${ROOT}/kernel/drivers/sd/bcm2835_sdhost_fifo.S" -o "${BUILD_DIR}/sdcard_state.o"
 
 
@@ -229,7 +233,7 @@ arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
 
 # 2026-12-01: the kernel runtime is vani (kernel/core/runtime.vani); this
 # is only its logic-free machine primitives + the heap arena
-arm-none-eabi-gcc -c -mcpu="${CPU}" -marm \
+arm-none-eabi-gcc -c -mcpu="${CPU}" -marm ${ASM_DEFS} \
   "${ROOT}/kernel/arch/armv6/rt_prim.S" -o "${BUILD_DIR}/rt_prim.o"
 # 2026-11-30: display/input primitives (the logic itself is vani:
 # kernel/drivers/usb/hidq.vani, kernel/app/ui/ui.vani)
@@ -255,6 +259,10 @@ arm-none-eabi-gcc -nostdlib -ffreestanding \
   "${BUILD_DIR}/kernel_main.o" "${BUILD_DIR}/rt_prim.o" \
   -lgcc \
   -o "${BUILD_DIR}/dhruva.elf"
+
+# 2026-12-06: tables the assembly indexes by task number must hold every slot
+python3 "${ROOT}/test/asm_task_table_check.py" "${BUILD_DIR}/dhruva.elf" "${MAX_TASKS}" \
+  "${ROOT}"/kernel/arch/armv6/*.S "${ROOT}"/kernel/drivers/*/*.S || exit 1
 
 echo "Built ${BUILD_DIR}/dhruva.elf"
 echo "Run under QEMU: python3 ${ROOT}/test/qemu_run.py ${BUILD_DIR}/dhruva.elf"

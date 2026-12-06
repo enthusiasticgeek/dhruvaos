@@ -525,7 +525,13 @@ things:
 ./build.sh                                   # produces build/dhruva.elf
 python3 test/qemu_run.py build/dhruva.elf    # quick boot smoke test (no SD image)
 python3 test/phase4_milestone.py build/dhruva.elf   # full live shell/network milestone, with a real SD image
+python3 test/run_qemu_suite.py               # the whole QEMU regression suite, 3 tests at a time (~18 min)
+python3 test/run_qemu_suite.py --quick       # smoke tier (~5 min) for the edit-build loop
 ```
+
+Run the full suite before committing a kernel change; `--quick` is for
+iterating. Each test uses its own temp directory and fixed host ports
+(listed in `run_qemu_suite.py`): a new test must pick an unused port.
 
 For interactive use:
 

@@ -27,7 +27,13 @@ const SCHED_MUTEXES: u32 = 4;
 
 
 #[inline]
-fn sm_slot(table: i64, i: u32) -> i64 { return wrapping_add(table, ((i & (15 as u32)) as i64) << 2); }
+fn sm_slot(table: i64, i: u32) -> i64 { return wrapping_add(table, ((i & TASK_IDX_MASK) as i64) << 2); }
+// waiters: a bit per task, TASK_SET_WORDS words per mutex (2026-12-05: was
+// one 32-bit mask, which capped the task count at 32)
+#[inline]
+fn sm_wword(id: u32, t: u32) -> i64 { return wrapping_add(mutex_waiters_table, ((((id & (3 as u32)) as i64) * TASK_SET_WORDS) + (((t & TASK_IDX_MASK) >> (5 as u32)) as i64)) << 2); }
+#[inline]
+fn sm_wbit(t: u32) -> u32 { return (1 as u32) << (t & (31 as u32)); }
 #[inline]
 fn sm_mslot(table: i64, id: u32) -> i64 { return wrapping_add(table, ((id & (3 as u32)) as i64) << 2); }
 
@@ -50,7 +56,7 @@ fn sched_mutex_try_lock(id: u32) -> u32 {
 #[no_heap]
 #[bounded_stack(bytes = 192)]
 fn sched_mutex_block(id: u32, frame_sp: u32) -> i64 {
-  let cur: u32 = mmio_read_u32(current_task) & (15 as u32);
+  let cur: u32 = mmio_read_u32(current_task) & TASK_IDX_MASK;
   let owner: u32 = mmio_read_u32(sm_mslot(mutex_owner_table, id));
   let _ = mmio_write_u32(sm_slot(sp_table, cur), frame_sp);
   // priority inheritance: the owner runs at least at the waiter's priority
@@ -59,8 +65,8 @@ fn sched_mutex_block(id: u32, frame_sp: u32) -> i64 {
   if (e_cur as i32) < (mmio_read_u32(e_own_a) as i32) {
     let _ = mmio_write_u32(e_own_a, e_cur);
   }
-  let w: i64 = sm_mslot(mutex_waiters_table, id);
-  let _ = mmio_write_u32(w, mmio_read_u32(w) | ((1 as u32) << cur));
+  let w: i64 = sm_wword(id, cur);
+  let _ = mmio_write_u32(w, mmio_read_u32(w) | sm_wbit(cur));
   let _ = mmio_write_u32(mutex_contention_count, wrapping_add(mmio_read_u32(mutex_contention_count), 1 as u32));
   let tick: u32 = mmio_read_u32(tick_count);
   let _ = mmio_write_u32(sm_slot(mutex_block_start_tick_table, cur), tick);
@@ -78,21 +84,21 @@ fn sched_mutex_block(id: u32, frame_sp: u32) -> i64 {
 fn sched_mutex_unlock(id: u32) -> i64 {
   if id >= SCHED_MUTEXES { return 0 - 1; }
   let tok: u32 = cpu_mask_if();
-  let cur: u32 = mmio_read_u32(current_task) & (15 as u32);
+  let cur: u32 = mmio_read_u32(current_task) & TASK_IDX_MASK;
   if mmio_read_u32(sm_slot(ceiling_depth_table, cur)) == (0 as u32) {
     let _ = mmio_write_u32(sm_slot(eff_prio_table, cur), mmio_read_u32(sm_slot(base_prio_table, cur)));
   }
-  let w: i64 = sm_mslot(mutex_waiters_table, id);
-  let waiters: u32 = mmio_read_u32(w);
-  if waiters == (0 as u32) {
+  let any: u32 = 0 as u32;
+  for wi from 0 to TASK_SET_WORDS { any = any | mmio_read_u32(sm_wword(id, (wi as u32) << (5 as u32))); }
+  if any == (0 as u32) {
     let _ = mmio_write_u32(sm_mslot(mutex_owner_table, id), 255 as u32);
   } else {
     // the waiter with the best base priority, lowest index on ties
     let best_prio: i32 = 255;
     let winner: u32 = 0xFFFFFFFF as u32;
-    for i from 0 to 16 {
+    for i from 0 to TASK_SLOTS {
       let t: u32 = i as u32;
-      if (waiters & ((1 as u32) << t)) != (0 as u32) {
+      if (mmio_read_u32(sm_wword(id, t)) & sm_wbit(t)) != (0 as u32) {
         let b: i32 = mmio_read_u32(sm_slot(base_prio_table, t)) as i32;
         if b < best_prio {
           best_prio = b;
@@ -106,7 +112,8 @@ fn sched_mutex_unlock(id: u32) -> i64 {
       let _ = cpu_restore_if(tok);
       return 0 - 1;
     }
-    let _ = mmio_write_u32(w, waiters & (((1 as u32) << winner) ^ (0xFFFFFFFF as u32)));   // clear the winner's bit
+    let ww: i64 = sm_wword(id, winner);
+    let _ = mmio_write_u32(ww, mmio_read_u32(ww) & (sm_wbit(winner) ^ (0xFFFFFFFF as u32)));   // clear the winner's bit
     let _ = mmio_write_u32(sm_mslot(mutex_owner_table, id), winner);
     let _ = mmio_write_u32(sm_slot(sleep_until_table, winner), 0 as u32);    // ready now
     let waited: u32 = wrapping_sub(mmio_read_u32(tick_count), mmio_read_u32(sm_slot(mutex_block_start_tick_table, winner)));
@@ -118,3 +125,6 @@ fn sched_mutex_unlock(id: u32) -> i64 {
   return 0;
 }
 
+// diagnosis (`tasks`): is task t waiting on mutex id; who owns it
+fn sched_mutex_is_waiting(id: u32, t: u32) -> bool { return (id < SCHED_MUTEXES) && ((mmio_read_u32(sm_wword(id, t)) & sm_wbit(t)) != (0 as u32)); }
+fn mutex_owner_get_at(id: u32) -> u32 { return if id < SCHED_MUTEXES { mmio_read_u32(sm_mslot(mutex_owner_table, id)) } else { 255 as u32 }; }

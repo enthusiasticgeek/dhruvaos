@@ -15,6 +15,7 @@
 Usage: python3 test/qemu_protect_test.py build/dhruva.elf
 """
 import os
+import re
 import sys
 import tempfile
 
@@ -46,6 +47,7 @@ def main():
         cmd("", b"zz", 5)
         log = st["buf"].decode(errors="replace")
         check("INTEGRITY: kernel code fingerprinted" in log, "boot: kernel code fingerprinted")
+        check("guard page inside the heap region: unmapped, block usable (PASS)" in log, "boot: guard page inside the heap region (section split on demand)")
         out = c("fault uaccess", b"fault uaccess:")
         check("both refused" in out, "SD read call refuses another task's stack and kernel code as buffers", out)
         out = c("fault credraise", b"fault credraise:", 30)
@@ -59,10 +61,22 @@ def main():
         check("==== crash records" in out and "==== black box" in out and "==== security log" in out and "==== memory / stacks / network" in out,
               "incident: all sections present", out)
         check("UACCESS_DENIED" in out and "CAP_DENIED" in out, "refusals are in the security log", out)
+        # 2026-12-05: CONFIG_MAX_TASKS (64 on rpi1): far more than 16 tasks
+        out = c("fault spawn 48", b"of 64", 60)
+        check("created 48, running 48" in out, "48 extra tasks created and all running (task slots beyond 16)", out)
+        out = c("id", b"task=")
+        check("uid=0" in out, "  ... and the shell still answers", out)
+        # 2026-12-05: the heap has its own region; the boot self-test put a guard page inside it
+        out = c("heap", b"sections split for guard pages", 20) + c("", b"zz", 2)
+        m = re.search(rb"region: 0x01B00000 \+ (\d+) MB.*?split for guard pages:\s*(\d+)", out.encode() if isinstance(out, str) else out, re.S)
+        check(m is not None and int(m.group(1)) == 32 and int(m.group(2)) > 0, "heap at its own region (32 MB) and guard pages installed inside it", out)
         out = c("fault kprot", b"cause:", 30)
         check("permission fault (protected memory), WRITE to credential table (read-only to tasks), by task 5" in out,
               "protection fault explained: kind, write, region, task", out)
     finally:
+        if os.environ.get("PROTECT_GUESTLOG"):   # full guest output, for diagnosis
+            with open(os.environ["PROTECT_GUESTLOG"], "wb") as f:
+                f.write(st["buf"])
         q.kill()
         q.wait()
     print("PASS" if ok else "FAIL")

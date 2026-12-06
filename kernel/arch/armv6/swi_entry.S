@@ -1211,4 +1211,9 @@ rmb_msg6: .asciz "\n frame r0..r12,lr,pc: "
 swi_priv_regs: .space 24
 .align 2
 .global swi_last_num_table
-swi_last_num_table: .space 64
+/* a word per task slot. Was .space 64 (16 slots) after the 64-slot change:
+ * task 19's supervisor calls wrote over sd_rca, the next symbol, and every
+ * SD write then failed (CMD13 to the wrong card address). 2026-12-06.
+ * build gate: test/asm_task_table_check.py */
+swi_last_num_table: .space (CONFIG_MAX_TASKS * 4)
+.size swi_last_num_table, (CONFIG_MAX_TASKS * 4)

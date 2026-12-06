@@ -20,8 +20,12 @@
 // State: fixed block at 0x006E1B00 (docs/RAM_MAP.md), cleared at boot.
 
 const HRT_G: i64 = 0x006E1B00;
-const HRT_DEADLINE: i64 = 0;     // 16 words: CLO deadline per task
-const HRT_VALID: i64 = 64;       // bitmask of tasks with a pending deadline
+// 2026-12-05: 16 SLOTS of (task + 1, deadline), claimed by sleeping tasks --
+// no longer one word per task: the interrupt path's work (and its WCET
+// budget) is independent of CONFIG_MAX_TASKS. A task finding every slot busy
+// sleeps at tick resolution instead.
+const HRT_DEADLINE: i64 = 0;     // 16 words: CLO deadline per slot
+const HRT_VALID: i64 = 64;       // bitmask of slots with a pending deadline
 const HRT_IRQS: i64 = 68;
 const HRT_WAKES: i64 = 72;
 const HRT_IMMEDIATE: i64 = 76;   // deadlines found already past when arming
@@ -57,9 +61,10 @@ fn hrtimer_init() -> i64 {
 // then (word 2t = CLO at wake, 2t+1 = current task | its effective
 // priority << 8, so a priority-ceiling boost is visible) -- splits a late wake
 // into "interrupt late" and "switch late" (rtprobe)
-static HRT_WAKEINFO: [u8; 128];
+static HRT_OWNER: [u8; 64];      // slot -> task + 1 (0 = free)
+static HRT_WAKEINFO: [u8; TASK_SLOTS_X8_BYTES];
 fn hrtimer_wakeinfo(t: u32, which: u32) -> u32 {
-  if (t > (15 as u32)) || (which > (1 as u32)) { return 0 as u32; }
+  if (t >= TASK_SLOTS_U) || (which > (1 as u32)) { return 0 as u32; }
   return mmio_read_u32(HRT_WAKEINFO + ((t * (2 as u32) + which) as i64) * 4);
 }
 fn hrt_service_masked() -> i64 {
@@ -69,15 +74,16 @@ fn hrt_service_masked() -> i64 {
     let remaining: u32 = valid;
     let next: u32 = 0 as u32;
     let have_next: u32 = 0 as u32;
-    for t from 0 to 16 {
-      let bit: u32 = (1 as u32) << (t as u32);
+    for sl from 0 to 16 {
+      let bit: u32 = (1 as u32) << (sl as u32);
       if (valid & bit) != (0 as u32) {
-        let ahead: u32 = wrapping_sub(mmio_read_u32(HRT_G + (t as i64) * 4), now);
+        let ahead: u32 = wrapping_sub(mmio_read_u32(HRT_G + (sl as i64) * 4), now);
         if (ahead >= (0x80000000 as u32)) || (ahead <= HRT_GUARD_US) {
           remaining = remaining ^ bit;
+          let t: u32 = wrapping_sub(mmio_read_u32(HRT_OWNER + (sl as i64) * 4), 1 as u32) & TASK_IDX_MASK;
           let _ = mmio_write_u32(HRT_WAKEINFO + (t as i64) * 8, now);
           let _ = mmio_write_u32(HRT_WAKEINFO + (t as i64) * 8 + 4, current_task_get() | (current_eff_prio() << (8 as u32)));
-          let _ = dhruva_wake_task(t as u32);
+          let _ = dhruva_wake_task(t);
         } else if (have_next == (0 as u32)) || (ahead < wrapping_sub(next, now)) {
           next = wrapping_add(now, ahead);
           have_next = 1 as u32;
@@ -104,7 +110,9 @@ fn hrt_service_masked() -> i64 {
 // priority per woken task (HRT_WAKEINFO: two stores, current_task_get and
 // current_eff_prio inside the 16-task loop)
 // 2026-12-01: 9000 -> 12592: honest estimate: scheduler state accessors are vani now (core/state/sched_state.vani, inline, bounds-checked) instead of flat-10-cycle asm stubs (scheduler port phase 1)
-#[wcet(cycles=12592)]
+// 2026-12-05: 12592 -> 13300: slots now record their owning task (one more
+// load + mask per due slot); still 16 slots, independent of CONFIG_MAX_TASKS
+#[wcet(cycles=13300)]
 fn hrtimer_irq() -> i64 {
   if timer_oneshot_ack() == (0 as u32) {
     return 0;
@@ -114,6 +122,18 @@ fn hrtimer_irq() -> i64 {
 }
 
 // Sleep until CLO time `target` (never early).
+// the slot this task owns, else a free one (claimed); -1 if all are busy.
+// Caller holds a critical section.
+fn hrt_slot_for(me: u32) -> i64 {
+  let free: i64 = 0 - 1;
+  for sl from 0 to 16 {
+    let o: u32 = mmio_read_u32(HRT_OWNER + (sl as i64) * 4);
+    if o == wrapping_add(me, 1 as u32) { return sl as i64; }
+    if (o == (0 as u32)) && (free < 0) { free = sl as i64; }
+  }
+  if free >= 0 { let _ = mmio_write_u32(HRT_OWNER + free * 4, wrapping_add(me, 1 as u32)); }
+  return free;
+}
 fn task_sleep_until_us(target: u32) -> i64 {
   let me: u32 = current_task_get();
   // a few rounds at most: another wake source (an IRQ event aimed at this
@@ -125,9 +145,12 @@ fn task_sleep_until_us(target: u32) -> i64 {
       return 0;                                 // due (or past)
     }
     let c: u32 = dhruva_crit_enter();
-    let _ = hrt_wr(HRT_DEADLINE + (me as i64) * 4, target);
-    let _ = hrt_wr(HRT_VALID, hrt_rd(HRT_VALID) | ((1 as u32) << me));
-    let _ = hrt_service_masked();
+    let sl: i64 = hrt_slot_for(me);
+    if sl >= 0 {
+      let _ = hrt_wr(HRT_DEADLINE + sl * 4, target);
+      let _ = hrt_wr(HRT_VALID, hrt_rd(HRT_VALID) | ((1 as u32) << (sl as u32)));
+      let _ = hrt_service_masked();
+    }
     let _ = dhruva_crit_exit(c);
     // tick fallback: the k-th tick boundary from now is at least (k-1)
     // ticks away, so k = ceil(rem/tick) + 1 never wakes early; the C3
@@ -135,7 +158,10 @@ fn task_sleep_until_us(target: u32) -> i64 {
     let ticks: i64 = ((rem as i64) + (SCHED_TICK_US as i64) - 1) / (SCHED_TICK_US as i64) + 1;
     let _ = task_sleep_ticks(ticks);
     let c2: u32 = dhruva_crit_enter();
-    let _ = hrt_wr(HRT_VALID, hrt_rd(HRT_VALID) & (((1 as u32) << me) ^ (0xFFFFFFFF as u32)));
+    if sl >= 0 {
+      let _ = hrt_wr(HRT_VALID, hrt_rd(HRT_VALID) & (((1 as u32) << (sl as u32)) ^ (0xFFFFFFFF as u32)));
+      let _ = mmio_write_u32(HRT_OWNER + sl * 4, 0 as u32);   // release the slot
+    }
     let _ = dhruva_crit_exit(c2);
   }
   return 0;

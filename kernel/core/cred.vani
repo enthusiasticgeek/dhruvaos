@@ -26,7 +26,14 @@ const CAP_AUDIT: u32 = 0x20;      // read security/crash/kernel logs and the bla
 const CAP_GPIO: u32 = 0x40;       // drive/configure user GPIO pins, run bit-bang programs (services/gpio.vani)
 const CAP_ALL: u32 = 0x7F;
 
-const CRED_SLOTS: u32 = 17;       // 16 tasks + 1 for the boot context
+const CRED_SLOTS: u32 = TASK_SLOTS_U + (1 as u32);   // every task slot + 1 for the boot context
+// 2026-12-05: layout computed from the task count (was fixed for 16 tasks);
+// the storage (arch mmu_init.S cred_table_storage) is the table + 1 KB
+const CRED_TABLE_BYTES: i64 = (TASK_SLOTS + 1) * 48;
+const CRED_GRANTS_OFF: i64 = ((CRED_TABLE_BYTES + 63) / 64) * 64;
+const CRED_GROUPS_OFF: i64 = CRED_GRANTS_OFF + 64;
+const CRED_TTY_OFF: i64 = CRED_GROUPS_OFF + 256;
+const CRED_LOCK_OFF: i64 = CRED_TTY_OFF + 128;
 const CRED_STRIDE: i64 = 48;      // uid, gid, dropped-caps, ngroups, groups[4], saved uid/gid/dropped/valid (su/exit)
 const CRED_MAX_GROUPS: u32 = 4;
 const CRED_GRANT_SLOTS: u32 = 8;  // non-root capability grants (uid, mask)
@@ -38,34 +45,34 @@ const UID_NOBODY: u32 = 65534;
 // a memory-corruption bug in task code cannot rewrite anyone's uid or
 // capabilities. Every write goes through cred_op (SWI #13 from a task,
 // direct before multitasking) into cred_op_impl below.
-//   +0   table   CRED_SLOTS x CRED_STRIDE
-//   +832 grants  CRED_GRANT_SLOTS x (uid+1, mask); uid+1 == 0 = free
-//   +896 groups  CRED_GROUP_SLOTS x (uid+1, n, g[4])
-//   +1152 tty    CRED_TTY_AREAS x (CRED_STRIDE entry + valid word): the
+//   +0                table   CRED_SLOTS x CRED_STRIDE
+//   +CRED_GRANTS_OFF  grants  CRED_GRANT_SLOTS x (uid+1, mask); uid+1 == 0 = free
+//   +CRED_GROUPS_OFF  groups  CRED_GROUP_SLOTS x (uid+1, n, g[4])
+//   +CRED_TTY_OFF tty CRED_TTY_AREAS x (CRED_STRIDE entry + valid word): the
 //                console shell task's identity per terminal (tty0 UART,
 //                tty1 HDMI keyboard) while the other terminal's line runs
 fn cred_tab() -> i64 { return cred_table_base() as i64; }
-fn cred_grants() -> i64 { return (cred_table_base() as i64) + 832; }
-fn cred_groups() -> i64 { return (cred_table_base() as i64) + 896; }
+fn cred_grants() -> i64 { return (cred_table_base() as i64) + CRED_GRANTS_OFF; }
+fn cred_groups() -> i64 { return (cred_table_base() as i64) + CRED_GROUPS_OFF; }
 
 fn cred_slot() -> u32 {
   let t: u32 = current_task_get();
-  return if t < (16 as u32) { t } else { 16 as u32 };
+  return if t < TASK_SLOTS_U { t } else { TASK_SLOTS_U };
 }
 fn cred_entry(slot: u32) -> i64 { return cred_tab() + (slot as i64) * CRED_STRIDE; }
 
 fn cred_current_uid() -> u32 { return mmio_read_u32(cred_entry(cred_slot())); }
 fn cred_current_gid() -> u32 { return mmio_read_u32(cred_entry(cred_slot()) + 4); }
 const CRED_TTY_AREAS: u32 = 2;
-fn cred_tty_area(t: u32) -> i64 { return (cred_table_base() as i64) + 1152 + (t as i64) * 52; }
+fn cred_tty_area(t: u32) -> i64 { return (cred_table_base() as i64) + CRED_TTY_OFF + (t as i64) * 52; }
 // uid saved for terminal t (UID_NOBODY if it never ran)
 fn cred_tty_uid(t: u32) -> u32 {
   if t >= CRED_TTY_AREAS { return UID_NOBODY; }
   return if mmio_read_u32(cred_tty_area(t) + 48) == (1 as u32) { mmio_read_u32(cred_tty_area(t)) } else { UID_NOBODY };
 }
-// 2026-12-05: privilege-raising lockdown (cred_op_impl): word +1280 in the
+// 2026-12-05: privilege-raising lockdown (cred_op_impl): word CRED_LOCK_OFF in the
 // read-only credential page, set once before multitasking
-fn cred_locked() -> bool { return mmio_read_u32(cred_table_base() as i64 + 1280) == (1 as u32); }
+fn cred_locked() -> bool { return mmio_read_u32(cred_table_base() as i64 + CRED_LOCK_OFF) == (1 as u32); }
 fn cred_lockdown() -> i64 { return cred_op(8 as u32, 0 as u32, 0 as u32); }
 const CRED_AUTH_TASK_SHELL: u32 = 5;
 const CRED_AUTH_TASK_SSHD: u32 = 13;
@@ -133,7 +140,7 @@ fn cred_in_group(gid: u32) -> bool {
 // a new task starts with its creator's credentials (called by task_create)
 fn cred_inherit(slot: u32) -> i64 { return cred_op(3 as u32, slot, 0 as u32); }
 fn cred_inherit_raw(slot: u32) -> i64 {
-  if slot >= (16 as u32) { return 0; }
+  if slot >= TASK_SLOTS_U { return 0; }
   let src: i64 = cred_entry(cred_slot());
   let dst: i64 = cred_entry(slot);
   for k from 0 to 8 { let _ = mmio_write_u32(dst + (k as i64) * 4, mmio_read_u32(src + (k as i64) * 4)); }
@@ -171,7 +178,7 @@ fn cred_op_impl(op: u32, a: u32, b: u32) -> i64 {
   }
   if op == (8 as u32) {
     // lockdown: set once, just before multitasking; can never be cleared
-    return mmio_write_u32(cred_table_base() as i64 + 1280, 1 as u32);
+    return mmio_write_u32(cred_table_base() as i64 + CRED_LOCK_OFF, 1 as u32);
   }
   if op == (1 as u32) {
     let old: u32 = cred_current_uid();

@@ -133,7 +133,10 @@ def main() -> int:
         for _ in range(10):
             if "BOUND" in cmd("ifconfig", b"BOUND", 15):
                 break
-        import qemu_devkey_stub; qemu_devkey_stub.provision_stub(cmd)   # secrets need a device key (2026-12-04)
+        def more(sec):
+            m0 = len(state["buf"]); pump(sec)
+            return state["buf"][m0:].decode(errors="replace")
+        import qemu_devkey_stub; qemu_devkey_stub.provision_stub(cmd, more=more)   # secrets need a device key (2026-12-04)
         cmd("tlsd keygen", b"tlsd pubkey ", 60)
         pump(3)
         board_pub = re.search(r"tlsd pubkey ([0-9A-Fa-f]{64})", state["buf"].decode(errors="replace")).group(1).lower()

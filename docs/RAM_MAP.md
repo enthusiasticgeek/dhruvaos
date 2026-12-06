@@ -5,7 +5,7 @@
 | 0x00000000-0x000FFFFF | vectors, stage0 at 0x8000 (boot only) | section 0, code |
 | 0x00100000-0x001FFFFF | boot page tables | section 1 |
 | 0x00200000-0x004FFFFF | kernel code + rodata (linker ASSERT: <= 0x500000) | sections 2-4, code, cached |
-| 0x00500000-0x005FFFFF | .data/.bss/heap/boot stacks (linker ASSERT: <= 0x600000), guard pages | section 5, coarse table |
+| 0x00500000-0x005FFFFF | .data/.bss/boot stacks, MMU tables (.kpriv), credentials (.kuro) (linker ASSERT: <= 0x600000), guard pages. The heap left this section 2026-12-05 | section 5, coarse table |
 | 0x00600000-0x006CFFFF | DharaFS directory index (kernel/fs/state/dirindex_state.vani) | sections 6-9, RW, non-cacheable |
 | 0x006D0000-0x006D0813 | SD write diagnostics: `sdmb trace` SDEDM transition capture, per-fill-SWI masked-time stats (kernel_main.vani SDTR) | " |
 | 0x006D0814-0x006D0FFF | free | " |
@@ -26,6 +26,10 @@
 | 0x009F0000-0x009FFFFF | BLACKBOX interrupt ring (survives watchdog reset) | section 9: never cached (`MEM_PERSIST_*`) |
 | 0x00A00000-0x018FFFFF | per-task stack domains, 1 MB each | sections 10-24 |
 | 0x01900000-0x019FFFFF | DMA pool (`MEM_DMA_POOL_*`, `dma_alloc_coherent`): USB DMA scratch + RX ring, HID poller DMA buffers, DMA-UART control block, mailbox bounce buffer | section 25, never cached |
+| 0x01A00000-0x01AFFFFF | **guard section** (unmapped): a run off the end of the DMA pool or before the heap faults | none |
+| 0x01B00000-(+CONFIG_HEAP_MB) | **kernel heap** (`MEM_HEAP_BASE`, 32 MB on rpi1: 0x01B00000-0x03AFFFFF), never-free bump allocator (`dhruva_alloc_bytes`, zeroes on allocation). Whole sections, RW, never executable, write-back cached; a section is split into 4 KB pages (pool in .kpriv) when a guard page is installed in it (`mmu_guard_page_install`). Checked at boot (aligned, below `MEM_RAM_END`, nothing else mapped there) | sections 27.. (cache_policy.vani `mem_heap_map`) |
+| heap end-(+1 MB) | guard section (unmapped): heap overrun faults, `incident` names it | none |
+| up to 0x1BFFFFFF | free (~370 MB with a 32 MB heap): planned arenas, DMA pool v2, camera frame pool (docs/ISOLATION_AND_MEMORY_PLAN.md) | unmapped |
 | 0x1C000000-0x1FFFFFFF | VideoCore RAM: framebuffer (allocated by the GPU, released by `ui display off`) | sections 448-511, RW, non-cacheable |
 | 0x20000000-0x20FFFFFF | peripherals | device |
 

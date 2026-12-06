@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Run the QEMU regression suite in parallel.
+
+Each test boots its own QEMU (single-threaded emulation, mostly waiting),
+so running them one after another left most of the PC idle: ~45 minutes
+for the full suite (2026-12-06). This runs N at a time, longest first, and
+prints one line per test plus the failing checks.
+
+Every test uses its own temp directory and its own fixed host ports
+(sshd 22222/22224, heap soak 22223, tcpsink 5555, kernelupload 4433, stage0
+OTA 4434, NTP 12301/12302/12311), so they can run side by side. A new test
+with a fixed host port must not reuse one of these.
+
+Usage:
+  python3 test/run_qemu_suite.py                 # full suite, 3 at a time
+  python3 test/run_qemu_suite.py --quick         # smoke tier (~5 min) while iterating
+  python3 test/run_qemu_suite.py -j 2 --logs DIR qemu_sshd_test qemu_time_test
+Exit status 0 only if every selected test passed. Run the full suite before
+a commit that changes the kernel; --quick is for the edit-build loop.
+"""
+import argparse
+import concurrent.futures
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# (test, extra args after the ELF, minutes measured 2026-12-06 with -j 3) --
+# ordered longest first so the long ones do not end up running alone.
+TESTS = [
+    ("qemu_heap_soak_test", [], 18.2),   # 5 min alone; slowest under parallel load (SSH rounds)
+    ("qemu_dharafs_compact_crash_test", [], 6.4),
+    ("phase4_milestone", [], 4.0),
+    ("qemu_gpio_test", [], 3.9),
+    ("qemu_time_test", [], 3.5),
+    ("qemu_dharafs_index_eviction_test", [], 1.1),
+    ("qemu_media_crypto_test", [], 2.6),
+    ("qemu_ui_hid_test", [], 1.8),
+    ("qemu_console_login_test", [], 1.8),
+    ("qemu_security_test", [], 1.7),
+    ("qemu_stage0_ota_test", ["build/stage0.img"], 1.5),
+    ("qemu_kernel_upload_net_test", [], 1.4),
+    ("qemu_critconfig_cache_test", [], 1.4),
+    ("qemu_boot_count_test", [], 1.3),
+    ("qemu_protect_test", [], 1.3),
+    ("qemu_devkey_test", [], 1.0),
+    ("qemu_sd_multiblock_test", [], 1.0),
+    ("qemu_sshd_test", [], 1.0),
+    ("qemu_shell_input_queue_test", [], 0.9),
+    ("qemu_tcpsink_test", [], 0.6),
+    ("qemu_stage0_fallback_test", [], 0.3),
+]
+# fast, broad: boot + shell + SD/DharaFS + security + network/SSH
+QUICK = {"phase4_milestone", "qemu_shell_input_queue_test", "qemu_boot_count_test",
+         "qemu_security_test", "qemu_protect_test", "qemu_sshd_test", "qemu_tcpsink_test"}
+
+
+def run_one(name, extra, elf, logdir, timeout_s):
+    if name == "qemu_stage0_fallback_test":
+        argv = ["build/stage0.elf", "build/dhruva_real_hw.img"]
+    else:
+        argv = [elf] + extra
+    log = os.path.join(logdir, name + ".log")
+    t0 = time.time()
+    with open(log, "wb") as f:
+        try:
+            rc = subprocess.run([sys.executable, os.path.join("test", name + ".py")] + argv, cwd=ROOT,
+                                stdout=f, stderr=subprocess.STDOUT, timeout=timeout_s,
+                                env=dict(os.environ, DHRUVA_TEST_TMP=tempfile.mkdtemp(prefix=name + "_"))).returncode
+        except subprocess.TimeoutExpired:
+            rc = 124
+    took = time.time() - t0
+    text = open(log, errors="replace").read()
+    fails = [l for l in text.splitlines() if l.startswith("[FAIL]")]
+    return name, rc, took, fails, log
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("tests", nargs="*", help="test names (default: all, or the --quick tier)")
+    ap.add_argument("-j", "--jobs", type=int, default=3, help="tests at a time (default 3: leaves a core for the host side)")
+    ap.add_argument("--quick", action="store_true", help="smoke tier only")
+    ap.add_argument("--elf", default="build/dhruva.elf")
+    ap.add_argument("--logs", default=None, help="directory for per-test logs (default: a new temp dir)")
+    ap.add_argument("--timeout", type=int, default=1200, help="seconds per test (default 1200)")
+    a = ap.parse_args()
+
+    sel = [t for t in TESTS if (not a.tests or t[0] in a.tests or t[0] + ".py" in a.tests) and (not a.quick or t[0] in QUICK)]
+    unknown = set(x.removesuffix(".py") for x in a.tests) - set(t[0] for t in TESTS)
+    if unknown:
+        print("unknown test(s): " + ", ".join(sorted(unknown)))
+        return 2
+    logdir = a.logs or tempfile.mkdtemp(prefix="qemu_suite_")
+    os.makedirs(logdir, exist_ok=True)
+    # the stage0 fallback test boots the raw kernel image: keep it current
+    subprocess.run(["arm-none-eabi-objcopy", "-O", "binary", a.elf, "build/dhruva_real_hw.img"], cwd=ROOT, check=True)
+    print(f"{len(sel)} tests, {a.jobs} at a time, logs in {logdir}", flush=True)
+    t0 = time.time()
+    results = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=a.jobs) as ex:
+        futs = [ex.submit(run_one, n, e, a.elf, logdir, a.timeout) for n, e, _ in sel]
+        for fu in concurrent.futures.as_completed(futs):
+            name, rc, took, fails, log = fu.result()
+            results.append((name, rc))
+            print(f"{'PASS' if rc == 0 else 'FAIL'} {name} rc={rc} {took / 60:.1f} min", flush=True)
+            for l in fails[:6]:
+                print("     " + l, flush=True)
+    bad = [n for n, rc in results if rc != 0]
+    print(f"{len(results) - len(bad)}/{len(results)} passed in {(time.time() - t0) / 60:.1f} min" + (": FAILED " + " ".join(bad) if bad else ""))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

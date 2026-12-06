@@ -146,7 +146,7 @@ def step(name, line, expected, timeout=20, attempts=3):
 results = []
 
 try:
-    ok = read_until("PASS", timeout=60)
+    ok = read_until("\r\nPASS\r\n", timeout=60)   # the standalone boot-complete line, not a self-test "(PASS)"
     results.append(("boot reaches PASS", ok))
 
     step("ls shows /config/mode", "ls", "/config/mode")

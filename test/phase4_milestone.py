@@ -137,12 +137,19 @@ SETTLE_S = 14  # inter-command delay; a 6s value missed the final "eval"
 # already uses) instead of a blind, boot-time-blind sleep, so this harness
 # stays correct regardless of how boot time changes in the future.
 BOOT_READY_TIMEOUT_S = 90
+BOOT_MARKER = b"\r\nPASS\r\n"   # the standalone boot-complete line, see _wait_for_boot_ready
 
 
 def _wait_for_boot_ready(proc: "subprocess.Popen[bytes]", timeout_s: float) -> bytes:
+    # The boot-complete marker is the standalone `PASS` line (uart_putc
+    # sends "\r\n" for every "\n"). A bare "PASS" substring also matches
+    # the self-test "(PASS)" lines; 2026-12-06 the heap guard self-test
+    # printed one before dharafs_init, so every test started typing into a
+    # half-booted kernel (recovery not even started). Same bug and fix as
+    # wifikey_upload.py's 2026-10-10 note.
     buf = b""
     deadline = time.time() + timeout_s
-    while b"PASS" not in buf:
+    while BOOT_MARKER not in buf:
         remaining = deadline - time.time()
         if remaining <= 0:
             break

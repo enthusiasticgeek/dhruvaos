@@ -54,7 +54,8 @@ def main():
     q = subprocess.Popen([p4.QEMU_BIN, "-M", p4.MACHINE, "-nographic", "-kernel", elf,
                           "-drive", f"file={sd},if=sd,format=raw,cache=writethrough",
                           "-device", "usb-net,netdev=n0",
-                          "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{PORT}-:22"],
+                          "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{PORT}-:22"]
+                         + (["-object", f"filter-dump,id=fd0,netdev=n0,file={os.environ['SOAK_PCAP']}"] if os.environ.get("SOAK_PCAP") else []),
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     buf = p4._wait_for_boot_ready(q, p4.BOOT_READY_TIMEOUT_S)
     buf = p4._wait_for_recovery_complete(q, buf, p4.BOOT_READY_TIMEOUT_S)
@@ -94,7 +95,7 @@ def main():
              *extra, "root@127.0.0.1", *args]
         r = subprocess.run(c, input=stdin, capture_output=True, text=True, timeout=300, env=env,
                            stdin=None if stdin is not None else subprocess.DEVNULL)
-        return r.returncode, r.stdout
+        return r.returncode, r.stdout + ("\n---stderr---\n" + r.stderr[-600:] if r.returncode != 0 else "")
 
     def heap():
         out = cmd("heap", "allocations:", 20)
@@ -108,11 +109,21 @@ def main():
                             ("write /soak.txt hello", "\n"), ("cat /soak.txt", "hello"), ("rm /soak.txt", "\n"),
                             ("logout", "logged out"), (f"login root {PW}", "login ok"),
                             ("login root wrongpass1", "incorrect"), (f"login root {PW}", "login ok"),
-                            ("ping 10.0.2.2", "\n")]:
+                            ("ping 10.0.2.2", "dhruva#")]:   # wait for the prompt: until then the ping holds the network (the SSH step after it used to race it)
             cmd(line, until, 60)
         rc, so = ssh("id")
         rc2, so2 = ssh(stdin="who\nid\nlogout\n", extra=("-tt",))
-        return rc == 0 and "uid=0" in so and "uid=0" in so2
+        good = rc == 0 and "uid=0" in so and "uid=0" in so2
+        if not good:
+            print(f"    round failed: ssh id rc={rc} out={so.strip()[-500:]!r}; pty rc={rc2} out={so2.strip()[-120:]!r}")
+            print("    tasks now:\n      " + "\n      ".join(cmd("tasks", "mutex 3", 20).splitlines()[-30:]))
+            if os.environ.get("SOAK_GUESTLOG"):
+                with lock:
+                    open(os.environ["SOAK_GUESTLOG"], "wb").write(state["buf"])
+            with lock:
+                tail = state["buf"][-2500:].decode(errors="replace")
+            print("    guest log tail:\n      " + "\n      ".join(l for l in tail.splitlines()[-25:] if l.strip()))
+        return good
 
     try:
         cmd("", "zz", 3)

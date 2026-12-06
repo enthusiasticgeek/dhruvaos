@@ -2420,7 +2420,7 @@ scheduler_ready_count:
     mov r3, #0                     /* r3 = count */
     mov r9, #0                     /* r9 = task index */
 srq_loop:
-    cmp r9, #16                    /* MAX_TASKS */
+    cmp r9, #CONFIG_MAX_TASKS      /* task slots (board config, build.sh -D) */
     bge srq_done
     cmp r9, #3                     /* skip idle (index 3) -- see comment above */
     beq srq_next

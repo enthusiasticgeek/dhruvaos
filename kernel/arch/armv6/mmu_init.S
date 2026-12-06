@@ -980,8 +980,11 @@ mmu_init_domain_outer_done:
  * even though this runs many times during boot (once per task stack)
  * -- only the one page being newly guarded could possibly have a
  * stale, now-wrong TLB entry from its previous (valid, RW) mapping. */
-.global mmu_guard_page_install
-mmu_guard_page_install:
+/* 2026-12-05: section-5 half only; the portable entry
+ * mmu_guard_page_install (cache_policy.vani) dispatches here for
+ * 0x00500000-0x005FFFFF and splits heap sections itself. */
+.global mmu_guard_page_install_s5
+mmu_guard_page_install_s5:
     sub r1, r0, #0x00500000   /* 2026-11-26: Section 5 (was 4, TASK #352) -- see mmu_init */
     lsr r1, r1, #12
     ldr r2, =mmu_l2_table_data
@@ -1172,6 +1175,20 @@ kmem_range:
     bx lr
 
 /* u32 mmu_l2_data_table_addr(void): section 5's coarse table */
+/* 2026-12-05: coarse (L2) tables for splitting heap sections into 4 KB
+ * pages when a guard page is installed in one -- one per heap MB, so the
+ * pool can never run out. In .kpriv: user mode cannot touch page tables. */
+.section ".kpriv", "aw", %nobits
+.align 10
+mmu_l2_heap_pool:
+    .space (CONFIG_HEAP_MB * 1024)
+.text
+.global mmu_l2_heap_pool_addr
+mmu_l2_heap_pool_addr:
+    ldr r0, =mmu_l2_heap_pool
+    bx lr
+.ltorg
+
 .global mmu_l2_data_table_addr
 mmu_l2_data_table_addr:
     ldr r0, =mmu_l2_table_data
@@ -1189,7 +1206,10 @@ cred_table_base:
 .align 5
 .global cred_table_storage
 cred_table_storage:
-    .space 2048   /* table 17x48 @0, grants 64 @832, group lists 192 @896 */
+    /* (CONFIG_MAX_TASKS + 1) x 48-byte credential entries, then grants,
+     * group lists, terminal save areas and the lockdown word (< 1 KB):
+     * core/cred.vani computes the offsets from the same count */
+    .space ((CONFIG_MAX_TASKS + 1) * 48 + 1024)
 .section ".text"
 
 /* D-cache off without losing the running code's own dirty stack lines:
