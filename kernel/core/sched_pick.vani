@@ -108,6 +108,17 @@ static sched_budget_win: [u8; TASK_TABLE_BYTES];      // tick the current window
 static sched_budget_thr: [u8; TASK_TABLE_BYTES];      // 1 = demoted until the window ends
 static sched_budget_events: [u8; TASK_TABLE_BYTES];   // times it was demoted
 static sched_budget_any: [u8; 4];       // number of tasks currently demoted
+// 2026-12-06: which tasks are demoted (a bit per task) and where the
+// expiry check left off -- expiry looks at two demoted tasks per tick
+// instead of scanning every slot (constant time, docs/HARD_REALTIME_PLAN.md)
+static SB_DEMOTED: [u8; TASK_SET_BYTES];
+static SB_CURSOR: [u8; 4];
+#[inline]
+fn sb_mark(t: u32, on: bool) -> i64 {
+  let a: i64 = wrapping_add(SB_DEMOTED, (((t & TASK_IDX_MASK) >> (5 as u32)) as i64) << 2);
+  let bit: u32 = (1 as u32) << (t & (31 as u32));
+  return mmio_write_u32(a, if on { mmio_read_u32(a) | bit } else { mmio_read_u32(a) & (bit ^ (0xFFFFFFFF as u32)) });
+}
 #[inline]
 fn sp_budget_charge(cur: u32, tick: u32) -> i64 {
   let lim: u32 = sp_word(sched_budget_ticks, cur);
@@ -119,6 +130,8 @@ fn sp_budget_charge(cur: u32, tick: u32) -> i64 {
     let _ = mmio_write_u32(sp_addr(sched_budget_used, cur), 0 as u32);
     let _ = mmio_write_u32(sp_addr(sched_budget_win, cur), tick);
     let _ = mmio_write_u32(sp_addr(sched_budget_thr, cur), 0 as u32);
+    let _ = sb_mark(cur, false);
+    let _ = rq_relevel(cur);
   }
   let used: u32 = wrapping_add(sp_word(sched_budget_used, cur), 1 as u32);
   let _ = mmio_write_u32(sp_addr(sched_budget_used, cur), used);
@@ -126,21 +139,31 @@ fn sp_budget_charge(cur: u32, tick: u32) -> i64 {
     let _ = mmio_write_u32(sp_addr(sched_budget_thr, cur), 1 as u32);
     let _ = mmio_write_u32(sp_addr(sched_budget_events, cur), wrapping_add(sp_word(sched_budget_events, cur), 1 as u32));
     let _ = mmio_write_u32(sched_budget_any, wrapping_add(mmio_read_u32(sched_budget_any), 1 as u32));
+    let _ = sb_mark(cur, true);
+    let _ = rq_relevel(cur);
   }
   return 0;
 }
 // demoted tasks whose window has ended get their priority back (they may
-// not have run since, so the charge path above would not see it)
+// not have run since, so the charge path above would not see it).
+// 2026-12-06: two demoted tasks per tick, round robin over the demoted set
+// (was a scan of every slot while any task was demoted). A window that
+// ended is noticed within (demoted tasks / 2) ticks.
 #[inline]
 fn sp_budget_expire(tick: u32) -> i64 {
   if mmio_read_u32(sched_budget_any) == (0 as u32) { return 0; }
-  for i from 0 to TASK_SLOTS {
-    let t: u32 = i as u32;
-    if (sp_word(sched_budget_thr, t) != (0 as u32)) && (wrapping_sub(tick, sp_word(sched_budget_win, t)) >= sp_word(sched_budget_period, t)) {
-      let _ = mmio_write_u32(sp_addr(sched_budget_thr, t), 0 as u32);
-      let _ = mmio_write_u32(sp_addr(sched_budget_used, t), 0 as u32);
-      let _ = mmio_write_u32(sp_addr(sched_budget_win, t), tick);
-      let _ = mmio_write_u32(sched_budget_any, wrapping_sub(mmio_read_u32(sched_budget_any), 1 as u32));
+  for k from 0 to 2 {
+    let t: u32 = bits_next_after(SB_DEMOTED, mmio_read_u32(SB_CURSOR));
+    if t != RQ_NONE {
+      let _ = mmio_write_u32(SB_CURSOR, t);
+      if (sp_word(sched_budget_thr, t) != (0 as u32)) && (wrapping_sub(tick, sp_word(sched_budget_win, t)) >= sp_word(sched_budget_period, t)) {
+        let _ = mmio_write_u32(sp_addr(sched_budget_thr, t), 0 as u32);
+        let _ = mmio_write_u32(sp_addr(sched_budget_used, t), 0 as u32);
+        let _ = mmio_write_u32(sp_addr(sched_budget_win, t), tick);
+        let _ = mmio_write_u32(sched_budget_any, wrapping_sub(mmio_read_u32(sched_budget_any), 1 as u32));
+        let _ = sb_mark(t, false);
+        let _ = rq_relevel(t);
+      }
     }
   }
   return 0;
@@ -162,16 +185,53 @@ fn sp_aged_prio(t: u32) -> i32 {
 }
 
 
+// The scheduler's decision, called by the asm scheduler_pick_next with
+// IRQ+FIQ masked. 2026-12-06: the constant-time picker (core/sched_rq.vani)
+// by default; `sched picker linear` selects the original linear one.
 #[no_mangle]
 #[no_heap]
-#[bounded_stack(bytes = 256)]
-// 2026-12-05: 30000 -> 76000 cycles for CONFIG_MAX_TASKS = 64: the picker
-// is linear in the slot count (~1150 estimated cycles per slot over its
-// passes). The estimate is the static worst case; a board configured with
-// more slots fails this check at build time, forcing a re-audit (or a
-// priority-bitmap picker) instead of silently stretching the tick.
-#[wcet(cycles = 76000)]
+// 2026-12-06: + the ready-queue update (core/sched_rq.vani); the per-task gate (task_stack_depth_check.py) still checks the real stacks
+#[bounded_stack(bytes = 448)]
+#[wcet(cycles = 80000)]
 fn sched_pick_next() -> u32 {
+  // an if-expression: the WCET check takes the larger branch
+  return if mmio_read_u32(SCHED_PICKER) == (0 as u32) { sched_pick_o1() } else { sched_pick_linear() };
+}
+
+// Constant time in the number of task slots: the ready queues and the
+// timeout list do the searching (core/sched_rq.vani). What remains linear:
+// waking the tasks whose deadline is this tick (bounded by how many there
+// are) and, only while some task is demoted, the budget-expiry scan.
+#[no_heap]
+// 2026-12-06: + the ready-queue update (core/sched_rq.vani); the per-task gate (task_stack_depth_check.py) still checks the real stacks
+#[bounded_stack(bytes = 352)]
+#[wcet(cycles = 60000)]
+fn sched_pick_o1() -> u32 {
+  let tick_u: u32 = mmio_read_u32(tick_count);
+  let cur: u32 = mmio_read_u32(current_task) & TASK_IDX_MASK;
+  let _ = mmio_write_u32(sp_addr(task_run_ticks_table, cur),
+                         wrapping_add(sp_word(task_run_ticks_table, cur), 1 as u32));
+  let _ = sp_budget_charge(cur, tick_u);
+  let _ = sp_budget_expire(tick_u);
+  let _ = rq_timeouts(tick_u);
+  let best: u32 = rq_choose(cur, tick_u);
+  if best != cur {
+    let _ = mmio_write_u32(rr_slice_start_tick, tick_u);    // its quantum starts now
+    let _ = mmio_write_u32(context_switch_count, wrapping_add(mmio_read_u32(context_switch_count), 1 as u32));
+  }
+  let _ = mmio_write_u32(current_task, best);
+  let _ = mmio_write_u32(rq_t(RQ_SINCE, best), tick_u);     // its wait restarts
+  let _ = mmio_write_u32(sp_addr(ready_wait_ticks_table, best), 0 as u32);
+  return best;
+}
+
+// 2026-12-05: 30000 -> 76000 cycles for CONFIG_MAX_TASKS = 64: linear in
+// the slot count (~1150 estimated cycles per slot over its passes).
+#[no_heap]
+// 2026-12-06: + the ready-queue update (core/sched_rq.vani); the per-task gate (task_stack_depth_check.py) still checks the real stacks
+#[bounded_stack(bytes = 384)]
+#[wcet(cycles = 76000)]
+fn sched_pick_linear() -> u32 {
   let tick_u: u32 = mmio_read_u32(tick_count);
   let tick: i32 = tick_u as i32;
   let cur: u32 = mmio_read_u32(current_task) & TASK_IDX_MASK;   // always < 16; the mask makes it provable
@@ -271,6 +331,8 @@ fn sched_budget_set(t: u32, budget_ticks: u32, period_ticks: u32) -> i64 {
   let _ = mmio_write_u32(sp_addr(sched_budget_used, t), 0 as u32);
   let _ = mmio_write_u32(sp_addr(sched_budget_win, t), mmio_read_u32(tick_count));
   let _ = mmio_write_u32(sp_addr(sched_budget_thr, t), 0 as u32);
+  let _ = sb_mark(t, false);
+  let _ = rq_relevel(t);
   let _ = cpu_restore_if(tok);
   return 0;
 }

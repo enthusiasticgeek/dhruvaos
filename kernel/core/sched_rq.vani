@@ -1,0 +1,347 @@
+// kernel/core/sched_rq.vani -- constant-time ready queues and the timeout
+// list (docs/HARD_REALTIME_PLAN.md step 1, 2026-12-06).
+//
+// The per-task tables (eff_prio_table, sleep_until_table, the budget and
+// ceiling tables) stay the single source of truth. These structures are
+// derived from them, so the scheduler can choose the next task without
+// looking at every slot:
+//
+//   RQ_MAP      a ready bitmap per priority level (32 levels x
+//               TASK_SET_WORDS words): bit t set = task t is ready there
+//   RQ_SUMMARY  bit L set = level L has a ready task
+//   RQ_CURSOR   per level: the task picked there last (round robin)
+//   TO_*        tasks sleeping until a deadline, sorted by deadline; the
+//               tick only looks at the head
+//
+// Every place that changes a task's state tells the queues, masked:
+//   rq_wake(t)    became ready (woken, handed a mutex, deadline reached)  O(1)
+//   rq_block(t)   blocked without a deadline (mutex)                       O(1)
+//   rq_relevel(t) priority / ceiling / budget demotion changed            O(1)
+//   rq_sync(t)    anything else, or going to sleep until a deadline: the
+//                 timeout-list insert walks the list (bounded by the number
+//                 of sleepers), paid by the task going to sleep in its own
+//                 syscall. The tick pays only for tasks whose deadline came.
+//
+// A periodic check (rq_check, from task_e) rebuilds the expected state
+// from the tables and compares; any difference is counted, reported by
+// `sched` and repaired, so a missed update cannot leave a task stranded
+// for longer than one task_e pass.
+//
+// Priority levels: an effective priority p in 0..31 is level p; anything
+// above 31 (only in self-tests) is clamped to 31. 255 = free slot, never
+// queued. A task demoted by its CPU budget (and not holding a ceiling)
+// queues at the idle task's level, as the linear picker treats it.
+
+const RQ_LEVELS: u32 = 32;
+const RQ_NONE: u32 = 0xFF;
+
+static RQ_MAP: [u8; RQ_MAP_BYTES];
+static RQ_SUMMARY: [u8; 4];
+static RQ_CURSOR: [u8; 128];                // 32 levels x u32
+static RQ_LVL: [u8; TASK_TABLE_BYTES];      // per task: level + 1 while queued, 0 if not
+static RQ_SINCE: [u8; TASK_TABLE_BYTES];    // per task: tick it became ready (or was last picked)
+static TO_NEXT: [u8; TASK_TABLE_BYTES];     // timeout list links (RQ_NONE = end)
+static TO_PREV: [u8; TASK_TABLE_BYTES];
+static TO_IN: [u8; TASK_TABLE_BYTES];       // 1 = in the timeout list
+static TO_HEAD: [u8; 4];                    // RQ_NONE = empty
+// +0 initialised, +4 consistency checks run, +8 mismatches found (and
+// repaired), +12 last mismatching task, +16 timeout-list walks (inserts)
+static RQ_STAT: [u8; 32];
+
+#[inline]
+fn rq_t(table: i64, t: u32) -> i64 { return wrapping_add(table, ((t & TASK_IDX_MASK) as i64) << 2); }
+#[inline]
+fn rq_word(level: u32, w: u32) -> i64 { return wrapping_add(RQ_MAP, ((wrapping_add(wrapping_mul(level & (31 as u32), TASK_SET_WORDS as u32), w)) as i64) << 2); }
+
+// The level task t should be queued at if ready, or RQ_NONE (free slot).
+#[inline]
+fn rq_level_of(t: u32) -> u32 {
+  let e: u32 = mmio_read_u32(rq_t(eff_prio_table, t));
+  if e == (255 as u32) { return RQ_NONE; }
+  let lvl: u32 = if (mmio_read_u32(rq_t(sched_budget_thr, t)) != (0 as u32)) && (mmio_read_u32(rq_t(ceiling_depth_table, t)) == (0 as u32)) {
+    mmio_read_u32(rq_t(eff_prio_table, SCHED_IDLE_TASK))
+  } else { e };
+  return if lvl >= RQ_LEVELS { RQ_LEVELS - (1 as u32) } else { lvl };
+}
+
+#[inline]
+fn rq_queued(t: u32) -> bool { return mmio_read_u32(rq_t(RQ_LVL, t)) != (0 as u32); }
+
+fn rq_insert(t: u32, lvl: u32) -> i64 {
+  let w: u32 = (t & TASK_IDX_MASK) >> (5 as u32);
+  let a: i64 = rq_word(lvl, w);
+  let _ = mmio_write_u32(a, mmio_read_u32(a) | ((1 as u32) << (t & (31 as u32))));
+  let _ = mmio_write_u32(RQ_SUMMARY, mmio_read_u32(RQ_SUMMARY) | ((1 as u32) << lvl));
+  return mmio_write_u32(rq_t(RQ_LVL, t), wrapping_add(lvl, 1 as u32));
+}
+
+fn rq_remove(t: u32) -> i64 {
+  let l1: u32 = mmio_read_u32(rq_t(RQ_LVL, t));
+  if l1 == (0 as u32) { return 0; }
+  let lvl: u32 = wrapping_sub(l1, 1 as u32);
+  let w: u32 = (t & TASK_IDX_MASK) >> (5 as u32);
+  let a: i64 = rq_word(lvl, w);
+  let _ = mmio_write_u32(a, mmio_read_u32(a) & (((1 as u32) << (t & (31 as u32))) ^ (0xFFFFFFFF as u32)));
+  let any: u32 = 0 as u32;
+  for k from 0 to TASK_SET_WORDS { any = any | mmio_read_u32(rq_word(lvl, k as u32)); }
+  if any == (0 as u32) {
+    let _ = mmio_write_u32(RQ_SUMMARY, mmio_read_u32(RQ_SUMMARY) & (((1 as u32) << lvl) ^ (0xFFFFFFFF as u32)));
+  }
+  return mmio_write_u32(rq_t(RQ_LVL, t), 0 as u32);
+}
+
+// ---- timeout list (sorted by deadline, relative to now) -----------------
+
+fn to_remove(t: u32) -> i64 {
+  if mmio_read_u32(rq_t(TO_IN, t)) == (0 as u32) { return 0; }
+  let n: u32 = mmio_read_u32(rq_t(TO_NEXT, t));
+  let p: u32 = mmio_read_u32(rq_t(TO_PREV, t));
+  if p == RQ_NONE { let _ = mmio_write_u32(TO_HEAD, n); } else { let _ = mmio_write_u32(rq_t(TO_NEXT, p), n); }
+  if n != RQ_NONE { let _ = mmio_write_u32(rq_t(TO_PREV, n), p); }
+  return mmio_write_u32(rq_t(TO_IN, t), 0 as u32);
+}
+
+// insert t (deadline in sleep_until_table) keeping the list in deadline
+// order; ties go after existing entries (FIFO among equal deadlines)
+fn to_insert(t: u32, tick: u32) -> i64 {
+  let rel: i32 = wrapping_sub(mmio_read_u32(rq_t(sleep_until_table, t)), tick) as i32;
+  let prev: u32 = RQ_NONE;
+  let cur: u32 = mmio_read_u32(TO_HEAD);
+  let done: bool = false;
+  for k from 0 to TASK_SLOTS {          // at most every other task is ahead of it
+    if !done {
+      if cur == RQ_NONE {
+        done = true;
+      } else {
+        let r2: i32 = wrapping_sub(mmio_read_u32(rq_t(sleep_until_table, cur)), tick) as i32;
+        if r2 > rel {
+          done = true;
+        } else {
+          prev = cur;
+          cur = mmio_read_u32(rq_t(TO_NEXT, cur));
+        }
+      }
+    }
+  }
+  let _ = mmio_write_u32(rq_t(TO_PREV, t), prev);
+  let _ = mmio_write_u32(rq_t(TO_NEXT, t), cur);
+  if prev == RQ_NONE { let _ = mmio_write_u32(TO_HEAD, t); } else { let _ = mmio_write_u32(rq_t(TO_NEXT, prev), t); }
+  if cur != RQ_NONE { let _ = mmio_write_u32(rq_t(TO_PREV, cur), t); }
+  let _ = mmio_write_u32(RQ_STAT + 16, wrapping_add(mmio_read_u32(RQ_STAT + 16), 1 as u32));
+  return mmio_write_u32(rq_t(TO_IN, t), 1 as u32);
+}
+
+// ---- the one entry point every state change uses -------------------------
+
+// Recompute task t's place from the tables: ready (queued at its level),
+// sleeping until a deadline (timeout list), blocked or free (neither).
+// Masked context.
+fn rq_sync(t: u32) -> i64 {
+  if t >= TASK_SLOTS_U { return 0; }
+  let was_queued: bool = rq_queued(t);
+  let _ = rq_remove(t);
+  let _ = to_remove(t);
+  let lvl: u32 = rq_level_of(t);
+  if lvl == RQ_NONE { return 0; }
+  let su: u32 = mmio_read_u32(rq_t(sleep_until_table, t));
+  if su == SLEEP_BLOCKED { return 0; }
+  let tick: u32 = mmio_read_u32(tick_count);
+  if sched_until_ready(su, tick) {
+    if !was_queued { let _ = mmio_write_u32(rq_t(RQ_SINCE, t), tick); }
+    return rq_insert(t, lvl);
+  }
+  return to_insert(t, tick);
+}
+
+// ---- O(1) state changes (interrupt and syscall paths) --------------------
+
+// t became ready (woken, handed a mutex, deadline reached): off the
+// timeout list, onto its level. O(1).
+fn rq_wake(t: u32) -> i64 {
+  if t >= TASK_SLOTS_U { return 0; }
+  let _ = to_remove(t);
+  if rq_queued(t) { return 0; }
+  let lvl: u32 = rq_level_of(t);
+  if lvl == RQ_NONE { return 0; }
+  let _ = mmio_write_u32(rq_t(RQ_SINCE, t), mmio_read_u32(tick_count));
+  return rq_insert(t, lvl);
+}
+
+// t blocked (mutex, wait without a deadline): off both. O(1).
+fn rq_block(t: u32) -> i64 {
+  if t >= TASK_SLOTS_U { return 0; }
+  let _ = to_remove(t);
+  return rq_remove(t);
+}
+
+// t's level may have changed (priority inheritance, a ceiling, a budget
+// demotion): if it is queued, move it. O(1).
+fn rq_relevel(t: u32) -> i64 {
+  if (t >= TASK_SLOTS_U) || (!rq_queued(t)) { return 0; }
+  let lvl: u32 = rq_level_of(t);
+  if wrapping_add(lvl, 1 as u32) == mmio_read_u32(rq_t(RQ_LVL, t)) { return 0; }
+  let _ = rq_remove(t);
+  if lvl == RQ_NONE { return 0; }
+  return rq_insert(t, lvl);
+}
+
+fn rq_rebuild_all() -> i64 {
+  for k from 0 to RQ_MAP_BYTES { if (k % 4) == 0 { let _ = mmio_write_u32(RQ_MAP + (k as i64), 0 as u32); } }
+  let _ = mmio_write_u32(RQ_SUMMARY, 0 as u32);
+  let _ = mmio_write_u32(TO_HEAD, RQ_NONE);
+  for i from 0 to TASK_SLOTS {
+    let _ = mmio_write_u32(rq_t(RQ_LVL, i as u32), 0 as u32);
+    let _ = mmio_write_u32(rq_t(TO_IN, i as u32), 0 as u32);
+  }
+  for i2 from 0 to TASK_SLOTS { let _ = rq_sync(i2 as u32); }
+  return mmio_write_u32(RQ_STAT, 1 as u32);
+}
+
+// Wake every task whose deadline has come (the tick; masked). A woken
+// task's sleep_until becomes SLEEP_READY: its deadline has done its job,
+// and a stale deadline can never later look like a future one.
+fn rq_timeouts(tick: u32) -> i64 {
+  for k from 0 to TASK_SLOTS {          // at most every task wakes on one tick
+    let h: u32 = mmio_read_u32(TO_HEAD);
+    if h != RQ_NONE {
+      if sched_until_ready(mmio_read_u32(rq_t(sleep_until_table, h)), tick) {
+        let _ = mmio_write_u32(rq_t(sleep_until_table, h), SLEEP_READY);
+        let _ = rq_wake(h);
+      }
+    }
+  }
+  return 0;
+}
+
+// ---- choosing ---------------------------------------------------------
+
+// The first set bit after `after` in a task bitmap at `base`
+// (TASK_SET_WORDS words), wrapping round and ending with `after` itself;
+// RQ_NONE if no bit is set. O(TASK_SET_WORDS): 2 words at 64 slots.
+fn bits_next_after(base: i64, after: u32) -> u32 {
+  let start: u32 = wrapping_add(after, 1 as u32) & TASK_IDX_MASK;
+  let sw: u32 = start >> (5 as u32);
+  let sb: u32 = start & (31 as u32);
+  // bits at or above `start` in its word, then the following words...
+  for k from 0 to TASK_SET_WORDS {
+    let w: u32 = (wrapping_add(sw, k as u32)) % (TASK_SET_WORDS as u32);
+    let bits: u32 = mmio_read_u32(wrapping_add(base, (w as i64) << 2));
+    let m: u32 = if k == 0 { bits & ((0xFFFFFFFF as u32) << sb) } else { bits };
+    if m != (0 as u32) { return (w << (5 as u32)) | cpu_ctz32(m); }
+  }
+  // ...then the bits below `start` in its word (the wrap)
+  let low: u32 = mmio_read_u32(wrapping_add(base, (sw as i64) << 2)) & (((1 as u32) << sb) - (1 as u32));
+  if low != (0 as u32) { return (sw << (5 as u32)) | cpu_ctz32(low); }
+  return RQ_NONE;
+}
+// the first ready task at `lvl` after `after` in slot order (round robin)
+fn rq_next_after(lvl: u32, after: u32) -> u32 { return bits_next_after(rq_word(lvl, 0 as u32), after); }
+
+fn rq_lowest(lvl: u32) -> u32 {
+  for k from 0 to TASK_SET_WORDS {
+    let bits: u32 = mmio_read_u32(rq_word(lvl, k as u32));
+    if bits != (0 as u32) { return ((k as u32) << (5 as u32)) | cpu_ctz32(bits); }
+  }
+  return RQ_NONE;
+}
+
+// The decision, same policy as the linear picker minus aging:
+//  - the running task holding a priority ceiling keeps the CPU unless a
+//    ready task has a strictly better level (then the lowest-index one);
+//  - otherwise the best level wins; the incumbent keeps the CPU while it
+//    is at that level and inside its round-robin quantum; else the next
+//    ready task after that level's cursor.
+fn rq_choose(cur: u32, tick: u32) -> u32 {
+  let summary: u32 = mmio_read_u32(RQ_SUMMARY);
+  if summary == (0 as u32) { return SCHED_IDLE_TASK; }   // cannot happen: idle is always ready
+  let top: u32 = cpu_ctz32(summary);
+  let cur_lvl1: u32 = mmio_read_u32(rq_t(RQ_LVL, cur));
+  if (cur_lvl1 != (0 as u32)) && (mmio_read_u32(rq_t(ceiling_depth_table, cur)) != (0 as u32)) {
+    if top < wrapping_sub(cur_lvl1, 1 as u32) {
+      let b: u32 = rq_lowest(top);
+      return if b == RQ_NONE { cur } else { b };
+    }
+    return cur;
+  }
+  if (cur_lvl1 == wrapping_add(top, 1 as u32))
+      && (wrapping_sub(tick, mmio_read_u32(rr_slice_start_tick)) < mmio_read_u32(rr_quantum_ticks)) {
+    return cur;
+  }
+  let ca: i64 = wrapping_add(RQ_CURSOR, (top as i64) << 2);
+  let b2: u32 = rq_next_after(top, mmio_read_u32(ca));
+  if b2 == RQ_NONE { return SCHED_IDLE_TASK; }
+  let _ = mmio_write_u32(ca, b2);
+  return b2;
+}
+
+// how long t has been ready without running, in ticks (0 if not waiting)
+fn rq_ready_wait(t: u32) -> u32 {
+  if (t >= TASK_SLOTS_U) || (!rq_queued(t)) || (t == mmio_read_u32(current_task)) { return 0 as u32; }
+  return wrapping_sub(mmio_read_u32(tick_count), mmio_read_u32(rq_t(RQ_SINCE, t)));
+}
+
+// Any task besides idle ready? (tickless idle)
+fn rq_nonidle_ready() -> bool {
+  let idle_lvl: u32 = rq_level_of(SCHED_IDLE_TASK);
+  let summary: u32 = mmio_read_u32(RQ_SUMMARY);
+  if (summary & (((1 as u32) << idle_lvl) ^ (0xFFFFFFFF as u32))) != (0 as u32) { return true; }
+  for k from 0 to TASK_SET_WORDS {
+    let bits: u32 = mmio_read_u32(rq_word(idle_lvl, k as u32));
+    let own: u32 = if (k as u32) == (SCHED_IDLE_TASK >> (5 as u32)) { (1 as u32) << (SCHED_IDLE_TASK & (31 as u32)) } else { 0 as u32 };
+    if (bits & (own ^ (0xFFFFFFFF as u32))) != (0 as u32) { return true; }
+  }
+  return false;
+}
+
+// Ticks until the earliest sleeper's deadline (0x7FFFFFFF if none).
+fn rq_next_deadline_in(tick: u32) -> u32 {
+  let h: u32 = mmio_read_u32(TO_HEAD);
+  if (mmio_read_u32(RQ_STAT) == (0 as u32)) || (h == RQ_NONE) { return 0x7FFFFFFF as u32; }
+  let d: i32 = wrapping_sub(mmio_read_u32(rq_t(sleep_until_table, h)), tick) as i32;
+  return if d <= (0 as i32) { 0 as u32 } else { d as u32 };
+}
+
+// ---- safety net ----------------------------------------------------------
+
+// Compare the queues with what the tables say, repair any difference.
+// Task context (task_e, every pass); masks for its own duration. O(slots),
+// plus a repair per mismatch -- off every real-time path.
+fn rq_check() -> i64 {
+  if mmio_read_u32(RQ_STAT) == (0 as u32) { return 0; }
+  let tok: u32 = cpu_mask_if();
+  let tick: u32 = mmio_read_u32(tick_count);
+  let bad: u32 = 0xFFFFFFFF as u32;
+  for i from 0 to TASK_SLOTS {
+    let t: u32 = i as u32;
+    let lvl: u32 = rq_level_of(t);
+    let su: u32 = mmio_read_u32(rq_t(sleep_until_table, t));
+    let want_ready: bool = (lvl != RQ_NONE) && (su != SLEEP_BLOCKED) && sched_until_ready(su, tick);
+    let want_timed: bool = (lvl != RQ_NONE) && (su != SLEEP_BLOCKED) && (!sched_until_ready(su, tick));
+    let l1: u32 = mmio_read_u32(rq_t(RQ_LVL, t));
+    let ok_ready: bool = if want_ready { l1 == wrapping_add(lvl, 1 as u32) } else { l1 == (0 as u32) };
+    // a deadline that came this very tick may still sit in the list
+    let ok_timed: bool = if want_timed { mmio_read_u32(rq_t(TO_IN, t)) == (1 as u32) } else { true };
+    if !(ok_ready && ok_timed) {
+      bad = t;
+      let _ = rq_sync(t);
+      let _ = mmio_write_u32(RQ_STAT + 8, wrapping_add(mmio_read_u32(RQ_STAT + 8), 1 as u32));
+      let _ = mmio_write_u32(RQ_STAT + 12, t);
+    }
+  }
+  let _ = mmio_write_u32(RQ_STAT + 4, wrapping_add(mmio_read_u32(RQ_STAT + 4), 1 as u32));
+  let _ = cpu_restore_if(tok);
+  return if bad == (0xFFFFFFFF as u32) { 0 } else { 1 };
+}
+
+fn rq_stat_get(i: u32) -> u32 { return mmio_read_u32(RQ_STAT + ((i & (7 as u32)) as i64) * 4); }
+
+// Which picker runs: 0 = constant time (default), 1 = the linear one
+// (`sched picker linear|o1`; the console off-switch for this change).
+static SCHED_PICKER: [u8; 4];
+fn sched_picker_get() -> u32 { return mmio_read_u32(SCHED_PICKER); }
+fn sched_picker_set(v: u32) -> i64 {
+  let tok: u32 = cpu_mask_if();
+  let _ = mmio_write_u32(SCHED_PICKER, v);
+  let _ = rq_rebuild_all();     // either way, start from a known state
+  return cpu_restore_if(tok);
+}

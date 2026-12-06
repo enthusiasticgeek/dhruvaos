@@ -120,6 +120,8 @@ def main():
              f'const TASK_SLOTS_PLUS1_X32_BYTES: i64 = {(n + 1) * 32};',
              f'const TASK_GPIO_RES_BYTES: i64 = {n * 132 * 4};',
              f'const MUTEX_WAITER_BYTES: i64 = {4 * ((n + 31) // 32) * 4};      // 4 mutexes x a bit per task',
+             f'const RQ_MAP_BYTES: i64 = {32 * ((n + 31) // 32) * 4};      // 32 priority levels x a bit per task (core/sched_rq.vani)',
+             f'const TASK_SET_BYTES: i64 = {((n + 31) // 32) * 4};          // a bit per task, in bytes',
              f'const HEAP_BYTES: i64 = {hmb << 20};          // CONFIG_HEAP_MB',
              f'const HEAP_BYTES_U: u32 = {hmb << 20};',
              f'const HEAP_SECTIONS: u32 = {hmb};            // 1 MB units (page-table split pool size)',

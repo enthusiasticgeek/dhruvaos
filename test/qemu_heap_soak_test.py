@@ -128,6 +128,7 @@ def main():
             print(f"    round failed: ssh id rc={rc} out={so.strip()[-500:]!r}; pty rc={rc2} out={so2.strip()[-120:]!r}")
             print("    tasks now:\n      " + "\n      ".join(cmd("tasks", "mutex 3", 20).splitlines()[-30:]))
             print("    netstat:\n      " + "\n      ".join(cmd("netstat", "TCP connections", 20).splitlines()[-12:]))
+            print("    sched: " + cmd("sched", "timeout inserts", 20).strip().splitlines()[-1])
             if os.environ.get("SOAK_GUESTLOG"):
                 with lock:
                     open(os.environ["SOAK_GUESTLOG"], "wb").write(state["buf"])

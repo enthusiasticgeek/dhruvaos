@@ -37,6 +37,20 @@ cpu_mask_if:
     and r0, r0, #0xC0
     bx lr
 
+/* u32 cpu_ctz32(u32 x): index of the lowest set bit, 32 if x == 0
+ * (2026-12-06, the constant-time scheduler's bitmap search). ARMv5+ CLZ
+ * on the isolated lowest bit: x & -x has one bit set; 31 - clz gives its
+ * index. Scratch r0-r1 only. */
+.global cpu_ctz32
+cpu_ctz32:
+    rsb r1, r0, #0
+    and r0, r0, r1
+    clz r0, r0
+    rsb r0, r0, #31
+    cmn r0, #1
+    moveq r0, #32
+    bx lr
+
 /* i64 cpu_restore_if(u32 token): restore the I/F bits saved by cpu_mask_if */
 .global cpu_restore_if
 cpu_restore_if:

@@ -86,7 +86,8 @@ fn sched_mutex_try_lock(id: u32) -> u32 {
 // Lock, blocking path bookkeeping (frame already saved at frame_sp).
 #[no_mangle]
 #[no_heap]
-#[bounded_stack(bytes = 192)]
+// 2026-12-06: + the ready-queue update (core/sched_rq.vani); the per-task gate (task_stack_depth_check.py) still checks the real stacks
+#[bounded_stack(bytes = 320)]
 fn sched_mutex_block(id: u32, frame_sp: u32) -> i64 {
   let cur: u32 = mmio_read_u32(current_task) & TASK_IDX_MASK;
   let owner: u32 = mmio_read_u32(sm_mslot(mutex_owner_table, id));
@@ -114,6 +115,7 @@ fn sched_mutex_block(id: u32, frame_sp: u32) -> i64 {
   let e_own_a: i64 = sm_slot(eff_prio_table, owner);
   if (e_cur as i32) < (mmio_read_u32(e_own_a) as i32) {
     let _ = mmio_write_u32(e_own_a, e_cur);
+    let _ = rq_relevel(owner);   // its queue level follows the inherited priority
   }
   let w: i64 = sm_wword(id, cur);
   let _ = mmio_write_u32(w, mmio_read_u32(w) | sm_wbit(cur));
@@ -122,6 +124,7 @@ fn sched_mutex_block(id: u32, frame_sp: u32) -> i64 {
   let _ = mmio_write_u32(sm_slot(mutex_block_start_tick_table, cur), tick);
   let _ = mmio_write_u32(sm_slot(task_heartbeat_last_tick_table, cur), tick);
   let _ = mmio_write_u32(sm_slot(sleep_until_table, cur), 0x7FFFFFFF as u32);   // until unlock wakes it
+  let _ = rq_block(cur);
   let _ = mmio_write_u32(irq_mask_start_us, timer_now_us());
   return mmio_write_u32(syscall_reschedule_count, wrapping_add(mmio_read_u32(syscall_reschedule_count), 1 as u32));
 }
@@ -130,13 +133,15 @@ fn sched_mutex_block(id: u32, frame_sp: u32) -> i64 {
 // and restores the caller's state, as the asm's mrs/cpsid/msr).
 #[no_mangle]
 #[no_heap]
-#[bounded_stack(bytes = 192)]
+// 2026-12-06: + the ready-queue update (core/sched_rq.vani); the per-task gate (task_stack_depth_check.py) still checks the real stacks
+#[bounded_stack(bytes = 352)]
 fn sched_mutex_unlock(id: u32) -> i64 {
   if id >= SCHED_MUTEXES { return 0 - 1; }
   let tok: u32 = cpu_mask_if();
   let cur: u32 = mmio_read_u32(current_task) & TASK_IDX_MASK;
   if mmio_read_u32(sm_slot(ceiling_depth_table, cur)) == (0 as u32) {
     let _ = mmio_write_u32(sm_slot(eff_prio_table, cur), mmio_read_u32(sm_slot(base_prio_table, cur)));
+    let _ = rq_relevel(cur);
   }
   let _ = mx_released(id, mmio_read_u32(sm_mslot(mutex_owner_table, id)));
   let any: u32 = 0 as u32;
@@ -168,6 +173,7 @@ fn sched_mutex_unlock(id: u32) -> i64 {
     let _ = mmio_write_u32(sm_mslot(mutex_owner_table, id), winner);
     let _ = mx_acquired(id);
     let _ = mmio_write_u32(sm_slot(sleep_until_table, winner), 0 as u32);    // ready now
+    let _ = rq_wake(winner);
     let waited: u32 = wrapping_sub(mmio_read_u32(tick_count), mmio_read_u32(sm_slot(mutex_block_start_tick_table, winner)));
     if (waited as i32) > (mmio_read_u32(mutex_wait_worst_ticks) as i32) {
       let _ = mmio_write_u32(mutex_wait_worst_ticks, waited);
