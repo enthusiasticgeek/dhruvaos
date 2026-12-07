@@ -88,6 +88,18 @@ WiFi join; seconds for ping, DNS, tcpsink).
   every SD transfer after boot must come from the task holding the
   DharaFS mutex; violations are counted and shown by `tasks`. Checked by
   qemu_sched_test and qemu_kernel_upload_net_test: 0.
+- Done: compaction runs in bursts of one-block steps, each taking and
+  releasing the DharaFS mutex and ceiling (gc_compact_burst); a full pass
+  went from about an hour to minutes.
+- Found on the board (open, pre-existing): under sustained writes the log
+  still fills. A pass compacts live records to the head and erases up to
+  the tail it started with; if anything was appended meanwhile it keeps
+  next_block where it is (the erased range becomes an unusable hole), and
+  with continuous writes there is always something. Once full, no write
+  succeeds, so compaction sees "nothing written since the last pass" and
+  stays idle: read-only until a reboot. Fix needed: compaction that
+  converges with concurrent appends (relocate the tail written during the
+  pass, then move next_block under the lock), or a circular log.
 - Next: DharaFS takes its own lock around each operation (fine-grained,
   recursive for nested calls), so no caller holds it across non-FS work;
   then remove the command-wide lock entirely.
