@@ -4094,7 +4094,7 @@ fn shell_cmd_required_cap(line_buf: mut ref i64, cmd_end: i64, line_len: i64) ->
      || shell_cmd_is(line_buf, cmd_end, "eval") || shell_cmd_is(line_buf, cmd_end, "dhdl") || shell_cmd_is(line_buf, cmd_end, "sdmb") { return CAP_SYS; }
   if (shell_cmd_is(line_buf, cmd_end, "cachectl") || shell_cmd_is(line_buf, cmd_end, "latency") || shell_cmd_is(line_buf, cmd_end, "ui") || shell_cmd_is(line_buf, cmd_end, "memprot")) && (!ro) { return CAP_SYS; }
   if shell_cmd_is(line_buf, cmd_end, "budget") && (cmd_end < line_len) { return CAP_SYS; }
-  if shell_cmd_is(line_buf, cmd_end, "sched") && (cmd_end < line_len) { return CAP_SYS; }
+  if (shell_cmd_is(line_buf, cmd_end, "sched") || shell_cmd_is(line_buf, cmd_end, "fslock")) && (cmd_end < line_len) { return CAP_SYS; }
   if shell_cmd_is(line_buf, cmd_end, "useradd") || shell_cmd_is(line_buf, cmd_end, "userdel") { return CAP_KEYS; }
   if shell_cmd_is(line_buf, cmd_end, "kernelupload") || shell_cmd_is(line_buf, cmd_end, "wifikey") { return CAP_UPDATE; }
   if (shell_cmd_is(line_buf, cmd_end, "kernelslot") || shell_cmd_is(line_buf, cmd_end, "stage0") || shell_cmd_is(line_buf, cmd_end, "kernelsig")) && (!ro) { return CAP_UPDATE; }
@@ -4135,16 +4135,19 @@ fn shell_uses_tcp_slots(line_buf: mut ref i64, ce: i64) -> bool {
 // priority-3 task for that long. Conservative list; the SD driver's lock
 // assertion (`tasks`: "lock assert") reports any SD transfer made without
 // the mutex, so a wrong entry here cannot go unnoticed.
+// `fslock wide` restores the old behaviour (every command under the lock);
+// `fslock narrow` (default) is the above. The console off-switch.
+static SHELL_FS_WIDE: [u8; 4];
 fn shell_cmd_fs_free(line_buf: mut ref i64, ce: i64, line_len: i64) -> bool {
   if (shell_word_matches(line_buf, 0, ce, "ping") == 1) || (shell_word_matches(line_buf, 0, ce, "nslookup") == 1)
      || (shell_word_matches(line_buf, 0, ce, "tcpsink") == 1) || (shell_word_matches(line_buf, 0, ce, "id") == 1)
      || (shell_word_matches(line_buf, 0, ce, "who") == 1) || (shell_word_matches(line_buf, 0, ce, "tasks") == 1)
      || (shell_word_matches(line_buf, 0, ce, "sched") == 1) || (shell_word_matches(line_buf, 0, ce, "uptime") == 1)
-     || (shell_word_matches(line_buf, 0, ce, "ifconfig") == 1) || (shell_word_matches(line_buf, 0, ce, "netstat") == 1)
-     || (shell_word_matches(line_buf, 0, ce, "eval") == 1) {
-    return true;
+     || (shell_word_matches(line_buf, 0, ce, "ifconfig") == 1) || (shell_word_matches(line_buf, 0, ce, "netstat") == 1) {
+    // (not `eval`: it borrows DharaFS's shared scratch buffers)
+    return mmio_read_u32(SHELL_FS_WIDE) == (0 as u32);
   }
-  if shell_word_matches(line_buf, 0, ce, "ntp") == 1 {
+  if (shell_word_matches(line_buf, 0, ce, "ntp") == 1) && (mmio_read_u32(SHELL_FS_WIDE) == (0 as u32)) {
     // `ntp`, `ntp sync`, `ntp kick`; `ntp servers ...` writes /config/ntp
     if ce >= line_len { return true; }
     let s1: i64 = ce + 1;
@@ -4248,6 +4251,15 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
   }
   if shell_cmd_is(line_buf, cmd_end, "tasks") {
     return shell_tasks_print();   // 2026-12-05: ps-like task and mutex state
+  }
+  if shell_cmd_is(line_buf, cmd_end, "fslock") {
+    let a1: i64 = cmd_end + 1;
+    let a1e: i64 = shell_find_space(line_buf, a1, line_len);
+    if (cmd_end < line_len) && (shell_word_matches(line_buf, a1, a1e, "wide") == 1) { let _ = mmio_write_u32(SHELL_FS_WIDE, 1 as u32); }
+    else if (cmd_end < line_len) && (shell_word_matches(line_buf, a1, a1e, "narrow") == 1) { let _ = mmio_write_u32(SHELL_FS_WIDE, 0 as u32); }
+    else if cmd_end < line_len { let _ = uart_puts("usage: fslock [wide|narrow]\n"); return 0; }
+    let _ = uart_puts(if mmio_read_u32(SHELL_FS_WIDE) == (1 as u32) { "fslock: wide -- every command holds the DharaFS mutex\n" } else { "fslock: narrow -- network/status commands run without the DharaFS mutex\n" });
+    return 0;
   }
   // 2026-12-06: `sched` -- which picker runs and the ready-queue health;
   // `sched picker linear|o1` switches (the console off-switch for the

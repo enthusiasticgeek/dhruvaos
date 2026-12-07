@@ -57,7 +57,7 @@ TESTS = [
 ]
 # tests that save the full guest console when asked (some only on failure):
 # set for every test, so a failure in a parallel run can be diagnosed
-GUESTLOG_VARS = ("SOAK_GUESTLOG", "UI_GUESTLOG", "SSHD_GUESTLOG", "PROTECT_GUESTLOG")
+GUESTLOG_VARS = ("SOAK_GUESTLOG", "UI_GUESTLOG", "SSHD_GUESTLOG", "PROTECT_GUESTLOG", "GUESTLOG_LIVE")
 # fast, broad: boot + shell + SD/DharaFS + security + network/SSH
 QUICK = {"phase4_milestone", "qemu_shell_input_queue_test", "qemu_boot_count_test",
          "qemu_security_test", "qemu_protect_test", "qemu_sshd_test", "qemu_tcpsink_test", "qemu_sched_test"}

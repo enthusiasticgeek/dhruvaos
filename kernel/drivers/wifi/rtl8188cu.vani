@@ -665,12 +665,10 @@ fn rtl8188cu_probe(devaddr: u32, mps: u32) -> i64 {
   // GPU boot firmware, docs/HARDWARE_IN_LOOP.md �4.1) -- an absent
   // file is a normal, expected, non-fatal case on any card that
   // hasn't had it loaded yet, not an error.
-  let fw_len_dharafs: i64 = rtl8188cu_load_firmware();
-  // Round 65: fall back to the fixed raw-SD-block region (see its own
-  // comment) if DharaFS has no file -- a purely additive second
-  // source for the exact same firmware, tried only when the primary
-  // DharaFS path found nothing.
-  let fw_len: i64 = if fw_len_dharafs > 0 { fw_len_dharafs } else { rtl8188cu_load_firmware_from_sd_raw() };
+  // Round 65: DharaFS file first, then the fixed raw-SD-block region.
+  // 2026-12-06: through rtl8188cu_fw_obtain -- cached after the first
+  // load, never read from storage without the DharaFS mutex.
+  let fw_len: i64 = rtl8188cu_fw_obtain();
   if fw_len <= 0 {
     let _ = uart_puts("USB: RTL8188CU firmware not found at /wifi/fw.bin or the raw-SD fallback block -- radio inert until it's loaded (see docs/HARDWARE_IN_LOOP.md)\n");
     return 0;
@@ -937,6 +935,45 @@ fn rtl_fw_header_self_test() -> i64 {
 // file-size-cap fix, same round, raised dharafs_file_max_len() to
 // 20480 specifically so this ~16KB file fits as a NORMAL DharaFS
 // file -- no separate raw-block storage mechanism needed).
+// 2026-12-06: the firmware is read from storage once, by a task holding
+// the DharaFS mutex (task_e prefetches it before the boot probe, see
+// wifi_fw_prefetch), and kept in its own buffer: a later probe -- a
+// hotplug re-enumeration, which runs under the USB host mutex -- uses the
+// copy and never touches storage. The SD lock assertion (`tasks`) caught
+// the old path: 32 raw-firmware block reads by task_e without the mutex.
+// (usb_wifi_fw_buf is also wifikey's scratch, so it cannot be the cache.)
+static RTL_FW_CACHE: [u8; 8];   // +0 buffer address, +4 length (0 = none)
+// HAL contract wifi_fw_prefetch: fill the cache from storage (caller holds
+// the DharaFS mutex, not the USB host mutex); no-op once cached.
+fn wifi_fw_prefetch() -> i64 {
+  if CONFIG_WIFI == 0 { return 0; }
+  if mmio_read_u32(RTL_FW_CACHE + 4) != (0 as u32) { return 0; }
+  return rtl8188cu_fw_obtain();
+}
+fn rtl8188cu_fw_obtain() -> i64 {
+  let fw_buf: mut ref i64 = usb_wifi_fw_buf_get();
+  let clen: i64 = mmio_read_u32(RTL_FW_CACHE + 4) as i64;
+  if clen > 0 {
+    let _ = ssh_copy(fw_buf, 0, u32_to_ptr(mmio_read_u32(RTL_FW_CACHE)), 0, clen);
+    return clen;
+  }
+  let storage_ok: bool = (mmio_read_u32(context_switch_count) == (0 as u32)) || (mutex_owner_get_at(FS_MUTEX_ID) == current_task_get());
+  if !storage_ok {
+    let _ = uart_puts("USB: RTL8188CU firmware not loaded yet and this path holds the USB host mutex without the DharaFS mutex -- not reading storage here (it loads with the next boot-time probe)\n");
+    return 0;
+  }
+  let fw_len_dharafs: i64 = rtl8188cu_load_firmware();
+  let fw_len: i64 = if fw_len_dharafs > 0 { fw_len_dharafs } else { rtl8188cu_load_firmware_from_sd_raw() };
+  if (fw_len > 0) && (fw_len <= 16384) {
+    if mmio_read_u32(RTL_FW_CACHE) == (0 as u32) {
+      let _ = mmio_write_u32(RTL_FW_CACHE, ptr_to_u32(dhruva_alloc_bytes(16384)));
+    }
+    let _ = ssh_copy(u32_to_ptr(mmio_read_u32(RTL_FW_CACHE)), 0, fw_buf, 0, fw_len);
+    let _ = mmio_write_u32(RTL_FW_CACHE + 4, fw_len as u32);
+  }
+  return fw_len;
+}
+
 fn rtl8188cu_load_firmware() -> i64 {
   let fw_buf: mut ref i64 = usb_wifi_fw_buf_get();
   let path_str: Str = "/wifi/fw.bin";

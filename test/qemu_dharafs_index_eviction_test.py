@@ -31,7 +31,23 @@ def boot(elf, sd):
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     buf = p4._wait_for_boot_ready(q, p4.BOOT_READY_TIMEOUT_S)
     buf = p4._wait_for_recovery_complete(q, buf, p4.BOOT_READY_TIMEOUT_S)
-    return q, {"buf": buf}
+    st = {"buf": buf}
+    _live_write(st, buf)
+    return q, st
+
+
+# GUESTLOG_LIVE (run_qemu_suite.py sets it per test): the guest console is
+# appended there as it arrives, so a test killed by a timeout still leaves
+# it (2026-12-06). Every boot of a test appends to the same file.
+def _live_write(st, data):
+    path = os.environ.get("GUESTLOG_LIVE")
+    if not path or not data:
+        return
+    if "live" not in st:
+        st["live"] = open(path, "ab")
+        st["live"].write(b"\n===== boot =====\n")
+    st["live"].write(data)
+    st["live"].flush()
 
 
 def make_cmd(q, st):
@@ -44,6 +60,7 @@ def make_cmd(q, st):
                 if not ch:
                     return False
                 st["buf"] += ch
+                _live_write(st, ch)
                 if until in st["buf"][since:]:
                     return True
         return False
