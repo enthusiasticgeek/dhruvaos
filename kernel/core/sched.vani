@@ -1437,6 +1437,41 @@ fn task_d() -> i64 {
 static TE_MAINT_SKIPS: [u8; 4];
 fn task_e_maint_skips() -> u32 { return mmio_read_u32(TE_MAINT_SKIPS); }
 
+
+// 2026-12-06 (docs/HARD_REALTIME_PLAN.md step 2): compaction in bounded
+// steps. dharafs_compact handles one log block per call (that bound is what
+// keeps the DharaFS mutex and the priority ceiling short); each step here
+// takes and releases both, so a priority-2 contender waits at most one
+// block step and priority 0-1 tasks never wait. A burst runs steps until a
+// time budget is spent (30 ms; 200 ms when the log is over 3/4 full or a
+// pass is under way), the pass finishes, recovery or maintenance needs the
+// card, or a hard step cap. One call per task_e pass made a full pass over
+// the log take an hour, so sustained writes filled the log and every write
+// failed until a reboot (found on the board, 2026-12-06).
+const GC_BURST_US: u32 = 30000;
+const GC_BURST_URGENT_US: u32 = 200000;
+static GC_BURST_STAT: [u8; 8];   // +0 steps run, +4 bursts
+fn gc_burst_stat(i: u32) -> u32 { return mmio_read_u32(GC_BURST_STAT + ((i & (1 as u32)) as i64) * 4); }
+fn gc_compact_burst(buf: mut ref i64, path_buf: mut ref i64, data_buf: mut ref i64, urgent: bool) -> i64 {
+  let budget: u32 = if urgent { GC_BURST_URGENT_US } else { GC_BURST_US };
+  let t0: u32 = timer_now_us();
+  let _ = mmio_write_u32(GC_BURST_STAT + 4, wrapping_add(mmio_read_u32(GC_BURST_STAT + 4), 1 as u32));
+  let more: bool = true;
+  for k from 0 to 2048 {
+    if more && (wrapping_sub(timer_now_us(), t0) < budget) && (dharafs_recovery_active_get() == (0 as u32))
+       && (maintenance_mode_is_active() == (0 as u32)) {
+      let _ = fs_lock();
+      let _ = dhruva_prio_lock(2);
+      let _ = dharafs_compact(buf, path_buf, data_buf);
+      more = (dharafs_compact_get_resume_block() != (0 as u32)) || (dharafs_gc_get_erase_cursor() != (0 as u32));
+      let _ = dhruva_prio_unlock(3);
+      let _ = fs_unlock();
+      let _ = mmio_write_u32(GC_BURST_STAT, wrapping_add(mmio_read_u32(GC_BURST_STAT), 1 as u32));
+    }
+  }
+  return 0;
+}
+
 // Task #5: GC/compaction, running as its own dedicated best-effort
 // task -- priority 3 (below every hard-RT task, above idle; see
 // context_switch.S's start_multitasking comment for the reserved-band
@@ -1675,7 +1710,9 @@ fn task_e() -> i64 {
     if dharafs_recovery_active_get() == (1 as u32) {
       let _ = dharafs_recovery_scan_continue(gc_buf, dharafs_recovery_scan_budget_us());
     } else {
-    let _ = dharafs_compact(compact_buf, compact_path_buf, compact_data_buf);
+    // 2026-12-06: compaction runs in gc_compact_burst below, one block per
+    // locked step (it was one call -- one block -- per task_e pass: a full
+    // pass over the log took an hour, so sustained writes filled the log)
     let gc_mode_len: i64 = dharafs_read("/config/mode", gc_buf);
     if gc_log == 1 {
       let _ = uart_puts("GC: compaction pass, /config/mode = \"");
@@ -1697,6 +1734,7 @@ fn task_e() -> i64 {
     let gc_dharafs_t1: u32 = timer_now_us();
     let _ = dhruva_prio_unlock(3);
     let _ = fs_unlock();
+    let _ = gc_compact_burst(compact_buf, compact_path_buf, compact_data_buf, gc_urgent == 1);
     if gc_log == 1 {
       let _ = uart_puts("GC: left DharaFS critical section, eff_prio=");
       let _ = uart_put_hex32(current_eff_prio());
