@@ -4938,7 +4938,16 @@ fn dharafs_compact_note_fail(blk: i64, why: i64) -> i64 {
   return 0;
 }
 
+// 2026-12-06: compaction diagnostics (`diagnose`): +0 calls, +4 the last
+// call's outcome (1 index incomplete -> skipped, 2 log too short, 3
+// already clean, 4 erase step, 5 scanned), +8 calls skipped as index-
+// incomplete. A board whose log filled while compaction never ran (every
+// write failing) printed nothing to say why.
+static GC_DIAG: [u8; 16];
+fn dharafs_gc_diag_get(i: u32) -> u32 { return mmio_read_u32(GC_DIAG + ((i & (3 as u32)) as i64) * 4); }
+fn gc_diag_note(outcome: u32) -> i64 { return mmio_write_u32(GC_DIAG + 4, outcome); }
 fn dharafs_compact(buf: mut ref i64, path_buf: mut ref i64, data_buf: mut ref i64) -> i64 {
+  let _ = mmio_write_u32(GC_DIAG, wrapping_add(mmio_read_u32(GC_DIAG), 1 as u32));
   // 2026-11-27: liveness below is dharafs_find_latest_block_raw(path) == blk.
   // That is only trustworthy -- and only bounded in cost -- with a COMPLETE
   // directory index: an incomplete one turns every miss into a full log
@@ -4947,6 +4956,8 @@ fn dharafs_compact(buf: mut ref i64, path_buf: mut ref i64, data_buf: mut ref i6
   // dead. No new pass starts without a complete index; an erase phase
   // already in progress (liveness already decided) may finish.
   if (dharafs_dirindex_complete_get() != (1 as u32)) && (dharafs_gc_get_erase_cursor() == (0 as u32)) && (dharafs_compact_get_resume_block() == (0 as u32)) {
+    let _ = gc_diag_note(1 as u32);
+    let _ = mmio_write_u32(GC_DIAG + 8, wrapping_add(mmio_read_u32(GC_DIAG + 8), 1 as u32));
     return 0;
   }
   // Round B: the scan phase below already finished (cleanly) on a
@@ -4960,6 +4971,7 @@ fn dharafs_compact(buf: mut ref i64, path_buf: mut ref i64, data_buf: mut ref i6
   // log currently looks.
   let erase_cursor: u32 = dharafs_gc_get_erase_cursor();
   if erase_cursor != (0 as u32) {
+    let _ = gc_diag_note(4 as u32);
     let erase_target: i64 = dharafs_compact_get_pass_target() as i64;
     let erase_step_result: i64 = dharafs_gc_erase_range_step(buf, erase_cursor as i64, erase_target);
     if erase_step_result < 0 {
@@ -5072,6 +5084,7 @@ fn dharafs_compact(buf: mut ref i64, path_buf: mut ref i64, data_buf: mut ref i6
   let resume_block: u32 = dharafs_compact_get_resume_block();
   if resume_block == (0 as u32) {
     if (current_next_block - log_start) < (4 as u32) {
+      let _ = gc_diag_note(2 as u32);
       return 0;
     }
     // 2026-11-28: nothing written since the last pass left the log fully
@@ -5079,8 +5092,10 @@ fn dharafs_compact(buf: mut ref i64, path_buf: mut ref i64, data_buf: mut ref i6
     // full log scan + checkpoint write every task_e iteration, ~every 5 s
     // on real HW, reclaiming nothing -- needless SD wear.)
     if (dharafs_compact_clean_valid_get() == (1 as u32)) && (dharafs_compact_clean_seq_get() == dharafs_state_get_next_seq()) {
+      let _ = gc_diag_note(3 as u32);
       return 0;
     }
+    let _ = gc_diag_note(5 as u32);
   }
 
   // Round 77: docs/RTOS_GAP_ANALYSIS.md's own "dharafs_compact() has
