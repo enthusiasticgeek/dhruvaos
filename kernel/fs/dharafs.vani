@@ -3231,7 +3231,104 @@ fn dharafs_recovery_scan_continue(buf: mut ref i64, budget_us: u32) -> i64 {
 // Str form to hand over; there's no vani-level operation that builds
 // one from arbitrary bytes, same reasoning as every other raw-buffer
 // gap this project has hit at its extern "C" boundaries).
+// 2026-12-07: writer-assisted compaction (hard real-time plan step 2).
+// A background cleaner alone can always be outrun: on the board a steady
+// SSH write load filled the 7600-block log while task_e (10 s cadence,
+// urgent only past 75%) scanned it, and every write then failed. Writers
+// now pay for reclamation, as log-structured file systems and flash
+// translation layers do (foreground GC): once the log is over half full,
+// every append is followed by GC_ASSIST_PER_BLOCK compaction steps per
+// block it appended (one step = one block scanned or erased), and a
+// failed append (log full) by GC_ASSIST_ON_FULL steps.
+// Why it converges: a pass over U used blocks costs about 2U steps, so
+// writers append at most 2U/8 = U/4 blocks meanwhile, plus extensions
+// shrinking by 2/8 each -- about C/6 in all from a half-full start, well
+// inside the free half. Cost per write is bounded: at most GC_ASSIST_MAX
+// one-block steps, and none below half full.
+// Runs only when the caller holds the DharaFS mutex (shell, sshd, task_e):
+// the compaction buffers are shared with task_e's bursts, and the crash
+// and boot paths (no mutex) never pay. Compaction itself relocates through
+// dharafs_append_raw_relocate, so this never nests.
+const GC_ASSIST_PER_BLOCK: i64 = 8;
+const GC_ASSIST_ON_FULL: i64 = 64;
+const GC_ASSIST_MAX: i64 = 256;
+// +0 compaction buf, +4 path buf, +8 data buf (task_e's, set once), +12 running
+static GC_ASSIST: [u8; 16];
+// +0 steps run by writers, +4 appends that paid, +8 failed appends that
+// paid, +12 steps owed by kernel-log appends (paid by the next writer)
+static GC_ASSIST_STAT: [u8; 16];
+fn dharafs_gc_assist_bufs_set(buf: mut ref i64, path_buf: mut ref i64, data_buf: mut ref i64) -> i64 {
+  let _ = mmio_write_u32(GC_ASSIST + 4, ptr_to_u32(path_buf));
+  let _ = mmio_write_u32(GC_ASSIST + 8, ptr_to_u32(data_buf));
+  let _ = mmio_write_u32(GC_ASSIST, ptr_to_u32(buf));
+  return 0;
+}
+fn dharafs_gc_assist_stat(off: i64) -> u32 { return mmio_read_u32(GC_ASSIST_STAT + off); }
+fn dharafs_log_over_half() -> bool {
+  let start: u32 = dharafs_state_get_log_start();
+  let used: u32 = dharafs_state_get_next_block() - start;
+  let cap: u32 = (dharafs_log_max_blk() as u32) - start;
+  return (used * (2 as u32)) > cap;
+}
+fn dharafs_gc_assist(steps_owed: i64, full: bool) -> i64 {
+  if mmio_read_u32(GC_ASSIST) == (0 as u32) { return 0; }
+  if mmio_read_u32(GC_ASSIST + 12) != (0 as u32) { return 0; }
+  if fs_held_get(current_task_get()) != (1 as u32) { return 0; }
+  if dharafs_recovery_active_get() != (0 as u32) { return 0; }
+  let owed: i64 = if steps_owed > GC_ASSIST_MAX { GC_ASSIST_MAX } else { steps_owed };
+  let _ = mmio_write_u32(GC_ASSIST + 12, 1 as u32);
+  let buf: mut ref i64 = u32_to_ptr(mmio_read_u32(GC_ASSIST));
+  let pb: mut ref i64 = u32_to_ptr(mmio_read_u32(GC_ASSIST + 4));
+  let db: mut ref i64 = u32_to_ptr(mmio_read_u32(GC_ASSIST + 8));
+  let go: bool = true;
+  let n: i64 = 0;
+  for k from 0 to GC_ASSIST_MAX {
+    if go && ((k as i64) < owed) {
+      let _ = dharafs_compact(buf, pb, db);
+      n = n + 1;
+      // stop when no pass is running: this call finalized one, or found
+      // nothing to reclaim (the first call starts a pass when one is due)
+      go = (dharafs_compact_get_resume_block() != (0 as u32)) || (dharafs_gc_get_erase_cursor() != (0 as u32));
+    }
+  }
+  let _ = mmio_write_u32(GC_ASSIST + 12, 0 as u32);
+  let _ = mmio_write_u32(GC_ASSIST_STAT, wrapping_add(mmio_read_u32(GC_ASSIST_STAT), n as u32));
+  let o: i64 = if full { 8 } else { 4 };
+  let _ = mmio_write_u32(GC_ASSIST_STAT + o, wrapping_add(mmio_read_u32(GC_ASSIST_STAT + o), 1 as u32));
+  return n;
+}
 fn dharafs_append_raw(path_buf: mut ref i64, path_len: i64, data_buf: mut ref i64, data_len: i64, owner_uid: u32, owner_gid: u32, mode: u32) -> i64 {
+  let before: u32 = dharafs_state_get_next_block();
+  let r: i64 = dharafs_append_raw_body(path_buf, path_len, data_buf, data_len, owner_uid, owner_gid, mode);
+  if dharafs_log_over_half() {
+    let after: u32 = dharafs_state_get_next_block();
+    let grew: i64 = if after > before { (after - before) as i64 } else { 0 };
+    let debt: i64 = mmio_read_u32(GC_ASSIST_STAT + 12) as i64;
+    if r == 0 {
+      let owed: i64 = grew * GC_ASSIST_PER_BLOCK + debt;
+      if owed > 0 && (dharafs_gc_assist(owed, false) > 0) { let _ = mmio_write_u32(GC_ASSIST_STAT + 12, 0 as u32); }
+    } else {
+      let _ = dharafs_gc_assist(GC_ASSIST_ON_FULL, true);
+    }
+  } else {
+    let _ = mmio_write_u32(GC_ASSIST_STAT + 12, 0 as u32);
+  }
+  return r;
+}
+// Appends from the kernel log path, which can run deep inside other work
+// (a USB probe flushing kernlog with the USB mutex held): no compaction
+// inline -- its steps become debt that the next assisting append pays.
+fn dharafs_append_raw_deferred(path_buf: mut ref i64, path_len: i64, data_buf: mut ref i64, data_len: i64, owner_uid: u32, owner_gid: u32, mode: u32) -> i64 {
+  let before: u32 = dharafs_state_get_next_block();
+  let r: i64 = dharafs_append_raw_body(path_buf, path_len, data_buf, data_len, owner_uid, owner_gid, mode);
+  let after: u32 = dharafs_state_get_next_block();
+  if (r == 0) && (after > before) && dharafs_log_over_half() {
+    let d: u32 = mmio_read_u32(GC_ASSIST_STAT + 12) + (after - before) * (GC_ASSIST_PER_BLOCK as u32);
+    let _ = mmio_write_u32(GC_ASSIST_STAT + 12, if d > (4096 as u32) { 4096 as u32 } else { d });
+  }
+  return r;
+}
+fn dharafs_append_raw_body(path_buf: mut ref i64, path_len: i64, data_buf: mut ref i64, data_len: i64, owner_uid: u32, owner_gid: u32, mode: u32) -> i64 {
   if path_len <= 0 {
     return 1; // reserved as the continuation-block sentinel, see
               // dharafs_init's own header comment -- a genuine empty path
@@ -4944,6 +5041,9 @@ fn dharafs_compact_note_fail(blk: i64, why: i64) -> i64 {
 // incomplete. A board whose log filled while compaction never ran (every
 // write failing) printed nothing to say why.
 static GC_DIAG: [u8; 16];
+// +0 the running extension's start block (0 = not extending), +4 extensions
+static GC_EXT: [u8; 8];
+fn dharafs_gc_extensions() -> u32 { return mmio_read_u32(GC_EXT + 4); }
 fn dharafs_gc_diag_get(i: u32) -> u32 { return mmio_read_u32(GC_DIAG + ((i & (3 as u32)) as i64) * 4); }
 fn gc_diag_note(outcome: u32) -> i64 { return mmio_write_u32(GC_DIAG + 4, outcome); }
 fn dharafs_compact(buf: mut ref i64, path_buf: mut ref i64, data_buf: mut ref i64) -> i64 {
@@ -4976,6 +5076,7 @@ fn dharafs_compact(buf: mut ref i64, path_buf: mut ref i64, data_buf: mut ref i6
     let erase_step_result: i64 = dharafs_gc_erase_range_step(buf, erase_cursor as i64, erase_target);
     if erase_step_result < 0 {
       let _ = uart_puts("DharaFS compact: erase phase ABANDONED -- nothing reclaimed this pass\n");
+      let _ = mmio_write_u32(GC_EXT, 0 as u32);
       // Abandon this pass entirely -- log_start was never advanced for
       // this pass, so a future fresh pass naturally retries the same
       // region from scratch. Same posture the scan phase's own
@@ -5034,9 +5135,27 @@ fn dharafs_compact(buf: mut ref i64, path_buf: mut ref i64, data_buf: mut ref i6
     // does happen to reach the real tail, shrinks it for real then.
     let write_cursor_final: u32 = dharafs_gc_get_write_cursor();
     let real_next_block_now: u32 = dharafs_state_get_next_block();
-    if erase_target == (real_next_block_now as i64) {
-      let _ = dharafs_state_set(write_cursor_final, dharafs_state_get_next_seq());
+    if erase_target != (real_next_block_now as i64) {
+      // 2026-12-07: records were appended during the pass. Extend it over
+      // exactly what was appended ([erase_target, next_block)): relocate the
+      // live records there into the erased range above write_cursor_final,
+      // erase from the extension's start (what lies below is erased
+      // already), and finalize when an extension ends with nothing new.
+      // Each extension covers only what the previous one let through, so
+      // compaction converges while writes continue. (Before: next_block
+      // stayed put, the erased range became an unusable hole, and the pass
+      // still marked the log clean -- under steady writes the log filled
+      // and every write failed until a reboot. Found on the board.)
+      let _ = dharafs_compact_set_resume_block(erase_target as u32);
+      let _ = dharafs_compact_set_pass_target(real_next_block_now);
+      let _ = dharafs_compact_set_failed(0 as u32);
+      let _ = dharafs_gc_set_erase_cursor(0 as u32);
+      let _ = mmio_write_u32(GC_EXT, erase_target as u32);
+      let _ = mmio_write_u32(GC_EXT + 4, wrapping_add(mmio_read_u32(GC_EXT + 4), 1 as u32));
+      return 0;
     }
+    let _ = dharafs_state_set(write_cursor_final, dharafs_state_get_next_seq());
+    let _ = mmio_write_u32(GC_EXT, 0 as u32);
     let _ = dharafs_badblock_bitmap_persist(1 as u32);
     let _ = dharafs_suspect_table_persist();
     let _ = dharafs_ecc_cache_flush();
@@ -5377,9 +5496,14 @@ fn dharafs_compact(buf: mut ref i64, path_buf: mut ref i64, data_buf: mut ref i6
       // deliberately NOT reset here -- the erase phase still needs
       // them (as its own target and starting cursor respectively).
       let _ = dharafs_gc_set_write_cursor(write_cursor as u32);
-      let _ = dharafs_gc_set_erase_cursor(write_cursor as u32);
+      // 2026-12-07: an extension erases from its own start -- below it is
+      // erased already (re-erasing it would make every extension cost a
+      // full pass, and compaction would never catch up with writes)
+      let floor: u32 = mmio_read_u32(GC_EXT);
+      let _ = dharafs_gc_set_erase_cursor(if (write_cursor as u32) > floor { write_cursor as u32 } else { floor });
       let _ = dharafs_compact_set_resume_block(0 as u32);
     } else {
+      let _ = mmio_write_u32(GC_EXT, 0 as u32);
       // A failure anywhere in the scan -- abandon this pass entirely,
       // same as the pre-Round-B design already did: log_start was
       // never touched, so a future fresh pass naturally retries the
@@ -7207,13 +7331,13 @@ fn dharafs_log_append_raw(name_buf: mut ref i64, name_len: i64, record_buf: mut 
     if log_path_len < 0 {
       return 0 - 1; // log name too long once combined with the file suffix
     }
-    let write_status: i64 = dharafs_append_raw(log_path_buf, log_path_len, record_buf, record_len, owner_uid, owner_gid, mode);
+    let write_status: i64 = dharafs_append_raw_deferred(log_path_buf, log_path_len, record_buf, record_len, owner_uid, owner_gid, mode);
     if write_status != 0 {
       return write_status;
     }
     let _ = buf_write_u32(header_data, 0 as u32, new_index);
     let _ = buf_write_u32(header_data, 4 as u32, record_len as u32);
-    let header_write_status: i64 = dharafs_append_raw(header_buf, header_len, header_data, 8, owner_uid, owner_gid, mode);
+    let header_write_status: i64 = dharafs_append_raw_deferred(header_buf, header_len, header_data, 8, owner_uid, owner_gid, mode);
 
     // Round 66: GC the oldest generation now that the new file AND its
     // header are both safely durable -- reclaiming before the header
@@ -7262,13 +7386,13 @@ fn dharafs_log_append_raw(name_buf: mut ref i64, name_len: i64, record_buf: mut 
     j = j + 1;
   }
   let combined_len: i64 = existing_len + record_len;
-  let write_status2: i64 = dharafs_append_raw(log_path_buf, log_path_len, combined_buf, combined_len, owner_uid, owner_gid, mode);
+  let write_status2: i64 = dharafs_append_raw_deferred(log_path_buf, log_path_len, combined_buf, combined_len, owner_uid, owner_gid, mode);
   if write_status2 != 0 {
     return write_status2;
   }
   let _ = buf_write_u32(header_data, 0 as u32, current_index);
   let _ = buf_write_u32(header_data, 4 as u32, combined_len as u32);
-  return dharafs_append_raw(header_buf, header_len, header_data, 8, owner_uid, owner_gid, mode);
+  return dharafs_append_raw_deferred(header_buf, header_len, header_data, 8, owner_uid, owner_gid, mode);
 }
 
 fn dharafs_log_append(name: Str, line: Str) -> i64 {
