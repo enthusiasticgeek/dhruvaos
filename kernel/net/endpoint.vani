@@ -45,7 +45,7 @@ const NETEP_PROTO_UDP: u32 = 17;
 static NETEP_TAB: [u8; 256];
 static NETEP_CUR: [u8; TASK_TABLE_BYTES];      // per task: current endpoint id + 1 (0 none)
 static NETEP_SCR: [u8; TASK_TABLE_BYTES];      // per task: full-size pull buffer (lazy)
-static NETEP_STAT: [u8; 16];                   // +0 unmatched oversize drops, +4 binds refused
+static NETEP_STAT: [u8; 16];                   // +0 unmatched oversize drops, +4 binds refused, +8 waits
 
 fn netep_r(ep: u32, off: i64) -> u32 { return mmio_read_u32(NETEP_TAB + (ep as i64) * NETEP_E + off); }
 fn netep_w(ep: u32, off: i64, v: u32) -> i64 { return mmio_write_u32(NETEP_TAB + (ep as i64) * NETEP_E + off, v); }
@@ -130,9 +130,11 @@ fn netep_bind(proto: u32, port: u32) -> i64 {
   if ep >= 0 { let _ = netep_cur_set(me, wrapping_add(ep as u32, 1 as u32)); }
   else { let _ = mmio_write_u32(NETEP_STAT + 4, wrapping_add(mmio_read_u32(NETEP_STAT + 4), 1 as u32)); }
   let _ = dhruva_crit_exit(crit);
+  // 2026-12-07: queue memory from the NET arena (core/arena.vani). With
+  // the budget spent the endpoint still binds but queues nothing (frames
+  // for it are dropped and counted) -- the rest of the kernel is unaffected
   if (ep >= 0) && (netep_r(ep as u32, 20) == (0 as u32)) {
-    let qb: mut ref i64 = dhruva_alloc_bytes((NETEP_QSLOTS * NETEP_SLOT) as i64);
-    let _ = netep_w(ep as u32, 20, ptr_to_u32(qb));
+    let _ = netep_w(ep as u32, 20, arena_alloc(ARENA_NET, (NETEP_QSLOTS * NETEP_SLOT) as i64));
   }
   return ep;
 }
@@ -187,8 +189,56 @@ fn netep_enqueue(ep: u32, f: mut ref i64, n: i64) -> i64 {
     let _ = netep_w(ep, 16, cnt + (1 as u32));
     let _ = netep_w(ep, 28, wrapping_add(netep_r(ep, 28), 1 as u32));
   }
+  let owner: u32 = netep_r(ep, 4);
   let _ = dhruva_crit_exit(crit);
+  // 2026-12-07 (hard real-time step 3): the owner may be asleep in
+  // netep_wait_ms -- wake it now instead of at its next poll
+  if (r == 0) && (owner != current_task_get()) { let _ = dhruva_wake_task(owner); }
   return r;
+}
+
+// 2026-12-07 (hard real-time step 3): wait for network input instead of
+// polling on a short timer. Returns at once when a frame is already queued
+// for the caller. Otherwise it sleeps until woken or ms elapse, whichever
+// comes first. Woken by:
+//  - netep_enqueue, when another task pulls a frame for one of the
+//    caller's endpoints;
+//  - the receive interrupt, when the device has an interrupt-driven
+//    receive queue (usb_rxq_on_get) and the foreground-wake slot is free:
+//    the caller takes it for the wait and gives it back only if it is
+//    still the holder (tlsd may take it meanwhile).
+// The wait is capped at 100 ms with the interrupt, and 20 ms without it
+// (QEMU's USB Ethernet: nothing to wake us, so the old poll). Callers time
+// out by a deadline (timer_now_us), never by counting wakeups.
+fn netep_wait_ms(ms: i64) -> i64 {
+  let me: u32 = current_task_get();
+  if (me as i64) >= TASK_SLOTS { let _ = task_sleep_ms(if ms < 20 { ms } else { 20 }); return 0; }
+  if netep_queued_for(me) { return 0; }
+  let irq: bool = usb_rxq_on_get() != (0 as u32);
+  let claimed: bool = false;
+  if irq {
+    let crit: u32 = dhruva_crit_enter();
+    if usb_rxq_fg_task_get() == (0xFF as u32) { let _ = usb_rxq_fg_task_set(me); claimed = true; }
+    let _ = dhruva_crit_exit(crit);
+  }
+  let cap: i64 = if claimed { 100 } else { 20 };
+  let _ = task_sleep_ms(if ms < cap { ms } else { cap });
+  if claimed {
+    let crit2: u32 = dhruva_crit_enter();
+    if usb_rxq_fg_task_get() == me { let _ = usb_rxq_fg_task_set(0xFF as u32); }
+    let _ = dhruva_crit_exit(crit2);
+  }
+  let _ = mmio_write_u32(NETEP_STAT + 8, wrapping_add(mmio_read_u32(NETEP_STAT + 8), 1 as u32));
+  return 0;
+}
+
+fn netep_queued_for(me: u32) -> bool {
+  let e: u32 = 0 as u32;
+  while e < NETEP_MAX {
+    if (netep_r(e, 0) != (0 as u32)) && (netep_r(e, 4) == me) && (netep_r(e, 16) > (0 as u32)) { return true; }
+    e = e + (1 as u32);
+  }
+  return false;
 }
 
 // Pop the oldest queued frame of ep into out if it fits. -1: none (or the
@@ -238,13 +288,13 @@ fn netep_any_bound() -> bool {
 
 // The caller's full-size pull buffer (a small caller buffer must not make
 // another endpoint's frame too big to keep).
-fn netep_scratch(me: u32) -> mut ref i64 {
+// 2026-12-07: from the NET arena; 0 when its budget is spent.
+fn netep_scratch_addr(me: u32) -> u32 {
   let o: i64 = (me as i64) * 4;
   if mmio_read_u32(NETEP_SCR + o) == (0 as u32) {
-    let b: mut ref i64 = dhruva_alloc_bytes(1516);
-    let _ = mmio_write_u32(NETEP_SCR + o, ptr_to_u32(b));
+    let _ = mmio_write_u32(NETEP_SCR + o, arena_alloc(ARENA_NET, 1516));
   }
-  return u32_to_ptr(mmio_read_u32(NETEP_SCR + o));
+  return mmio_read_u32(NETEP_SCR + o);
 }
 
 // netif_recv_frame's body (see the header). Returns the frame length, or
@@ -257,7 +307,9 @@ fn netep_recv(out_buf: mut ref i64, max_len: i64) -> i64 {
   let q: i64 = netep_pop_mine(me, out_buf, max_len);
   if q > 0 { return q; }
   let small: bool = max_len < 1514;
-  let buf: mut ref i64 = if small { netep_scratch(me) } else { out_buf };
+  let scr: u32 = if small { netep_scratch_addr(me) } else { 0 as u32 };
+  if small && (scr == (0 as u32)) { return netif_recv_frame_dev(out_buf, max_len); }   // NET arena spent: the direct path
+  let buf: mut ref i64 = if small { u32_to_ptr(scr) } else { out_buf };
   let k: i64 = 0;
   while k < NETEP_PULL_MAX {
     let n: i64 = netif_recv_frame_dev(buf, 1514);

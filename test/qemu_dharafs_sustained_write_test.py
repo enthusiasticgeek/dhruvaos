@@ -29,10 +29,12 @@ import qemu_dharafs_index_eviction_test as ev  # noqa: E402
 FILES = 6
 
 
-# replies to a burst: `ok` lines come back to back ("\r\nok\r\nok\r\n"), so
-# count each line (a lookbehind) -- bytes.count() would skip every other one
+# replies to a burst. `ok\r\n` is counted wherever it appears: the UART
+# interrupt echoes the next command's bytes as they arrive, so a reply can
+# follow them on the same line ("writeok\r\n" -- seen under parallel load,
+# where requiring a line start missed one reply and waited 300 s)
 def answers(seg):
-    return len(re.findall(rb"(?<=\n)ok\r\n", seg)) + len(re.findall(rb"(?<=\n)error", seg))
+    return seg.count(b"ok\r\n") + len(re.findall(rb"(?<=\n)error", seg))
 BURST = 8          # the console input queue takes a burst of this size reliably (qemu_shell_input_queue_test)
 
 
@@ -78,11 +80,15 @@ def main():
                 if r:
                     ch = q.stdout.read1(65536)
                     st["buf"] += ch
+                    ev._live_write(st, ch)   # GUESTLOG_LIVE: keep the console for post-mortems
                 seg = st["buf"][mark:]
                 if answers(seg) >= BURST:
                     break
             seg = st["buf"][mark:]
-            oks += len(re.findall(rb"(?<=\n)ok\r\n", seg))
+            if answers(seg) < BURST:
+                print(f"  burst at {written} answered {answers(seg)} of {BURST}; console since it:\n    "
+                      + "\n    ".join(seg.decode(errors="replace").splitlines()[-30:]), flush=True)
+            oks += seg.count(b"ok\r\n")
             errors += len(re.findall(rb"(?<=\n)error", seg))
             if errors:
                 break

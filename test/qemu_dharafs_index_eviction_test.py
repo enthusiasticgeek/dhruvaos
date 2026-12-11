@@ -26,8 +26,16 @@ CHECK = [0, 1, 2, 3, 50, 150, 299]
 
 
 def boot(elf, sd):
+    extra = []
+    # DHRUVA_QEMU_MONITOR=<path>: a QEMU monitor socket for post-mortems of a
+    # hung guest (`info registers`, `x/...`); each boot replaces the last
+    mon = os.environ.get("DHRUVA_QEMU_MONITOR")
+    if mon:
+        if os.path.exists(mon):
+            os.unlink(mon)
+        extra = ["-monitor", f"unix:{mon},server,nowait"]
     q = subprocess.Popen([p4.QEMU_BIN, "-M", p4.MACHINE, "-nographic", "-kernel", elf,
-                          "-drive", f"file={sd},if=sd,format=raw,cache=writethrough"],
+                          "-drive", f"file={sd},if=sd,format=raw,cache=writethrough"] + extra,
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     buf = p4._wait_for_boot_ready(q, p4.BOOT_READY_TIMEOUT_S)
     buf = p4._wait_for_recovery_complete(q, buf, p4.BOOT_READY_TIMEOUT_S)

@@ -91,15 +91,30 @@ WiFi join; seconds for ping, DNS, tcpsink).
 - Done: compaction runs in bursts of one-block steps, each taking and
   releasing the DharaFS mutex and ceiling (gc_compact_burst); a full pass
   went from about an hour to minutes.
-- Found on the board (open, pre-existing): under sustained writes the log
-  still fills. A pass compacts live records to the head and erases up to
-  the tail it started with; if anything was appended meanwhile it keeps
-  next_block where it is (the erased range becomes an unusable hole), and
-  with continuous writes there is always something. Once full, no write
-  succeeds, so compaction sees "nothing written since the last pass" and
-  stays idle: read-only until a reboot. Fix needed: compaction that
-  converges with concurrent appends (relocate the tail written during the
-  pass, then move next_block under the lock), or a circular log.
+- Done 2026-12-07: compaction converges under sustained writes. Found on
+  the board: a pass that saw appends during it left next_block in place
+  and still marked the log clean, so steady writes filled the log and
+  every write failed until a reboot. Now (1) a pass extends over exactly
+  what was appended during it and finalizes when an extension ends with
+  nothing new, and (2) writers pay for reclamation once the log is over
+  half full (writer-assisted compaction, as in log-structured file systems
+  and flash translation layers): 8 one-block steps per block appended, 64
+  when the log is full, at most 256 per call, only under the DharaFS
+  mutex; kernel-log appends defer theirs as debt. `diagnose` shows pass
+  extensions and writer-assist steps. qemu_dharafs_sustained_write_test:
+  9000 writes into a 7600-block log, all ok. Board: 30-minute SSH write
+  soak, 426 rounds, 0 failures (was 144).
+- Done 2026-12-07: lost timer tick (the intermittent "hung" QEMU guest).
+  Three paths left channel 1's compare in the past with no match pending,
+  so the tick stopped until the counter wrapped (71 min), and the UART RX
+  deferral (lifted only by a tick) left the console deaf: the boot and
+  multitasking-handoff code armed the compare before clearing the match
+  flag; the IRQ-mode tickless catch-up could be interrupted by the timer
+  FIQ between reading the counter and writing the compare; and under QEMU
+  even a re-aimed compare could land in the past. Now: clear, then arm;
+  every compare write runs masked and is verified (re-aimed with a
+  doubled margin until the counter is seen before it). Found with the
+  QEMU monitor (`DHRUVA_QEMU_MONITOR`): CS=0, C1 far behind CLO.
 - Next: DharaFS takes its own lock around each operation (fine-grained,
   recursive for nested calls), so no caller holds it across non-FS work;
   then remove the command-wide lock entirely.
@@ -155,5 +170,8 @@ WiFi join; seconds for ping, DNS, tcpsink).
 | Step | State |
 |---|---|
 | 1 | done 2026-12-06: core/sched_rq.vani; `sched`, `sched picker linear` / `o1`; test/qemu_sched_test.py |
-| 2 | in progress: shell lock narrowed, SD lock assertion |
-| 3-6 | planned |
+| 2 | done for the service band: shell lock narrowed (`fslock`), SD lock assertion, compaction in bounded bursts that converge under load, lost-tick fixes. Open: DharaFS-internal fine-grained locking |
+| 3 | done 2026-12-07: endpoint owners are woken when a frame is queued for them (netep_enqueue); netep_wait_ms waits for input (receive interrupt or queue) instead of 20 ms polls; ping, DNS, NTP and ARP time out by deadline |
+| 4 | done 2026-12-07: core/arena.vani -- NET/USB/BLE/FS/APP arenas with configured budgets reserved at boot, O(1) kpool pools with checked frees; endpoint queues from the NET arena; `heap` reports them; checked by qemu_heap_soak_test. DMA pool v2 was done 2026-12-04 (dma_alloc_coherent) |
+| 5 | done 2026-12-07: fs/dstream.vani -- streams of 4 KB segments with an A/B set and a manifest commit point; one segment per call; `stream` command; qemu_dstream_test |
+| 6 | in progress |

@@ -1,0 +1,355 @@
+// kernel/fs/dstream.vani -- bounded streaming of large files through DharaFS
+// (2026-12-07, docs/HARD_REALTIME_PLAN.md step 5).
+//
+// An ordinary DharaFS file is at most dharafs_file_max_len() (20 KB) and is
+// read and written whole -- the reader, the writer and compaction's
+// relocation each hold it in one buffer. A stream is how larger data (SCP
+// uploads, logs, camera stills) goes through the file system without
+// whole-file buffers, with every call bounded:
+//
+//   P          manifest (32 bytes): magic, segment set, total length,
+//              segment count -- written LAST: the commit point
+//   P~A000 ... segments of set A, DS_SEG bytes each (the last may be short)
+//   P~B000 ... segments of set B
+//
+// Every segment is an ordinary file, so compaction, relocation, the
+// directory index and the permission checks handle it unchanged; nothing in
+// the file system core knows about streams.
+//
+// Atomic replace: a new version goes into the set the current manifest
+// does not use; writing the manifest switches to it. A crash before that
+// leaves the old version intact (the new set's segments are orphans,
+// removed later). After the commit the old set is deleted in bounded
+// steps. Invariant: each set's segments are numbered contiguously from 0
+// (they are written upward and deleted downward), so leftovers are found
+// by probing upward from the first index that is not needed.
+//
+// Bounds: dstream_write and dstream_read move at most one segment per call
+// (DS_SEG / payload-per-block + 1 blocks, plus the writer-assisted
+// compaction cap); dstream_close and dstream_remove_step delete at most
+// DS_DEL_STEP segments per call. Buffers: one DS_SEG object per open
+// handle, from a pool in the FS arena (core/arena.vani).
+//
+// Callers hold the DharaFS mutex for each call (every DharaFS call needs
+// it) and may release it between calls. Permissions are the caller's:
+// the checked DharaFS calls use the current task's credentials.
+
+const DS_MAX: u32 = 4;                 // open streams at once
+const DS_SEG: i64 = 4096;              // segment size
+const DS_DEL_STEP: i64 = 4;            // segment deletes per close/remove step
+const DS_PATH_MAX: i64 = 26;           // P + "~A000" must fit DharaFS's 32
+const DS_MAGIC: u32 = 0x4D545344;      // "DSTM"
+const DS_E: i64 = 96;
+// handle entry: +0 mode (0 free, 1 read, 2 write, 3 cleanup) +4 owner task
+// +8 path len +12 path (32 bytes) +44 buffer +48 fill (write) / pos (read)
+// +52 segment index +56 total bytes +60 set ('A'/'B') +64 segment count
+// (read) +68 old set (write/remove) +72 old-set segments left to delete
+// (cleanup) / bytes held in the buffer (read) +76 cleanup phase +80 probe
+// index. Segment paths are built per handle in DS_SEGPATH.
+static DS_TAB: [u8; 384];
+static DS_SEGPATH: [u8; 160];          // per handle: P~Xnnn (32 bytes + pad)
+static DS_MAN: [u8; 32];               // manifest scratch (under the DharaFS mutex)
+static DS_POOL: [u8; 8];               // +0 pool id + 1
+static DS_STAT: [u8; 16];              // +0 segments written +4 segments read +8 segments deleted +12 commits
+
+fn ds_r(h: u32, off: i64) -> u32 { return mmio_read_u32(DS_TAB + (h as i64) * DS_E + off); }
+fn ds_w(h: u32, off: i64, v: u32) -> i64 { return mmio_write_u32(DS_TAB + (h as i64) * DS_E + off, v); }
+fn ds_stat_inc(off: i64) -> i64 { return mmio_write_u32(DS_STAT + off, wrapping_add(mmio_read_u32(DS_STAT + off), 1 as u32)); }
+fn dstream_stat(off: i64) -> u32 { return mmio_read_u32(DS_STAT + off); }
+
+// Boot, after arena_init_all: the segment buffers.
+fn dstream_init() -> i64 {
+  let pid: i64 = kpool_create(ARENA_FS, DS_SEG, DS_MAX as i64);
+  let _ = mmio_write_u32(DS_POOL, if pid >= 0 { (pid + 1) as u32 } else { 0 as u32 });
+  return 0;
+}
+fn ds_pool_id() -> i64 { return (mmio_read_u32(DS_POOL) as i64) - 1; }
+
+fn ds_path_ref(h: u32) -> mut ref i64 { return addr_ref(DS_TAB + (h as i64) * DS_E + 12); }
+fn ds_seg_ref(h: u32) -> mut ref i64 { return addr_ref(DS_SEGPATH + (h as i64) * 40); }
+fn ds_buf_ref(h: u32) -> mut ref i64 { return u32_to_ptr(ds_r(h, 44)); }
+
+// P~<set><3 hex digits> into the handle's segment path; returns its length.
+fn ds_seg_path(h: u32, set: u32, idx: u32) -> i64 {
+  let pl: i64 = ds_r(h, 8) as i64;
+  let sp: mut ref i64 = ds_seg_ref(h);
+  let _ = buf_copy_bytes(sp, 0 as u32, ds_path_ref(h), 0 as u32, pl as u32);
+  let _ = buf_write_byte(sp, pl as u32, 0x7E as u32);   // '~'
+  let _ = buf_write_byte(sp, (pl + 1) as u32, set);
+  let d: i64 = 0;
+  while d < 3 {
+    let nib: u32 = (idx >> ((8 as u32) - (d as u32) * (4 as u32))) & (0xF as u32);
+    let _ = buf_write_byte(sp, (pl + 2 + d) as u32, if nib < (10 as u32) { nib + (48 as u32) } else { nib + (55 as u32) });
+    d = d + 1;
+  }
+  return pl + 5;
+}
+
+// The current manifest of P (path in handle h): set char, or 0 when P has
+// no manifest (absent, or an ordinary file). Fills total (+56) and count (+64).
+fn ds_manifest_load(h: u32) -> u32 {
+  let man: mut ref i64 = addr_ref(DS_MAN);
+  let n: i64 = dharafs_read_raw_checked(ds_path_ref(h), ds_r(h, 8) as i64, man, dharafs_user_get_uid(), dharafs_user_get_gid());
+  if (n != 32) || (buf_read_u32(man, 0 as u32) != DS_MAGIC) { return 0 as u32; }
+  let set: u32 = buf_read_u32(man, 4 as u32);
+  let total: u32 = buf_read_u32(man, 8 as u32);
+  let count: u32 = buf_read_u32(man, 12 as u32);
+  let sum: u32 = wrapping_add(wrapping_add(DS_MAGIC, set), wrapping_add(total, count));
+  if (buf_read_u32(man, 16 as u32) != sum) || ((set != (65 as u32)) && (set != (66 as u32))) { return 0 as u32; }
+  let _ = ds_w(h, 56, total);
+  let _ = ds_w(h, 64, count);
+  return set;
+}
+
+fn ds_alloc(path_buf: mut ref i64, path_len: i64, mode: u32) -> i64 {
+  if (path_len <= 0) || (path_len > DS_PATH_MAX) { return 0 - 3; }
+  let me: u32 = current_task_get();
+  let crit: u32 = dhruva_crit_enter();
+  let h: i64 = 0 - 1;
+  let i: u32 = 0 as u32;
+  while (i < DS_MAX) && (h < 0) {
+    if ds_r(i, 0) == (0 as u32) { h = i as i64; let _ = ds_w(i, 0, mode); }
+    i = i + (1 as u32);
+  }
+  let _ = dhruva_crit_exit(crit);
+  if h < 0 { return 0 - 1; }
+  let u: u32 = h as u32;
+  let o: u32 = kpool_get(ds_pool_id());
+  if o == (0 as u32) { let _ = ds_w(u, 0, 0 as u32); return 0 - 4; }
+  let _ = ds_w(u, 4, me);
+  let _ = ds_w(u, 8, path_len as u32);
+  let _ = buf_copy_bytes(ds_path_ref(u), 0 as u32, path_buf, 0 as u32, path_len as u32);
+  let _ = ds_w(u, 44, o);
+  let _ = ds_w(u, 48, 0 as u32);
+  let _ = ds_w(u, 52, 0 as u32);
+  let _ = ds_w(u, 56, 0 as u32);
+  let _ = ds_w(u, 64, 0 as u32);
+  let _ = ds_w(u, 76, 0 as u32);
+  return h;
+}
+
+fn ds_free(h: u32) -> i64 {
+  let _ = kpool_put(ds_pool_id(), ds_r(h, 44));
+  let _ = ds_w(h, 0, 0 as u32);
+  return 0;
+}
+
+fn ds_mine(h: i64, mode: u32) -> bool {
+  return (h >= 0) && (h < (DS_MAX as i64)) && (ds_r(h as u32, 0) == mode) && (ds_r(h as u32, 4) == current_task_get());
+}
+
+// ---- write ----------------------------------------------------------------
+// Returns a handle, or: -1 no free handle, -3 path too long, -4 no buffer.
+fn dstream_open_write(path_buf: mut ref i64, path_len: i64) -> i64 {
+  let h: i64 = ds_alloc(path_buf, path_len, 2 as u32);
+  if h < 0 { return h; }
+  let u: u32 = h as u32;
+  let cur: u32 = ds_manifest_load(u);
+  // the set not in use; the current set and its count are deleted after the commit
+  let _ = ds_w(u, 60, if cur == (65 as u32) { 66 as u32 } else { 65 as u32 });
+  let _ = ds_w(u, 68, cur);
+  let _ = ds_w(u, 72, if cur != (0 as u32) { ds_r(u, 64) } else { 0 as u32 });
+  let _ = ds_w(u, 56, 0 as u32);
+  return h;
+}
+
+fn ds_flush_segment(u: u32) -> i64 {
+  let n: u32 = ds_r(u, 48);
+  if n == (0 as u32) { return 0; }
+  let idx: u32 = ds_r(u, 52);
+  if idx >= (4096 as u32) { return 0 - 6; }
+  let sl: i64 = ds_seg_path(u, ds_r(u, 60), idx);
+  let r: i64 = dharafs_write_raw_checked(ds_seg_ref(u), sl, ds_buf_ref(u), n as i64, dharafs_user_get_uid(), dharafs_user_get_gid());
+  if r != 0 { return if r == (0 - 2) { 0 - 2 } else { 0 - 5 }; }
+  let _ = ds_w(u, 52, idx + (1 as u32));
+  let _ = ds_w(u, 48, 0 as u32);
+  let _ = ds_stat_inc(0);
+  return 0;
+}
+
+// Takes up to n bytes from data_buf[off..]; writes at most one segment.
+// Returns the bytes taken (call again for the rest), or: -2 permission
+// denied, -5 the write failed (log full), -6 file too large, -7 bad handle.
+fn dstream_write(h: i64, data_buf: mut ref i64, off: i64, n: i64) -> i64 {
+  if !ds_mine(h, 2 as u32) { return 0 - 7; }
+  let u: u32 = h as u32;
+  if ds_r(u, 48) == (DS_SEG as u32) {
+    let f: i64 = ds_flush_segment(u);
+    if f < 0 { return f; }
+  }
+  let fill: i64 = ds_r(u, 48) as i64;
+  let take: i64 = if n < (DS_SEG - fill) { n } else { DS_SEG - fill };
+  if take > 0 {
+    let _ = buf_copy_bytes(ds_buf_ref(u), fill as u32, data_buf, off as u32, take as u32);
+    let _ = ds_w(u, 48, (fill + take) as u32);
+    let _ = ds_w(u, 56, wrapping_add(ds_r(u, 56), take as u32));
+  }
+  return take;
+}
+
+// Commit: the last segment, then the manifest. Then the old set is
+// deleted: returns 1 while deletions remain (call dstream_close again),
+// 0 when done (the handle is free), or a negative error (the handle is
+// free and the old version is still the current one).
+fn dstream_close(h: i64) -> i64 {
+  if !(ds_mine(h, 2 as u32) || ds_mine(h, 3 as u32)) { return 0 - 7; }
+  let u: u32 = h as u32;
+  if ds_r(u, 0) == (2 as u32) {
+    let f: i64 = ds_flush_segment(u);
+    if f < 0 { let _ = ds_free(u); return f; }
+    let man: mut ref i64 = addr_ref(DS_MAN);
+    let set: u32 = ds_r(u, 60);
+    let total: u32 = ds_r(u, 56);
+    let count: u32 = ds_r(u, 52);
+    let _ = buf_write_u32(man, 0 as u32, DS_MAGIC);
+    let _ = buf_write_u32(man, 4 as u32, set);
+    let _ = buf_write_u32(man, 8 as u32, total);
+    let _ = buf_write_u32(man, 12 as u32, count);
+    let _ = buf_write_u32(man, 16 as u32, wrapping_add(wrapping_add(DS_MAGIC, set), wrapping_add(total, count)));
+    let k: u32 = 20 as u32;
+    while k < (32 as u32) { let _ = buf_write_byte(man, k, 0 as u32); k = k + (1 as u32); }
+    let r: i64 = dharafs_write_raw_checked(ds_path_ref(u), ds_r(u, 8) as i64, man, 32, dharafs_user_get_uid(), dharafs_user_get_gid());
+    if r != 0 { let _ = ds_free(u); return if r == (0 - 2) { 0 - 2 } else { 0 - 5 }; }
+    let _ = ds_stat_inc(12);
+    // cleanup: the old set (if any) downward from its count, then leftovers
+    // of the new set above the new count (an earlier crash or abort)
+    let _ = ds_w(u, 0, 3 as u32);
+    let _ = ds_w(u, 76, if ds_r(u, 68) != (0 as u32) { 0 as u32 } else { 1 as u32 });
+    let _ = ds_w(u, 80, count);   // phase 1 probes the new set upward from here
+  }
+  return ds_cleanup_step(u);
+}
+
+// One bounded cleanup step for a handle in mode 3. Phase 0: delete the
+// set in +68 downward (+72 = how many remain). Phase 1: probe the set in
+// +60 upward from +80, deleting until an index is absent (leftovers of a
+// crash or abort). Phase 3: done. Returns 1 more, 0 done.
+fn ds_cleanup_step(u: u32) -> i64 {
+  let k: i64 = 0;
+  while k < DS_DEL_STEP {
+    let ph: u32 = ds_r(u, 76);
+    if ph == (0 as u32) {
+      let left: u32 = ds_r(u, 72);
+      if left == (0 as u32) {
+        let _ = ds_w(u, 76, 1 as u32);
+      } else {
+        let sl: i64 = ds_seg_path(u, ds_r(u, 68), left - (1 as u32));
+        let _ = dharafs_delete_raw_checked(ds_seg_ref(u), sl, dharafs_user_get_uid(), dharafs_user_get_gid());
+        let _ = ds_stat_inc(8);
+        let _ = ds_w(u, 72, left - (1 as u32));
+      }
+    } else if ph == (1 as u32) {
+      let set: u32 = ds_r(u, 60);
+      let idx: u32 = ds_r(u, 80);
+      let gone: bool = (set == (0 as u32)) || (idx >= (4096 as u32));
+      let sl: i64 = if gone { 0 } else { ds_seg_path(u, set, idx) };
+      let d: i64 = if gone { 0 - 1 } else { dharafs_delete_raw_checked(ds_seg_ref(u), sl, dharafs_user_get_uid(), dharafs_user_get_gid()) };
+      if d == 0 {
+        let _ = ds_stat_inc(8);
+        let _ = ds_w(u, 80, idx + (1 as u32));
+      } else {
+        // absent (or not ours): this set is clean from here up
+        let _ = ds_w(u, 76, 3 as u32);
+      }
+    }
+    k = k + 1;
+  }
+  if ds_r(u, 76) >= (3 as u32) {
+    let _ = ds_free(u);
+    return 0;
+  }
+  return 1;
+}
+
+// Drop an unfinished write: nothing is committed, the current version
+// stays. Segments it wrote are removed by the next close or remove of P.
+fn dstream_abort(h: i64) -> i64 {
+  if !(ds_mine(h, 1 as u32) || ds_mine(h, 2 as u32) || ds_mine(h, 3 as u32)) { return 0 - 7; }
+  return ds_free(h as u32);
+}
+
+// ---- read -----------------------------------------------------------------
+// Returns a handle, or -1 no free handle, -3 path too long, -4 no buffer,
+// -8 P is not a stream (absent, unreadable, or an ordinary file).
+fn dstream_open_read(path_buf: mut ref i64, path_len: i64) -> i64 {
+  let h: i64 = ds_alloc(path_buf, path_len, 1 as u32);
+  if h < 0 { return h; }
+  let u: u32 = h as u32;
+  let set: u32 = ds_manifest_load(u);
+  if set == (0 as u32) { let _ = ds_free(u); return 0 - 8; }
+  let _ = ds_w(u, 60, set);
+  let _ = ds_w(u, 52, 0 as u32);
+  let _ = ds_w(u, 48, 0 as u32);
+  let _ = ds_w(u, 72, 0 as u32);   // +72: bytes held in the buffer
+  return h;
+}
+
+fn dstream_size(h: i64) -> i64 { return if ds_mine(h, 1 as u32) || ds_mine(h, 2 as u32) { ds_r(h as u32, 56) as i64 } else { 0 - 7 }; }
+
+// Copies up to max bytes into out_buf[off..]; reads at most one segment.
+// Returns the bytes copied, 0 at the end, -7 bad handle, -9 a segment is
+// missing or the wrong size (damage: the manifest promised it).
+fn dstream_read(h: i64, out_buf: mut ref i64, off: i64, max: i64) -> i64 {
+  if !ds_mine(h, 1 as u32) { return 0 - 7; }
+  let u: u32 = h as u32;
+  let pos: u32 = ds_r(u, 48);
+  let held: u32 = ds_r(u, 72);
+  if pos >= held {
+    let idx: u32 = ds_r(u, 52);
+    if idx >= ds_r(u, 64) { return 0; }
+    let sl: i64 = ds_seg_path(u, ds_r(u, 60), idx);
+    let n: i64 = dharafs_read_raw_checked(ds_seg_ref(u), sl, ds_buf_ref(u), dharafs_user_get_uid(), dharafs_user_get_gid());
+    let last: bool = idx == (ds_r(u, 64) - (1 as u32));
+    let want: i64 = if last { (ds_r(u, 56) as i64) - (idx as i64) * DS_SEG } else { DS_SEG };
+    if n != want { return 0 - 9; }
+    let _ = ds_stat_inc(4);
+    let _ = ds_w(u, 52, idx + (1 as u32));
+    let _ = ds_w(u, 72, n as u32);
+    let _ = ds_w(u, 48, 0 as u32);
+  }
+  let p2: u32 = ds_r(u, 48);
+  let avail: i64 = (ds_r(u, 72) - p2) as i64;
+  let take: i64 = if max < avail { max } else { avail };
+  let _ = buf_copy_bytes(out_buf, off as u32, ds_buf_ref(u), p2, take as u32);
+  let _ = ds_w(u, 48, p2 + (take as u32));
+  return take;
+}
+
+fn dstream_close_read(h: i64) -> i64 {
+  if !ds_mine(h, 1 as u32) { return 0 - 7; }
+  return ds_free(h as u32);
+}
+
+// ---- remove ---------------------------------------------------------------
+// The manifest goes first (P is gone at once), then both sets in bounded
+// steps: call dstream_close on the returned handle until it returns 0.
+// Returns a handle, -8 when P is not a stream, -2 permission denied.
+fn dstream_open_remove(path_buf: mut ref i64, path_len: i64) -> i64 {
+  let h: i64 = ds_alloc(path_buf, path_len, 3 as u32);
+  if h < 0 { return h; }
+  let u: u32 = h as u32;
+  let set: u32 = ds_manifest_load(u);
+  if set == (0 as u32) { let _ = ds_free(u); return 0 - 8; }
+  let d: i64 = dharafs_delete_raw_checked(ds_path_ref(u), ds_r(u, 8) as i64, dharafs_user_get_uid(), dharafs_user_get_gid());
+  if d != 0 { let _ = ds_free(u); return if d == (0 - 2) { 0 - 2 } else { 0 - 5 }; }
+  // phase 0: the current set downward; then probe the other set from 0
+  let _ = ds_w(u, 68, set);
+  let _ = ds_w(u, 72, ds_r(u, 64));
+  let _ = ds_w(u, 60, if set == (65 as u32) { 66 as u32 } else { 65 as u32 });
+  let _ = ds_w(u, 80, 0 as u32);
+  let _ = ds_w(u, 76, 0 as u32);
+  return h;
+}
+
+fn ds_print_counts() -> i64 {
+  let _ = uart_puts("  streams: segments written ");
+  let _ = uart_put_i64(dstream_stat(0) as i64);
+  let _ = uart_puts(", read ");
+  let _ = uart_put_i64(dstream_stat(4) as i64);
+  let _ = uart_puts(", deleted ");
+  let _ = uart_put_i64(dstream_stat(8) as i64);
+  let _ = uart_puts(", commits ");
+  let _ = uart_put_i64(dstream_stat(12) as i64);
+  let _ = uart_puts("\n");
+  return 0;
+}

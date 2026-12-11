@@ -3391,6 +3391,7 @@ fn shell_dispatch_heap() -> i64 {
   let _ = uart_puts(" MB, guard sections either side; sections split for guard pages: ");
   let _ = uart_put_i64(mem_heap_split_sections() as i64);
   let _ = uart_puts("\n");
+  let _ = arena_print();
   return alloc_late_print();
 }
 
@@ -4156,6 +4157,130 @@ fn shell_cmd_fs_free(line_buf: mut ref i64, ce: i64, line_len: i64) -> bool {
   }
   return false;
 }
+// 2026-12-07 (hard real-time step 5): `stream` -- large files through
+// DharaFS in bounded steps (fs/dstream.vani).
+//   stream write <path> <bytes> [seed]   a generated pattern
+//   stream read <path> [seed]            length + checksum (+ pattern check)
+//   stream rm <path>
+//   stream                               counters
+// Between steps the DharaFS mutex is released and retaken (narrow mode),
+// so other tasks are never held off for longer than one step.
+static STREAM_PATH: [u8; 40];
+static STREAM_CHUNK: [u8; 512];
+fn stream_pattern(i: u32, seed: u32) -> u32 {
+  return wrapping_add(wrapping_add(i * (31 as u32), seed), i >> (12 as u32)) & (0xFF as u32);
+}
+fn shell_fs_yield() -> i64 {
+  let me: u32 = current_task_get();
+  if hardware_is_real_hw_get() == (1 as u32) { let _ = watchdog_kick(); }
+  if (mmio_read_u32(SHELL_FS_WIDE) == (0 as u32)) && (mutex_owner_get_at(FS_MUTEX_ID) == me) && (ceiling_depth_table_get_at(me) == (1 as u32)) {
+    let _ = dhruva_prio_unlock(base_prio_table_get_at(me) as i64);
+    let _ = fs_unlock();
+    let _ = task_sleep_ms(1);
+    let _ = fs_lock();
+    let _ = dhruva_prio_lock(2);
+  }
+  return 0;
+}
+fn shell_stream_err(r: i64) -> i64 {
+  let _ = uart_puts(if r == (0 - 1) { "stream: no free stream handle\n" } else { if r == (0 - 2) { "stream: permission denied\n" } else { if r == (0 - 3) { "stream: path too long (26 bytes at most)\n" } else { if r == (0 - 4) { "stream: no buffer (FS arena)\n" } else { if r == (0 - 5) { "stream: write failed (log full?)\n" } else { if r == (0 - 6) { "stream: too large\n" } else { if r == (0 - 8) { "stream: not a stream\n" } else { if r == (0 - 9) { "stream: DAMAGED (a segment is missing or the wrong size)\n" } else { "stream: error\n" } } } } } } } });
+  return 0;
+}
+fn shell_cmd_stream(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  if cmd_end >= line_len { return ds_print_counts(); }
+  let a1: i64 = cmd_end + 1;
+  let a1e: i64 = shell_find_space(line_buf, a1, line_len);
+  let a2: i64 = a1e + 1;
+  let a2e: i64 = shell_find_space(line_buf, a2, line_len);
+  let a3: i64 = a2e + 1;
+  let a3e: i64 = shell_find_space(line_buf, a3, line_len);
+  let a4: i64 = a3e + 1;
+  let a4e: i64 = shell_find_space(line_buf, a4, line_len);
+  if a1e >= line_len { let _ = uart_puts("usage: stream write <path> <bytes> [seed] | stream read <path> [seed] | stream rm <path>\n"); return 0; }
+  let pb: mut ref i64 = addr_ref(STREAM_PATH);
+  let pl: i64 = a2e - a2;
+  if (pl <= 0) || (pl > 32) { let _ = uart_puts("stream: bad path\n"); return 0; }
+  let _ = shell_copy_range(line_buf, a2, a2e, pb);
+  let chunk: mut ref i64 = addr_ref(STREAM_CHUNK);
+  if shell_word_matches(line_buf, a1, a1e, "write") == 1 {
+    let total: i64 = if a2e < line_len { shell_parse_decimal(line_buf, a3, a3e) } else { 0 - 1 };
+    let seed: u32 = if a3e < line_len { shell_parse_decimal(line_buf, a4, a4e) as u32 } else { 0 as u32 };
+    if (total < 0) || (total > 16000000) { let _ = uart_puts("usage: stream write <path> <bytes> [seed]\n"); return 0; }
+    let h: i64 = dstream_open_write(pb, pl);
+    if h < 0 { return shell_stream_err(h); }
+    let done: i64 = 0;
+    while done < total {
+      let n: i64 = if (total - done) < 512 { total - done } else { 512 };
+      let i: i64 = 0;
+      while i < n { let _ = buf_write_byte(chunk, i as u32, stream_pattern((done + i) as u32, seed)); i = i + 1; }
+      let off: i64 = 0;
+      while off < n {
+        let t: i64 = dstream_write(h, chunk, off, n - off);
+        if t < 0 { let _ = dstream_abort(h); return shell_stream_err(t); }
+        off = off + t;
+        if t == 0 { let _ = shell_fs_yield(); }
+      }
+      done = done + n;
+      if (done % 4096) == 0 { let _ = shell_fs_yield(); }   // a segment boundary
+    }
+    let c: i64 = dstream_close(h);
+    let steps: i64 = 1;
+    let cr: i64 = c;
+    while cr == 1 { let _ = shell_fs_yield(); cr = dstream_close(h); steps = steps + 1; }
+    if cr < 0 { return shell_stream_err(cr); }
+    let _ = uart_puts("stream: wrote ");
+    let _ = uart_put_i64(total);
+    let _ = uart_puts(" bytes (committed; close took ");
+    let _ = uart_put_i64(steps);
+    let _ = uart_puts(" steps)\nok\n");
+    return 0;
+  }
+  if shell_word_matches(line_buf, a1, a1e, "read") == 1 {
+    let check: bool = a2e < line_len;
+    let seed: u32 = if check { shell_parse_decimal(line_buf, a3, a3e) as u32 } else { 0 as u32 };
+    let h: i64 = dstream_open_read(pb, pl);
+    if h < 0 { return shell_stream_err(h); }
+    let size: i64 = dstream_size(h);
+    let got: i64 = 0;
+    let sum: u32 = 0 as u32;
+    let bad: i64 = 0 - 1;
+    let more: bool = true;
+    while more {
+      let n: i64 = dstream_read(h, chunk, 0, 512);
+      if n < 0 { let _ = dstream_close_read(h); return shell_stream_err(n); }
+      if n == 0 { more = false; }
+      let i: i64 = 0;
+      while i < n {
+        let b: u32 = buf_read_byte(chunk, i as u32);
+        sum = wrapping_add(wrapping_add(sum << (5 as u32), sum), b);   // djb2, wrapping (a plain * traps on overflow)
+        if check && (bad < 0) && (b != stream_pattern((got + i) as u32, seed)) { bad = got + i; }
+        i = i + 1;
+      }
+      got = got + n;
+      if (got % 4096) == 0 { let _ = shell_fs_yield(); }
+    }
+    let _ = dstream_close_read(h);
+    let _ = uart_puts("stream: ");
+    let _ = uart_put_i64(got);
+    let _ = uart_puts(" of ");
+    let _ = uart_put_i64(size);
+    let _ = uart_puts(" bytes, sum ");
+    let _ = uart_put_hex32(sum);
+    if check { let _ = uart_puts(if bad < 0 { ", pattern ok" } else { ", pattern MISMATCH at " }); if bad >= 0 { let _ = uart_put_i64(bad); } }
+    let _ = uart_puts("\n");
+    return 0;
+  }
+  if shell_word_matches(line_buf, a1, a1e, "rm") == 1 {
+    let h: i64 = dstream_open_remove(pb, pl);
+    if h < 0 { return shell_stream_err(h); }
+    let cr: i64 = dstream_close(h);
+    while cr == 1 { let _ = shell_fs_yield(); cr = dstream_close(h); }
+    let _ = uart_puts("stream: removed\nok\n");
+    return 0;
+  }
+  let _ = uart_puts("usage: stream write <path> <bytes> [seed] | stream read <path> [seed] | stream rm <path>\n");
+  return 0;
+}
 fn shell_exec_line(line_buf: mut ref i64, line_len: i64) -> i64 {
   let ce: i64 = shell_find_space(line_buf, 0, line_len);
   let me: u32 = current_task_get();
@@ -4251,6 +4376,9 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
   }
   if shell_cmd_is(line_buf, cmd_end, "tasks") {
     return shell_tasks_print();   // 2026-12-05: ps-like task and mutex state
+  }
+  if shell_cmd_is(line_buf, cmd_end, "stream") {
+    return shell_cmd_stream(line_buf, cmd_end, line_len);
   }
   if shell_cmd_is(line_buf, cmd_end, "fslock") {
     let a1: i64 = cmd_end + 1;
@@ -5933,12 +6061,12 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
     let recv_payload: mut ref i64 = shell_ping_recv_payload_scratch_get();
     let recv_meta: mut ref i64 = shell_ping_recv_meta_scratch_get();
     let got_reply: i64 = 0;
-    let poll_iter: i64 = 0;
+    let ping_t0: u32 = timer_now_us();   // 2026-12-07: a deadline, not a poll count (waits end on any input)
     // 2026-12-06: 2 s window, USB_HC_MUTEX_ID per poll and released while
     // sleeping (was held across 8 x 161 ms of busy wait, stalling sshd and
     // every other network user); the reply reaches us through the ICMP
     // endpoint shell_exec_line bound even if another task pulls it
-    while (poll_iter < 100) && (got_reply == 0) {
+    while (wrapping_sub(timer_now_us(), ping_t0) < (2000000 as u32)) && (got_reply == 0) {
       // 2026-10-25 fix (same audit as wifi_real_join's own fix -- see
       // wifi_scan_for_ssid's header comment for the full "why"): the
       // `ping` shell command runs under the same shell_dispatch outer
@@ -5959,9 +6087,8 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
         }
       }
       if got_reply == 0 {
-        let _ = task_sleep_ms(20);
+        let _ = netep_wait_ms(200);
       }
-      poll_iter = poll_iter + 1;
     }
     if got_reply == 1 {
       let _ = uart_puts("reply from ");

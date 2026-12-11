@@ -104,6 +104,14 @@ def main():
                            stdin=None if stdin is not None else subprocess.DEVNULL)
         return r.returncode, r.stdout + ("\n---stderr---\n" + r.stderr[-600:] if r.returncode != 0 else "")
 
+    # 2026-12-07: per-subsystem arenas (core/arena.vani): name -> (used, budget, refused)
+    def arenas():
+        out = cmd("heap", "gets on an empty pool", 20)
+        a = {m.group(1): (int(m.group(2)), int(m.group(3)), int(m.group(4)))
+             for m in re.finditer(r"    (\w+): used (\d+) of (\d+) bytes, allocations \d+, refused \(budget spent\) (\d+)", out)}
+        m = re.search(r"pool puts refused \(stray or double free\): (\d+)", out)
+        return a, (int(m.group(1)) if m else None)
+
     def heap():
         out = cmd("heap", "allocations:", 20)
         m = re.search(r"used=(\d+).*?allocations: (\d+)", out, re.S)
@@ -157,6 +165,7 @@ def main():
         time.sleep(3)
         u0, a0 = heap()
         check(u0 is not None, f"heap readable: used={u0} allocations={a0}")
+        ar0, _ = arenas()
         good = True
         for i in range(ROUNDS):
             good &= workload()
@@ -168,6 +177,15 @@ def main():
         u1, a1 = heap()
         check(a1 == a0, f"no new allocations over {ROUNDS} rounds ({a0} -> {a1})")
         check(u1 == u0, f"heap bytes unchanged ({u0} -> {u1})")
+        ar1, bad_puts = arenas()
+        with lock:
+            boot_ok = b"ARENA: budgets reserved, pool get/put, double and stray free refused, over-budget refused (PASS)" in state["buf"]
+        check(boot_ok, "arena + pool boot self-test passed")
+        check(set(ar1) == {"net", "usb", "ble", "fs", "app"} and all(b > 0 for _, b, _ in ar1.values()),
+              f"five arenas with budgets: {ar1}")
+        check(ar1.get("net", (0,))[0] > 0, f"network endpoint queues come from the net arena (used {ar1.get('net', (0,))[0]})")
+        check(ar1 == ar0, f"arena use unchanged over {ROUNDS} rounds, nothing refused ({ar0} -> {ar1})")
+        check(all(r == 0 for _, _, r in ar1.values()) and bad_puts == 0, f"no arena refusals, no refused pool puts ({bad_puts})")
     finally:
         state["run"] = False
         q.kill()

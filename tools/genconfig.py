@@ -49,6 +49,11 @@ KNOWN = {
     'CONFIG_MEM_PROTECT': 'y',
     'CONFIG_MAX_TASKS': '16',             # task slots (power of two, 8..128; scheduler/credential/profile tables)
     'CONFIG_HEAP_MB': '1',                # kernel heap, MB (1..256); placed at the board's MEM_HEAP_BASE
+    'CONFIG_ARENA_NET_KB': '128',         # subsystem arenas (core/arena.vani): budgets reserved from the heap at boot
+    'CONFIG_ARENA_USB_KB': '32',
+    'CONFIG_ARENA_BLE_KB': '32',
+    'CONFIG_ARENA_FS_KB': '32',
+    'CONFIG_ARENA_APP_KB': '32',
     'CONFIG_SSHD_AUTOSTART': 'y',         # start sshd at boot when an authorized key exists            # page tables/exception stacks/credentials not user-writable
 }
 REQUIRES = {
@@ -91,6 +96,13 @@ def main():
     hmb = int(cfg['CONFIG_HEAP_MB'], 0)
     if hmb < 1 or hmb > 256:
         sys.exit(f'genconfig: CONFIG_HEAP_MB={hmb}: must be 1..256 (MB; the board map must hold it: checked at boot)')
+    arenas = {k: int(cfg[k], 0) for k in cfg if k.startswith('CONFIG_ARENA_')}
+    if any(v < 0 or v > 65536 for v in arenas.values()):
+        sys.exit(f'genconfig: CONFIG_ARENA_*_KB must be 0..65536: {arenas}')
+    if sum(arenas.values()) * 2 > hmb * 1024:
+        sys.exit(f'genconfig: arenas total {sum(arenas.values())} KB: must leave at least half of CONFIG_HEAP_MB={hmb} for the boot heap')
+    if cfg['CONFIG_NET'] == 'y' and arenas.get('CONFIG_ARENA_NET_KB', 0) < 64:
+        sys.exit('genconfig: CONFIG_NET=y needs CONFIG_ARENA_NET_KB >= 64 (endpoint queues)')
     hz = int(cfg['CONFIG_TICK_HZ'], 0)
     if hz < 100 or hz > 1000 or 1000000 % hz:
         sys.exit(f'genconfig: CONFIG_TICK_HZ={hz}: must be 100..1000 and divide 1000000 (whole-microsecond ticks)')

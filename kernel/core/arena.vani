@@ -1,0 +1,276 @@
+// kernel/core/arena.vani -- per-subsystem memory arenas with budgets, and
+// fixed-size object pools inside them (2026-12-07, docs/HARD_REALTIME_PLAN.md
+// step 4). Portable: no hardware.
+//
+// The kernel heap (runtime.vani dhruva_alloc_bytes) is a never-freed bump
+// allocator, and running out of it halts the kernel. That is right for the
+// one-time allocations made at boot, whose total the boot self-test checks.
+// It is wrong for memory a subsystem takes at run time (per connection, per
+// request): a leak there, or a peer that makes it allocate, would
+// eventually stop everything. So:
+//
+// - Arenas. Each subsystem gets one, with a budget from the build config
+//   (CONFIG_ARENA_*_KB). The whole budget is reserved from the heap once,
+//   at boot, so the arenas can never take memory from each other or from
+//   the core. arena_alloc bump-allocates inside it in O(1) and returns 0
+//   when the budget is spent: that subsystem's request fails and is
+//   counted, and nothing else is affected.
+// - Pools (kpool_*: kernel byte pools at fixed addresses inside an arena --
+//   not vani's built-in Pool<T>/Handle<T>, a typed generational container).
+//   kpool_create carves `count` objects of `size` bytes out of an
+//   arena. kpool_get and kpool_put are O(1) (a free list threaded through
+//   the free objects). Every put is checked -- inside the pool, on an
+//   object boundary, currently in use -- so a stray or double free is
+//   refused and counted instead of corrupting the list.
+//
+// Every operation runs inside dhruva_crit_enter/exit (callable from any
+// task, and from privileged code).
+
+const ARENA_CORE: u32 = 0;     // not an arena: the boot heap (reported alongside)
+const ARENA_NET: u32 = 1;
+const ARENA_USB: u32 = 2;
+const ARENA_BLE: u32 = 3;
+const ARENA_FS: u32 = 4;
+const ARENA_APP: u32 = 5;
+const ARENA_COUNT: u32 = 6;
+const ARENA_E: i64 = 32;       // +0 base +4 size +8 used +12 allocs +16 fails +20 pools
+static ARENA_TAB: [u8; 192];
+
+const POOL_MAX: u32 = 16;
+const POOL_E: i64 = 32;        // +0 arena+1 (0 free) +4 base +8 size +12 count +16 free head +20 in-use bitmap +24 in use +28 high water
+static POOL_TAB: [u8; 512];
+static POOL_STAT: [u8; 8];     // +0 refused puts (outside / misaligned / not in use), +4 kpool_get on an empty pool
+
+fn arena_r(a: u32, off: i64) -> u32 { return mmio_read_u32(ARENA_TAB + (a as i64) * ARENA_E + off); }
+fn arena_w(a: u32, off: i64, v: u32) -> i64 { return mmio_write_u32(ARENA_TAB + (a as i64) * ARENA_E + off, v); }
+fn pool_r(p: u32, off: i64) -> u32 { return mmio_read_u32(POOL_TAB + (p as i64) * POOL_E + off); }
+fn pool_w(p: u32, off: i64, v: u32) -> i64 { return mmio_write_u32(POOL_TAB + (p as i64) * POOL_E + off, v); }
+
+fn arena_name(a: u32) -> Str {
+  return if a == ARENA_NET { "net" } else { if a == ARENA_USB { "usb" } else { if a == ARENA_BLE { "ble" } else { if a == ARENA_FS { "fs" } else { if a == ARENA_APP { "app" } else { "core" } } } } };
+}
+
+fn arena_budget_bytes(a: u32) -> u32 {
+  let kb: i64 = if a == ARENA_NET { CONFIG_ARENA_NET_KB } else { if a == ARENA_USB { CONFIG_ARENA_USB_KB } else { if a == ARENA_BLE { CONFIG_ARENA_BLE_KB } else { if a == ARENA_FS { CONFIG_ARENA_FS_KB } else { if a == ARENA_APP { CONFIG_ARENA_APP_KB } else { 0 } } } } };
+  return (kb * 1024) as u32;
+}
+
+// Boot, before the first task: reserve every arena's budget from the heap.
+fn arena_init_all() -> i64 {
+  let a: u32 = 1 as u32;
+  while a < ARENA_COUNT {
+    let n: u32 = arena_budget_bytes(a);
+    let _ = arena_w(a, 0, if n > (0 as u32) { ptr_to_u32(dhruva_alloc_bytes(n as i64)) } else { 0 as u32 });
+    let _ = arena_w(a, 4, n);
+    a = a + (1 as u32);
+  }
+  return 0;
+}
+
+// n bytes (8-byte aligned, zeroed) from arena a, or 0 when its budget is spent.
+fn arena_alloc(a: u32, n: i64) -> u32 {
+  if (a == ARENA_CORE) || (a >= ARENA_COUNT) || (n <= 0) || (n > 0x01000000) { return 0 as u32; }
+  let need: u32 = wrapping_add(n as u32, 7 as u32) & (0xFFFFFFF8 as u32);
+  let crit: u32 = dhruva_crit_enter();
+  let used: u32 = arena_r(a, 8);
+  let size: u32 = arena_r(a, 4);
+  let p: u32 = 0 as u32;
+  if (size >= need) && (used <= (size - need)) {
+    p = arena_r(a, 0) + used;
+    let _ = arena_w(a, 8, used + need);
+    let _ = arena_w(a, 12, wrapping_add(arena_r(a, 12), 1 as u32));
+  } else {
+    let _ = arena_w(a, 16, wrapping_add(arena_r(a, 16), 1 as u32));
+  }
+  let _ = dhruva_crit_exit(crit);
+  if p != (0 as u32) { let _ = rt_zero(p, need); }
+  return p;
+}
+
+fn arena_used(a: u32) -> u32 { return if a < ARENA_COUNT { arena_r(a, 8) } else { 0 as u32 }; }
+fn arena_size(a: u32) -> u32 { return if a < ARENA_COUNT { arena_r(a, 4) } else { 0 as u32 }; }
+fn arena_fails(a: u32) -> u32 { return if a < ARENA_COUNT { arena_r(a, 16) } else { 0 as u32 }; }
+
+// A pool of count objects of size bytes (rounded up to 8) in arena a.
+// Returns its id, or -1 (arena budget spent, or no pool slot left).
+fn kpool_create(a: u32, size: i64, count: i64) -> i64 {
+  if (size <= 0) || (count <= 0) || (count > 65536) { return 0 - 1; }
+  let osz: u32 = wrapping_add(size as u32, 7 as u32) & (0xFFFFFFF8 as u32);
+  let bm_bytes: i64 = (count + 31) / 32 * 4;
+  let base: u32 = arena_alloc(a, (osz as i64) * count);
+  if base == (0 as u32) { return 0 - 1; }
+  let bm: u32 = arena_alloc(a, bm_bytes);
+  if bm == (0 as u32) { return 0 - 1; }   // the objects' space stays used: arenas never free
+  let crit: u32 = dhruva_crit_enter();
+  let id: i64 = 0 - 1;
+  let p: u32 = 0 as u32;
+  while (p < POOL_MAX) && (id < 0) {
+    if pool_r(p, 0) == (0 as u32) { id = p as i64; }
+    p = p + (1 as u32);
+  }
+  if id >= 0 {
+    let u: u32 = id as u32;
+    // free list: each free object's first word holds the next one's address
+    let k: i64 = count - 1;
+    let next: u32 = 0 as u32;
+    while k >= 0 {
+      let o: u32 = base + (k as u32) * osz;
+      let _ = mmio_write_u32(o as i64, next);
+      next = o;
+      k = k - 1;
+    }
+    let _ = pool_w(u, 4, base);
+    let _ = pool_w(u, 8, osz);
+    let _ = pool_w(u, 12, count as u32);
+    let _ = pool_w(u, 16, base);
+    let _ = pool_w(u, 20, bm);
+    let _ = pool_w(u, 24, 0 as u32);
+    let _ = pool_w(u, 28, 0 as u32);
+    let _ = pool_w(u, 0, a + (1 as u32));
+    let _ = arena_w(a, 20, arena_r(a, 20) + (1 as u32));
+  }
+  let _ = dhruva_crit_exit(crit);
+  return id;
+}
+
+fn kpool_valid(pid: i64) -> bool {
+  return (pid >= 0) && (pid < (POOL_MAX as i64)) && (pool_r(pid as u32, 0) != (0 as u32));
+}
+
+// One object (zeroed), or 0 when every object is in use.
+fn kpool_get(pid: i64) -> u32 {
+  if !kpool_valid(pid) { return 0 as u32; }
+  let u: u32 = pid as u32;
+  let crit: u32 = dhruva_crit_enter();
+  let o: u32 = pool_r(u, 16);
+  if o != (0 as u32) {
+    let _ = pool_w(u, 16, mmio_read_u32(o as i64));
+    let idx: u32 = (o - pool_r(u, 4)) / pool_r(u, 8);
+    let w: i64 = (pool_r(u, 20) + (idx >> (5 as u32)) * (4 as u32)) as i64;
+    let _ = mmio_write_u32(w, mmio_read_u32(w) | ((1 as u32) << (idx & (31 as u32))));
+    let n: u32 = pool_r(u, 24) + (1 as u32);
+    let _ = pool_w(u, 24, n);
+    if n > pool_r(u, 28) { let _ = pool_w(u, 28, n); }
+  } else {
+    let _ = mmio_write_u32(POOL_STAT + 4, wrapping_add(mmio_read_u32(POOL_STAT + 4), 1 as u32));
+  }
+  let _ = dhruva_crit_exit(crit);
+  if o != (0 as u32) { let _ = rt_zero(o, pool_r(u, 8)); }
+  return o;
+}
+
+// Return an object. 0 ok; -1 refused (not an object of this pool, or not
+// in use: a double free) -- the pool is left untouched.
+fn kpool_put(pid: i64, o: u32) -> i64 {
+  if !kpool_valid(pid) { return 0 - 1; }
+  let u: u32 = pid as u32;
+  let crit: u32 = dhruva_crit_enter();
+  let base: u32 = pool_r(u, 4);
+  let osz: u32 = pool_r(u, 8);
+  let span: u32 = osz * pool_r(u, 12);
+  let r: i64 = 0 - 1;
+  if (o >= base) && (wrapping_sub(o, base) < span) && ((wrapping_sub(o, base) % osz) == (0 as u32)) {
+    let idx: u32 = (o - base) / osz;
+    let w: i64 = (pool_r(u, 20) + (idx >> (5 as u32)) * (4 as u32)) as i64;
+    let bit: u32 = (1 as u32) << (idx & (31 as u32));
+    if (mmio_read_u32(w) & bit) != (0 as u32) {
+      let _ = mmio_write_u32(w, mmio_read_u32(w) & (bit ^ (0xFFFFFFFF as u32)));
+      let _ = mmio_write_u32(o as i64, pool_r(u, 16));
+      let _ = pool_w(u, 16, o);
+      let _ = pool_w(u, 24, pool_r(u, 24) - (1 as u32));
+      r = 0;
+    }
+  }
+  if r < 0 { let _ = mmio_write_u32(POOL_STAT, wrapping_add(mmio_read_u32(POOL_STAT), 1 as u32)); }
+  let _ = dhruva_crit_exit(crit);
+  return r;
+}
+
+fn kpool_in_use(pid: i64) -> u32 { return if kpool_valid(pid) { pool_r(pid as u32, 24) } else { 0 as u32 }; }
+fn kpool_refused_puts() -> u32 { return mmio_read_u32(POOL_STAT); }
+
+// `heap`: one line per arena, then the pools.
+fn arena_print() -> i64 {
+  let _ = uart_puts("  arenas (budget reserved at boot; exhausting one fails only that subsystem):\n");
+  let a: u32 = 1 as u32;
+  while a < ARENA_COUNT {
+    let _ = uart_puts("    ");
+    let _ = uart_puts(arena_name(a));
+    let _ = uart_puts(": used ");
+    let _ = uart_put_i64(arena_r(a, 8) as i64);
+    let _ = uart_puts(" of ");
+    let _ = uart_put_i64(arena_r(a, 4) as i64);
+    let _ = uart_puts(" bytes, allocations ");
+    let _ = uart_put_i64(arena_r(a, 12) as i64);
+    let _ = uart_puts(", refused (budget spent) ");
+    let _ = uart_put_i64(arena_r(a, 16) as i64);
+    let _ = uart_puts(", pools ");
+    let _ = uart_put_i64(arena_r(a, 20) as i64);
+    let _ = uart_puts("\n");
+    a = a + (1 as u32);
+  }
+  let p: u32 = 0 as u32;
+  while p < POOL_MAX {
+    if pool_r(p, 0) != (0 as u32) {
+      let _ = uart_puts("    pool ");
+      let _ = uart_put_i64(p as i64);
+      let _ = uart_puts(" (");
+      let _ = uart_puts(arena_name(pool_r(p, 0) - (1 as u32)));
+      let _ = uart_puts("): ");
+      let _ = uart_put_i64(pool_r(p, 24) as i64);
+      let _ = uart_puts(" of ");
+      let _ = uart_put_i64(pool_r(p, 12) as i64);
+      let _ = uart_puts(" x ");
+      let _ = uart_put_i64(pool_r(p, 8) as i64);
+      let _ = uart_puts(" bytes in use, high water ");
+      let _ = uart_put_i64(pool_r(p, 28) as i64);
+      let _ = uart_puts("\n");
+    }
+    p = p + (1 as u32);
+  }
+  let _ = uart_puts("    pool puts refused (stray or double free): ");
+  let _ = uart_put_i64(mmio_read_u32(POOL_STAT) as i64);
+  let _ = uart_puts(", gets on an empty pool: ");
+  let _ = uart_put_i64(mmio_read_u32(POOL_STAT + 4) as i64);
+  let _ = uart_puts("\n");
+  return 0;
+}
+
+// Boot self-test, on a pool in the APP arena that it keeps (8 x 24 bytes):
+// get all, the next get fails; a double free and a stray free are refused;
+// a freed object comes back; the arena refuses a request over its budget
+// and counts it.
+fn arena_self_test() -> i64 {
+  let ok: bool = true;
+  let pid: i64 = kpool_create(ARENA_APP, 24, 8);
+  if pid < 0 { ok = false; }
+  let first: u32 = 0 as u32;
+  let k: i64 = 0;
+  while ok && (k < 8) {
+    let o: u32 = kpool_get(pid);
+    if o == (0 as u32) { ok = false; }
+    if k == 0 { first = o; }
+    k = k + 1;
+  }
+  if ok && (kpool_get(pid) != (0 as u32)) { ok = false; }          // exhausted
+  if ok && (kpool_put(pid, first) != 0) { ok = false; }            // a real free
+  if ok && (kpool_put(pid, first) == 0) { ok = false; }            // double free: refused
+  if ok && (kpool_put(pid, first + (4 as u32)) == 0) { ok = false; }   // not on a boundary: refused
+  if ok && (kpool_get(pid) != first) { ok = false; }               // the freed one comes back
+  if ok && (kpool_in_use(pid) != (8 as u32)) { ok = false; }
+  let f0: u32 = arena_fails(ARENA_APP);
+  if ok && (arena_alloc(ARENA_APP, (arena_size(ARENA_APP) as i64) + 8) != (0 as u32)) { ok = false; }   // over budget
+  if ok && (arena_fails(ARENA_APP) != wrapping_add(f0, 1 as u32)) { ok = false; }
+  let k2: i64 = 0;
+  while ok && (k2 < 8) {
+    let _ = kpool_put(pid, pool_r(pid as u32, 4) + (k2 as u32) * pool_r(pid as u32, 8));
+    k2 = k2 + 1;
+  }
+  if ok && (kpool_in_use(pid) != (0 as u32)) { ok = false; }
+  // the deliberate refusals above are not real ones: `heap` starts at 0
+  let _ = mmio_write_u32(POOL_STAT, 0 as u32);
+  let _ = mmio_write_u32(POOL_STAT + 4, 0 as u32);
+  let _ = arena_w(ARENA_APP, 16, f0);
+  let _ = uart_puts(if ok { "ARENA: budgets reserved, pool get/put, double and stray free refused, over-budget refused (PASS)\n" } else { "ARENA: self-test (FAIL)\n" });
+  return if ok { 1 } else { 0 };
+}
