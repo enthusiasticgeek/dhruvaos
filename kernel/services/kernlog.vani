@@ -199,24 +199,97 @@ fn kernlog_write_str(out_buf: mut ref i64, offset: i64, s: Str) -> i64 {
   return s_len;
 }
 
-// Shared tail for every kernlog_write_* variant below: names the one
-// log ("kernlog") this entire feature ever writes to and hands the
-// already-formatted line (kernlog_line_scratch, length `line_len`) to
-// dharafs_log_append_raw with kernlog's own independently-configurable
-// maxsize/backups -- decoupled from the shared dharafs_log_rollover_
-// threshold()/dharafs_log_retention_count() constants the generic
-// `log <name> <text>` shell command still uses unchanged.
+// Shared tail for every kernlog_write_* variant below: queues the
+// already-formatted line (kernlog_line_scratch, length `line_len`) for
+// the "kernlog" log, with kernlog's own maxsize/backups.
+//
+// 2026-12-10: QUEUED, not written on the spot. The writers run from the
+// USB driver (any task, often holding the USB mutex), from boot, and from
+// the abort handlers -- mostly WITHOUT the DharaFS lock, so a direct
+// DharaFS append raced whatever task was mid-operation on the file system
+// (and reused dharafs_path_scratch, which a shell command may be holding
+// a path in). Now the line is copied into a small RAM ring under a short
+// critical section, and DharaFS is touched only by a holder of the FS
+// lock: the writer itself if it already holds it, otherwise task_e on its
+// next pass (kernlog_drain, beside seclog_flush). An abort handler drains
+// directly only when no task holds the FS mutex (nobody is mid-update),
+// so a fatal fault still reaches the card whenever that is safe. Ring
+// full: the line is counted as lost (it was already printed to the
+// console by the caller's own report).
+const KLQ_SLOTS: u32 = 8;
+const KLQ_SLOT: i64 = 256;           // +0 length, +4 line (<= 252 bytes)
+const KLQ_LINE_MAX: i64 = 252;
+static KLQ_HDR: [u8; 16];            // +0 queued (seq), +4 persisted (seq), +8 lost, +12 last append status
+static KLQ_BUF: [u8; 2048];          // KLQ_SLOTS x KLQ_SLOT
+static KLQ_NAME: [u8; 8];
+
 fn kernlog_flush(line_len: i64) -> i64 {
+  return kernlog_flush_level(line_len, kernlog_level_critical());
+}
+// From an abort handler, DharaFS is written on the spot only for a FATAL
+// line (the system is about to halt); anything else waits for task_e
+fn kernlog_flush_level(line_len: i64, level: u32) -> i64 {
   let buf: mut ref i64 = kernlog_line_scratch_get();
+  let n: i64 = if line_len > KLQ_LINE_MAX { KLQ_LINE_MAX } else { line_len };
+  let tok: u32 = dhruva_crit_enter();
+  let w: u32 = mmio_read_u32(KLQ_HDR);
+  if wrapping_sub(w, mmio_read_u32(KLQ_HDR + 4)) >= KLQ_SLOTS {
+    let _ = mmio_write_u32(KLQ_HDR + 8, wrapping_add(mmio_read_u32(KLQ_HDR + 8), 1 as u32));
+  } else {
+    let e: i64 = KLQ_BUF + ((w % KLQ_SLOTS) as i64) * KLQ_SLOT;
+    let _ = mmio_write_u32(e, n as u32);
+    for k from 0 to KLQ_LINE_MAX {
+      if (k as i64) < n {
+        let _ = mmio_write_u8(e + 4 + (k as i64), buf_read_byte(buf, k as u32) as u8);
+      }
+    }
+    let _ = mmio_write_u32(KLQ_HDR, wrapping_add(w, 1 as u32));
+  }
+  let _ = dhruva_crit_exit(tok);
+  let mode: u32 = cpu_cpsr_get() & (0x1F as u32);
+  let in_exc: bool = (mode == (0x17 as u32)) || (mode == (0x1B as u32));   // abort / undefined
+  if in_exc {
+    if (level >= kernlog_level_fatal()) && (mutex_owner_get_at(FS_MUTEX_ID) == (255 as u32)) {
+      let _ = kernlog_drain();
+    }
+  } else if fs_held_get(current_task_get()) == (1 as u32) {
+    let _ = kernlog_drain();
+  }
+  return 0;
+}
+
+// Persist queued lines. Caller holds the FS lock (task_e, or a writer that
+// already held it), or is an abort handler with the FS mutex free.
+// Lines stay queued while DharaFS's background recovery scan runs: the
+// log tail is not known yet and appends are refused (status 1) -- which is
+// why the boot-time "USB dwc2_init status" line never reached the card
+// before this queue existed.
+fn kernlog_drain() -> i64 {
+  if dharafs_recovery_active_get() != (0 as u32) {
+    return 0;
+  }
   let name: Str = "kernlog";
   let name_len: i64 = str_len_bytes(name);
-  let name_buf: mut ref i64 = dharafs_path_scratch_get();
-  let i: i64 = 0;
-  while i < name_len {
-    let _ = buf_write_byte(name_buf, i as u32, str_byte_at(name, i) as u32);
-    i = i + 1;
+  let nb: mut ref i64 = addr_ref(KLQ_NAME);
+  for i from 0 to 7 {
+    let _ = buf_write_byte(nb, i as u32, str_byte_at(name, i as i64) as u32);
   }
-  return dharafs_log_append_raw(name_buf, name_len, buf, line_len, dharafs_user_get_uid(), dharafs_user_get_gid(), dharafs_default_mode(), kernlog_maxsize(), kernlog_backups());
+  let done: u32 = 0 as u32;
+  while (mmio_read_u32(KLQ_HDR + 4) != mmio_read_u32(KLQ_HDR)) && (done < KLQ_SLOTS) {
+    let r: u32 = mmio_read_u32(KLQ_HDR + 4);
+    let e: i64 = KLQ_BUF + ((r % KLQ_SLOTS) as i64) * KLQ_SLOT;
+    // advance first: a line the card refuses is not retried forever
+    let _ = mmio_write_u32(KLQ_HDR + 4, wrapping_add(r, 1 as u32));
+    let rc: i64 = dharafs_log_append_raw(nb, name_len, addr_ref(e + 4), mmio_read_u32(e) as i64, 0 as u32, 0 as u32, dharafs_default_mode(), kernlog_maxsize(), kernlog_backups());
+    let _ = mmio_write_u32(KLQ_HDR + 12, rc as u32);
+    done = done + (1 as u32);
+  }
+  return done as i64;
+}
+
+// 0 = queued, 1 = persisted, 2 = lost to a full ring, 3 = last append status
+fn kernlog_queue_stat(i: u32) -> u32 {
+  return mmio_read_u32(KLQ_HDR + ((if i > (3 as u32) { 3 as u32 } else { i }) as i64) * 4);
 }
 
 // Tailored to the Data/Prefetch Abort handlers' own exact data shape
@@ -255,7 +328,7 @@ fn kernlog_write_fault(level: u32, label: Str, addr: u32, status: u32, pc: u32, 
   off = off + kernlog_write_str(buf, off, " lr=");
   off = off + kernlog_write_hex32(buf, off, lr);
   off = off + kernlog_write_str(buf, off, "\n");
-  return kernlog_flush(off);
+  return kernlog_flush_level(off, level);
 }
 
 // Tailored to the USB enumeration failure prints (dwc2_control_in's

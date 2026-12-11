@@ -202,6 +202,10 @@ fault_data_abort:
      * underlying "something the report path touches is ALSO corrupted"
      * finding (docs/TODO.md's own task #253 writeup) is not yet fixed. */
     ldr sp, =_abort_stack_top
+    mrs r9, spsr                /* 2026-12-10: the interrupted mode, for
+                                  * task_fault_contain (core/sched_tasks.vani) */
+    ldr r10, =abort_spsr_word
+    str r9, [r10]
     mov r4, r0
     mov r5, r1
     mov r6, r2
@@ -219,6 +223,8 @@ fault_data_abort:
     str r7, [sp, #8]            /* orig_r3 -> arg7 (stack) */
     str r8, [sp, #12]           /* orig_lr -> arg8 (stack) */
     bl abort_report_data
+    cmp r0, #1                  /* 2026-12-10: 1 = a user task was stopped, */
+    beq fault_abort_contained   /* the system continues */
     /* TASK #357 (2026-10-15, REVISED same day after a real-HW
      * recurrence exposed the first attempt's own bug): best-effort
      * stack dump, added strictly AFTER the already-proven report
@@ -337,6 +343,9 @@ fault_prefetch_abort:
     ldr sp, =_abort_stack_top   /* see fault_data_abort's own header
                                  * comment for why every entry resets sp
                                  * rather than trusting it's still valid */
+    mrs r9, spsr                /* 2026-12-10: see fault_data_abort */
+    ldr r10, =abort_spsr_word
+    str r9, [r10]
     mrc p15, 0, r0, c6, c0, 2   /* IFAR: instruction fault address */
     mrc p15, 0, r1, c5, c0, 1   /* IFSR: instruction fault status */
     mov r2, r0                  /* fault_pc = addr itself for a Prefetch
@@ -351,6 +360,8 @@ fault_prefetch_abort:
     str r7, [sp, #8]            /* orig_r3 -> arg7 (stack) */
     str r8, [sp, #12]           /* orig_lr -> arg8 (stack) */
     bl abort_report_prefetch
+    cmp r0, #1                  /* 2026-12-10: see fault_data_abort */
+    beq fault_abort_contained
     /* TASK #357 (revised): same fixed stack dump as fault_data_abort's
      * own -- see that function's own header comment for the full
      * "why" (the first attempt's USR-mode round-trip was architecturally
@@ -376,3 +387,32 @@ fault_prefetch_abort:
     str r1, [r0]
 fault_prefetch_abort_skip_wdog:
     b .
+
+/* 2026-12-10: FAULT CONTAINMENT (core/sched_tasks.vani task_fault_contain).
+ * abort_report_data/_prefetch returned 1: the faulting user task has been
+ * removed from the scheduler. Return from the abort -- in USR mode, as the
+ * task was -- into task_fault_park (swi_entry.S), which only sleeps via
+ * SWI: the scheduler switches away and never picks the task again. The
+ * park uses no stack, so a task whose own stack is the problem still
+ * parks cleanly. Registers r0-r12 are left as they are: nothing reads
+ * them again. */
+fault_abort_contained:
+    ldr r0, =abort_spsr_word
+    ldr r0, [r0]
+    bic r0, r0, #0xE0           /* ARM state, IRQ+FIQ enabled (the task's own setting) */
+    msr spsr_cxsf, r0
+    ldr lr, =task_fault_park
+    movs pc, lr
+
+.global abort_spsr_get
+abort_spsr_get:
+    ldr r0, =abort_spsr_word
+    ldr r0, [r0]
+    bx lr
+
+.pushsection .data
+.align 2
+.global abort_spsr_word
+abort_spsr_word:
+    .word 0
+.popsection

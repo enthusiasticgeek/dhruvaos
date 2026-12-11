@@ -115,9 +115,36 @@ WiFi join; seconds for ping, DNS, tcpsink).
   every compare write runs masked and is verified (re-aimed with a
   doubled margin until the counter is seen before it). Found with the
   QEMU monitor (`DHRUVA_QEMU_MONITOR`): CS=0, C1 far behind CLO.
-- Next: DharaFS takes its own lock around each operation (fine-grained,
-  recursive for nested calls), so no caller holds it across non-FS work;
-  then remove the command-wide lock entirely.
+- Done 2026-12-10: kernel-log writes no longer touch DharaFS without the
+  lock. kernlog_write_* ran from the USB driver (any task, often with the
+  USB mutex held), from boot and from the abort handlers, and appended to
+  DharaFS on the spot -- racing whichever task was mid-operation, and
+  reusing dharafs_path_scratch, which a shell command may be holding a
+  path in. Lines now go into an 8-entry RAM queue (services/kernlog.vani);
+  only a holder of the FS lock writes them out (the writer itself if it
+  already holds it, else task_e beside seclog_flush; an abort handler only
+  when the FS mutex is free). The queue also waits out the boot recovery
+  scan, which refuses appends: the boot-time "USB dwc2_init status" line
+  had never reached the card. `diagnose` shows the queue counters.
+- Done 2026-12-10: `heap`, `latency`, `fault spawn` and `fault conline`
+  run without the DharaFS lock (RAM only).
+- Done 2026-12-10: fault containment. A data or prefetch abort halted the
+  whole system whoever caused it. Now a dynamic user task (task_spawn_usr)
+  whose own code faults in USR mode -- holding no ceiling, mutex, DharaFS
+  lock or pmem session -- is stopped alone: its slot is freed, its network
+  endpoints released, and the abort returns into task_fault_park (a
+  stackless sleep), so the scheduler switches away for good. Real-time
+  tasks keep running. Built-in services, kernel-mode faults and anything
+  holding shared state still halt (with the watchdog) as before.
+  `fault contain [on|off]`; checked by qemu_pagetables_test.
+- Remaining, deliberately: shell file commands hold the DharaFS lock for
+  the whole command. They share DharaFS's scratch buffers between the FS
+  call and the printing that follows (`cat` prints straight out of the
+  read buffer), so releasing the lock inside a command needs a per-command
+  copy-out audit. Real-time tasks are not affected: the shell's ceiling is
+  priority 2, real-time tasks (0-1) preempt it, and no real-time task takes
+  the DharaFS lock (pmem refuses them; streaming releases it between
+  segments). What waits is the best-effort band (task_e, task_fsq, sshd).
 
 - DharaFS compaction, erase and checkpoint run in steps with a fixed
   per-step bound; the priority ceiling is released between steps
@@ -188,7 +215,7 @@ Done 2026-12-07, as two parts:
 | Step | State |
 |---|---|
 | 1 | done 2026-12-06: core/sched_rq.vani; `sched`, `sched picker linear` / `o1`; test/qemu_sched_test.py |
-| 2 | done for the service band: shell lock narrowed (`fslock`), SD lock assertion, compaction in bounded bursts that converge under load, lost-tick fixes. Open: DharaFS-internal fine-grained locking |
+| 2 | done for the service band: shell lock narrowed (`fslock`), SD lock assertion, compaction in bounded bursts that converge under load, lost-tick fixes, kernel-log writes only under the FS lock (2026-12-10). Left as is: file commands hold the FS lock per command (best-effort band only, see above) |
 | 3 | done 2026-12-07: endpoint owners are woken when a frame is queued for them (netep_enqueue); netep_wait_ms waits for input (receive interrupt or queue) instead of 20 ms polls; ping, DNS, NTP and ARP time out by deadline |
 | 4 | done 2026-12-07: core/arena.vani -- NET/USB/BLE/FS/APP arenas with configured budgets reserved at boot, O(1) kpool pools with checked frees; endpoint queues from the NET arena; `heap` reports them; checked by qemu_heap_soak_test. DMA pool v2 was done 2026-12-04 (dma_alloc_coherent) |
 | 5 | done 2026-12-07: fs/dstream.vani -- streams of 4 KB segments with an A/B set and a manifest commit point; one segment per call; `stream` command; qemu_dstream_test |

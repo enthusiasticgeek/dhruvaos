@@ -33,13 +33,15 @@ fn st_free_slot() -> u32 {
 
 // table entries for a new task in `slot` (shared by both creators)
 fn st_install(slot: u32, sp: u32, priority: u32, usr: u32) -> i64 {
+  let _ = con_line_task_reset(slot);   // 2026-12-10: no leftover partial line from the slot's last owner
   let _ = mmio_write_u32(st_slot(sp_table, slot), sp);
   let _ = mmio_write_u32(st_slot(eff_prio_table, slot), priority);
   let _ = mmio_write_u32(st_slot(base_prio_table, slot), priority);
   let _ = mmio_write_u32(st_slot(sleep_until_table, slot), 0 as u32);   // ready immediately
-  if usr == (1 as u32) {
-    let _ = mmio_write_u32(st_slot(is_usr_mode_task, slot), 1 as u32);
-  }
+  // 2026-12-10: written both ways -- a slot can now be reused after its
+  // task was stopped by a fault (task_fault_contain)
+  let _ = mmio_write_u32(st_slot(is_usr_mode_task, slot), if usr == (1 as u32) { 1 as u32 } else { 0 as u32 });
+  let _ = mmio_write_u32(st_slot(TASK_KILLABLE, slot), 0 as u32);
   let _ = rq_sync(slot);   // 2026-12-06: callers hold IRQ+FIQ masked
   return 0;
 }
@@ -104,8 +106,62 @@ fn task_spawn_usr_impl(entry_fn: fn() -> i64, kbytes: u32, ubytes: u32, priority
   let _ = st_install(slot, sp, priority, 1 as u32);
   let _ = cred_inherit(slot);
   let _ = usr_sp_table_set_at(slot, addr_ref((ref_addr(ustk) + (ubytes as i64)) & (0 - 8)));
+  let _ = mmio_write_u32(st_slot(TASK_KILLABLE, slot), 1 as u32);   // 2026-12-10: see task_fault_contain
   let _ = dhruva_crit_exit(tok);
   return slot;
+}
+
+// 2026-12-10: FAULT CONTAINMENT. A data or prefetch abort used to halt the
+// whole system, whoever caused it. With per-task page tables a best-effort
+// user task's stray store into another task's memory is caught by the MMU
+// -- and the right response is to stop that task, not every real-time task
+// with it. The abort handlers (board vectors.S -> abort_report_data/
+// _prefetch) call this first; true = the task was stopped and the handler
+// returns into task_fault_park (swi_entry.S), which sleeps forever, so the
+// scheduler switches away and never picks the task again.
+//
+// Only when ALL of these hold (anything else halts exactly as before):
+//   - containment is on (`fault contain on|off`, default on)
+//   - the abort came from USR mode (SPSR), i.e. the task's own code, not
+//     kernel code running for it
+//   - the task was started by task_spawn_usr (a dynamic user task: never a
+//     built-in service such as the shell, sshd or task_e)
+//   - it holds no priority ceiling, no mutex, not the DharaFS lock, and no
+//     pageable-memory session: nothing shared is half-updated
+// Stopping: slot freed (effective priority 255, off the run queues), its
+// network endpoints released, console capture/route cleared. The slot can
+// be reused (region stacks sit at fixed offsets).
+static TASK_KILLABLE: [u8; TASK_TABLE_BYTES];
+static FAULT_CONTAIN: [u8; 16];   // +0 1 = containment OFF, +4 tasks stopped, +8 last task, +12 last address
+fn task_fault_contain_set(on: bool) -> i64 {
+  return mmio_write_u32(FAULT_CONTAIN, if on { 0 as u32 } else { 1 as u32 });
+}
+fn task_fault_contain_stat(i: u32) -> u32 {
+  return mmio_read_u32(FAULT_CONTAIN + ((if i > (3 as u32) { 3 as u32 } else { i }) as i64) * 4);
+}
+// runs in abort mode, IRQ+FIQ masked
+fn task_fault_contain(t: u32, spsr: u32, addr: u32) -> bool {
+  if mmio_read_u32(FAULT_CONTAIN) != (0 as u32) { return false; }
+  if (t >= TASK_SLOTS_U) || (t < TASK_FIRST_DYNAMIC) { return false; }
+  if (spsr & (0x1F as u32)) != (0x10 as u32) { return false; }
+  if mmio_read_u32(st_slot(TASK_KILLABLE, t)) != (1 as u32) { return false; }
+  if ceiling_depth_table_get_at(t) != (0 as u32) { return false; }
+  for m from 0 to SCHED_MUTEXES {
+    if mutex_owner_get_at(m as u32) == t { return false; }
+  }
+  if fs_held_get(t) != (0 as u32) { return false; }
+  if pmem_session_open(t) { return false; }
+  let _ = mmio_write_u32(st_slot(TASK_KILLABLE, t), 0 as u32);
+  let _ = mmio_write_u32(st_slot(eff_prio_table, t), TASK_SLOT_FREE);
+  let _ = mmio_write_u32(st_slot(base_prio_table, t), TASK_SLOT_FREE);
+  let _ = mmio_write_u32(st_slot(sleep_until_table, t), SLEEP_BLOCKED);
+  let _ = rq_sync(t);
+  let _ = netep_release_task(t);
+  let _ = console_task_reset(t);
+  let _ = mmio_write_u32(FAULT_CONTAIN + 4, wrapping_add(mmio_read_u32(FAULT_CONTAIN + 4), 1 as u32));
+  let _ = mmio_write_u32(FAULT_CONTAIN + 8, t);
+  let _ = mmio_write_u32(FAULT_CONTAIN + 12, addr);
+  return true;
 }
 
 // Seed the six built-in tasks and switch to task 0. Never returns.
@@ -134,5 +190,6 @@ fn start_multitasking(sp_a: mut ref i64, sp_b: mut ref i64, sp_c: mut ref i64, s
   let _ = rq_rebuild_all();
   let _ = cpu_restore_if(rq_tok);
   let _ = mmio_write_u32(current_task, 0 as u32);
+  let _ = con_line_enable();   // 2026-12-10: per-task console line buffers (core/console.vani)
   return sched_enter_first_task(sps[0]);
 }

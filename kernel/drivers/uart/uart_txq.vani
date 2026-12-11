@@ -199,6 +199,55 @@ fn uart_txq_puts_impl(s: Str, off: u32) -> u32 {
   return n;
 }
 
+// 2026-12-10: queue a whole line at once for the console line buffers
+// (core/console.vani): n bytes at addr (n <= TXQ_BLOCK_MAX, no LF inside),
+// then CR LF when nl != 0 -- all of it or nothing, so a line never lands
+// in the ring in pieces. Caller is privileged with IRQ+FIQ masked, and
+// kicks afterwards (uart_txq_kick_masked, or the tick's uart_txq_tick).
+// 0 = queued, 1 = no room.
+const TXQ_BLOCK_MAX: i64 = 248;
+fn uart_txq_put_block_masked(addr: i64, n: u32, nl: u32) -> u32 {
+  let need: u32 = wrapping_add(n, if nl != (0 as u32) { 2 as u32 } else { 0 as u32 });
+  if txq_space() < need {
+    return 1 as u32;
+  }
+  // room is checked above: copy with the head held in a register, publish once
+  let head: u32 = mmio_read_u32(TXQ_HEAD) & TXQ_MASK;
+  for k from 0 to TXQ_BLOCK_MAX {
+    if (k as u32) < n {
+      let _ = mmio_write_u8(TXQ_BUF + (head as i64), mmio_read_u8(wrapping_add(addr, k as i64)));
+      head = (head + (1 as u32)) & TXQ_MASK;
+    }
+  }
+  if nl != (0 as u32) {
+    let _ = mmio_write_u8(TXQ_BUF + (head as i64), 13 as u8);
+    head = (head + (1 as u32)) & TXQ_MASK;
+    let _ = mmio_write_u8(TXQ_BUF + (head as i64), 10 as u8);
+    head = (head + (1 as u32)) & TXQ_MASK;
+  }
+  let _ = mmio_write_u32(TXQ_HEAD, head);
+  let fill: u32 = wrapping_sub(head, mmio_read_u32(TXQ_TAIL)) & TXQ_MASK;
+  if fill > mmio_read_u32(TXQ_HIGH) {
+    let _ = mmio_write_u32(TXQ_HIGH, fill);
+  }
+  return 0 as u32;
+}
+
+// start sending what was queued (caller privileged, masked)
+fn uart_txq_kick_masked() -> i64 {
+  return txq_kick();
+}
+
+// masked-duration profile entry for callers outside this file (the line
+// buffer's SWI puts path); same rule as uart_txq_puts_impl's own
+fn uart_txq_prof_note(pd: u32, nbytes: u32) -> i64 {
+  if (mmio_read_u32(TXQ_READY) != (0 as u32)) && (pd > mmio_read_u32(TXQ_PROF)) {
+    let _ = mmio_write_u32(TXQ_PROF, pd);
+    let _ = mmio_write_u32(TXQ_PROF + 4, nbytes);
+  }
+  return 0;
+}
+
 #[inline]
 fn uart_txq_push(c: u32) -> u32 {
   if uart_cpu_is_usr() == (1 as u32) {

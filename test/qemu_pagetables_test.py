@@ -12,7 +12,9 @@ Boot 1 (page tables on, the default):
   - `fault uaccess` (the older probe) still refuses
   - `pagetables off` is stored
   - `fault xwrite`: a store into another task's user stack takes a
-    permission fault, decoded with both task numbers (the guest halts)
+    permission fault, decoded with both task numbers; the task is stopped
+    and the system continues (fault containment); a second one too, slots
+    are reused; with `fault contain off` the same fault halts the guest
 Boot 2: the off-switch took effect; spawned tasks still run (heap stacks).
 Boot 3 (`pagetables on` in boot 2): on again.
 
@@ -74,10 +76,25 @@ def main():
         check("/pm/" not in out, "pmem close removed every backing file", out)
         out = cmd("pagetables off", b"next boot", 20) + cmd("", b"zz", 1)
         check("ok" in out, "`pagetables off` stored", out)
-        out = cmd("fault xwrite", b"cause:", 30) + cmd("", b"zz", 2)
+        out = cmd("fault xwrite", b"fault xwrite:", 30) + cmd("", b"zz", 2)
         m = re.search(r"permission fault \(protected memory\), WRITE to task (\d+)'s user stack, by task (\d+)", out)
         check(m is not None and m.group(1) != m.group(2),
               "a store into another task's user stack takes a permission fault", out)
+        # 2026-12-10 fault containment: only that task stops
+        flat = re.sub(r"\s+", " ", out)
+        check("task stopped, system continues" in flat and "FATAL" not in out,
+              "the faulting user task is stopped, the system is not halted", out)
+        out = cmd("fault contain", b"tasks stopped", 10) + cmd("", b"zz", 1)
+        check("fault contain: on, tasks stopped 1" in out, "`fault contain` counts the stopped task", out)
+        out = cmd("fault spawn 2", b"highest slot", 30) + cmd("", b"zz", 1)
+        m = re.search(r"created (\d+), running (\d+)", out)   # running counts every slot that ever ran
+        check(m and m.group(1) == "2" and int(m.group(2)) >= 22, "tasks still start and run after the fault", out)
+        out = cmd("fault xwrite", b"fault xwrite:", 30) + cmd("", b"zz", 2)
+        check("task stopped, system continues" in re.sub(r"\s+", " ", out), "a second faulting task is stopped too", out)
+        out = cmd("fault contain off", b"tasks stopped", 10) + cmd("", b"zz", 1)
+        check("fault contain: off, tasks stopped 2" in out, "containment off-switch", out)
+        out = cmd("fault xwrite", b"cause:", 30) + cmd("", b"zz", 2)
+        check("FATAL: Data Abort" in out, "with containment off the same fault halts, as before", out)
     finally:
         q.kill()
         q.wait()

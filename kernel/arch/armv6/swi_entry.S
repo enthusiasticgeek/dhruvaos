@@ -454,11 +454,11 @@ swi_fatal_halt_spin:
  * through this trap when called from genuine USR mode, calling
  * uart_tx_ring_push_and_drain_impl directly otherwise. */
 swi_do_uart_tx_ring:
-    bl uart_txq_push_impl          /* 2026-12-01: interrupt-driven TX queue (kernel/state/uart_txq.vani) */
+    bl con_line_push_swi           /* 2026-12-10: the task's console line buffer (core/console.vani), then the TX queue */
     b swi_return_to_usr
 
 swi_do_uart_txq_puts:
-    bl uart_txq_puts_impl          /* r0 = string, r1 = offset -> r0 = new offset */
+    bl con_line_puts_swi           /* r0 = string, r1 = offset -> r0 = new offset (line-buffered) */
     b swi_return_to_usr
 
 /* Task #253 Phase 3 instrumentation round (2026-09-19): real,
@@ -839,6 +839,18 @@ rmb_spin:
  * register-number order regardless of list-write order, so `push
  * {r4,r7}` / `pop {r4,r7}` round-trips both correctly with no ordering
  * hazard against the `mov r7,#N` in between. */
+/* 2026-12-10: where a user task stopped by a fault lands (board vectors.S
+ * fault_abort_contained, after core/sched_tasks.vani task_fault_contain
+ * freed its slot). USR mode, no stack use: sleep, and if ever resumed,
+ * sleep again. The slot is off every run queue, so the scheduler switches
+ * away at the first SWI and the task never runs again. */
+.global task_fault_park
+task_fault_park:
+    mov r0, #0x100000
+    mov r7, #0
+    swi #0
+    b task_fault_park
+
 .global task_sleep_ticks
 task_sleep_ticks:
     push {r4, r7}

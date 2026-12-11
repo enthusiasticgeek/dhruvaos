@@ -3190,7 +3190,8 @@ fn shell_dispatch_fault(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i
   // offers supervisor calls a buffer in its own region (accepted), in
   // another spawned task's region and in sshd's (both refused).
   // `fault xwrite` -- such a task STORES into another task's user stack:
-  // a permission fault (the board halts; the watchdog resets it).
+  // a permission fault; the task is stopped and the system continues
+  // (2026-12-10 fault containment; with `fault contain off` it halts).
   if (shell_word_matches(line_buf, sub_start, sub_end, "xregion") == 1) || (shell_word_matches(line_buf, sub_start, sub_end, "xwrite") == 1) {
     let wr: bool = shell_word_matches(line_buf, sub_start, sub_end, "xwrite") == 1;
     let _ = dhruva_prio_unlock(3);
@@ -3212,7 +3213,8 @@ fn shell_dispatch_fault(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i
     let _ = uart_put_i64(victim as i64);
     let _ = uart_puts(" (region 0x");
     let _ = uart_put_hex32(mem_task_region_base(victim));
-    let _ = uart_puts(if r == (7 as u32) { "): own buffer accepted, other tasks' regions refused -- OK\n" } else { if r == (0xFFFFFFFF as u32) { "): no answer\n" } else { "): WRONG\n" } });
+    let stopped: bool = wr && (eff_prio_table_get_at(tid) == (255 as u32));   // 2026-12-10: contained
+    let _ = uart_puts(if stopped { "): the store faulted, task stopped, system continues -- OK\n" } else { if r == (7 as u32) { "): own buffer accepted, other tasks' regions refused -- OK\n" } else { if r == (0xFFFFFFFF as u32) { "): no answer\n" } else { "): WRONG\n" } } });
     if r != (7 as u32) && r != (0xFFFFFFFF as u32) { let _ = uart_puts("  bits (1 own accepted, 2 other refused, 4 sshd refused): "); let _ = uart_put_i64(r as i64); let _ = uart_puts("\n"); }
     return 0;
   }
@@ -3260,6 +3262,53 @@ fn shell_dispatch_fault(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i
     let _ = uart_puts(" of ");
     let _ = uart_put_i64(TASK_SLOTS);
     let _ = uart_puts("\n");
+    return 0;
+  }
+  // 2026-12-10: `fault contain [on|off]` -- fault containment for dynamic
+  // user tasks (core/sched_tasks.vani task_fault_contain); off = every
+  // abort halts, as before
+  if shell_word_matches(line_buf, sub_start, sub_end, "contain") == 1 {
+    if sub_end < line_len {
+      let c1: i64 = sub_end + 1;
+      let c1e: i64 = shell_find_space(line_buf, c1, line_len);
+      if shell_word_matches(line_buf, c1, c1e, "off") == 1 { let _ = task_fault_contain_set(false); }
+      else if shell_word_matches(line_buf, c1, c1e, "on") == 1 { let _ = task_fault_contain_set(true); }
+      else { let _ = uart_puts("usage: fault contain [on|off]\n"); return 0; }
+    }
+    let _ = uart_puts("fault contain: ");
+    let _ = uart_puts(if task_fault_contain_stat(0 as u32) == (0 as u32) { "on" } else { "off" });
+    let _ = uart_puts(", tasks stopped ");
+    let _ = uart_put_i64(task_fault_contain_stat(1 as u32) as i64);
+    if task_fault_contain_stat(1 as u32) != (0 as u32) {
+      let _ = uart_puts(" (last: task ");
+      let _ = uart_put_i64(task_fault_contain_stat(2 as u32) as i64);
+      let _ = uart_puts(" at 0x");
+      let _ = uart_put_hex32(task_fault_contain_stat(3 as u32));
+      let _ = uart_puts(")");
+    }
+    let _ = uart_puts("\n");
+    return 0;
+  }
+  // 2026-12-10: `fault conline <n>` -- n tasks each print 10 lines built
+  // from 20 separate print calls with a 1-tick sleep between pieces (so
+  // they are preempted mid-line); with per-task console line buffers every
+  // line still reaches the wire whole: "CL[<slot>] 0 1 2 3 4 5 6 7 end"
+  if shell_word_matches(line_buf, sub_start, sub_end, "conline") == 1 {
+    let ns: i64 = sub_end + 1;
+    let n: i64 = if sub_end < line_len { shell_parse_decimal(line_buf, ns, shell_find_space(line_buf, ns, line_len)) } else { 0 - 1 };
+    if (n < 1) || (n > 16) { let _ = uart_puts("usage: fault conline <1-16>\n"); return 0; }
+    let _ = dhruva_prio_unlock(3);
+    let made: i64 = 0;
+    let k: i64 = 0;
+    while k < n {
+      let tid: u32 = task_spawn_usr(fault_conline_body, 2048 as u32, 2048 as u32, 3 as u32);
+      if tid < TASK_SLOTS_U { made = made + 1; }
+      k = k + 1;
+    }
+    let _ = task_sleep_ms(1500);
+    let _ = uart_puts("fault conline: tasks ");
+    let _ = uart_put_i64(made);
+    let _ = uart_puts(" done\n");
     return 0;
   }
   if shell_word_matches(line_buf, sub_start, sub_end, "kprot") == 1 {
@@ -4166,9 +4215,17 @@ fn shell_cmd_fs_free(line_buf: mut ref i64, ce: i64, line_len: i64) -> bool {
      || (shell_word_matches(line_buf, 0, ce, "who") == 1) || (shell_word_matches(line_buf, 0, ce, "tasks") == 1)
      || (shell_word_matches(line_buf, 0, ce, "sched") == 1) || (shell_word_matches(line_buf, 0, ce, "uptime") == 1)
      || (shell_word_matches(line_buf, 0, ce, "ifconfig") == 1) || (shell_word_matches(line_buf, 0, ce, "netstat") == 1)
+     || (shell_word_matches(line_buf, 0, ce, "heap") == 1) || (shell_word_matches(line_buf, 0, ce, "latency") == 1)   // 2026-12-10: RAM only
      || (shell_word_matches(line_buf, 0, ce, "pmem") == 1) {   // 2026-12-07: pmem takes the DharaFS mutex itself, refuses lock holders
     // (not `eval`: it borrows DharaFS's shared scratch buffers)
     return mmio_read_u32(SHELL_FS_WIDE) == (0 as u32);
+  }
+  // 2026-12-10: `fault spawn` / `fault conline` start tasks and sleep 1.5 s;
+  // nothing in them touches DharaFS
+  if (shell_word_matches(line_buf, 0, ce, "fault") == 1) && (mmio_read_u32(SHELL_FS_WIDE) == (0 as u32)) && (ce < line_len) {
+    let f1: i64 = ce + 1;
+    let f1e: i64 = shell_find_space(line_buf, f1, line_len);
+    return (shell_word_matches(line_buf, f1, f1e, "spawn") == 1) || (shell_word_matches(line_buf, f1, f1e, "conline") == 1);
   }
   if (shell_word_matches(line_buf, 0, ce, "ntp") == 1) && (mmio_read_u32(SHELL_FS_WIDE) == (0 as u32)) {
     // `ntp`, `ntp sync`, `ntp kick`; `ntp servers ...` writes /config/ntp
@@ -6447,6 +6504,22 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
     let _ = uart_puts("  dharafs_stale_index_repairs: ");
     let _ = uart_put_i64(dharafs_stale_index_count_get() as i64);
     let _ = uart_puts("\n");
+    let _ = uart_puts("  kernlog_queue: queued ");   // 2026-12-10: services/kernlog.vani
+    let _ = uart_put_i64(kernlog_queue_stat(0 as u32) as i64);
+    let _ = uart_puts(" persisted ");
+    let _ = uart_put_i64(kernlog_queue_stat(1 as u32) as i64);
+    let _ = uart_puts(" lost ");
+    let _ = uart_put_i64(kernlog_queue_stat(2 as u32) as i64);
+    let _ = uart_puts(" last_status ");
+    let _ = uart_put_i64((kernlog_queue_stat(3 as u32) as i32) as i64);
+    let _ = uart_puts("\n");
+    let _ = uart_puts("  console_lines: partial ");   // 2026-12-10: core/console.vani line buffers
+    let _ = uart_put_i64(con_line_stat(0 as u32) as i64);
+    let _ = uart_puts(" aged_out ");
+    let _ = uart_put_i64(con_line_stat(1 as u32) as i64);
+    let _ = uart_puts(" long_line_pieces ");
+    let _ = uart_put_i64(con_line_stat(2 as u32) as i64);
+    let _ = uart_puts("\n");
     let _ = uart_puts("  svc_preempt_deferred: ");   // ticks that landed in kernel code (switch deferred)
     let _ = uart_put_i64(sched_svc_preempt_deferred_count_get() as i64);
     let _ = uart_puts("\n");
@@ -8234,6 +8307,25 @@ fn fault_xregion_body() -> i64 {
     let _ = mmio_write_u32(FAULT_XR, 0 as u32);                // only reached if it did NOT
   }
   let _ = mmio_write_u32(FAULT_XR, bits);
+  while true { let _ = task_sleep_ms(60000); }
+  return 0;
+}
+
+// `fault conline` tasks: 10 lines, each from 20 print calls with sleeps
+// between them, then idle
+fn fault_conline_body() -> i64 {
+  let me: u32 = current_task_get() & TASK_IDX_MASK;
+  for i from 0 to 10 {
+    let _ = uart_puts("CL[");
+    let _ = uart_put_i64(me as i64);
+    let _ = uart_puts("]");
+    for j from 0 to 8 {
+      let _ = uart_putc(32);
+      let _ = uart_put_i64(j as i64);
+      let _ = task_sleep_ticks(1);
+    }
+    let _ = uart_puts(" end\n");
+  }
   while true { let _ = task_sleep_ms(60000); }
   return 0;
 }

@@ -80,7 +80,7 @@ fn uart_txq_wait_room() -> i64 {
 fn uart_txq_put(c: u32) -> i64 {
   let tries: i64 = 0;
   while tries < UART_TXQ_MAX_WAITS {
-    if uart_txq_push(c) == (0 as u32) {
+    if con_txq_push(c) == (0 as u32) {
       return 0;
     }
     let _ = uart_txq_wait_room();
@@ -388,7 +388,7 @@ fn uart_puts(s: Str) -> i64 {
   let off: u32 = 0 as u32;
   let tries: i64 = 0;
   while ((off as i64) < n) && (tries < UART_TXQ_MAX_WAITS) {
-    let next: u32 = uart_txq_puts_from(s, off);
+    let next: u32 = con_txq_puts_from(s, off);
     if next == off {
       let _ = uart_txq_wait_room();
       tries = tries + 1;
@@ -399,6 +399,219 @@ fn uart_puts(s: Str) -> i64 {
     let _ = uart_txq_drop_count_bump();
   }
   return 0;
+}
+
+// 2026-12-10: per-task console LINE BUFFERS -- whole lines on the wire.
+//
+// uart_puts is atomic per call, but most lines are built from several
+// calls (a label, uart_put_hex32, another label, ...), and every byte a
+// task prints is its own trip into the kernel, so two tasks' lines
+// interleaved byte by byte ("task 3 5" for task 35; a DharaFS checkpoint
+// line landing inside a `cat` reply, which failed a test).
+//
+// Fix, where the bytes enter the kernel: the SWI side of the TX queue
+// (SWI #0 r7=7 push, r7=12 puts; swi_entry.S calls con_line_push_swi /
+// con_line_puts_swi) appends a task's bytes to that task's own 248-byte
+// line buffer instead of the shared ring. A newline commits the buffer
+// plus CR LF to the ring in one masked step (uart_txq_put_block_masked:
+// all or nothing), so the ring only ever receives complete lines from
+// tasks. A line longer than the buffer is committed in 248-byte pieces.
+// A partial line (a prompt, progress dots) goes out once it is
+// CON_LINE_HOLD_US old: con_line_age_tick, from the 1 kHz tick, commits
+// at most one aged buffer per call (bounded work in the tick).
+//
+// Privileged writers (boot, exception reports, interrupt-context prints)
+// still write the ring directly; they can no longer split a task's line,
+// since a task's line is never in the ring half-written. Ring full: the
+// byte is refused exactly as before (the caller sleeps and retries).
+// Every buffer operation runs in SVC/FIQ with IRQ+FIQ masked, so the
+// owner (via SWI) and the tick never race.
+const CON_LINE_SLOT: i64 = 256;      // +0 length, +4 first-byte time (us), +8 data
+const CON_LINE_CAP: u32 = 248;       // = TXQ_BLOCK_MAX
+const CON_LINE_HOLD_US: u32 = 20000;
+static CON_LINE_TAB: [u8; CON_LINE_TAB_BYTES];
+static CON_LINE_ST: [u8; 16];        // +0 buffers holding bytes, +4 tick counter, +8 aged commits, +12 piece commits
+static CON_LINE_ON: [u8; 4];         // set by start_multitasking (con_line_enable)
+
+fn con_line_enable() -> i64 {
+  return mmio_write_u32(CON_LINE_ON, 1 as u32);
+}
+
+// Kernel-mode (SVC) tasks print without a SWI. Their bytes are buffered
+// too when this is plainly task context: the scheduler runs, the CPU is in
+// SVC, and interrupts are open. Masked callers (critical sections, the
+// fatal path), boot, and exception/interrupt modes write the ring directly.
+#[inline]
+fn con_line_svc_ok() -> bool {
+  return (mmio_read_u32(CON_LINE_ON) == (1 as u32)) && ((cpu_cpsr_get() & (0x1F as u32)) == (0x13 as u32)) && !cpu_irqs_masked();
+}
+#[inline]
+fn con_txq_push(c: u32) -> u32 {
+  if (uart_cpu_is_usr() == (0 as u32)) && con_line_svc_ok() {
+    return con_line_push_swi(c);
+  }
+  return uart_txq_push(c);
+}
+#[inline]
+fn con_txq_puts_from(s: Str, off: u32) -> u32 {
+  if (uart_cpu_is_usr() == (0 as u32)) && con_line_svc_ok() {
+    return con_line_puts_swi(s, off);
+  }
+  return uart_txq_puts_from(s, off);
+}
+
+// slot TASK_SLOTS is shared by anything without a task slot of its own
+#[inline]
+fn con_line_slot(t: u32) -> i64 {
+  return CON_LINE_TAB + ((if t < TASK_SLOTS_U { t } else { TASK_SLOTS_U }) as i64) * CON_LINE_SLOT;
+}
+
+fn con_line_st_bump(o: i64) -> i64 {
+  return mmio_write_u32(CON_LINE_ST + o, wrapping_add(mmio_read_u32(CON_LINE_ST + o), 1 as u32));
+}
+
+// commit slot e's bytes (+ CR LF when nl); 0 = done, 1 = no room
+fn con_line_commit_masked(e: i64, nl: u32) -> u32 {
+  let n: u32 = mmio_read_u32(e);
+  if uart_txq_put_block_masked(e + 8, n, nl) != (0 as u32) {
+    return 1 as u32;
+  }
+  if n != (0 as u32) {
+    let _ = mmio_write_u32(e, 0 as u32);
+    let _ = mmio_write_u32(CON_LINE_ST, wrapping_sub(mmio_read_u32(CON_LINE_ST), 1 as u32));
+  }
+  return 0 as u32;
+}
+
+// one byte from task t; 0 = taken, 1 = ring full (byte not taken)
+fn con_line_append_masked(t: u32, c: u32) -> u32 {
+  let e: i64 = con_line_slot(t);
+  if c == (10 as u32) {
+    return con_line_commit_masked(e, 1 as u32);
+  }
+  let n: u32 = mmio_read_u32(e);
+  if n >= CON_LINE_CAP {
+    if con_line_commit_masked(e, 0 as u32) != (0 as u32) {
+      return 1 as u32;
+    }
+    let _ = con_line_st_bump(12);
+    n = 0 as u32;
+  }
+  let _ = mmio_write_u8(e + 8 + (n as i64), c as u8);
+  if n == (0 as u32) {
+    let _ = mmio_write_u32(e + 4, timer_now_us());
+    let _ = mmio_write_u32(CON_LINE_ST, wrapping_add(mmio_read_u32(CON_LINE_ST), 1 as u32));
+  }
+  let _ = mmio_write_u32(e, n + (1 as u32));
+  return 0 as u32;
+}
+
+// SWI #0 r7=7 (one byte from a task)
+#[no_mangle]
+fn con_line_push_swi(c: u32) -> u32 {
+  let t: u32 = current_task_get();
+  let m: u32 = cpu_mask_if();
+  let rc: u32 = con_line_append_masked(t, c & (0xFF as u32));
+  let _ = uart_txq_kick_masked();
+  let _ = cpu_restore_if(m);
+  return rc;
+}
+
+// SWI #0 r7=12 (a task's string from offset off, at most 256 bytes per
+// call); returns the new offset, 0xFFFFFFFF = refused (not the task's memory)
+#[no_mangle]
+fn con_line_puts_swi(s: Str, off: u32) -> u32 {
+  let t: u32 = current_task_get();
+  let sl: i64 = str_len_bytes(s);
+  if (sl > (off as i64)) && (uaccess_ok(wrapping_add(str_addr(s), off as i64) as u32, (sl - (off as i64)) as u32, 0 as u32) == (0 as u32)) {
+    let _ = uaccess_denied_note(12 as u32, wrapping_add(str_addr(s), off as i64) as u32);
+    return 0xFFFFFFFF as u32;
+  }
+  let m: u32 = cpu_mask_if();
+  let pt0: u32 = timer_now_us();
+  let p: i64 = wrapping_add(str_addr(s), off as i64);
+  let n: u32 = off;
+  let go: bool = true;
+  for k from 0 to 256 {
+    if go {
+      let b: u32 = mmio_read_u8(wrapping_add(p, k as i64)) as u32;
+      if (b == (0 as u32)) || (con_line_append_masked(t, b) != (0 as u32)) {
+        go = false;
+      } else {
+        n = wrapping_add(n, 1 as u32);
+      }
+    }
+  }
+  let _ = uart_txq_kick_masked();
+  let _ = uart_txq_prof_note(wrapping_sub(timer_now_us(), pt0), wrapping_sub(n, off));
+  let _ = cpu_restore_if(m);
+  return n;
+}
+
+// 1 kHz tick (board timer interrupt, masked): every 8th tick, commit the
+// first partial line older than CON_LINE_HOLD_US
+fn con_line_age_tick() -> i64 {
+  if mmio_read_u32(CON_LINE_ST) == (0 as u32) {
+    return 0;
+  }
+  let _ = con_line_st_bump(4);
+  if (mmio_read_u32(CON_LINE_ST + 4) & (7 as u32)) != (0 as u32) {
+    return 0;
+  }
+  let now: u32 = timer_now_us();
+  let found: u32 = TASK_SLOTS_U;   // the shared slot unless a task's is older than the hold
+  let go: bool = true;
+  for i from 0 to TASK_SLOTS {
+    if go && con_line_aged(con_line_slot(i as u32), now) {
+      found = i as u32;
+      go = false;
+    }
+  }
+  let e: i64 = con_line_slot(found);
+  if con_line_aged(e, now) && (con_line_commit_masked(e, 0 as u32) == (0 as u32)) {
+    let _ = con_line_st_bump(8);
+  }
+  return 0;
+}
+#[inline]
+fn con_line_aged(e: i64, now: u32) -> bool {
+  return (mmio_read_u32(e) != (0 as u32)) && (wrapping_sub(now, mmio_read_u32(e + 4)) >= CON_LINE_HOLD_US);
+}
+
+// a task slot is being (re)used: send what its previous owner left
+// unterminated (or drop it if the ring is full) so it never prefixes the
+// new task's first line
+fn con_line_task_reset(t: u32) -> i64 {
+  let m: u32 = cpu_mask_if();
+  let e: i64 = con_line_slot(t);
+  if (mmio_read_u32(e) != (0 as u32)) && (con_line_commit_masked(e, 0 as u32) != (0 as u32)) {
+    let _ = mmio_write_u32(e, 0 as u32);
+    let _ = mmio_write_u32(CON_LINE_ST, wrapping_sub(mmio_read_u32(CON_LINE_ST), 1 as u32));
+  }
+  let _ = uart_txq_kick_masked();
+  let _ = cpu_restore_if(m);
+  return 0;
+}
+
+// 2026-12-10: task t was stopped by a fault: no capture left active for
+// it, no terminal route pointing at it (caller masked)
+fn console_task_reset(t: u32) -> i64 {
+  let tt: u32 = if t < TASK_SLOTS_U { t } else { TASK_SLOTS_U };
+  let e: i64 = CAPT_TAB + (tt as i64) * 32;
+  let _ = mmio_write_u32(e + CAPT_ACTIVE, 0 as u32);
+  let _ = mmio_write_u32(e + CAPT_SAVED, 0 as u32);
+  if mmio_read_u32(TTY_ROUTE) == wrapping_add(t, 1 as u32) {
+    let _ = mmio_write_u32(TTY_ROUTE, 0 as u32);
+    let _ = mmio_write_u32(TTY_ROUTE + 4, 0 as u32);
+  }
+  return 0;
+}
+
+// 0 = buffers holding bytes, 1 = aged commits, 2 = over-long-line pieces
+fn con_line_stat(i: u32) -> u32 {
+  if i == (0 as u32) { return mmio_read_u32(CON_LINE_ST); }
+  if i == (1 as u32) { return mmio_read_u32(CON_LINE_ST + 8); }
+  return mmio_read_u32(CON_LINE_ST + 12);
 }
 
 // ROUND 2026-09-17 (RTOS/DharaFS safety-certification audit, gap
