@@ -56,6 +56,7 @@ TESTS = [
     ("qemu_sched_test", [], 1.5),
     ("qemu_dharafs_sustained_write_test", [], 1.5),
     ("qemu_dstream_test", [], 2.0),
+    ("qemu_pagetables_test", [], 1.5),
 ]
 # tests that save the full guest console when asked (some only on failure):
 # set for every test, so a failure in a parallel run can be diagnosed

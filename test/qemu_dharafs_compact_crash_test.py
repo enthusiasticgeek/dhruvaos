@@ -43,6 +43,10 @@ def main() -> int:
         for name, val in expect.items():
             out = cmd(f"cat /{name}", val.encode(), 30)
             if val not in out:
+                # other tasks' console output can be spliced into the reply
+                # (no line atomicity on the UART yet): read it once more
+                out = cmd(f"cat /{name}", val.encode(), 30)
+            if val not in out:
                 bad.append((name, val, out.strip().splitlines()[-1] if out.strip() else ""))
         diag = cmd("diagnose", b"svc_preempt", 20)
         m = re.search(r"dharafs_stale_index_repairs: (\d+)", diag)

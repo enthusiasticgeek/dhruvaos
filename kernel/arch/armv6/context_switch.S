@@ -725,6 +725,10 @@ scheduler_pick_next:
     push {r4, lr}
     bl sched_pick_next
     mov r4, r0                     /* r4 = best (callee-saved here) */
+    ldr r3, =pt_switch_area        /* 2026-12-07: per-task page tables on? */
+    ldr r2, [r3]
+    cmp r2, #0
+    bne 6f
     cmp r4, #MAX_DOMAIN_TASK_INDEX
     bgt 3f
     add r2, r4, #1                 /* this task's own domain (1-15) */
@@ -738,6 +742,34 @@ scheduler_pick_next:
     ldr r0, [r3, r4, lsl #2]       /* r0 = sp_table[best] */
     pop {r4, lr}
     mcr p15, 0, r1, c3, c0, 0      /* NOW switch DACR -- nothing after */
+    bx lr
+/* 2026-12-07 (docs/HARD_REALTIME_PLAN.md step 6a, arch/armv6/pagetables.vani):
+ * per-task page tables. TTBR0 = the task's own L1, ASID = index + 1 (PROCID
+ * = index, for debuggers). ARMv6 order: reserved ASID 0 first, so walks
+ * through the new table before the ASID changes are not tagged with the
+ * old task's ASID; a prefetch flush after each step. Privileged code can
+ * reach every task's region in every table, so the epilogue (the old
+ * task's stack) is safe after the switch, unlike the DACR path. */
+6:  add r2, r3, r4, lsl #2
+    ldr r2, [r2, #4]               /* r2 = TTBR0 for task r4 (pt_switch_area +4 + 4*index) */
+    add r1, r4, #1                 /* ASID = index + 1 (1..128; 0 is reserved) */
+    orr r1, r1, r4, lsl #8         /* PROCID = index */
+    mov r3, #0
+    mcr p15, 0, r3, c13, c0, 1     /* CONTEXTIDR = reserved ASID 0 */
+    mcr p15, 0, r3, c7, c5, 4      /* prefetch flush (ISB) */
+    mcr p15, 0, r2, c2, c0, 0      /* TTBR0 = the task's L1 */
+    mcr p15, 0, r3, c7, c5, 4
+    mcr p15, 0, r1, c13, c0, 1     /* CONTEXTIDR = the task's ASID */
+    mcr p15, 0, r3, c7, c5, 4
+    ldr r3, =sp_table
+    ldr r0, [r3, r4, lsl #2]       /* r0 = sp_table[best] */
+    pop {r4, lr}
+    bx lr
+
+/* u32 pt_switch_area_addr() -- for arch/armv6/pagetables.vani */
+.global pt_switch_area_addr
+pt_switch_area_addr:
+    ldr r0, =pt_switch_area
     bx lr
 
 /* i64 dacr_open_all() -- round 192's own escape hatch from the domain
@@ -2646,8 +2678,23 @@ task_generic_init_stack_usr:
  * old start_multitasking tail. Never returns. r0 = task 0's saved sp. */
 .global sched_enter_first_task
 sched_enter_first_task:
-    mov r7, #5
+    ldr r7, =pt_switch_area        /* 2026-12-07: per-task page tables on? */
+    ldr r6, [r7]
+    cmp r6, #0
+    beq 1f
+    ldr r6, [r7, #4]               /* task 0's L1 */
+    mov r7, #0
+    mcr p15, 0, r7, c13, c0, 1     /* reserved ASID 0 */
+    mcr p15, 0, r7, c7, c5, 4
+    mcr p15, 0, r6, c2, c0, 0      /* TTBR0 */
+    mcr p15, 0, r7, c7, c5, 4
+    mov r6, #1
+    mcr p15, 0, r6, c13, c0, 1     /* ASID 1 = task 0 */
+    mcr p15, 0, r7, c7, c5, 4
+    b 2f
+1:  mov r7, #5
     mcr p15, 0, r7, c3, c0, 0
+2:
 
     mov sp, r0
     bl scheduler_restore_usr_sp     /* task #253: see task_sleep_ticks's
@@ -2672,3 +2719,10 @@ sched_enter_first_task:
                                      * the old {lr} + subs pc,lr,#0 */
 
 .section ".text"
+
+/* 2026-12-07: per-task page tables (arch/armv6/pagetables.vani): +0 on,
+ * +4 + 4*index the TTBR0 value of each task slot (up to 128) */
+.data
+.align 2
+.global pt_switch_area
+pt_switch_area: .space 516

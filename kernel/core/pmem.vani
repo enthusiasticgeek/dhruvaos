@@ -1,0 +1,229 @@
+// kernel/core/pmem.vani -- pageable memory for best-effort tasks
+// (2026-12-07, docs/HARD_REALTIME_PLAN.md step 6b). Portable.
+//
+// Explicit paging, not demand paging. A page fault that does SD I/O behind
+// an ordinary load or store has no latency bound a real-time system can
+// state; so pageable data is reached only through calls whose cost is
+// stated:
+//
+//   pmem_open(pages)          up to PMEM_MAX_PAGES pages of 4 KB (zero)
+//   pmem_pin(page) -> addr    the page's address in the caller's window,
+//                             loading it on a miss: at most one 4 KB
+//                             write-back (the evicted page, if dirty) and
+//                             one 4 KB read, in task context
+//   pmem_unpin(page, dirty)   pinned pages are never evicted
+//   pmem_close()              drops the pages (backing files removed in
+//                             bounded steps: call until it returns 0)
+//
+// Who may use it (checked on every call): a best-effort task (base
+// priority >= PMEM_MIN_PRIO; never a real-time task), holding no mutex and
+// no ceiling (the call takes the DharaFS mutex itself), with per-task page
+// tables on (step 6a: the window lies in the task's own region, which no
+// other task can reach).
+//
+// The window: PMEM_SLOTS pages at region + PMEM_WINDOW_OFF (the top 128 KB of
+// the 1 MB region; task_spawn_usr keeps user stacks below it). The backing
+// store: ordinary DharaFS files /pm/<task>/<page>, so writes are spread by
+// the log like any other; a global write budget (PMEM_WRITE_BUDGET pages per
+// hour) bounds the SD wear paging can cause -- with it spent, a pin that
+// needs a write-back fails (-6) instead of writing.
+
+const PMEM_MIN_PRIO: u32 = 3;
+const PMEM_SLOTS: u32 = 32;
+const PMEM_WINDOW_OFF: u32 = 0x000E0000;
+const PMEM_PAGE: u32 = 4096;
+const PMEM_MAX_PAGES: u32 = 4096;          // 16 MB per task
+const PMEM_WRITE_BUDGET: u32 = 2048;       // pages written per hour, all tasks (8 MB/h)
+const PMEM_E: i64 = 288;
+// per task: +0 pages (0 = closed) +4 clock hand +8 cleanup cursor (close)
+// +12 page-ins +16 write-backs +20 hits +24.. slots: PMEM_SLOTS x 8 bytes
+// (+0 page + 1, 0 free; +4 pin count | dirty << 31) +280 written-page
+// bitmap (APP arena, PMEM_MAX_PAGES bits, allocated once per task): a
+// DharaFS delete always writes a tombstone, so close deletes only pages
+// that were ever written back
+static PMEM_TAB: [u8; PMEM_TAB_BYTES];     // TASK_SLOTS x 288 bytes (genconfig)
+static PMEM_G: [u8; 16];                   // +0 hour window start (s) +4 pages written in it +8 refusals (budget)
+static PMEM_PATH: [u8; 16];                // "/pm/tt/pppp" (under the DharaFS mutex)
+
+fn pm_r(t: u32, off: i64) -> u32 { return mmio_read_u32(PMEM_TAB + (t as i64) * PMEM_E + off); }
+fn pm_w(t: u32, off: i64, v: u32) -> i64 { return mmio_write_u32(PMEM_TAB + (t as i64) * PMEM_E + off, v); }
+fn pm_slot_r(t: u32, s: u32, off: i64) -> u32 { return pm_r(t, 24 + (s as i64) * 8 + off); }
+fn pm_slot_w(t: u32, s: u32, off: i64, v: u32) -> i64 { return pm_w(t, 24 + (s as i64) * 8 + off, v); }
+
+fn pm_hex(b: mut ref i64, at: u32, v: u32, digits: u32) -> i64 {
+  let d: u32 = 0 as u32;
+  while d < digits {
+    let nib: u32 = (v >> ((digits - (1 as u32) - d) * (4 as u32))) & (0xF as u32);
+    let _ = buf_write_byte(b, at + d, if nib < (10 as u32) { nib + (48 as u32) } else { nib + (55 as u32) });
+    d = d + (1 as u32);
+  }
+  return 0;
+}
+// "/pm/tt/pppp" -> 11 bytes
+fn pm_path(t: u32, page: u32) -> i64 {
+  let b: mut ref i64 = addr_ref(PMEM_PATH);
+  let _ = buf_write_byte(b, 0 as u32, 47 as u32);
+  let _ = buf_write_byte(b, 1 as u32, 112 as u32);
+  let _ = buf_write_byte(b, 2 as u32, 109 as u32);
+  let _ = buf_write_byte(b, 3 as u32, 47 as u32);
+  let _ = pm_hex(b, 4 as u32, t, 2 as u32);
+  let _ = buf_write_byte(b, 6 as u32, 47 as u32);
+  let _ = pm_hex(b, 7 as u32, page, 4 as u32);
+  return 11;
+}
+
+// -1 not allowed for the caller (priority, lock held, no page tables/region)
+fn pm_allowed(t: u32) -> bool {
+  if (t as i64) >= TASK_SLOTS { return false; }
+  if !mem_task_spaces_on() { return false; }
+  if mem_task_region_base(t) == (0 as u32) { return false; }
+  if base_prio_table_get_at(t) < PMEM_MIN_PRIO { return false; }
+  if task_holds_any_mutex_get_at(t) != (0 as u32) { return false; }
+  if ceiling_depth_table_get_at(t) != (0 as u32) { return false; }
+  return true;
+}
+
+fn pm_slot_addr(t: u32, s: u32) -> u32 { return mem_task_region_base(t) + PMEM_WINDOW_OFF + s * PMEM_PAGE; }
+
+// write budget: PMEM_WRITE_BUDGET pages per rolling hour
+fn pm_budget_take() -> bool {
+  let now: u32 = (uptime_us64() / 1000000) as u32;
+  if wrapping_sub(now, mmio_read_u32(PMEM_G)) >= (3600 as u32) {
+    let _ = mmio_write_u32(PMEM_G, now);
+    let _ = mmio_write_u32(PMEM_G + 4, 0 as u32);
+  }
+  if mmio_read_u32(PMEM_G + 4) >= PMEM_WRITE_BUDGET {
+    let _ = mmio_write_u32(PMEM_G + 8, wrapping_add(mmio_read_u32(PMEM_G + 8), 1 as u32));
+    return false;
+  }
+  let _ = mmio_write_u32(PMEM_G + 4, mmio_read_u32(PMEM_G + 4) + (1 as u32));
+  return true;
+}
+
+// 0 ok; -1 not allowed; -2 bad size; -3 already open; -7 no bitmap (APP arena)
+fn pmem_open(pages: u32) -> i64 {
+  let t: u32 = current_task_get() & TASK_IDX_MASK;
+  if !pm_allowed(t) { return 0 - 1; }
+  if (pages == (0 as u32)) || (pages > PMEM_MAX_PAGES) { return 0 - 2; }
+  if (pm_r(t, 0) != (0 as u32)) || (pm_r(t, 8) != (0 as u32)) { return 0 - 3; }
+  let bm: u32 = if pm_r(t, 280) != (0 as u32) { pm_r(t, 280) } else { arena_alloc(ARENA_APP, (PMEM_MAX_PAGES / (8 as u32)) as i64) };
+  if bm == (0 as u32) { return 0 - 7; }                     // APP arena spent
+  let k: i64 = 0;
+  while k < 280 { let _ = mmio_write_u32(PMEM_TAB + (t as i64) * PMEM_E + k, 0 as u32); k = k + 4; }
+  let _ = rt_zero(bm, PMEM_MAX_PAGES / (8 as u32));
+  let _ = pm_w(t, 280, bm);
+  let _ = pm_w(t, 0, pages);
+  return 0;
+}
+
+// The page's address in the window, or: 0 with the reason in pmem_last_err
+// (-1 not allowed, -2 bad page, -4 every slot pinned, -5 I/O failed,
+// -6 write budget spent).
+static PMEM_ERR: [u8; 4];
+fn pmem_last_err() -> i64 { return (mmio_read_u32(PMEM_ERR) as i32) as i64; }
+fn pm_fail(e: i64) -> u32 { let _ = mmio_write_u32(PMEM_ERR, e as u32); return 0 as u32; }
+
+fn pmem_pin(page: u32) -> u32 {
+  let t: u32 = current_task_get() & TASK_IDX_MASK;
+  if !pm_allowed(t) { return pm_fail(0 - 1); }
+  if page >= pm_r(t, 0) { return pm_fail(0 - 2); }
+  // a hit: bounded scan of the window
+  let s: u32 = 0 as u32;
+  while s < PMEM_SLOTS {
+    if pm_slot_r(t, s, 0) == page + (1 as u32) {
+      let _ = pm_slot_w(t, s, 4, pm_slot_r(t, s, 4) + (1 as u32));
+      let _ = pm_w(t, 20, wrapping_add(pm_r(t, 20), 1 as u32));
+      return pm_slot_addr(t, s);
+    }
+    s = s + (1 as u32);
+  }
+  // a miss: a free slot, else the clock's next unpinned slot
+  let victim: u32 = PMEM_SLOTS;
+  let k: u32 = 0 as u32;
+  while (k < PMEM_SLOTS) && (victim == PMEM_SLOTS) {
+    if pm_slot_r(t, k, 0) == (0 as u32) { victim = k; }
+    k = k + (1 as u32);
+  }
+  let hand: u32 = pm_r(t, 4);
+  let j: u32 = 0 as u32;
+  while (j < PMEM_SLOTS) && (victim == PMEM_SLOTS) {
+    let c: u32 = (hand + j) % PMEM_SLOTS;
+    if (pm_slot_r(t, c, 4) & (0x7FFFFFFF as u32)) == (0 as u32) { victim = c; }
+    j = j + (1 as u32);
+  }
+  if victim == PMEM_SLOTS { return pm_fail(0 - 4); }
+  let _ = pm_w(t, 4, (victim + (1 as u32)) % PMEM_SLOTS);
+  let addr: u32 = pm_slot_addr(t, victim);
+  let _ = fs_lock();
+  let old: u32 = pm_slot_r(t, victim, 0);
+  if (old != (0 as u32)) && ((pm_slot_r(t, victim, 4) & (0x80000000 as u32)) != (0 as u32)) {
+    if !pm_budget_take() { let _ = fs_unlock(); return pm_fail(0 - 6); }
+    let pl: i64 = pm_path(t, old - (1 as u32));
+    let r: i64 = dharafs_append_raw(addr_ref(PMEM_PATH), pl, u32_to_ptr(addr), PMEM_PAGE as i64, dharafs_user_get_uid(), dharafs_user_get_gid(), 0x180 as u32);
+    if r != 0 { let _ = fs_unlock(); return pm_fail(0 - 5); }
+    let _ = pm_w(t, 16, wrapping_add(pm_r(t, 16), 1 as u32));
+    let pg: u32 = old - (1 as u32);
+    let wa: i64 = (pm_r(t, 280) + (pg >> (5 as u32)) * (4 as u32)) as i64;
+    let _ = mmio_write_u32(wa, mmio_read_u32(wa) | ((1 as u32) << (pg & (31 as u32))));
+  }
+  let _ = pm_slot_w(t, victim, 0, 0 as u32);
+  let pl2: i64 = pm_path(t, page);
+  let n: i64 = dharafs_read_raw(addr_ref(PMEM_PATH), pl2, u32_to_ptr(addr));
+  let _ = fs_unlock();
+  if n < 0 { let _ = rt_zero(addr, PMEM_PAGE); }                 // never written: zero
+  else if n != (PMEM_PAGE as i64) { return pm_fail(0 - 5); }
+  let _ = pm_slot_w(t, victim, 0, page + (1 as u32));
+  let _ = pm_slot_w(t, victim, 4, 1 as u32);
+  let _ = pm_w(t, 12, wrapping_add(pm_r(t, 12), 1 as u32));
+  return addr;
+}
+
+// 0 ok, -2 not pinned
+fn pmem_unpin(page: u32, dirty: bool) -> i64 {
+  let t: u32 = current_task_get() & TASK_IDX_MASK;
+  if (t as i64) >= TASK_SLOTS { return 0 - 2; }
+  let s: u32 = 0 as u32;
+  while s < PMEM_SLOTS {
+    if pm_slot_r(t, s, 0) == page + (1 as u32) {
+      let v: u32 = pm_slot_r(t, s, 4);
+      if (v & (0x7FFFFFFF as u32)) == (0 as u32) { return 0 - 2; }
+      let _ = pm_slot_w(t, s, 4, (v - (1 as u32)) | (if dirty { 0x80000000 as u32 } else { 0 as u32 }));
+      return 0;
+    }
+    s = s + (1 as u32);
+  }
+  return 0 - 2;
+}
+
+// Drop everything: 1 while backing files remain (call again; at most
+// PMEM_SLOTS deletes per call), 0 done, -1 not allowed.
+fn pmem_close() -> i64 {
+  let t: u32 = current_task_get() & TASK_IDX_MASK;
+  if !pm_allowed(t) { return 0 - 1; }
+  let pages: u32 = pm_r(t, 0);
+  if pages != (0 as u32) {
+    let _ = pm_w(t, 8, pages);       // delete pages downward from here
+    let _ = pm_w(t, 0, 0 as u32);
+  }
+  let left: u32 = pm_r(t, 8);
+  let k: u32 = 0 as u32;
+  let _ = fs_lock();
+  while (k < PMEM_SLOTS) && (left > (0 as u32)) {
+    left = left - (1 as u32);
+    let wa: i64 = (pm_r(t, 280) + (left >> (5 as u32)) * (4 as u32)) as i64;
+    let bit: u32 = (1 as u32) << (left & (31 as u32));
+    if (mmio_read_u32(wa) & bit) != (0 as u32) {
+      let pl: i64 = pm_path(t, left);
+      let _ = dharafs_delete_raw(addr_ref(PMEM_PATH), pl);
+      let _ = mmio_write_u32(wa, mmio_read_u32(wa) & (bit ^ (0xFFFFFFFF as u32)));
+      k = k + (1 as u32);
+    }
+  }
+  let _ = fs_unlock();
+  let _ = pm_w(t, 8, left);
+  return if left > (0 as u32) { 1 } else { 0 };
+}
+
+fn pmem_stat(t: u32, off: i64) -> u32 { return pm_r(t, off); }
+fn pmem_budget_used() -> u32 { return mmio_read_u32(PMEM_G + 4); }
+fn pmem_budget_refusals() -> u32 { return mmio_read_u32(PMEM_G + 8); }

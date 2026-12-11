@@ -307,6 +307,13 @@ fn uaccess_ok(addr: u32, len: u32, wr: u32) -> u32 {
   let e: i64 = a + (len as i64);
   if (len == (0 as u32)) || (len > (0x100000 as u32)) { return 0 as u32; }
   let lo: i64 = if wr == (1 as u32) { MEM_CACHED_BASE } else { MEM_KERNEL_BASE };
+  // 2026-12-07: a task region (any slot, either area) is the caller's own
+  // or refused -- with per-task page tables, tasks 15+ have regions too
+  let owner: i64 = mem_task_region_of(addr);
+  if owner >= 0 {
+    let rb: i64 = mem_task_region_base(owner as u32) as i64;
+    return if (owner == (current_task_get() as i64)) && (e <= rb + ARMV6_SECTION_BYTES) { 1 as u32 } else { 0 as u32 };
+  }
   let in_ram: bool = ((a >= lo) && (e <= MEM_CACHED_END)) || ((a >= MEM_DMA_POOL_BASE) && (e <= MEM_DMA_POOL_END))
       || ((a >= MEM_HEAP_BASE) && (e <= mem_heap_end()));
   if !in_ram { return 0 as u32; }
@@ -354,10 +361,9 @@ fn mem_region_describe(addr: u32) -> i64 {
   if (a >= (kmem_range(2 as u32) as i64)) && (a < (kmem_range(3 as u32) as i64)) { return uart_puts("credential table (read-only to tasks)"); }
   if (a >= (kmem_range(4 as u32) as i64)) && (a < (kmem_range(5 as u32) as i64)) { return uart_puts("IRQ/FIQ/abort stacks (kernel-private)"); }
   if (a >= MEM_PERSIST_BASE) && (a < MEM_PERSIST_END) { return uart_puts("persistent black-box region"); }
-  let td_end: i64 = MEM_TASK_DOMAINS + MEM_TASK_DOMAIN_COUNT * ARMV6_SECTION_BYTES;
-  if (a >= MEM_TASK_DOMAINS) && (a < td_end) {
-    let t: i64 = (a - MEM_TASK_DOMAINS) / ARMV6_SECTION_BYTES;
-    let off: i64 = (a - MEM_TASK_DOMAINS) % ARMV6_SECTION_BYTES;
+  let t: i64 = mem_task_region_of(addr);
+  if t >= 0 {
+    let off: i64 = a - (mem_task_region_base(t as u32) as i64);
     let _ = uart_puts("task ");
     let _ = uart_put_i64(t);
     if off < 0x1000 { return uart_puts("'s kernel-stack GUARD PAGE (kernel stack overflow)"); }
@@ -377,7 +383,7 @@ fn mem_fault_explain(addr: u32, status: u32, tid: u32) -> i64 {
   let _ = uart_puts(mem_fault_kind(status));
   let _ = uart_puts(if (status & (0x800 as u32)) != (0 as u32) { ", WRITE to " } else { ", read of " });
   let _ = mem_region_describe(addr);
-  if tid < (16 as u32) { let _ = uart_puts(", by task "); let _ = uart_put_i64(tid as i64); }
+  if (tid as i64) < TASK_SLOTS { let _ = uart_puts(", by task "); let _ = uart_put_i64(tid as i64); }   // 2026-12-07: was < 16 (before 64 slots)
   return uart_puts("\n");
 }
 // end of kernel code + read-only data (start: MEM_KERNEL_BASE)
@@ -393,6 +399,14 @@ fn uaccess_probe() -> i64 {
   let _ = sdhost_drain_fifo_to_buffer(addr_ref(MEM_TASK_DOMAINS + other * ARMV6_SECTION_BYTES + 0x1000), 0x80000000 as u32, 0 as u32);
   let _ = sdhost_drain_fifo_to_buffer(addr_ref(MEM_KERNEL_BASE + 0x1000), 0x80000000 as u32, 0 as u32);
   return wrapping_sub(uaccess_denied_count(), before) as i64;
+}
+
+// 2026-12-07: would a supervisor call refuse addr as a buffer? (the SD
+// drain call, data-only, as uaccess_probe; counted by the check itself)
+fn uaccess_probe_refused(addr: u32) -> bool {
+  let before: u32 = uaccess_denied_count();
+  let _ = sdhost_drain_fifo_to_buffer(u32_to_ptr(addr), 0x80000000 as u32, 0 as u32);
+  return uaccess_denied_count() != before;
 }
 
 // ---- 2026-12-05: CPU state, for portable code (hal/cpu.vani) --------------

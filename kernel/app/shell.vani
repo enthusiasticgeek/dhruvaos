@@ -3186,6 +3186,36 @@ fn shell_dispatch_fault(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i
     let _ = uart_puts(if uaccess_probe() == 2 { "fault uaccess: both refused (another task's stack, kernel code) -- OK\n" } else { "fault uaccess: NOT refused -- buffer checks are OFF\n" });
     return 0;
   }
+  // 2026-12-07 (step 6a): `fault xregion` -- a spawned task (a high slot)
+  // offers supervisor calls a buffer in its own region (accepted), in
+  // another spawned task's region and in sshd's (both refused).
+  // `fault xwrite` -- such a task STORES into another task's user stack:
+  // a permission fault (the board halts; the watchdog resets it).
+  if (shell_word_matches(line_buf, sub_start, sub_end, "xregion") == 1) || (shell_word_matches(line_buf, sub_start, sub_end, "xwrite") == 1) {
+    let wr: bool = shell_word_matches(line_buf, sub_start, sub_end, "xwrite") == 1;
+    let _ = dhruva_prio_unlock(3);
+    let _ = mmio_write_u32(FAULT_XR, 0xFFFFFFFF as u32);
+    let victim: u32 = task_spawn_usr(fault_spawn_body, 2048 as u32, 2048 as u32, 3 as u32);
+    let _ = mmio_write_u32(FAULT_XR + 4, victim);
+    let _ = mmio_write_u32(FAULT_XR + 8, if wr { 1 as u32 } else { 0 as u32 });
+    let tid: u32 = task_spawn_usr(fault_xregion_body, 4096 as u32, 4096 as u32, 3 as u32);
+    let w: i64 = 0;
+    while (w < 100) && (mmio_read_u32(FAULT_XR) == (0xFFFFFFFF as u32)) { let _ = task_sleep_ms(20); w = w + 1; }
+    let r: u32 = mmio_read_u32(FAULT_XR);
+    let _ = uart_puts("fault ");
+    let _ = uart_puts(if wr { "xwrite" } else { "xregion" });
+    let _ = uart_puts(": task ");
+    let _ = uart_put_i64(tid as i64);
+    let _ = uart_puts(" (region 0x");
+    let _ = uart_put_hex32(mem_task_region_base(tid));
+    let _ = uart_puts("), other task ");
+    let _ = uart_put_i64(victim as i64);
+    let _ = uart_puts(" (region 0x");
+    let _ = uart_put_hex32(mem_task_region_base(victim));
+    let _ = uart_puts(if r == (7 as u32) { "): own buffer accepted, other tasks' regions refused -- OK\n" } else { if r == (0xFFFFFFFF as u32) { "): no answer\n" } else { "): WRONG\n" } });
+    if r != (7 as u32) && r != (0xFFFFFFFF as u32) { let _ = uart_puts("  bits (1 own accepted, 2 other refused, 4 sshd refused): "); let _ = uart_put_i64(r as i64); let _ = uart_puts("\n"); }
+    return 0;
+  }
   // 2026-12-05: a task that is not the shell or sshd tries to become root
   if shell_word_matches(line_buf, sub_start, sub_end, "credraise") == 1 {
     let _ = dhruva_prio_unlock(3);   // the probe task (lower priority) must be able to run while we wait
@@ -3193,12 +3223,7 @@ fn shell_dispatch_fault(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i
     // a plain heap stack: installing a guard page writes the MMU tables,
     // which task code may not do since memory protection (needs a
     // privileged path -- stage 2)
-    let stk: mut ref i64 = dhruva_alloc_bytes(8192);
-    let ustk: mut ref i64 = dhruva_alloc_bytes(8192);
-    let crit: u32 = dhruva_crit_enter();   // the task must not run before its user stack is set
-    let tid: u32 = task_create_usr(fault_credraise_body, stk, 8192 as u32, 3 as u32);
-    if tid < (16 as u32) { let _ = usr_sp_table_set_at(tid, addr_ref((ref_addr(ustk) + 8192) & (0 - 8))); }   // top, 8-byte aligned
-    let _ = dhruva_crit_exit(crit);
+    let tid: u32 = task_spawn_usr(fault_credraise_body, 8192 as u32, 8192 as u32, 3 as u32);   // 2026-12-07: region stacks (SWI #16)
     let w: i64 = 0;
     while (w < 50) && (mmio_read_u32(FAULT_CR) == (0xFFFFFFFF as u32)) { let _ = task_sleep_ms(20); w = w + 1; }
     let _ = uart_puts("fault credraise: task ");
@@ -3218,12 +3243,8 @@ fn shell_dispatch_fault(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i
     let hi: u32 = 0 as u32;
     let k: i64 = 0;
     while k < n {
-      let stk: mut ref i64 = dhruva_alloc_bytes(2048);
-      let ustk: mut ref i64 = dhruva_alloc_bytes(2048);
-      let crit: u32 = dhruva_crit_enter();
-      let tid: u32 = task_create_usr(fault_spawn_body, stk, 2048 as u32, 3 as u32);
-      if tid < TASK_SLOTS_U { let _ = usr_sp_table_set_at(tid, addr_ref((ref_addr(ustk) + 2048) & (0 - 8))); }
-      let _ = dhruva_crit_exit(crit);
+      // 2026-12-07: stacks in the slot's own region (task_spawn_usr, SWI #16)
+      let tid: u32 = task_spawn_usr(fault_spawn_body, 2048 as u32, 2048 as u32, 3 as u32);
       if tid < TASK_SLOTS_U { made = made + 1; if tid > hi { hi = tid; } }
       k = k + 1;
     }
@@ -4095,7 +4116,7 @@ fn shell_cmd_required_cap(line_buf: mut ref i64, cmd_end: i64, line_len: i64) ->
      || shell_cmd_is(line_buf, cmd_end, "eval") || shell_cmd_is(line_buf, cmd_end, "dhdl") || shell_cmd_is(line_buf, cmd_end, "sdmb") { return CAP_SYS; }
   if (shell_cmd_is(line_buf, cmd_end, "cachectl") || shell_cmd_is(line_buf, cmd_end, "latency") || shell_cmd_is(line_buf, cmd_end, "ui") || shell_cmd_is(line_buf, cmd_end, "memprot")) && (!ro) { return CAP_SYS; }
   if shell_cmd_is(line_buf, cmd_end, "budget") && (cmd_end < line_len) { return CAP_SYS; }
-  if (shell_cmd_is(line_buf, cmd_end, "sched") || shell_cmd_is(line_buf, cmd_end, "fslock")) && (cmd_end < line_len) { return CAP_SYS; }
+  if (shell_cmd_is(line_buf, cmd_end, "sched") || shell_cmd_is(line_buf, cmd_end, "fslock") || shell_cmd_is(line_buf, cmd_end, "pagetables")) && (cmd_end < line_len) { return CAP_SYS; }
   if shell_cmd_is(line_buf, cmd_end, "useradd") || shell_cmd_is(line_buf, cmd_end, "userdel") { return CAP_KEYS; }
   if shell_cmd_is(line_buf, cmd_end, "kernelupload") || shell_cmd_is(line_buf, cmd_end, "wifikey") { return CAP_UPDATE; }
   if (shell_cmd_is(line_buf, cmd_end, "kernelslot") || shell_cmd_is(line_buf, cmd_end, "stage0") || shell_cmd_is(line_buf, cmd_end, "kernelsig")) && (!ro) { return CAP_UPDATE; }
@@ -4144,7 +4165,8 @@ fn shell_cmd_fs_free(line_buf: mut ref i64, ce: i64, line_len: i64) -> bool {
      || (shell_word_matches(line_buf, 0, ce, "tcpsink") == 1) || (shell_word_matches(line_buf, 0, ce, "id") == 1)
      || (shell_word_matches(line_buf, 0, ce, "who") == 1) || (shell_word_matches(line_buf, 0, ce, "tasks") == 1)
      || (shell_word_matches(line_buf, 0, ce, "sched") == 1) || (shell_word_matches(line_buf, 0, ce, "uptime") == 1)
-     || (shell_word_matches(line_buf, 0, ce, "ifconfig") == 1) || (shell_word_matches(line_buf, 0, ce, "netstat") == 1) {
+     || (shell_word_matches(line_buf, 0, ce, "ifconfig") == 1) || (shell_word_matches(line_buf, 0, ce, "netstat") == 1)
+     || (shell_word_matches(line_buf, 0, ce, "pmem") == 1) {   // 2026-12-07: pmem takes the DharaFS mutex itself, refuses lock holders
     // (not `eval`: it borrows DharaFS's shared scratch buffers)
     return mmio_read_u32(SHELL_FS_WIDE) == (0 as u32);
   }
@@ -4165,6 +4187,7 @@ fn shell_cmd_fs_free(line_buf: mut ref i64, ce: i64, line_len: i64) -> bool {
 //   stream                               counters
 // Between steps the DharaFS mutex is released and retaken (narrow mode),
 // so other tasks are never held off for longer than one step.
+static PT_SET: [u8; 8];
 static STREAM_PATH: [u8; 40];
 static STREAM_CHUNK: [u8; 512];
 fn stream_pattern(i: u32, seed: u32) -> u32 {
@@ -4281,6 +4304,95 @@ fn shell_cmd_stream(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   let _ = uart_puts("usage: stream write <path> <bytes> [seed] | stream read <path> [seed] | stream rm <path>\n");
   return 0;
 }
+// 2026-12-07 (hard real-time step 6b): `pmem` -- pageable memory (core/pmem.vani)
+//   pmem test <pages>   write a pattern into every page through the window,
+//                       read it all back, verify, close
+//   pmem lockprobe      a caller holding the DharaFS mutex must be refused
+//   pmem                counters
+fn shell_pmem_report_err(what: Str) -> i64 {
+  let _ = uart_puts("pmem: ");
+  let _ = uart_puts(what);
+  let _ = uart_puts(" failed, error ");
+  let _ = uart_put_i64(pmem_last_err());
+  let _ = uart_puts(if pmem_last_err() == (0 - 1) { " (not allowed: real-time task, a lock held -- `fslock wide`? -- or page tables off)\n" } else { "\n" });
+  return 0;
+}
+fn shell_cmd_pmem(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  let me: u32 = current_task_get() & TASK_IDX_MASK;
+  if cmd_end >= line_len {
+    let _ = uart_puts("pmem: write budget used this hour ");
+    let _ = uart_put_i64(pmem_budget_used() as i64);
+    let _ = uart_puts(" pages, refusals ");
+    let _ = uart_put_i64(pmem_budget_refusals() as i64);
+    let _ = uart_puts("\n");
+    return 0;
+  }
+  let a1: i64 = cmd_end + 1;
+  let a1e: i64 = shell_find_space(line_buf, a1, line_len);
+  if shell_word_matches(line_buf, a1, a1e, "lockprobe") == 1 {
+    let _ = fs_lock();
+    let _ = mmio_write_u32(PMEM_ERR, 0 as u32);
+    let r: i64 = pmem_open(1 as u32);
+    let _ = fs_unlock();
+    let _ = uart_puts(if r == (0 - 1) { "pmem lockprobe: refused while holding the DharaFS mutex -- OK\n" } else { "pmem lockprobe: NOT refused\n" });
+    if r == 0 { let c: i64 = pmem_close(); while c == 1 { c = pmem_close(); } }
+    return 0;
+  }
+  if shell_word_matches(line_buf, a1, a1e, "test") == 1 {
+    let a2: i64 = a1e + 1;
+    let pages: i64 = if a1e < line_len { shell_parse_decimal(line_buf, a2, shell_find_space(line_buf, a2, line_len)) } else { 0 - 1 };
+    if (pages < 1) || (pages > 4096) { let _ = uart_puts("usage: pmem test <pages 1-4096>\n"); return 0; }
+    let o: i64 = pmem_open(pages as u32);
+    if o != 0 { let _ = uart_puts("pmem: open failed, error "); let _ = uart_put_i64(o); let _ = uart_puts(if o == (0 - 1) { " (not allowed: real-time task, a lock held -- `fslock wide`? -- or page tables off)\n" } else { "\n" }); return 0; }
+    let p: i64 = 0;
+    while p < pages {
+      let a: u32 = pmem_pin(p as u32);
+      if a == (0 as u32) { let _ = shell_pmem_report_err("pin (write pass)"); let c: i64 = pmem_close(); while c == 1 { c = pmem_close(); } return 0; }
+      let w: u32 = 0 as u32;
+      while w < (1024 as u32) { let _ = mmio_write_u32((a + w * (4 as u32)) as i64, wrapping_add((p as u32) * (0x10001 as u32), w)); w = w + (1 as u32); }
+      let _ = pmem_unpin(p as u32, true);
+      p = p + 1;
+      if hardware_is_real_hw_get() == (1 as u32) { let _ = watchdog_kick(); }
+    }
+    let bad: i64 = 0 - 1;
+    let q: i64 = 0;
+    while q < pages {
+      let a: u32 = pmem_pin(q as u32);
+      if a == (0 as u32) { let _ = shell_pmem_report_err("pin (read pass)"); let c: i64 = pmem_close(); while c == 1 { c = pmem_close(); } return 0; }
+      let w: u32 = 0 as u32;
+      while w < (1024 as u32) {
+        if (bad < 0) && (mmio_read_u32((a + w * (4 as u32)) as i64) != wrapping_add((q as u32) * (0x10001 as u32), w)) { bad = q; }
+        w = w + (1 as u32);
+      }
+      let _ = pmem_unpin(q as u32, false);
+      q = q + 1;
+      if hardware_is_real_hw_get() == (1 as u32) { let _ = watchdog_kick(); }
+    }
+    let ins: u32 = pmem_stat(me, 12);
+    let outs: u32 = pmem_stat(me, 16);
+    let hits: u32 = pmem_stat(me, 20);
+    let c: i64 = pmem_close();
+    let steps: i64 = 1;
+    while c == 1 { c = pmem_close(); steps = steps + 1; }
+    let _ = uart_puts("pmem: ");
+    let _ = uart_put_i64(pages);
+    let _ = uart_puts(" pages through a 32-page window: ");
+    let _ = uart_puts(if bad < 0 { "all verified" } else { "MISMATCH in page " });
+    if bad >= 0 { let _ = uart_put_i64(bad); }
+    let _ = uart_puts("; page-ins ");
+    let _ = uart_put_i64(ins as i64);
+    let _ = uart_puts(", write-backs ");
+    let _ = uart_put_i64(outs as i64);
+    let _ = uart_puts(", hits ");
+    let _ = uart_put_i64(hits as i64);
+    let _ = uart_puts(", close steps ");
+    let _ = uart_put_i64(steps);
+    let _ = uart_puts(if bad < 0 { " -- OK\n" } else { "\n" });
+    return 0;
+  }
+  let _ = uart_puts("usage: pmem [test <pages> | lockprobe]\n");
+  return 0;
+}
 fn shell_exec_line(line_buf: mut ref i64, line_len: i64) -> i64 {
   let ce: i64 = shell_find_space(line_buf, 0, line_len);
   let me: u32 = current_task_get();
@@ -4377,8 +4489,31 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
   if shell_cmd_is(line_buf, cmd_end, "tasks") {
     return shell_tasks_print();   // 2026-12-05: ps-like task and mutex state
   }
+  // 2026-12-07: `pagetables [on|off]` -- per-task page tables (status; the
+  // switch takes effect at the next boot; stored in the critical config store)
+  if shell_cmd_is(line_buf, cmd_end, "pagetables") {
+    if cmd_end < line_len {
+      let a1: i64 = cmd_end + 1;
+      let a1e: i64 = shell_find_space(line_buf, a1, line_len);
+      let on: bool = shell_word_matches(line_buf, a1, a1e, "on") == 1;
+      let off: bool = shell_word_matches(line_buf, a1, a1e, "off") == 1;
+      if !(on || off) { let _ = uart_puts("usage: pagetables [on|off]\n"); return 0; }
+      let v: mut ref i64 = addr_ref(PT_SET);
+      let _ = buf_write_byte(v, 0 as u32, 111 as u32);                               // o
+      let _ = buf_write_byte(v, 1 as u32, if off { 102 as u32 } else { 110 as u32 });  // f / n
+      let _ = buf_write_byte(v, 2 as u32, 102 as u32);
+      let r: i64 = critical_config_write("/pagetables", v, if off { 3 } else { 2 }, 0 as u32);
+      let _ = uart_puts(if off { "pagetables: off from the next boot" } else { "pagetables: on from the next boot" });
+      let _ = uart_puts(if r == 0 { "\nok\n" } else { " -- could not write the critical config store\n" });
+      return 0;
+    }
+    return mem_task_spaces_print();
+  }
   if shell_cmd_is(line_buf, cmd_end, "stream") {
     return shell_cmd_stream(line_buf, cmd_end, line_len);
+  }
+  if shell_cmd_is(line_buf, cmd_end, "pmem") {
+    return shell_cmd_pmem(line_buf, cmd_end, line_len);
   }
   if shell_cmd_is(line_buf, cmd_end, "fslock") {
     let a1: i64 = cmd_end + 1;
@@ -8078,6 +8213,27 @@ fn fault_credraise_body() -> i64 {
   let _ = cred_set_current(UID_NOBODY, UID_NOBODY);
   let r: i64 = cred_set_current(0 as u32, 0 as u32);
   let _ = mmio_write_u32(FAULT_CR, if (r != 0) && (cred_current_uid() == UID_NOBODY) { 1 as u32 } else { 0 as u32 });
+  while true { let _ = task_sleep_ms(60000); }
+  return 0;
+}
+
+// `fault xregion` / `fault xwrite` probe task (2026-12-07): FAULT_XR +0
+// result bits, +4 the other task's slot, +8 1 = also store into its stack
+static FAULT_XR: [u8; 12];
+fn fault_xregion_body() -> i64 {
+  let me: u32 = current_task_get() & TASK_IDX_MASK;
+  let own: u32 = mem_task_region_base(me) + (0x80000 as u32) + (0x800 as u32) + (0x1000 as u32);   // inside its own user stack
+  let other: u32 = mem_task_region_base(mmio_read_u32(FAULT_XR + 4)) + (0x80000 as u32) + (0x1800 as u32);
+  let sshd: u32 = mem_task_region_base(13 as u32) + (0x1000 as u32);
+  let bits: u32 = 0 as u32;
+  if (mem_task_region_base(me) != (0 as u32)) && !uaccess_probe_refused(own) { bits = bits | (1 as u32); }
+  if (mem_task_region_base(mmio_read_u32(FAULT_XR + 4)) != (0 as u32)) && uaccess_probe_refused(other) { bits = bits | (2 as u32); }
+  if uaccess_probe_refused(sshd) { bits = bits | (4 as u32); }
+  if mmio_read_u32(FAULT_XR + 8) == (1 as u32) {
+    let _ = mmio_write_u32(other as i64, 0xDEADBEEF as u32);   // must take a permission fault
+    let _ = mmio_write_u32(FAULT_XR, 0 as u32);                // only reached if it did NOT
+  }
+  let _ = mmio_write_u32(FAULT_XR, bits);
   while true { let _ = task_sleep_ms(60000); }
   return 0;
 }

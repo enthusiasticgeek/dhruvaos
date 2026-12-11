@@ -256,12 +256,19 @@ swi_entry_skip_usr_sp_capture:
     beq swi_do_gpio_bb
     cmp r7, #15
     beq swi_do_stack_scan
+    cmp r7, #16
+    beq swi_do_task_spawn
     b swi_return_to_usr        /* unknown syscall number -- no-op,
                                * fall straight through to the restore
                                * rather than doing anything undefined */
 
 swi_do_sleep_ticks:
     bl task_sleep_ticks_impl
+    b swi_return_to_usr
+
+/* 2026-12-07: #16 task_spawn_usr (core/sched_tasks.vani task_spawn_usr_impl) */
+swi_do_task_spawn:
+    bl task_spawn_usr_impl
     b swi_return_to_usr
 
 swi_do_mutex_lock:
@@ -1183,6 +1190,22 @@ gpio_bb_call:
     push {r4, r7}
     mov r4, lr
     mov r7, #14
+    swi #0
+    mov lr, r4
+    pop {r4, r7}
+    bx lr
+
+/* u32 task_spawn_usr(entry, kbytes, ubytes, prio): privileged callers run
+ * the implementation directly; USR-mode tasks go through SWI #16. */
+.global task_spawn_usr
+task_spawn_usr:
+    mrs r12, cpsr
+    and r12, r12, #0x1F
+    cmp r12, #0x10
+    bne task_spawn_usr_impl
+    push {r4, r7}
+    mov r4, lr
+    mov r7, #16
     swi #0
     mov lr, r4
     pop {r4, r7}

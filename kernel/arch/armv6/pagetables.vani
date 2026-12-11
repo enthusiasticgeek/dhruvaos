@@ -1,0 +1,196 @@
+// kernel/arch/armv6/pagetables.vani -- per-task page tables with ASIDs
+// (2026-12-07, docs/HARD_REALTIME_PLAN.md step 6a; HAL contract: hal/memory.vani).
+//
+// Before this, task isolation used ARM domains: the 1 MB stack region of
+// tasks 0-14 sat in domain t+1 and the context switch rewrote DACR. There
+// are 16 domains, so tasks 15 and up (up to 64 or 128 slots now) took their
+// stacks from the shared heap with no isolation from each other at all.
+//
+// Now every task slot has its own region and its own L1 table:
+// - region t: tasks 0-14 keep theirs (MEM_TASK_DOMAINS + t MB); tasks 15+
+//   get MEM_TASK_REGIONS_HI + (t - 15) MB. Each region is mapped by small
+//   pages, so the guard pages stay.
+// - two L2 views of every region, identical except for access permission:
+//   the user view (AP=11, user read/write) and the privileged view (AP=01:
+//   the kernel reads and writes it, user mode cannot). Memory attributes
+//   (TEX/C/B/S/XN) are the same in both: one physical page is never mapped
+//   with two cache policies. Entries are not-global (nG), tagged with the
+//   ASID, so a task's own user-view TLB entries never serve another task.
+// - the global L1 (boot, and the template) points at the privileged view
+//   of every region; task t's L1 is a copy of it whose entry for region t
+//   points at the user view.
+// - the context switch writes TTBR0 and the ASID (t + 1) instead of DACR
+//   (context_switch.S: reserved ASID 0, TTBR0, then the task's ASID, each
+//   followed by a prefetch flush -- the ARMv6 sequence that keeps
+//   speculative walks with the new table from being tagged with the old
+//   ASID). DACR stays all-client: the AP bits do the isolation.
+// Off-switch: `pagetables off` (next boot), or CONFIG_TASK_PAGETABLES=n.
+
+const PT_TASK_DOMAIN_TASKS: u32 = 15;  // tasks with a region in MEM_TASK_DOMAINS
+const PT_REGION: u32 = 0x00100000;
+const PT_L2_BYTES: u32 = 1024;         // 256 small-page entries
+const PT_L1_BYTES: u32 = 16384;        // 4096 section entries
+// +0 prepared (L2 views built, regions in use) +4 enabled (per-task L1s live)
+// +8 user-view L2 base for tasks 15+ +12 privileged-view L2 base +16 L1
+// copies base +20 page attribute bits +24 guard installs +28 user-view L2
+// base of tasks 0-14 (the boot tables)
+static PT: [u8; 32];
+fn pt_r(off: i64) -> u32 { return mmio_read_u32(PT + off); }
+fn pt_w(off: i64, v: u32) -> i64 { return mmio_write_u32(PT + off, v); }
+// what the context switch reads (context_switch.S pt_switch_area, in .data
+// so the switch path needs no call): +0 on, +4.. TTBR0 value per task slot
+fn pt_switch_w(off: i64, v: u32) -> i64 { return mmio_write_u32((pt_switch_area_addr() as i64) + off, v); }
+
+fn pt_slots() -> u32 { return TASK_SLOTS as u32; }
+
+// The region of task t (0 when t has none: page tables off and t >= 15).
+fn mem_task_region_base(t: u32) -> u32 {
+  if t < PT_TASK_DOMAIN_TASKS { return (MEM_TASK_DOMAINS as u32) + t * PT_REGION; }
+  if (pt_r(0) == (0 as u32)) || (t >= pt_slots()) { return 0 as u32; }
+  return (MEM_TASK_REGIONS_HI as u32) + (t - PT_TASK_DOMAIN_TASKS) * PT_REGION;
+}
+
+// The task whose region holds addr, or -1.
+fn mem_task_region_of(addr: u32) -> i64 {
+  let a: i64 = addr as i64;
+  let lo_end: i64 = MEM_TASK_DOMAINS + (PT_TASK_DOMAIN_TASKS as i64) * (PT_REGION as i64);
+  if (a >= MEM_TASK_DOMAINS) && (a < lo_end) { return (a - MEM_TASK_DOMAINS) / (PT_REGION as i64); }
+  let hi_n: i64 = if pt_r(0) == (0 as u32) { 0 } else { (pt_slots() - PT_TASK_DOMAIN_TASKS) as i64 };
+  if (a >= MEM_TASK_REGIONS_HI) && (a < MEM_TASK_REGIONS_HI + hi_n * (PT_REGION as i64)) {
+    return (PT_TASK_DOMAIN_TASKS as i64) + (a - MEM_TASK_REGIONS_HI) / (PT_REGION as i64);
+  }
+  return 0 - 1;
+}
+
+fn pt_l1_entry_addr(l1: u32, va: u32) -> i64 { return (l1 + ((va >> (20 as u32)) << (2 as u32))) as i64; }
+
+// the user-view L2 of region t: tasks 0-14 reuse the boot tables
+// (mmu_init.S mmu_l2_table_task_domains: 15 contiguous 1 KB tables). Their
+// base is read from the global L1 BEFORE prepare repoints it at the
+// privileged views (+28); reading it afterwards gave the privileged view --
+// every task faulted on its own stack (caught by the first QEMU boot).
+fn pt_user_l2(t: u32) -> u32 {
+  if t < PT_TASK_DOMAIN_TASKS {
+    let b: u32 = if pt_r(28) != (0 as u32) { pt_r(28) } else { mmio_read_u32(pt_l1_entry_addr(mmu_l1_table_addr(), MEM_TASK_DOMAINS as u32)) & (0xFFFFFC00 as u32) };
+    return b + t * PT_L2_BYTES;
+  }
+  return pt_r(8) + (t - PT_TASK_DOMAIN_TASKS) * PT_L2_BYTES;
+}
+fn pt_priv_l2(t: u32) -> u32 { return pt_r(12) + t * PT_L2_BYTES; }
+
+// n bytes aligned to `align` from the heap (never freed: built once)
+fn pt_alloc_aligned(n: u32, align: u32) -> u32 {
+  let raw: u32 = ptr_to_u32(dhruva_alloc_bytes((n + align) as i64));
+  return wrapping_add(raw, align - (1 as u32)) & (wrapping_sub(0 as u32, align));
+}
+
+// Boot, before the first task stack is allocated: build both L2 views of
+// every region and point the global L1 at the privileged views.
+fn mem_task_spaces_prepare() -> i64 {
+  if pt_r(0) != (0 as u32) { return 0; }
+  let n: u32 = pt_slots();
+  let hi: u32 = if n > PT_TASK_DOMAIN_TASKS { n - PT_TASK_DOMAIN_TASKS } else { 0 as u32 };
+  let _ = pt_w(8, if hi > (0 as u32) { pt_alloc_aligned(hi * PT_L2_BYTES, PT_L2_BYTES) } else { 0 as u32 });
+  let _ = pt_w(12, pt_alloc_aligned(n * PT_L2_BYTES, PT_L2_BYTES));
+  let _ = pt_w(28, mmio_read_u32(pt_l1_entry_addr(mmu_l1_table_addr(), MEM_TASK_DOMAINS as u32)) & (0xFFFFFC00 as u32));
+  // memory attributes of a task page (task 0, page 1: its kernel stack):
+  // XN(0) B(2) C(3) TEX(6-8) S(10) -- not the type, AP, APX or nG bits
+  let attr: u32 = mmio_read_u32((pt_user_l2(0 as u32) + (4 as u32)) as i64) & (0x5CD as u32);
+  let _ = pt_w(20, attr);
+  let l1: u32 = mmu_l1_table_addr();
+  let t: u32 = 0 as u32;
+  while t < n {
+    let base: u32 = if t < PT_TASK_DOMAIN_TASKS { (MEM_TASK_DOMAINS as u32) + t * PT_REGION } else { (MEM_TASK_REGIONS_HI as u32) + wrapping_sub(t, PT_TASK_DOMAIN_TASKS) * PT_REGION };
+    let u: u32 = if t < PT_TASK_DOMAIN_TASKS { pt_user_l2(t) } else { pt_r(8) + wrapping_sub(t, PT_TASK_DOMAIN_TASKS) * PT_L2_BYTES };
+    let p: u32 = pt_r(12) + t * PT_L2_BYTES;
+    let k: u32 = 0 as u32;
+    while k < (256 as u32) {
+      let ua: i64 = (u + k * (4 as u32)) as i64;
+      // user view: the boot tables' entries (0 = a guard page) for 0-14,
+      // fresh entries for 15+ (small page, AP=11); always not-global
+      let old: u32 = mmio_read_u32(ua);
+      let ue: u32 = if t < PT_TASK_DOMAIN_TASKS { (if old == (0 as u32) { 0 as u32 } else { old | (0x800 as u32) }) } else { (base + k * (0x1000 as u32)) | attr | (0x832 as u32) };
+      let _ = mmio_write_u32(ua, ue);
+      // privileged view: AP=01, APX=0
+      let pe: u32 = if ue == (0 as u32) { 0 as u32 } else { (ue & (0xFFFFFDCF as u32)) | (0x10 as u32) };
+      let _ = mmio_write_u32((p + k * (4 as u32)) as i64, pe);
+      k = k + (1 as u32);
+    }
+    // the global L1: coarse table, domain 0 -> the privileged view
+    let _ = mmio_write_u32(pt_l1_entry_addr(l1, base), p | (1 as u32));
+    t = t + (1 as u32);
+  }
+  if hi > (0 as u32) { let _ = dcache_clean_range(pt_r(8), hi * PT_L2_BYTES); }
+  let _ = dcache_clean_range(pt_r(12), n * PT_L2_BYTES);
+  let _ = dcache_clean_range(pt_user_l2(0 as u32), PT_TASK_DOMAIN_TASKS * PT_L2_BYTES);
+  let _ = dcache_clean_range(l1, PT_L1_BYTES);
+  let _ = mmu_tlb_invalidate_all();
+  let _ = pt_w(0, 1 as u32);
+  return 1;
+}
+
+// start_multitasking, interrupts masked, before the first task runs: one L1
+// per task -- the global table with region t pointing at its user view.
+fn mem_task_spaces_enable() -> i64 {
+  if (pt_r(0) == (0 as u32)) || (pt_r(4) != (0 as u32)) { return 0; }
+  let n: u32 = pt_slots();
+  let base: u32 = pt_alloc_aligned(n * PT_L1_BYTES, PT_L1_BYTES);
+  let _ = pt_w(16, base);
+  let l1: u32 = mmu_l1_table_addr();
+  let t: u32 = 0 as u32;
+  while t < n {
+    let dst: u32 = base + t * PT_L1_BYTES;
+    let w: u32 = 0 as u32;
+    while w < (4096 as u32) {
+      let _ = mmio_write_u32((dst + w * (4 as u32)) as i64, mmio_read_u32((l1 + w * (4 as u32)) as i64));
+      w = w + (1 as u32);
+    }
+    let _ = mmio_write_u32(pt_l1_entry_addr(dst, mem_task_region_base(t)), pt_user_l2(t) | (1 as u32));
+    let _ = pt_switch_w(4 + (t as i64) * 4, dst);
+    t = t + (1 as u32);
+  }
+  let _ = dcache_clean_range(base, n * PT_L1_BYTES);
+  let _ = mem_domains_restore(0x55555555 as u32);   // all client: AP does the isolation now
+  let _ = mmu_tlb_invalidate_all();
+  let _ = pt_switch_w(0, 1 as u32);
+  let _ = pt_w(4, 1 as u32);
+  return 1;
+}
+
+fn mem_task_spaces_on() -> bool { return pt_r(4) == (1 as u32); }
+
+// A guard page at addr in task t's region: both views, then the whole TLB
+// (an invalidate by address hits one ASID only, and the entries are nG).
+fn mem_task_guard_install(addr: u32, t: u32) -> i64 {
+  if pt_r(0) == (0 as u32) { return mmu_guard_page_install_domain(addr, t); }
+  let base: u32 = mem_task_region_base(t);
+  if (base == (0 as u32)) || (addr < base) || (addr >= base + PT_REGION) { return 0 - 1; }
+  let k: u32 = (addr - base) >> (12 as u32);
+  let ua: u32 = pt_user_l2(t) + k * (4 as u32);
+  let pa: u32 = pt_priv_l2(t) + k * (4 as u32);
+  let _ = mmio_write_u32(ua as i64, 0 as u32);
+  let _ = mmio_write_u32(pa as i64, 0 as u32);
+  let _ = dcache_clean_range(ua, 4 as u32);
+  let _ = dcache_clean_range(pa, 4 as u32);
+  let _ = mmu_tlb_invalidate_all();
+  let _ = pt_w(24, wrapping_add(pt_r(24), 1 as u32));
+  return 0;
+}
+
+fn mem_task_spaces_print() -> i64 {
+  let _ = uart_puts("pagetables: ");
+  if pt_r(4) == (1 as u32) {
+    let _ = uart_puts("on -- ");
+    let _ = uart_put_i64(pt_slots() as i64);
+    let _ = uart_puts(" task slots, each with its own L1 table and ASID; regions: tasks 0-14 at 0x");
+    let _ = uart_put_hex32(MEM_TASK_DOMAINS as u32);
+    let _ = uart_puts(", tasks 15+ at 0x");
+    let _ = uart_put_hex32(MEM_TASK_REGIONS_HI as u32);
+    let _ = uart_puts("; guard pages installed since boot: ");
+    let _ = uart_put_i64(pt_r(24) as i64);
+    let _ = uart_puts("\n");
+  } else {
+    let _ = uart_puts("off -- one global table, ARM domains isolate the stacks of tasks 0-14 only\n");
+  }
+  return 0;
+}

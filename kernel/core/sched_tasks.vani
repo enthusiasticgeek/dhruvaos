@@ -74,6 +74,40 @@ fn task_create_usr(entry_fn: fn() -> i64, stack_base: mut ref i64, stack_bytes: 
   return slot;
 }
 
+// 2026-12-07 (docs/HARD_REALTIME_PLAN.md step 6a): a user-mode task whose
+// stacks live in its own slot's region (hal/memory.vani mem_task_region_base:
+// kernel stack at +0x1000, user stack at +0x80001000, each behind a guard
+// page), so with per-task page tables no other task can touch them, and a
+// slot's region is reused instead of taking new heap each time. Without a
+// region (page tables off, slot >= 15) the stacks come from the heap, as
+// task_create_usr's callers did before. Installing guard pages writes the
+// MMU tables, so user mode reaches this through supervisor call #16
+// (task_spawn_usr, swi_entry.S). Returns the slot, or 0xFFFFFFFF.
+#[no_mangle]
+fn task_spawn_usr_impl(entry_fn: fn() -> i64, kbytes: u32, ubytes: u32, priority: u32) -> u32 {
+  // user stack at region +0x81000 must stay below the pageable window at
+  // +0xE0000 (core/pmem.vani): at most 0x5F000
+  if (kbytes < (1024 as u32)) || (kbytes > (0x7F000 as u32)) || (ubytes < (1024 as u32)) || (ubytes > (0x5F000 as u32)) { return 0xFFFFFFFF as u32; }
+  let tok: u32 = dhruva_crit_enter();
+  let slot: u32 = st_free_slot();
+  if slot >= TASK_SLOTS_U {
+    let _ = dhruva_crit_exit(tok);
+    return 0xFFFFFFFF as u32;
+  }
+  // the new slot's region may be another ARM domain than the caller's
+  // (page tables off: domains isolate tasks 0-14): open them for the setup
+  let dacr: u32 = mem_domains_open_save();
+  let kstk: mut ref i64 = dhruva_alloc_stack_domain(kbytes, slot);
+  let ustk: mut ref i64 = dhruva_alloc_usrstack_domain(ubytes, slot);
+  let sp: u32 = task_generic_init_stack_usr(entry_fn, kstk, kbytes);
+  let _ = mem_domains_restore(dacr);
+  let _ = st_install(slot, sp, priority, 1 as u32);
+  let _ = cred_inherit(slot);
+  let _ = usr_sp_table_set_at(slot, addr_ref((ref_addr(ustk) + (ubytes as i64)) & (0 - 8)));
+  let _ = dhruva_crit_exit(tok);
+  return slot;
+}
+
 // Seed the six built-in tasks and switch to task 0. Never returns.
 // Priorities: HIGH 0, MEDIUM 1, LOW 2, IDLE 4 (worst), GC 3, SHELL 3.
 fn start_multitasking(sp_a: mut ref i64, sp_b: mut ref i64, sp_c: mut ref i64, sp_d: mut ref i64, sp_e: mut ref i64, sp_f: mut ref i64) -> i64 {
@@ -92,6 +126,10 @@ fn start_multitasking(sp_a: mut ref i64, sp_b: mut ref i64, sp_c: mut ref i64, s
   // current_task and entering the first task takes the task-switch path
   // for a task that has not started (FATAL "corrupted resume state",
   // ctxsw=0). That window must stay as short as it was.
+  // 2026-12-07: per-task L1 tables (hal/memory.vani; a no-op unless boot
+  // prepared them). Unmasked: copying them takes a while, and no tick
+  // switches tasks before current_task is set below.
+  let _ = mem_task_spaces_enable();
   let rq_tok: u32 = cpu_mask_if();
   let _ = rq_rebuild_all();
   let _ = cpu_restore_if(rq_tok);

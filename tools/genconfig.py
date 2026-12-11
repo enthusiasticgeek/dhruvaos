@@ -49,6 +49,7 @@ KNOWN = {
     'CONFIG_MEM_PROTECT': 'y',
     'CONFIG_MAX_TASKS': '16',             # task slots (power of two, 8..128; scheduler/credential/profile tables)
     'CONFIG_HEAP_MB': '1',                # kernel heap, MB (1..256); placed at the board's MEM_HEAP_BASE
+    'CONFIG_TASK_PAGETABLES': 'y',        # per-task page tables + ASIDs (arch/armv6/pagetables.vani); `pagetables off` at run time
     'CONFIG_ARENA_NET_KB': '128',         # subsystem arenas (core/arena.vani): budgets reserved from the heap at boot
     'CONFIG_ARENA_USB_KB': '32',
     'CONFIG_ARENA_BLE_KB': '32',
@@ -134,6 +135,7 @@ def main():
              f'const MUTEX_WAITER_BYTES: i64 = {4 * ((n + 31) // 32) * 4};      // 4 mutexes x a bit per task',
              f'const RQ_MAP_BYTES: i64 = {32 * ((n + 31) // 32) * 4};      // 32 priority levels x a bit per task (core/sched_rq.vani)',
              f'const TASK_SET_BYTES: i64 = {((n + 31) // 32) * 4};          // a bit per task, in bytes',
+             f'const PMEM_TAB_BYTES: i64 = {n * 288};          // core/pmem.vani: 288 bytes per task',
              f'const HEAP_BYTES: i64 = {hmb << 20};          // CONFIG_HEAP_MB',
              f'const HEAP_BYTES_U: u32 = {hmb << 20};',
              f'const HEAP_SECTIONS: u32 = {hmb};            // 1 MB units (page-table split pool size)',

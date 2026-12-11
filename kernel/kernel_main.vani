@@ -176,7 +176,8 @@ use "app/rtprobe.vani";
 // 2026-12-01: microsecond task wake-ups on system-timer compare C3
 use "core/hrtimer.vani";
 use "core/runtime.vani";   // 2026-12-01: the kernel runtime (was boot/rpi1/runtime_stubs.c)
-use "core/arena.vani";     // 2026-12-07: per-subsystem arenas + O(1) pools (docs/HARD_REALTIME_PLAN.md step 4)
+use "core/arena.vani";
+use "core/pmem.vani";      // 2026-12-07: pageable memory for best-effort tasks (docs/HARD_REALTIME_PLAN.md step 6b)     // 2026-12-07: per-subsystem arenas + O(1) pools (docs/HARD_REALTIME_PLAN.md step 4)
 use "core/cred.vani";      // 2026-12-04: per-task credentials + capabilities
 use "services/seclog.vani"; // 2026-12-04: security audit log
 use "services/authstore.vani"; // 2026-12-04: persistent passwords + SSH keys
@@ -579,6 +580,20 @@ fn mem_cache_report(rc: i64) -> i64 {
   return 0;
 }
 
+// 2026-12-07: per-task page tables unless built out or switched off
+// (`pagetables off` stores "off" under /pagetables in the critical config
+// store; effective next boot). Not a DharaFS file: after an unclean stop
+// the background recovery scan may not have reached it at this point of
+// boot, and the off-switch was then silently ignored on exactly the boot
+// that needed it (caught by qemu_pagetables_test).
+static PT_CFG: [u8; 256];
+fn task_spaces_wanted() -> bool {
+  if CONFIG_TASK_PAGETABLES == 0 { return false; }
+  let b: mut ref i64 = addr_ref(PT_CFG);
+  let n: i64 = critical_config_read("/pagetables", b);
+  let off: bool = (n >= 3) && (buf_read_byte(b, 0 as u32) == (111 as u32)) && (buf_read_byte(b, 1 as u32) == (102 as u32)) && (buf_read_byte(b, 2 as u32) == (102 as u32));
+  return !off;
+}
 #[no_mangle]
 fn kernel_main() -> i64 {
   // 2026-12-04: FIRST -- maps the DMA pool every device buffer comes from
@@ -1870,6 +1885,10 @@ fn kernel_main() -> i64 {
     let _ = watchdog_kick();
   }
 
+  // 2026-12-07: per-task page tables (docs/HARD_REALTIME_PLAN.md step 6a),
+  // before the first task stack exists. Off: CONFIG_TASK_PAGETABLES=n, or
+  // `pagetables off` (/config/pagetables = "off", read here at boot).
+  if task_spaces_wanted() { let _ = mem_task_spaces_prepare(); }
   let stack_bytes: i64 = 4096;
   let stack_a: mut ref i64 = dhruva_alloc_stack_domain(stack_bytes as u32, 0 as u32);
   let _ = stack_canary_set_base(0 as u32, stack_a);

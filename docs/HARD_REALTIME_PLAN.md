@@ -158,6 +158,24 @@ WiFi join; seconds for ping, DNS, tcpsink).
 
 ### 6. Memory beyond RAM for best-effort work only
 
+Done 2026-12-07, as two parts:
+- **6a, per-task page tables.** ARM domains (16) isolated the stacks of
+  tasks 0-14 only; tasks 15 and up shared the heap. Now each slot has a
+  region (0-14 keep theirs at 0x00A00000, 15+ at 0x06000000) and its own L1
+  table: the global table maps every region privileged-only, task t's copy
+  maps region t user read/write. Entries are not-global and the switch
+  writes TTBR0 and the ASID (t + 1) through the reserved ASID 0. Off-switch:
+  `pagetables off` (stored in the critical config store, which does not
+  depend on DharaFS recovery -- a DharaFS file was silently ignored on the
+  boot after a crash).
+- **6b, pageable memory: explicit, not demand paging.** A page fault that
+  does SD I/O behind an ordinary load has no latency bound to state, so
+  best-effort tasks reach pageable data through `pmem_pin`/`pmem_unpin`
+  (core/pmem.vani): a 32-page window in the task's own region, backed by
+  DharaFS files, at most one 4 KB write-back and one 4 KB read per pin, a
+  global write budget per hour. Refused for real-time tasks (base priority
+  below 3), for callers holding any lock, and with page tables off.
+
 - Per-task page tables (protection stage 3) first.
 - Then optional pageable regions for best-effort user tasks only (never
   kernel, never real-time tasks, never anything holding a lock), backed
@@ -174,4 +192,4 @@ WiFi join; seconds for ping, DNS, tcpsink).
 | 3 | done 2026-12-07: endpoint owners are woken when a frame is queued for them (netep_enqueue); netep_wait_ms waits for input (receive interrupt or queue) instead of 20 ms polls; ping, DNS, NTP and ARP time out by deadline |
 | 4 | done 2026-12-07: core/arena.vani -- NET/USB/BLE/FS/APP arenas with configured budgets reserved at boot, O(1) kpool pools with checked frees; endpoint queues from the NET arena; `heap` reports them; checked by qemu_heap_soak_test. DMA pool v2 was done 2026-12-04 (dma_alloc_coherent) |
 | 5 | done 2026-12-07: fs/dstream.vani -- streams of 4 KB segments with an A/B set and a manifest commit point; one segment per call; `stream` command; qemu_dstream_test |
-| 6 | in progress |
+| 6 | done 2026-12-07: (a) per-task page tables with ASIDs (arch/armv6/pagetables.vani): every task slot has its own 1 MB region and L1 table, two L2 views per region (user / privileged-only, same memory attributes), nG entries, TTBR0+ASID switch; tasks 15-63 isolated for the first time; task_spawn_usr (SWI #16) puts stacks in the slot's region; `pagetables [on|off]` (critical config store, next boot). (b) pageable memory for best-effort tasks (core/pmem.vani): explicit pin/unpin through a 32-page window in the task's region, DharaFS-backed, write budget; never real-time tasks or lock holders. qemu_pagetables_test |
