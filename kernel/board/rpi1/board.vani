@@ -424,10 +424,9 @@ fn timer_ic_init() -> i64 {
   // (2026-11-06) -- `now` is a raw TIMER_CLO microsecond snapshot and
   // legitimately wraps near 0xFFFFFFFF; plain `+` traps in vani.
   let first: u32 = wrapping_add(now, interval);
-  let _ = timer_c1_program(first);
-
-  // Clear any stale match flag for channel 1 before enabling its IRQ.
-  let _ = mmio_write_u32(timer_cs, 2 as u32);
+  // Clear any stale match flag for channel 1 before enabling its IRQ --
+  // BEFORE arming (2026-12-07, see timer_c1_rearm)
+  let _ = timer_c1_rearm(first);
 
   // BUG (round 19 audit, 2026-08-28): the write above is this
   // function's own stated guarantee ("clear any stale match flag...
@@ -528,8 +527,7 @@ fn timer_clear_stale_match_before_handoff() -> i64 {
   // (2026-11-06) -- `now` is a raw TIMER_CLO microsecond snapshot and
   // legitimately wraps near 0xFFFFFFFF; plain `+` traps in vani.
   let fresh: u32 = wrapping_add(now, interval);
-  let _ = timer_c1_program(fresh);
-  let _ = mmio_write_u32(timer_cs, 2 as u32);
+  let _ = timer_c1_rearm(fresh);   // 2026-12-07: clear, THEN arm (was arm, then clear)
   let _ = mem_barrier();
   return 0;
 }
@@ -682,14 +680,51 @@ fn watchdog_disable() -> i64 {
 const TIMER_MIN_DELTA_US: u32 = 20;
 static TIMER_LATE: [u8; 4];   // compares that would have been in the past (`diagnose`)
 fn timer_late_count() -> u32 { return mmio_read_u32(TIMER_LATE); }
+// 2026-12-07: clear channel 1's match flag, then arm it. The reverse order
+// (arm, then clear -- timer_ic_init and the multitasking handoff did that)
+// erases the fresh match whenever the two writes are more than one period
+// apart (an interrupt in between, or a descheduled QEMU vCPU). The compare
+// is then in the past with no match pending: no tick until the counter
+// wraps (71 min), and the UART RX deferral, lifted only by a tick, leaves
+// the console deaf. Caught by the QEMU monitor in a hung guest: CS=0,
+// C1=0x0021F3C7 (the handoff's compare), CLO=0x0F34D030.
+fn timer_c1_rearm(target: u32) -> i64 {
+  let _ = mmio_write_u32(TIMER_CS, 2 as u32);
+  return timer_c1_program(target);
+}
+// 2026-12-07: masked. tickless_irq_catch_up calls this from IRQ mode,
+// where the timer FIQ is live: a FIQ between reading the counter and the
+// re-aim write (milliseconds under a loaded QEMU) armed the next tick, and
+// the re-aim then overwrote it with a compare already in the past -- the
+// second lost-tick path (hung guest: CS=0, C1=0x00D409CA, CLO 255 s).
+// Also verified after EVERY write, the re-aim included: a compare the
+// counter has not reached when read back was written while still ahead,
+// so it will match. Otherwise re-aim with twice the margin and check again.
+// (A single unchecked re-aim still lost the tick under QEMU: its timer
+// runs on the host clock, and a host preemption between reading the
+// counter and writing now+20 us put even that in the past -- third hung
+// guest, C1=0x00C735CC. On silicon the first check succeeds.)
 #[inline]
 fn timer_c1_program(target: u32) -> i64 {
-  let _ = mmio_write_u32(TIMER_C1, target);
-  let now: u32 = mmio_read_u32(TIMER_CLO);
-  if (wrapping_sub(target, now) as i32) < (TIMER_MIN_DELTA_US as i32) {
-    let _ = mmio_write_u32(TIMER_C1, wrapping_add(now, TIMER_MIN_DELTA_US));
-    let _ = mmio_write_u32(TIMER_LATE, wrapping_add(mmio_read_u32(TIMER_LATE), 1 as u32));
+  let tok: u32 = cpu_mask_if();
+  let t: u32 = target;
+  let d: u32 = TIMER_MIN_DELTA_US;
+  let done: bool = false;
+  let _ = mmio_write_u32(TIMER_C1, t);
+  for k from 0 to 12 {
+    if !done {
+      let now: u32 = mmio_read_u32(TIMER_CLO);
+      if (wrapping_sub(t, now) as i32) > 0 {
+        done = true;
+      } else {
+        t = wrapping_add(now, d);
+        d = d * (2 as u32);
+        let _ = mmio_write_u32(TIMER_C1, t);
+        let _ = mmio_write_u32(TIMER_LATE, wrapping_add(mmio_read_u32(TIMER_LATE), 1 as u32));
+      }
+    }
   }
+  let _ = cpu_restore_if(tok);
   return 0;
 }
 
