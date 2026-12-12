@@ -23,7 +23,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "test"))
 import qemu_dharafs_index_eviction_test as ev  # noqa: E402  (boot/cmd helpers)
 
-MIN_CHECKS = 43
+MIN_CHECKS = 46
 
 
 def main() -> int:

@@ -1,0 +1,77 @@
+// ===================================================================
+// Transport-neutral HID input queue (2026-12-12). Keyboards and mice
+// that are not on the USB HID poller (BLE HID over GATT, kernel/bt/host/
+// bth_hid.vani) push their reports here; the UI step drains this queue
+// right after the USB ring and hands each report to ui_handle_report, the
+// same path a USB keyboard or mouse takes. Boot-protocol report layout
+// (keyboard: modifiers, reserved, 6 keys; mouse: buttons, dx, dy, wheel).
+// Producers run in task context (never an ISR); one producer, one
+// consumer, so head/tail words suffice.
+// ===================================================================
+
+const HIN_SLOTS: i64 = 8;
+const HIN_SLOT_SZ: i64 = 24;        // +0 kind, +4 len, +8 report (16)
+static HIN_RING: [u8; 192];
+static HIN_ST: [u8; 32];            // +0 head, +4 tail, +8 drops, +12 wake task (0xFFFFFFFF none), +16 pushed, +20 last kind, +24 last len
+static HIN_LAST: [u8; 16];          // copy of the last report pushed (diagnostics, tests)
+
+fn hid_in_get(off: i64) -> u32 { return mmio_read_u32(HIN_ST + off); }
+fn hid_in_set(off: i64, v: u32) -> i64 { return mmio_write_u32(HIN_ST + off, v); }
+
+fn hid_in_init() -> i64 {
+  let i: i64 = 0;
+  while i < 32 { let _ = mmio_write_u32(HIN_ST + i, 0 as u32); i = i + 4; }
+  return hid_in_set(12, 0xFFFFFFFF as u32);
+}
+fn hid_in_wake_set(tid: u32) -> i64 { return hid_in_set(12, tid); }
+
+// kind 1 keyboard, 2 mouse; n <= 16 bytes. Returns 1 queued, 0 dropped.
+fn hid_in_push(kind: u32, src: mut ref i64, off: i64, n: i64) -> i64 {
+  let head: u32 = hid_in_get(0);
+  if (wrapping_sub(head, hid_in_get(4)) >= (HIN_SLOTS as u32)) || (n <= 0) {
+    let _ = hid_in_set(8, hid_in_get(8) + (1 as u32));
+    return 0;
+  }
+  let m: i64 = if n > 16 { 16 } else { n };
+  let s: i64 = HIN_RING + ((head as i64) % HIN_SLOTS) * HIN_SLOT_SZ;
+  let d: mut ref i64 = addr_ref(s + 8);
+  let last: mut ref i64 = addr_ref(HIN_LAST);
+  let i: i64 = 0;
+  while i < 16 {
+    let b: u32 = if i < m { buf_read_byte(src, (off + i) as u32) } else { 0 as u32 };
+    let _ = buf_write_byte(d, i as u32, b);
+    let _ = buf_write_byte(last, i as u32, b);
+    i = i + 1;
+  }
+  let _ = mmio_write_u32(s, kind);
+  let _ = mmio_write_u32(s + 4, m as u32);
+  let _ = hid_in_set(20, kind);
+  let _ = hid_in_set(24, m as u32);
+  let _ = hid_in_set(16, hid_in_get(16) + (1 as u32));
+  let _ = mem_barrier_dmb();
+  let _ = hid_in_set(0, wrapping_add(head, 1 as u32));
+  let w: u32 = hid_in_get(12);
+  if w != (0xFFFFFFFF as u32) { let _ = dhruva_wake_task(w); }
+  return 1;
+}
+
+// copies the oldest report to dst (an address, 16 bytes); returns its
+// length (0 = empty); its kind through hid_in_pop_kind()
+fn hid_in_pop_to(dst: i64) -> i64 {
+  let tail: u32 = hid_in_get(4);
+  if tail == hid_in_get(0) { return 0; }
+  let s: i64 = HIN_RING + ((tail as i64) % HIN_SLOTS) * HIN_SLOT_SZ;
+  let n: i64 = mmio_read_u32(s + 4) as i64;
+  let src: mut ref i64 = addr_ref(s + 8);
+  let d: mut ref i64 = addr_ref(dst);
+  let i: i64 = 0;
+  while i < 16 { let _ = buf_write_byte(d, i as u32, buf_read_byte(src, i as u32)); i = i + 1; }
+  let _ = hid_in_set(28, mmio_read_u32(s));
+  let _ = mem_barrier_dmb();
+  let _ = hid_in_set(4, wrapping_add(tail, 1 as u32));
+  return n;
+}
+fn hid_in_pop_kind() -> u32 { return hid_in_get(28); }
+fn hid_in_pushed() -> u32 { return hid_in_get(16); }
+fn hid_in_last_byte(i: i64) -> u32 { return buf_read_byte(addr_ref(HIN_LAST), i as u32); }
+fn hid_in_last_kind() -> u32 { return hid_in_get(20); }

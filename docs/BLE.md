@@ -33,6 +33,9 @@ hub-port re-attach recovery and on-demand scanning keep it stable.
 | `bth_smp.vani` | Security Manager: legacy and Secure Connections pairing, keys, bonds |
 | `bth_smp_sc.vani` | SC toolbox: AES-CMAC and P-256 on little-endian values, f4/f5/f6/g2, self-test |
 | `bth_svc.vani` | Local services and application callbacks |
+| `bth_hid.vani` | HID service (keyboard role) and HOGP host |
+| `bth_bonds.vani` | Bonds in the critical config store (encrypted under the device key) |
+| `bth_cmds.vani` | `ble host / hscan / hconnect / hpair / hdisconnect / bonds` |
 | `bth_loop.vani` | `ble loop`, the end-to-end self-test |
 
 One receive path: `bth_poll()` takes the next packet from the controller
@@ -59,7 +62,7 @@ not usable on this bare-metal target).
 | L2CAP LE credit-based connection-oriented channels | **todo** |
 | ATT server: MTU exchange, Find Information, Find By Type Value, Read By Type, Read, Read Blob, Read By Group Type, Write Request/Command, notifications, indications + confirmation, permission and encryption checks | done 2026-12-12 |
 | GATT client: MTU, full discovery (16- and 128-bit UUIDs, CCCDs), read incl. long values, write, write without response, subscribe, notifications/indications | done 2026-12-12 |
-| SMP legacy pairing: Just Works, Passkey Entry (MITM), STK encryption, LTK/EDIV/Rand distribution both ways, bonds, re-encryption with a bond, Security Request, Pairing Failed reasons | done 2026-12-12 (bonds in RAM; persistence **todo**) |
+| SMP legacy pairing: Just Works, Passkey Entry (MITM), STK encryption, LTK/EDIV/Rand distribution both ways, bonds, re-encryption with a bond, Security Request, Pairing Failed reasons | done 2026-12-12; bonds persist across reboots (`ble bonds persist on`, QEMU-tested) |
 | SMP LE Secure Connections: Just Works, Numeric Comparison; P-256 ECDH with peer-key validation (CVE-2018-5383), f4/f5/f6/g2, DHKey checks, LTK from f5, SC bonds (EDIV 0, looked up by address) | done 2026-12-12 (`bth_smp_sc.vani`); SC Passkey Entry **todo** (such pairings use legacy passkey) |
 | Privacy (RPA, IRK resolution), filter list | **todo** |
 
@@ -70,7 +73,8 @@ not usable on this bare-metal target).
 | Device Information (manufacturer, model, firmware), server | done 2026-12-12 |
 | Battery (level, read + notify), server | done 2026-12-12 |
 | Nordic UART Service (BLE "serial"), server and client | done 2026-12-12 (echo mode for tests; console attachment **todo**) |
-| HID over GATT host (BLE keyboard and mouse into the UI HID queue) | **todo** |
+| HID service (the board as a BLE keyboard: HID Information, boot keyboard Report Map, input Report + Report Reference, Protocol Mode, Control Point; encryption required) | done 2026-12-12 (`bth_hid.vani`, registered on request) |
+| HID over GATT host (BLE keyboard/mouse into the UI through `core/hid_input.vani`, the path USB keyboards take): pairs when the Report Map is refused, classifies keyboard/mouse, subscribes to input reports | done 2026-12-12; combined keyboard+mouse devices are not split by report ID yet |
 
 Classic Bluetooth (BR/EDR: SPP/RFCOMM, A2DP and so on) is not part of BLE
 and is not planned.
@@ -114,7 +118,7 @@ whole host against itself through the virtual controller
 connecting to that address creates two linked connections, one where the
 kernel is central and one where it is peripheral; ACL data sent on one is
 delivered on the other; LE_Start_Encryption raises the LTK request on the
-other side and compares the keys, as two real controllers would. 43
+other side and compares the keys, as two real controllers would. 46
 checks:
 
 - SMP c1 and s1 against the specification's sample data
@@ -132,6 +136,9 @@ checks:
   (both sides the same 6-digit value, authenticated); Numeric Comparison
   without the user's confirmation failing (0x0C); an off-curve public key
   refused (DHKey Check Failed)
+- HID over GATT: the Report Map refused unencrypted -> pairing -> map read
+  and classified as a keyboard -> a key press and release reach the HID
+  input queue
 - no dropped or malformed packets
 
 `ble loop small` makes the controller report 27-byte ACL buffers and 2
