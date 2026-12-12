@@ -26,6 +26,24 @@ are lost upstream of its antenna -- the open question is whether the
 extender or the router drops them; the decisive test (the PC back on the
 main router) needs someone at the PC.
 
+## Resolution (2026-12-12 01:00 ET)
+
+Confirmed: the range extender was the cause. With the PC moved back to the
+main router (unattended A/B run, same session, same board build):
+
+| | PC via extender `_EXT` | PC on the main router |
+|---|---|---|
+| `tcpsink` | 4,380 bytes, then 30 s idle | 1,000,000 bytes in 1.8 s (542 KB/s), sha256 match |
+| `kernelupload net` (2,288,504 B, signed) | stalled at ~5.5 KB | OK in 4.9 s (459 KB/s), commit verified |
+
+Board counters during the good run: 2,371 frames to us, 2,354 accepted,
+17 dropped as 802.11 retries (duplicates), all at 54/36 Mb/s, no TIM
+buffering. Nothing on the board needed changing. To keep it working the PC
+must stay off the extender: both WiFi profiles autoconnect at priority 0,
+so NetworkManager can drift back to `_EXT` (the stronger signal) after any
+reconnect; raising the main router profile's autoconnect priority prevents
+that (a PC-side setting).
+
 ## Tools added (all off or read-only by default)
 
 - `wifi rxdiag [reset]` -- per-frame accounting: USB transfers and bundles,
