@@ -77,6 +77,7 @@ fn btc_list_gatt() -> i64 {
 // ---- ble hadv: peripheral session ---------------------------------------
 static BTC_SH: [u8; 32];     // per connection: +0 seen used, +1 seen encrypted (bytes ci*2, ci*2+1)
 static BTC_PD: [u8; 8];      // per connection: 1 = pairing outcome reported
+static BTC_KT: [u8; 32];     // per connection: +0 next typing time (us), +4 lines typed (ci*8)
 static BTC_NUS: [u8; 72];
 
 // HID usage for an ASCII byte (letters, digits, space, '.', '!', Enter); bit 8 = shift
@@ -167,10 +168,27 @@ fn btc_hadv_events(kbd: bool) -> i64 {
         } else { let _ = uart_puts("ble hadv: pairing failed\n"); }
       }
     }
+    // keyboard: the line is typed 5 s after the link is up and then every
+    // 15 s (10 times): the first keys used to arrive while the phone was
+    // still in its Bluetooth settings, with no text field to receive them
+    let kt: i64 = BTC_KT + ci * 8;
+    if !used { let _ = mmio_write_u32(kt + 4, 0 as u32); }
     if kbd && used && bth_conn_encrypted(ci) && (buf_read_byte(sh, (ci * 2 + 1) as u32) == (1 as u32)) {
+      let _ = buf_write_byte(sh, (ci * 2 + 1) as u32, 2 as u32);
+      let _ = mmio_write_u32(kt, timer_now_us() + (5000000 as u32));
+      let _ = mmio_write_u32(kt + 4, 0 as u32);
+    }
+    if kbd && used && bth_conn_encrypted(ci) && (buf_read_byte(sh, (ci * 2 + 1) as u32) == (2 as u32))
+       && (mmio_read_u32(kt + 4) < (10 as u32)) && ((wrapping_sub(timer_now_us(), mmio_read_u32(kt)) as i32) >= 0) {
       let r: i64 = btc_type(ci, "Hello from DhruvaOS\n");
-      if r == 0 { let _ = buf_write_byte(sh, (ci * 2 + 1) as u32, 2 as u32); let _ = uart_puts("ble hadv: typed \"Hello from DhruvaOS\" as a BLE keyboard\n"); }
-      if r < 0 { let _ = buf_write_byte(sh, (ci * 2 + 1) as u32, 2 as u32); let _ = uart_puts("ble hadv: keyboard notification failed\n"); }
+      if r == 1 { let _ = mmio_write_u32(kt, timer_now_us() + (1000000 as u32)); }   // phone not subscribed yet
+      else {
+        let _ = mmio_write_u32(kt + 4, mmio_read_u32(kt + 4) + (1 as u32));
+        let _ = mmio_write_u32(kt, timer_now_us() + (15000000 as u32));
+        let _ = uart_puts(if r == 0 { "ble hadv: typed \"Hello from DhruvaOS\" (" } else { "ble hadv: keyboard notification failed (" });
+        let _ = uart_put_i64(mmio_read_u32(kt + 4) as i64);
+        let _ = uart_puts(" of 10, next in 15 s)\n");
+      }
     }
     ci = ci + 1;
   }
@@ -284,6 +302,7 @@ fn bth_shell_cmd(line_buf: mut ref i64, sub_start: i64, sub_end: i64, line_len: 
       let _ = btc_unlock();
       let _ = uart_puts(if r == 0 { "ble host: USB dongle initialized\n" } else { "ble host: USB init failed at step " });
       if r != 0 { let _ = uart_put_i64(r); let _ = uart_puts("\n"); }
+      if r == 0 { let _ = bth_bonds_boot(); }
       return bth_status_print();
     }
     if has_arg && (shell_word_matches(line_buf, a0, a0e, "virt") == 1) {
@@ -394,6 +413,7 @@ fn bth_shell_cmd(line_buf: mut ref i64, sub_start: i64, sub_end: i64, line_len: 
       let p1: i64 = a0e + 1;
       let on: bool = (p1 < line_len) && (shell_word_matches(line_buf, p1, shell_find_space(line_buf, p1, line_len), "on") == 1);
       let _ = bth_bonds_set_persist(on);
+      if bth_bonds_persist_store(on) != 0 { let _ = uart_puts("ble bonds: could not remember the setting (critical config store)\n"); }
     }
     return bth_bonds_print();
   }
