@@ -409,18 +409,53 @@ fn kernlog_write_simple(label: Str, value: u32) -> i64 {
 // reusing shell_parse_decimal's own generic buffer-based parser
 // (nothing about it is UART-shell-specific; it just reads digits out
 // of a buffer between two offsets) rather than writing a second one.
+//
+// 2026-12-12: since DharaFS recovers in the background (12-05) this early
+// read always found nothing -- /config/loglevel was silently ignored and
+// the boot-debug self-tests (bit 16) could not be enabled at all. Now:
+//   - the boot-debug bit comes from the critical config store key
+//     "boot_debug" (readable before recovery; `bootdebug on|off`), so the
+//     early-boot self-tests in kernel_main see it;
+//   - /config/loglevel is applied by log_level_load_deferred() once
+//     recovery has finished (boot_config_load_deferred, task_e).
+static LOGLVL_BUF: [u8; 256];
+fn boot_debug_stored() -> bool {
+  let b: mut ref i64 = addr_ref(LOGLVL_BUF);
+  let n: i64 = critical_config_read("boot_debug", b);
+  return (n == 2) && (buf_read_byte(b, 0 as u32) == (111 as u32)) && (buf_read_byte(b, 1 as u32) == (110 as u32));   // "on"
+}
 fn log_level_init() -> i64 {
-  let buf: mut ref i64 = dhruva_alloc_bytes(16);
-  let read_len: i64 = dharafs_read("/config/loglevel", buf);
-  if read_len <= 0 {
-    return 0;
-  }
-  let parsed: i64 = shell_parse_decimal(buf, 0, read_len);
-  if parsed < 0 {
-    return 0;
-  }
-  let _ = log_state_set_mask(parsed as u32);
+  if boot_debug_stored() { let _ = log_state_set_mask(log_state_get_mask() | (16 as u32)); }
   return 0;
+}
+fn log_level_load_deferred() -> i64 {
+  let buf: mut ref i64 = addr_ref(LOGLVL_BUF);
+  let read_len: i64 = dharafs_read("/config/loglevel", buf);
+  if read_len <= 0 { return 0; }
+  let end: i64 = if (read_len > 0) && (buf_read_byte(buf, (read_len - 1) as u32) == (10 as u32)) { read_len - 1 } else { read_len };
+  let parsed: i64 = shell_parse_decimal(buf, 0, end);
+  if parsed < 0 { return 0; }
+  let keep: u32 = if boot_debug_stored() { 16 as u32 } else { 0 as u32 };
+  let _ = log_state_set_mask((parsed as u32) | keep);
+  return 0;
+}
+// `bootdebug [on|off]`: the boot-debug self-tests (89 of them, early boot,
+// several exercise the SD card for minutes) at the next boots.
+fn boot_debug_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  let a0: i64 = cmd_end + 1;
+  if a0 < line_len {
+    let a1: i64 = shell_find_space(line_buf, a0, line_len);
+    let on: bool = shell_word_matches(line_buf, a0, a1, "on") == 1;
+    let off: bool = shell_word_matches(line_buf, a0, a1, "off") == 1;
+    if !(on || off) { return uart_puts("usage: bootdebug [on|off]\n"); }
+    if !cred_has_cap(CAP_SYS) { return uart_puts("bootdebug: needs CAP_SYS\n"); }
+    let v: mut ref i64 = addr_ref(LOGLVL_BUF);
+    let _ = buf_write_byte(v, 0 as u32, 111 as u32);
+    let _ = buf_write_byte(v, 1 as u32, if on { 110 as u32 } else { 102 as u32 });
+    let _ = buf_write_byte(v, 2 as u32, 102 as u32);
+    if critical_config_write("boot_debug", v, if on { 2 } else { 3 }, 0 as u32) != 0 { return uart_puts("bootdebug: could not write the critical config store\n"); }
+  }
+  return uart_puts(if boot_debug_stored() { "bootdebug: boot self-tests ON at the next boots\n" } else { "bootdebug: boot self-tests off\n" });
 }
 
 // Prints the log-level subsystem's OWN current live state -- reads
