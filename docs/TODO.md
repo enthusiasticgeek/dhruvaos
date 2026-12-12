@@ -24,11 +24,11 @@ not calendar time.
   ML-KEM-768 (a89ddfe); fsrepair (192cbb6); instruction cache + branch
   prediction for code (9607f2f) with wall-clock delay() (ddf902c);
   RTL8188CU power-off on warm start / reboot / shutdown (55bd9b2).
-- OPEN (in progress): WiFi bulk TCP stalled on real HW — measured
-  ~300 ms software CCMP per frame with caches off; option A (I-cache)
-  under test, option B (D-cache for stack pages only) if still needed.
-- OPEN: `kernelupload net` over tlsd + host script; provision
-  kernelsig/tlsd keys on the real board; run `fsrepair` on the real card
+- DONE 2026-12-12, real-HW verified: WiFi bulk TCP (1 MB at 542 KB/s)
+  and signed `kernelupload net` (2.29 MB in 4.9 s, resumable since
+  a42be56). The 12-11 stall was the PC's range extender, not the board
+  (docs/WIFI_RX_DIAGNOSIS_2026_12_11.md).
+- OPEN (status not re-checked since 11-27): run `fsrepair` on the real card
   (/config/mode and /config/name unreadable since an unclean reset);
   deploy stage0 CMD13 fix (7aeb631, needs SD card access); SD read
   result-3 (CRC) retry; DharaFS log near full (7533/7600 blocks).
