@@ -81,10 +81,18 @@ def main() -> int:
     # final verification boot
     q, st = ev.boot(elf, sd)
     cmd = ev.make_cmd(q, st)
-    bad = [n for n, v in expect.items() if v not in cmd(f"cat /{n}", v.encode(), 30)]
+    # same read rule as every cycle above: one re-read if the reply was spliced
+    bad = []
+    for n, v in expect.items():
+        out = cmd(f"cat /{n}", v.encode(), 30)
+        if v not in out:
+            out = cmd(f"cat /{n}", v.encode(), 30)
+        if v not in out:
+            bad.append((n, v, out.strip().splitlines()[-1] if out.strip() else ""))
     diag = cmd("diagnose", b"svc_preempt", 20)
     m = re.search(r"dharafs_stale_index_repairs: (\d+)", diag)
-    print(f"final: {len(expect) - len(bad)}/{len(expect)} correct, stale_repairs={m.group(1) if m else '?'}")
+    print(f"final: {len(expect) - len(bad)}/{len(expect)} correct, stale_repairs={m.group(1) if m else '?'}"
+          + (f" BAD {bad[:3]}" if bad else ""))
     q.kill()
     ok = ok and not bad and m is not None and m.group(1) == "0"
     print("PASS" if ok else "FAIL")
