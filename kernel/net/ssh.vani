@@ -71,8 +71,18 @@ fn ssh_seq_take(counter: mut ref i64) -> u32 {
   return v;
 }
 
+// Sizes of the self-test's scratch buffers (allocated in kernel_main.vani
+// with these constants). Every peer-supplied length is checked against
+// the buffer it is copied into.
+const SSH_RX_CAP: i64 = 2048;            // client/server rx accumulators
+const SSH_PAYLOAD_CAP: i64 = 512;        // decrypted/extracted payload scratch
+const SSH_HOSTKEY_BLOB_CAP: i64 = 64;    // host key / client key blob
+const SSH_SIGBLOB_CAP: i64 = 96;         // signature blobs (ssh_sigblob, ssh_client_sigblob)
+const SSH_SIGNED_DATA_CAP: i64 = 256;    // userauth signed data
+
 fn ssh_rx_feed(rx_buf: mut ref i64, rx_len_buf: mut ref i64, new_data: mut ref i64, new_len: i64) -> i64 {
   let cur_len: i64 = buf_read_u32(rx_len_buf, 0 as u32) as i64;
+  if (new_len < 0) || (new_len > (SSH_RX_CAP - cur_len)) { return 0 - 1; }   // would overrun the accumulator: drop
   let _ = ssh_copy(rx_buf, cur_len, new_data, 0, new_len);
   let new_total: i64 = cur_len + new_len;
   let _ = buf_write_u32(rx_len_buf, 0 as u32, new_total as u32);
@@ -134,6 +144,7 @@ fn ssh_extract_version_line(rx_buf: mut ref i64, rx_len_buf: mut ref i64, out_li
   if found < 0 {
     return 0 - 1;
   }
+  if found > 253 { return 0 - 2; }   // RFC 4253 4.2: at most 255 bytes including CR LF
   let _ = ssh_copy(out_line, 0, rx_buf, 0, found);
   let total_needed: i64 = found + 2;
   let remaining: i64 = cur_len - total_needed;
@@ -148,11 +159,13 @@ fn ssh_rx_try_extract_raw(rx_buf: mut ref i64, rx_len_buf: mut ref i64, out_payl
     return 0 - 1;
   }
   let packet_length: i64 = ssh_read_u32(rx_buf, 0) as i64;
+  if (packet_length < 5) || (packet_length > (SSH_RX_CAP - 4)) { return 0 - 2; }   // can never arrive whole
   let total_needed: i64 = 4 + packet_length;
   if cur_len < total_needed {
     return 0 - 1;
   }
-  let payload_len: i64 = ssh_extract_raw_payload(rx_buf, out_payload);
+  let payload_len: i64 = ssh_extract_raw_payload(rx_buf, total_needed, out_payload, SSH_PAYLOAD_CAP);
+  if payload_len < 0 { return 0 - 2; }
   let remaining: i64 = cur_len - total_needed;
   let _ = ssh_copy(rx_buf, 0, rx_buf, total_needed, remaining);
   let _ = buf_write_u32(rx_len_buf, 0 as u32, remaining as u32);
@@ -165,11 +178,13 @@ fn ssh_rx_try_extract_enc(rx_buf: mut ref i64, rx_len_buf: mut ref i64, main_key
     return 0 - 1;
   }
   let packet_length: i64 = ssh_peek_enc_length(header_key32, seqnr, rx_buf);
+  if (packet_length < 8) || (packet_length > (SSH_RX_CAP - 20)) { return 0 - 2; }   // can never arrive whole
   let total_needed: i64 = 4 + packet_length + 16;
   if cur_len < total_needed {
     return 0 - 1;
   }
-  let payload_len: i64 = ssh_decrypt_enc_packet(main_key32, header_key32, seqnr, rx_buf, total_needed, out_payload);
+  let payload_len: i64 = ssh_decrypt_enc_packet(main_key32, header_key32, seqnr, rx_buf, total_needed, out_payload, SSH_PAYLOAD_CAP);
+  if payload_len < 0 { return 0 - 2; }
   let remaining: i64 = cur_len - total_needed;
   let _ = ssh_copy(rx_buf, 0, rx_buf, total_needed, remaining);
   let _ = buf_write_u32(rx_len_buf, 0 as u32, remaining as u32);
@@ -179,7 +194,7 @@ fn ssh_rx_try_extract_enc(rx_buf: mut ref i64, rx_len_buf: mut ref i64, main_key
 fn ssh_wait_extract_raw(rx_buf: mut ref i64, rx_len_buf: mut ref i64, my_mac: mut ref i64, deliver_to_id: u32, out_payload: mut ref i64) -> i64 {
   let iter: i64 = 0;
   let r: i64 = 0 - 1;
-  while (iter < 20) && (r < 0) {
+  while (iter < 20) && (r == (0 - 1)) {   // -2: malformed, never retried
     r = ssh_rx_try_extract_raw(rx_buf, rx_len_buf, out_payload);
     if r < 0 {
       let recv_scratch: mut ref i64 = ssh_recv_chunk_scratch_get();
@@ -196,7 +211,7 @@ fn ssh_wait_extract_raw(rx_buf: mut ref i64, rx_len_buf: mut ref i64, my_mac: mu
 fn ssh_wait_extract_enc(rx_buf: mut ref i64, rx_len_buf: mut ref i64, my_mac: mut ref i64, deliver_to_id: u32, main_key32: ref [u8; 32], header_key32: ref [u8; 32], seqnr: u32, out_payload: mut ref i64) -> i64 {
   let iter: i64 = 0;
   let r: i64 = 0 - 1;
-  while (iter < 20) && (r < 0) {
+  while (iter < 20) && (r == (0 - 1)) {   // -2: malformed, never retried
     r = ssh_rx_try_extract_enc(rx_buf, rx_len_buf, main_key32, header_key32, seqnr, out_payload);
     if r < 0 {
       let recv_scratch: mut ref i64 = ssh_recv_chunk_scratch_get();
@@ -410,15 +425,19 @@ fn ssh_test_phase2b_verify_and_newkeys(client_id: u32, server_id: u32, my_mac: m
   if buf_read_byte(recv_ecdh_reply, 0 as u32) != (31 as u32) { return 0 - 10; }
   let _ = ssh_seq_take(ssh_client_seq_in_get());
 
-  let ecdh_reply_fields: SshEcdhReply = ssh_parse_ecdh_reply(recv_ecdh_reply);
+  let ecdh_reply_fields: SshEcdhReply = ssh_parse_ecdh_reply(recv_ecdh_reply, recv_ecdh_reply_len);
+  if ecdh_reply_fields.ok != 1 { return 0 - 10; }
+  if (ecdh_reply_fields.ks_len > SSH_HOSTKEY_BLOB_CAP) || (ecdh_reply_fields.sigblob_len > SSH_SIGBLOB_CAP) { return 0 - 10; }
   let recv_hostkey_blob: mut ref i64 = ssh_hostkey_blob_get();
   let _ = ssh_copy(recv_hostkey_blob, 0, recv_ecdh_reply, ecdh_reply_fields.ks_off, ecdh_reply_fields.ks_len);
-  let hostkey_field: SshEd25519Blob = ssh_parse_ed25519_blob(recv_hostkey_blob);
+  let hostkey_field: SshEd25519Blob = ssh_parse_ed25519_blob(recv_hostkey_blob, ecdh_reply_fields.ks_len, 32);
+  if hostkey_field.ok != 1 { return 0 - 10; }
   let _ = ssh_copy(host_pub, 0, recv_hostkey_blob, hostkey_field.value_off, 32);
 
   let recv_sigblob: mut ref i64 = ssh_sigblob_get();
   let _ = ssh_copy(recv_sigblob, 0, recv_ecdh_reply, ecdh_reply_fields.sigblob_off, ecdh_reply_fields.sigblob_len);
-  let sig_field: SshEd25519Blob = ssh_parse_ed25519_blob(recv_sigblob);
+  let sig_field: SshEd25519Blob = ssh_parse_ed25519_blob(recv_sigblob, ecdh_reply_fields.sigblob_len, 64);
+  if sig_field.ok != 1 { return 0 - 10; }
   let recv_sig64: mut ref i64 = ssh_payload_buf2_get();
   let _ = ssh_copy(recv_sig64, 0, recv_sigblob, sig_field.value_off, 64);
 
@@ -569,7 +588,8 @@ fn ssh_test_phase3b_signed_auth(client_id: u32, server_id: u32, my_mac: mut ref 
   let to_sign_payload: mut ref i64 = ssh_payload_buf_get();
   let to_sign_len: i64 = ssh_build_userauth_pubkey_presig("root", client_keyblob, client_keyblob_len, to_sign_payload);
   let signed_data: mut ref i64 = ssh_userauth_signed_data_get();
-  let signed_data_len: i64 = ssh_build_userauth_signed_data(session_id, to_sign_payload, to_sign_len, signed_data);
+  let signed_data_len: i64 = ssh_build_userauth_signed_data(session_id, to_sign_payload, to_sign_len, signed_data, SSH_SIGNED_DATA_CAP);
+  if signed_data_len < 0 { return 0 - 19; }
   let client_sig_heap: mut ref i64 = ssh_payload_buf2_get();
   let _ = ed25519_sign_heap(client_id_priv, signed_data, signed_data_len, client_sig_heap);
   let client_sig_arr: [u8; 64] = ssh_load64(client_sig_heap);
@@ -609,15 +629,19 @@ fn ssh_test_phase3c_verify_and_result(client_id: u32, server_id: u32, my_mac: mu
   if signed_fields.has_sig != 1 { return 0 - 28; }
 
   let server_signed_data: mut ref i64 = ssh_userauth_signed_data_get();
-  let server_signed_data_len: i64 = ssh_build_userauth_signed_data(session_id, recv_signed, signed_fields.signed_data_end_off, server_signed_data);
+  let server_signed_data_len: i64 = ssh_build_userauth_signed_data(session_id, recv_signed, signed_fields.signed_data_end_off, server_signed_data, SSH_SIGNED_DATA_CAP);
+  if server_signed_data_len < 0 { return 0 - 28; }
+  if (signed_fields.keyblob_len > SSH_HOSTKEY_BLOB_CAP) || (signed_fields.sig_len > SSH_SIGBLOB_CAP) { return 0 - 28; }
   let recv_client_keyblob: mut ref i64 = ssh_hostkey_blob_get();
   let _ = ssh_copy(recv_client_keyblob, 0, recv_signed, signed_fields.keyblob_off, signed_fields.keyblob_len);
-  let recv_keyblob_field: SshEd25519Blob = ssh_parse_ed25519_blob(recv_client_keyblob);
+  let recv_keyblob_field: SshEd25519Blob = ssh_parse_ed25519_blob(recv_client_keyblob, signed_fields.keyblob_len, 32);
+  if recv_keyblob_field.ok != 1 { return 0 - 28; }
   let recv_client_pub: mut ref i64 = ssh_sigblob_get();
   let _ = ssh_copy(recv_client_pub, 0, recv_client_keyblob, recv_keyblob_field.value_off, 32);
   let recv_sig_blob2: mut ref i64 = ssh_client_sigblob_get();
   let _ = ssh_copy(recv_sig_blob2, 0, recv_signed, signed_fields.sig_off, signed_fields.sig_len);
-  let recv_sig_field2: SshEd25519Blob = ssh_parse_ed25519_blob(recv_sig_blob2);
+  let recv_sig_field2: SshEd25519Blob = ssh_parse_ed25519_blob(recv_sig_blob2, signed_fields.sig_len, 64);
+  if recv_sig_field2.ok != 1 { return 0 - 28; }
   let recv_client_sig: mut ref i64 = ssh_payload_buf2_get();
   let _ = ssh_copy(recv_client_sig, 0, recv_sig_blob2, recv_sig_field2.value_off, 64);
 
@@ -668,7 +692,8 @@ fn ssh_test_phase4_channel(client_id: u32, server_id: u32, my_mac: mut ref i64) 
   let recv_chan_open: mut ref i64 = ssh_decrypted_scratch_get();
   let recv_chan_open_len: i64 = ssh_wait_extract_enc(ssh_server_rx_buf_get(), ssh_server_rx_len_get(), my_mac, server_id, ref c2s_main, ref c2s_header, in_seq7, recv_chan_open);
   if recv_chan_open_len < 0 { return 0 - 32; }
-  let chan_open_fields: SshChannelOpen = ssh_parse_channel_open(recv_chan_open);
+  let chan_open_fields: SshChannelOpen = ssh_parse_channel_open(recv_chan_open, recv_chan_open_len);
+  if chan_open_fields.ok != 1 { return 0 - 32; }
 
   let server_local_chan: u32 = 0 as u32;
   let chan_confirm_payload: mut ref i64 = ssh_payload_buf_get();
@@ -682,7 +707,8 @@ fn ssh_test_phase4_channel(client_id: u32, server_id: u32, my_mac: mut ref i64) 
   let recv_confirm_len: i64 = ssh_wait_extract_enc(ssh_client_rx_buf_get(), ssh_client_rx_len_get(), my_mac, client_id, ref s2c_main, ref s2c_header, in_seq8, recv_confirm);
   if recv_confirm_len < 0 { return 0 - 33; }
   if buf_read_byte(recv_confirm, 0 as u32) != (91 as u32) { return 0 - 34; }
-  let confirm_fields: SshChannelOpenConfirmation = ssh_parse_channel_open_confirmation(recv_confirm);
+  let confirm_fields: SshChannelOpenConfirmation = ssh_parse_channel_open_confirmation(recv_confirm, recv_confirm_len);
+  if confirm_fields.ok != 1 { return 0 - 34; }
   let client_peer_chan: u32 = confirm_fields.sender_chan;
 
   let exec_cmd: mut ref i64 = ssh_exec_cmd_get();
@@ -698,7 +724,8 @@ fn ssh_test_phase4_channel(client_id: u32, server_id: u32, my_mac: mut ref i64) 
   let recv_chan_req: mut ref i64 = ssh_decrypted_scratch_get();
   let recv_chan_req_len: i64 = ssh_wait_extract_enc(ssh_server_rx_buf_get(), ssh_server_rx_len_get(), my_mac, server_id, ref c2s_main, ref c2s_header, in_seq9, recv_chan_req);
   if recv_chan_req_len < 0 { return 0 - 35; }
-  let chan_req_fields: SshChannelRequest = ssh_parse_channel_request(recv_chan_req);
+  let chan_req_fields: SshChannelRequest = ssh_parse_channel_request(recv_chan_req, recv_chan_req_len);
+  if chan_req_fields.ok != 1 { return 0 - 35; }
   let expect_exec: [u8; 4] = [101 as u8, 120 as u8, 101 as u8, 99 as u8];
   let is_exec: i64 = 1;
   let ci: i64 = 0;
@@ -746,7 +773,8 @@ fn ssh_test_phase4_channel(client_id: u32, server_id: u32, my_mac: mut ref i64) 
   let recv_data_len: i64 = ssh_wait_extract_enc(ssh_client_rx_buf_get(), ssh_client_rx_len_get(), my_mac, client_id, ref s2c_main, ref s2c_header, in_seq11, recv_data);
   if recv_data_len < 0 { return 0 - 39; }
   if buf_read_byte(recv_data, 0 as u32) != (94 as u32) { return 0 - 40; }
-  let data_fields: SshChannelData = ssh_parse_channel_data(recv_data);
+  let data_fields: SshChannelData = ssh_parse_channel_data(recv_data, recv_data_len);
+  if data_fields.ok != 1 { return 0 - 41; }
   if data_fields.data_len != channel_reply_len { return 0 - 41; }
   let di: i64 = 0;
   let data_ok: i64 = 1;
@@ -884,523 +912,12 @@ fn ssh_shell_test_cmd() -> i64 {
   return 0;
 }
 
-// Round 182 investigation: a real external SSH client's SYN never
-// reaches this loop with usable data. Two real driver-level bugs were
-// found and fixed along the way (see dwc2_net_bulk_in's own comment
-// for the first): (1) DWC2 channel 0 never explicitly disabled
-// between polls, wedging it after the first NAK -- fixed via
-// dwc2_reset_chan0_for_new_transfer(), applied to every dwc2_*_in/out
-// polling function project-wide. (2) task_e's dhcp_client_poll and
-// this loop both drive the same shared hardware channel 0 with no
-// mutual exclusion -- USB_HC_MUTEX_ID (see that constant's own header
-// comment for why this moved off the DharaFS ceiling in a later
-// round) closes that real hazard. Neither
-// fix, individually or together, changed the end symptom: confirmed
-// via a QEMU hardware-level trace (-d trace:usb_dwc2_*) that channel 0
-// now correctly re-arms and gets a FRESH, genuine NAK on every single
-// poll (not a stale/wedged one) -- but QEMU's own CDC-ECM device model
-// (hw/usb/dev-network.c's usbnet_receive()) never once reports success
-// for this connection's SYN, despite -object filter-dump independently
-// proving the frame, correctly addressed to this device's own real
-// MAC, genuinely arrives at the netdev/slirp boundary. The disconnect
-// is between "packet arrives at QEMU's netdev" and "packet lands in
-// USBNetState.in_len" -- upstream of anything this guest-side driver
-// controls. Resolving it further would need instrumenting QEMU's own
-// usbnet_receive() directly (no existing trace event covers it) and
-// rebuilding QEMU -- out of scope for a guest-driver-only fix. See
-// task #182's own memory for the full investigation.
-fn ssh_real_accept(conn_id: u32, my_mac: mut ref i64, dst_mac: mut ref i64) -> i64 {
-  let leased_ip: u32 = dhcp_state_get_leased_ip();
-  let _ = tcp_conn_passive_open(conn_id, leased_ip, 22 as u32);
-  let iter: i64 = 0;
-  while (iter < 200) && (tcp_conn_get_state(conn_id) != tcp_state_established()) {
-    let frame: mut ref i64 = ssh_frame_scratch_get();
-    let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
-    let flen: i64 = netif_recv_frame(frame, 1514);
-    let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
-    if flen > 0 {
-      let is_relevant: i64 = 0;
-      if buf_read_u16_be(frame, 12) == (0x0800 as u32) {
-        if ipv4_get_protocol(frame, 14) == (6 as u32) {
-          if tcp_get_dst_port(frame, 34) == (22 as u32) {
-            is_relevant = 1;
-          }
-        }
-      }
-      if is_relevant == 1 {
-        let mi: i64 = 0;
-        while mi < 6 {
-          let mb: u32 = buf_read_byte(frame, (6 + mi) as u32);
-          let _ = buf_write_byte(dst_mac, mi as u32, mb);
-          mi = mi + 1;
-        }
-        let discard: mut ref i64 = ssh_recv_chunk_scratch_get();
-        let _ = tcp_conn_handle_segment(conn_id, frame, flen, my_mac, dst_mac, discard, 64);
-      }
-    }
-    // 2026-10-25 fix (same audit as wifi_real_join's own fix -- see
-    // wifi_scan_for_ssid's header comment for the full "why"): this
-    // used to sleep 2 full seconds on every miss waiting for a real
-    // incoming SSH connection attempt -- at this loop's 200-iteration
-    // cap, up to ~7 minutes of pure sleep just to accept a connection
-    // that could arrive within milliseconds.
-    iter = iter + 1;
-  }
-  if tcp_conn_get_state(conn_id) != tcp_state_established() {
-    return 0 - 1;
-  }
-  return 0;
-}
-
-fn ssh_real_deliver_one_frame(conn_id: u32, my_mac: mut ref i64, dst_mac: mut ref i64, out_payload: mut ref i64, max_len: i64) -> i64 {
-  let frame: mut ref i64 = ssh_frame_scratch_get();
-  let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
-  let flen: i64 = netif_recv_frame(frame, 1514);
-  let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
-  if flen <= 0 {
-    return 0 - 1;
-  }
-  return tcp_conn_handle_segment(conn_id, frame, flen, my_mac, dst_mac, out_payload, max_len);
-}
-
-fn ssh_real_send_over_tcp(conn_id: u32, my_mac: mut ref i64, dst_mac: mut ref i64, data: mut ref i64, data_len: i64) -> i64 {
-  let chunk_buf: mut ref i64 = ssh_chunk_scratch_get();
-  let sent: i64 = 0;
-  while sent < data_len {
-    let remaining: i64 = data_len - sent;
-    let take: i64 = if remaining < 64 { remaining } else { 64 };
-    let _ = ssh_copy(chunk_buf, 0, data, sent, take);
-    let _ = tcp_conn_send_data(conn_id, my_mac, dst_mac, chunk_buf, take);
-    sent = sent + take;
-  }
-  return sent;
-}
-
-fn ssh_real_wait_extract_raw(conn_id: u32, my_mac: mut ref i64, dst_mac: mut ref i64, out_payload: mut ref i64) -> i64 {
-  let iter: i64 = 0;
-  let r: i64 = 0 - 1;
-  while (iter < 200) && (r < 0) {
-    r = ssh_rx_try_extract_raw(ssh_server_rx_buf_get(), ssh_server_rx_len_get(), out_payload);
-    if r < 0 {
-      let recv_scratch: mut ref i64 = ssh_recv_chunk_scratch_get();
-      let recv_len: i64 = ssh_real_deliver_one_frame(conn_id, my_mac, dst_mac, recv_scratch, 64);
-      if recv_len > 0 {
-        let _ = ssh_rx_feed(ssh_server_rx_buf_get(), ssh_server_rx_len_get(), recv_scratch, recv_len);
-      }
-      // 2026-10-25 fix (same audit as wifi_real_join's own fix -- see
-      // wifi_scan_for_ssid's header comment for the full "why"): this
-      // used to sleep 2 full seconds (task_sleep_ticks(4)) on every
-      // miss waiting for a REAL remote SSH client's next frame -- a
-      // real, user-facing network feature, not a test, where a real
-      // Ethernet frame actually arrives on a sub-millisecond-to-low-
-      // millisecond timescale. netif_recv_frame's own "nothing ready
-      // yet" return already paces this correctly without an extra
-      // multi-second scheduler-tick delay on top.
-    }
-    iter = iter + 1;
-  }
-  return r;
-}
-
-fn ssh_real_wait_extract_enc(conn_id: u32, my_mac: mut ref i64, dst_mac: mut ref i64, main_key32: ref [u8; 32], header_key32: ref [u8; 32], seqnr: u32, out_payload: mut ref i64) -> i64 {
-  let iter: i64 = 0;
-  let r: i64 = 0 - 1;
-  while (iter < 200) && (r < 0) {
-    r = ssh_rx_try_extract_enc(ssh_server_rx_buf_get(), ssh_server_rx_len_get(), main_key32, header_key32, seqnr, out_payload);
-    if r < 0 {
-      let recv_scratch: mut ref i64 = ssh_recv_chunk_scratch_get();
-      let recv_len: i64 = ssh_real_deliver_one_frame(conn_id, my_mac, dst_mac, recv_scratch, 64);
-      if recv_len > 0 {
-        let _ = ssh_rx_feed(ssh_server_rx_buf_get(), ssh_server_rx_len_get(), recv_scratch, recv_len);
-      }
-      // 2026-10-25 fix (same audit as wifi_real_join's own fix -- see
-      // wifi_scan_for_ssid's header comment for the full "why"): this
-      // used to sleep 2 full seconds (task_sleep_ticks(4)) on every
-      // miss waiting for a REAL remote SSH client's next frame -- a
-      // real, user-facing network feature, not a test, where a real
-      // Ethernet frame actually arrives on a sub-millisecond-to-low-
-      // millisecond timescale. netif_recv_frame's own "nothing ready
-      // yet" return already paces this correctly without an extra
-      // multi-second scheduler-tick delay on top.
-    }
-    iter = iter + 1;
-  }
-  return r;
-}
-
-// Server-only halves of the self-test's phase1/2a/2b/3a/3b/4 above,
-// adapted to wait for a REAL, unpredictable external client's bytes
-// (real ephemeral X25519 key, real client identity key) instead of a
-// synthetic peer this same process also drives. Split into the same
-// phase boundaries for the same reason (the build-time #[bounded_
-// stack] gate) -- see ssh_test_phase1_kexinit's own header comment.
-fn ssh_real_phase1_version_kexinit(conn_id: u32, my_mac: mut ref i64, dst_mac: mut ref i64) -> i64 {
-  let _ = buf_write_u32(ssh_server_seq_out_get(), 0 as u32, 0 as u32);
-  let _ = buf_write_u32(ssh_server_seq_in_get(), 0 as u32, 0 as u32);
-  let _ = buf_write_u32(ssh_server_rx_len_get(), 0 as u32, 0 as u32);
-
-  // 2026-12-04: real keys. The host key comes from the device key
-  // (ssh_host_seed_load); the X25519 ephemeral key and the KEXINIT cookie
-  // are fresh CSPRNG output for every connection. All three used to be
-  // constants from the self-test, so any recorded session could be
-  // decrypted and the server impersonated.
-  let host_priv: mut ref i64 = ssh_host_priv_get();
-  let _ = ssh_host_seed_load(host_priv);
-  let host_pub: mut ref i64 = ssh_host_pub_get();
-  let _ = ed25519_secret_to_public_heap(host_priv, host_pub);
-
-  let server_x_priv: mut ref i64 = ssh_server_x25519_priv_get();
-  let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), server_x_priv, 32);
-  let cookie16: mut ref i64 = ssh_cookie16_get();
-  let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), cookie16, 16);
-
-  let basepoint: mut ref i64 = tls_basepoint_get();
-  let _ = tls_x25519_basepoint_heap(basepoint);
-  let server_x_pub: mut ref i64 = ssh_server_x25519_pub_get();
-  let _ = x25519_scalarmult_heap(server_x_priv, basepoint, server_x_pub);
-
-  let v_s: mut ref i64 = ssh_v_s_get();
-  let _ = str_copy_to_buf("SSH-2.0-DhruvaOS_1.0", v_s);
-  let v_s_len: i64 = str_len_bytes("SSH-2.0-DhruvaOS_1.0");
-  let _ = buf_write_u32(ssh_v_s_len_get(), 0 as u32, v_s_len as u32);
-
-  let crlf_buf: mut ref i64 = ssh_payload_buf_get();
-  let _ = ssh_copy(crlf_buf, 0, v_s, 0, v_s_len);
-  let _ = buf_write_byte(crlf_buf, v_s_len as u32, 13 as u32);
-  let _ = buf_write_byte(crlf_buf, (v_s_len + 1) as u32, 10 as u32);
-  let _ = ssh_real_send_over_tcp(conn_id, my_mac, dst_mac, crlf_buf, v_s_len + 2);
-
-  let recv_v_c: mut ref i64 = ssh_decrypted_scratch_get();
-  let recv_v_c_len: i64 = 0 - 1;
-  let vc_iter: i64 = 0;
-  while (vc_iter < 200) && (recv_v_c_len < 0) {
-    recv_v_c_len = ssh_extract_version_line(ssh_server_rx_buf_get(), ssh_server_rx_len_get(), recv_v_c);
-    if recv_v_c_len < 0 {
-      let recv_scratch: mut ref i64 = ssh_recv_chunk_scratch_get();
-      let recv_len: i64 = ssh_real_deliver_one_frame(conn_id, my_mac, dst_mac, recv_scratch, 64);
-      if recv_len > 0 {
-        let _ = ssh_rx_feed(ssh_server_rx_buf_get(), ssh_server_rx_len_get(), recv_scratch, recv_len);
-      }
-      // 2026-10-25 fix (same audit as wifi_real_join's own fix -- see
-      // wifi_scan_for_ssid's header comment for the full "why"): this
-      // used to sleep 2 full seconds (task_sleep_ticks(4)) on every
-      // miss waiting for a REAL remote SSH client's next frame -- a
-      // real, user-facing network feature, not a test, where a real
-      // Ethernet frame actually arrives on a sub-millisecond-to-low-
-      // millisecond timescale. netif_recv_frame's own "nothing ready
-      // yet" return already paces this correctly without an extra
-      // multi-second scheduler-tick delay on top.
-    }
-    vc_iter = vc_iter + 1;
-  }
-  if recv_v_c_len < 0 { return 0 - 1; }
-  let v_c: mut ref i64 = ssh_v_c_get();
-  let _ = ssh_copy(v_c, 0, recv_v_c, 0, recv_v_c_len);
-  let _ = buf_write_u32(ssh_v_c_len_get(), 0 as u32, recv_v_c_len as u32);
-
-  let server_kexinit: mut ref i64 = ssh_server_kexinit_get();
-  let server_kexinit_len: i64 = ssh_build_kexinit(server_kexinit, cookie16);
-  let _ = buf_write_u32(ssh_server_kexinit_len_get(), 0 as u32, server_kexinit_len as u32);
-  let packet_buf: mut ref i64 = ssh_packet_buf_get();
-  let raw_len: i64 = ssh_build_raw_packet(server_kexinit, server_kexinit_len, packet_buf);
-  let _ = ssh_real_send_over_tcp(conn_id, my_mac, dst_mac, packet_buf, raw_len);
-  let _ = ssh_seq_take(ssh_server_seq_out_get());
-
-  let recv_kexinit: mut ref i64 = ssh_decrypted_scratch_get();
-  let recv_kexinit_len: i64 = ssh_real_wait_extract_raw(conn_id, my_mac, dst_mac, recv_kexinit);
-  if recv_kexinit_len < 0 { return 0 - 2; }
-  if buf_read_byte(recv_kexinit, 0 as u32) != (20 as u32) { return 0 - 3; }
-  let _ = ssh_seq_take(ssh_server_seq_in_get());
-  let client_kexinit: mut ref i64 = ssh_client_kexinit_get();
-  let _ = ssh_copy(client_kexinit, 0, recv_kexinit, 0, recv_kexinit_len);
-  let _ = buf_write_u32(ssh_client_kexinit_len_get(), 0 as u32, recv_kexinit_len as u32);
-
-  return 0;
-}
-
-fn ssh_real_phase2a_ecdh_and_reply(conn_id: u32, my_mac: mut ref i64, dst_mac: mut ref i64) -> i64 {
-  let host_priv: mut ref i64 = ssh_host_priv_get();
-  let host_pub: mut ref i64 = ssh_host_pub_get();
-  let server_x_priv: mut ref i64 = ssh_server_x25519_priv_get();
-  let server_x_pub: mut ref i64 = ssh_server_x25519_pub_get();
-  let client_x_pub: mut ref i64 = ssh_client_x25519_pub_get();
-  let v_c: mut ref i64 = ssh_v_c_get();
-  let v_s: mut ref i64 = ssh_v_s_get();
-  let v_c_len: i64 = buf_read_u32(ssh_v_c_len_get(), 0 as u32) as i64;
-  let v_s_len: i64 = buf_read_u32(ssh_v_s_len_get(), 0 as u32) as i64;
-  let client_kexinit: mut ref i64 = ssh_client_kexinit_get();
-  let server_kexinit: mut ref i64 = ssh_server_kexinit_get();
-  let client_kexinit_len: i64 = buf_read_u32(ssh_client_kexinit_len_get(), 0 as u32) as i64;
-  let server_kexinit_len: i64 = buf_read_u32(ssh_server_kexinit_len_get(), 0 as u32) as i64;
-  let packet_buf: mut ref i64 = ssh_packet_buf_get();
-
-  let recv_ecdh_init: mut ref i64 = ssh_decrypted_scratch_get();
-  let recv_ecdh_init_len: i64 = ssh_real_wait_extract_raw(conn_id, my_mac, dst_mac, recv_ecdh_init);
-  if recv_ecdh_init_len < 0 { return 0 - 1; }
-  if buf_read_byte(recv_ecdh_init, 0 as u32) != (30 as u32) { return 0 - 2; }
-  let _ = ssh_seq_take(ssh_server_seq_in_get());
-  let _ = ssh_copy(client_x_pub, 0, recv_ecdh_init, 5, 32);
-
-  let shared_secret: mut ref i64 = ssh_shared_secret_get();
-  let _ = x25519_scalarmult_heap(server_x_priv, client_x_pub, shared_secret);
-
-  let hostkey_blob: mut ref i64 = ssh_hostkey_blob_get();
-  let host_pub_arr: [u8; 32] = ssh_load32(host_pub);
-  let hostkey_blob_len: i64 = ssh_build_ed25519_hostkey_blob(ref host_pub_arr, hostkey_blob);
-  let exchange_hash: mut ref i64 = ssh_exchange_hash_get();
-  let _ = ssh_kex_hash(v_c, v_c_len, v_s, v_s_len, client_kexinit, client_kexinit_len, server_kexinit, server_kexinit_len, hostkey_blob, hostkey_blob_len, client_x_pub, server_x_pub, shared_secret, exchange_hash);
-  let session_id: mut ref i64 = ssh_session_id_get();
-  let _ = ssh_copy(session_id, 0, exchange_hash, 0, 32);
-
-  let sig_heap: mut ref i64 = ssh_payload_buf2_get();
-  let _ = ed25519_sign_heap(host_priv, exchange_hash, 32, sig_heap);
-  let sig_arr: [u8; 64] = ssh_load64(sig_heap);
-  let sigblob: mut ref i64 = ssh_sigblob_get();
-  let sigblob_len: i64 = ssh_build_ed25519_sigblob(ref sig_arr, sigblob);
-
-  let ecdh_reply_payload: mut ref i64 = ssh_payload_buf_get();
-  let server_x_pub_arr: [u8; 32] = ssh_load32(server_x_pub);
-  let ecdh_reply_len: i64 = ssh_build_ecdh_reply(hostkey_blob, hostkey_blob_len, ref server_x_pub_arr, sigblob, sigblob_len, ecdh_reply_payload);
-  let raw_len: i64 = ssh_build_raw_packet(ecdh_reply_payload, ecdh_reply_len, packet_buf);
-  let _ = ssh_real_send_over_tcp(conn_id, my_mac, dst_mac, packet_buf, raw_len);
-  let _ = ssh_seq_take(ssh_server_seq_out_get());
-
-  let newkeys_payload: mut ref i64 = ssh_payload_buf_get();
-  let newkeys_len: i64 = ssh_build_newkeys(newkeys_payload);
-  raw_len = ssh_build_raw_packet(newkeys_payload, newkeys_len, packet_buf);
-  let _ = ssh_real_send_over_tcp(conn_id, my_mac, dst_mac, packet_buf, raw_len);
-  let _ = ssh_seq_take(ssh_server_seq_out_get());
-
-  return 0;
-}
-
-fn ssh_real_phase2b_newkeys_and_derive(conn_id: u32, my_mac: mut ref i64, dst_mac: mut ref i64) -> i64 {
-  let shared_secret: mut ref i64 = ssh_shared_secret_get();
-  let exchange_hash: mut ref i64 = ssh_exchange_hash_get();
-  let session_id: mut ref i64 = ssh_session_id_get();
-
-  let recv_newkeys: mut ref i64 = ssh_decrypted_scratch_get();
-  let recv_newkeys_len: i64 = ssh_real_wait_extract_raw(conn_id, my_mac, dst_mac, recv_newkeys);
-  if recv_newkeys_len < 0 { return 0 - 1; }
-  if buf_read_byte(recv_newkeys, 0 as u32) != (21 as u32) { return 0 - 2; }
-  let _ = ssh_seq_take(ssh_server_seq_in_get());
-
-  let c2s_key64: mut ref i64 = ssh_c2s_key64_get();
-  let _ = ssh_derive_key(shared_secret, exchange_hash, 67 as u32, session_id, c2s_key64, 64);
-  let s2c_key64: mut ref i64 = ssh_s2c_key64_get();
-  let _ = ssh_derive_key(shared_secret, exchange_hash, 68 as u32, session_id, s2c_key64, 64);
-
-  return 0;
-}
-
-fn ssh_real_phase3a_service_and_query(conn_id: u32, my_mac: mut ref i64, dst_mac: mut ref i64) -> i64 {
-  let c2s_key64: mut ref i64 = ssh_c2s_key64_get();
-  let s2c_key64: mut ref i64 = ssh_s2c_key64_get();
-  let c2s_main: [u8; 32] = ssh_load32(c2s_key64);
-  let c2s_header: [u8; 32] = ssh_load32_off(c2s_key64, 32);
-  let s2c_main: [u8; 32] = ssh_load32(s2c_key64);
-  let s2c_header: [u8; 32] = ssh_load32_off(s2c_key64, 32);
-  let packet_buf: mut ref i64 = ssh_packet_buf_get();
-
-  let in_seq1: u32 = ssh_seq_take(ssh_server_seq_in_get());
-  let recv_svc_req: mut ref i64 = ssh_decrypted_scratch_get();
-  let recv_svc_req_len: i64 = ssh_real_wait_extract_enc(conn_id, my_mac, dst_mac, ref c2s_main, ref c2s_header, in_seq1, recv_svc_req);
-  if recv_svc_req_len < 0 { return 0 - 1; }
-  if buf_read_byte(recv_svc_req, 0 as u32) != (5 as u32) { return 0 - 2; }
-
-  let svc_name_len: i64 = ssh_read_u32(recv_svc_req, 1) as i64;
-  let svc_name_buf: mut ref i64 = ssh_hostkey_blob_get();
-  let _ = ssh_copy(svc_name_buf, 0, recv_svc_req, 5, svc_name_len);
-  let svc_accept_payload: mut ref i64 = ssh_payload_buf_get();
-  let svc_accept_len: i64 = ssh_build_service_accept(svc_name_buf, svc_name_len, svc_accept_payload);
-  let out_seq2: u32 = ssh_seq_take(ssh_server_seq_out_get());
-  let enc_len2: i64 = ssh_build_enc_packet(ref s2c_main, ref s2c_header, out_seq2, svc_accept_payload, svc_accept_len, packet_buf);
-  let _ = ssh_real_send_over_tcp(conn_id, my_mac, dst_mac, packet_buf, enc_len2);
-
-  let in_seq2: u32 = ssh_seq_take(ssh_server_seq_in_get());
-  let recv_query: mut ref i64 = ssh_decrypted_scratch_get();
-  let recv_query_len: i64 = ssh_real_wait_extract_enc(conn_id, my_mac, dst_mac, ref c2s_main, ref c2s_header, in_seq2, recv_query);
-  if recv_query_len < 0 { return 0 - 3; }
-  let query_fields: SshUserauthPubkeyRequest = ssh_parse_userauth_pubkey_request(recv_query, recv_query_len);
-  if query_fields.ok != 1 { return 0 - 4; }
-  if query_fields.has_sig != 0 { return 0 - 5; }
-
-  let pk_ok_alg_buf: mut ref i64 = ssh_hostkey_blob_get();
-  let _ = ssh_copy(pk_ok_alg_buf, 0, recv_query, query_fields.alg_off, query_fields.alg_len);
-  let pk_ok_keyblob_buf: mut ref i64 = ssh_sigblob_get();
-  let _ = ssh_copy(pk_ok_keyblob_buf, 0, recv_query, query_fields.keyblob_off, query_fields.keyblob_len);
-  let pk_ok_payload: mut ref i64 = ssh_payload_buf_get();
-  let pk_ok_len: i64 = ssh_build_userauth_pk_ok(pk_ok_alg_buf, query_fields.alg_len, pk_ok_keyblob_buf, query_fields.keyblob_len, pk_ok_payload);
-  let out_seq3: u32 = ssh_seq_take(ssh_server_seq_out_get());
-  let enc_len3: i64 = ssh_build_enc_packet(ref s2c_main, ref s2c_header, out_seq3, pk_ok_payload, pk_ok_len, packet_buf);
-  let _ = ssh_real_send_over_tcp(conn_id, my_mac, dst_mac, packet_buf, enc_len3);
-
-  return 0;
-}
-
-fn ssh_real_phase3b_verify_signed(conn_id: u32, my_mac: mut ref i64, dst_mac: mut ref i64) -> i64 {
-  let c2s_key64: mut ref i64 = ssh_c2s_key64_get();
-  let s2c_key64: mut ref i64 = ssh_s2c_key64_get();
-  let c2s_main: [u8; 32] = ssh_load32(c2s_key64);
-  let c2s_header: [u8; 32] = ssh_load32_off(c2s_key64, 32);
-  let s2c_main: [u8; 32] = ssh_load32(s2c_key64);
-  let s2c_header: [u8; 32] = ssh_load32_off(s2c_key64, 32);
-  let packet_buf: mut ref i64 = ssh_packet_buf_get();
-  let session_id: mut ref i64 = ssh_session_id_get();
-
-  let in_seq3: u32 = ssh_seq_take(ssh_server_seq_in_get());
-  let recv_signed: mut ref i64 = ssh_decrypted_scratch_get();
-  let recv_signed_len: i64 = ssh_real_wait_extract_enc(conn_id, my_mac, dst_mac, ref c2s_main, ref c2s_header, in_seq3, recv_signed);
-  if recv_signed_len < 0 { return 0 - 1; }
-  let signed_fields: SshUserauthPubkeyRequest = ssh_parse_userauth_pubkey_request(recv_signed, recv_signed_len);
-  if signed_fields.ok != 1 { return 0 - 2; }
-  if signed_fields.has_sig != 1 { return 0 - 3; }
-
-  let server_signed_data: mut ref i64 = ssh_userauth_signed_data_get();
-  let server_signed_data_len: i64 = ssh_build_userauth_signed_data(session_id, recv_signed, signed_fields.signed_data_end_off, server_signed_data);
-  let recv_client_keyblob: mut ref i64 = ssh_hostkey_blob_get();
-  let _ = ssh_copy(recv_client_keyblob, 0, recv_signed, signed_fields.keyblob_off, signed_fields.keyblob_len);
-  let recv_keyblob_field: SshEd25519Blob = ssh_parse_ed25519_blob(recv_client_keyblob);
-  let recv_client_pub: mut ref i64 = ssh_sigblob_get();
-  let _ = ssh_copy(recv_client_pub, 0, recv_client_keyblob, recv_keyblob_field.value_off, 32);
-  let recv_sig_blob2: mut ref i64 = ssh_client_sigblob_get();
-  let _ = ssh_copy(recv_sig_blob2, 0, recv_signed, signed_fields.sig_off, signed_fields.sig_len);
-  let recv_sig_field2: SshEd25519Blob = ssh_parse_ed25519_blob(recv_sig_blob2);
-  let recv_client_sig: mut ref i64 = ssh_payload_buf2_get();
-  let _ = ssh_copy(recv_client_sig, 0, recv_sig_blob2, recv_sig_field2.value_off, 64);
-
-  let auth_sig_ok: i64 = ed25519_verify_heap(recv_client_pub, server_signed_data, server_signed_data_len, recv_client_sig);
-
-  // TASK #193 FIX: a valid signature alone used to be enough to reach
-  // USERAUTH_SUCCESS -- proof the client holds the private key for
-  // WHATEVER public key it presented, but no check that key is actually
-  // AUTHORIZED for anything. The SSH username field (parsed the same
-  // "decimal uid string" way every other uid in this project already
-  // is -- see boot/ssh_auth_state.S's own file comment for why no
-  // separate name-to-uid mapping exists) must now also resolve to a
-  // configured uid whose authorized-keys table contains this exact
-  // presented key. Both checks are required -- a valid signature over
-  // an unauthorized key, or an authorized key with an invalid
-  // signature, both correctly fail here.
-  let claimed_uid: i64 = shell_parse_decimal(recv_signed, signed_fields.user_off, signed_fields.user_off + signed_fields.user_len);
-  let auth_key_ok: i64 = if claimed_uid >= 0 {
-    ssh_auth_check(claimed_uid, recv_client_pub)
-  } else {
-    0
-  };
-  let auth_ok: i64 = if (auth_sig_ok == 1) && (auth_key_ok == 1) { 1 } else { 0 };
-
-  let userauth_ok_payload: mut ref i64 = ssh_payload_buf_get();
-  let userauth_reply_len: i64 = 0;
-  if auth_ok == 1 {
-    userauth_reply_len = ssh_build_userauth_success(userauth_ok_payload);
-  } else {
-    userauth_reply_len = ssh_build_userauth_failure(userauth_ok_payload);
-  }
-  let out_seq4: u32 = ssh_seq_take(ssh_server_seq_out_get());
-  let enc_len4: i64 = ssh_build_enc_packet(ref s2c_main, ref s2c_header, out_seq4, userauth_ok_payload, userauth_reply_len, packet_buf);
-  let _ = ssh_real_send_over_tcp(conn_id, my_mac, dst_mac, packet_buf, enc_len4);
-  if auth_ok != 1 { return 0 - 4; }
-
-  // Every existing privileged operation in this project (chmod, rm,
-  // write, the local shell's own default) checks dharafs_current_uid --
-  // an SSH session that authenticated as uid N must actually RUN as
-  // uid N, not implicitly as whatever the last thing to call
-  // dharafs_user_set happened to leave behind (root, by default, since
-  // nothing else in the boot path ever changes it). gid = uid: this
-  // project has no separate primary-group concept for SSH logins
-  // (matching the "no username infrastructure" scoping above) --
-  // uid 0 gets gid 0 (root:root), matching every other place uid 0 is
-  // already treated as root throughout this codebase.
-  let _ = dharafs_user_set(claimed_uid as u32, claimed_uid as u32);
-
-  return 0;
-}
-
-fn ssh_real_phase4_channel(conn_id: u32, my_mac: mut ref i64, dst_mac: mut ref i64) -> i64 {
-  let c2s_key64: mut ref i64 = ssh_c2s_key64_get();
-  let s2c_key64: mut ref i64 = ssh_s2c_key64_get();
-  let c2s_main: [u8; 32] = ssh_load32(c2s_key64);
-  let c2s_header: [u8; 32] = ssh_load32_off(c2s_key64, 32);
-  let s2c_main: [u8; 32] = ssh_load32(s2c_key64);
-  let s2c_header: [u8; 32] = ssh_load32_off(s2c_key64, 32);
-  let packet_buf: mut ref i64 = ssh_packet_buf_get();
-
-  let in_seq5: u32 = ssh_seq_take(ssh_server_seq_in_get());
-  let recv_chan_open: mut ref i64 = ssh_decrypted_scratch_get();
-  let recv_chan_open_len: i64 = ssh_real_wait_extract_enc(conn_id, my_mac, dst_mac, ref c2s_main, ref c2s_header, in_seq5, recv_chan_open);
-  if recv_chan_open_len < 0 { return 0 - 1; }
-  let chan_open_fields: SshChannelOpen = ssh_parse_channel_open(recv_chan_open);
-
-  let server_local_chan: u32 = 0 as u32;
-  let chan_confirm_payload: mut ref i64 = ssh_payload_buf_get();
-  let chan_confirm_len: i64 = ssh_build_channel_open_confirmation(chan_open_fields.peer_chan, server_local_chan, 65536 as u32, 32768 as u32, chan_confirm_payload);
-  let out_seq6: u32 = ssh_seq_take(ssh_server_seq_out_get());
-  let enc_len6: i64 = ssh_build_enc_packet(ref s2c_main, ref s2c_header, out_seq6, chan_confirm_payload, chan_confirm_len, packet_buf);
-  let _ = ssh_real_send_over_tcp(conn_id, my_mac, dst_mac, packet_buf, enc_len6);
-
-  let in_seq6: u32 = ssh_seq_take(ssh_server_seq_in_get());
-  let recv_chan_req: mut ref i64 = ssh_decrypted_scratch_get();
-  let recv_chan_req_len: i64 = ssh_real_wait_extract_enc(conn_id, my_mac, dst_mac, ref c2s_main, ref c2s_header, in_seq6, recv_chan_req);
-  if recv_chan_req_len < 0 { return 0 - 2; }
-  let chan_req_fields: SshChannelRequest = ssh_parse_channel_request(recv_chan_req);
-  let expect_exec: [u8; 4] = [101 as u8, 120 as u8, 101 as u8, 99 as u8];
-  let is_exec: i64 = 1;
-  let ci: i64 = 0;
-  while ci < 4 {
-    if buf_read_byte(recv_chan_req, (chan_req_fields.type_off + ci) as u32) != (expect_exec[ci] as u32) { is_exec = 0; }
-    ci = ci + 1;
-  }
-
-  if is_exec != 1 {
-    let chan_fail_payload: mut ref i64 = ssh_payload_buf_get();
-    let chan_fail_len: i64 = ssh_build_channel_simple(100 as u32, chan_open_fields.peer_chan, chan_fail_payload);
-    let out_seq_fail: u32 = ssh_seq_take(ssh_server_seq_out_get());
-    let enc_len_fail: i64 = ssh_build_enc_packet(ref s2c_main, ref s2c_header, out_seq_fail, chan_fail_payload, chan_fail_len, packet_buf);
-    let _ = ssh_real_send_over_tcp(conn_id, my_mac, dst_mac, packet_buf, enc_len_fail);
-    return 0 - 3;
-  }
-
-  let chan_success_payload: mut ref i64 = ssh_payload_buf_get();
-  let chan_success_len: i64 = ssh_build_channel_simple(99 as u32, chan_open_fields.peer_chan, chan_success_payload);
-  let out_seq7: u32 = ssh_seq_take(ssh_server_seq_out_get());
-  let enc_len7: i64 = ssh_build_enc_packet(ref s2c_main, ref s2c_header, out_seq7, chan_success_payload, chan_success_len, packet_buf);
-  let _ = ssh_real_send_over_tcp(conn_id, my_mac, dst_mac, packet_buf, enc_len7);
-
-  let channel_reply: mut ref i64 = ssh_channel_data_buf_get();
-  let _ = str_copy_to_buf("hello from a REAL dhruvaos ssh server\n", channel_reply);
-  let channel_reply_len: i64 = str_len_bytes("hello from a REAL dhruvaos ssh server\n");
-  let chan_data_payload: mut ref i64 = ssh_payload_buf_get();
-  let chan_data_len: i64 = ssh_build_channel_data(chan_open_fields.peer_chan, channel_reply, 0, channel_reply_len, chan_data_payload);
-  let out_seq8: u32 = ssh_seq_take(ssh_server_seq_out_get());
-  let enc_len8: i64 = ssh_build_enc_packet(ref s2c_main, ref s2c_header, out_seq8, chan_data_payload, chan_data_len, packet_buf);
-  let _ = ssh_real_send_over_tcp(conn_id, my_mac, dst_mac, packet_buf, enc_len8);
-
-  let chan_eof_payload: mut ref i64 = ssh_payload_buf_get();
-  let chan_eof_len: i64 = ssh_build_channel_simple(96 as u32, chan_open_fields.peer_chan, chan_eof_payload);
-  let out_seq9: u32 = ssh_seq_take(ssh_server_seq_out_get());
-  let enc_len9: i64 = ssh_build_enc_packet(ref s2c_main, ref s2c_header, out_seq9, chan_eof_payload, chan_eof_len, packet_buf);
-  let _ = ssh_real_send_over_tcp(conn_id, my_mac, dst_mac, packet_buf, enc_len9);
-
-  let chan_close_payload: mut ref i64 = ssh_payload_buf_get();
-  let chan_close_len: i64 = ssh_build_channel_simple(97 as u32, chan_open_fields.peer_chan, chan_close_payload);
-  let out_seq10: u32 = ssh_seq_take(ssh_server_seq_out_get());
-  let enc_len10: i64 = ssh_build_enc_packet(ref s2c_main, ref s2c_header, out_seq10, chan_close_payload, chan_close_len, packet_buf);
-  let _ = ssh_real_send_over_tcp(conn_id, my_mac, dst_mac, packet_buf, enc_len10);
-
-  let in_seq7: u32 = ssh_seq_take(ssh_server_seq_in_get());
-  let recv_close: mut ref i64 = ssh_decrypted_scratch_get();
-  let recv_close_len: i64 = ssh_real_wait_extract_enc(conn_id, my_mac, dst_mac, ref c2s_main, ref c2s_header, in_seq7, recv_close);
-  if recv_close_len < 0 { return 0 - 4; }
-
-  return 0;
-}
-
-// Orchestrator: accepts one real connection, drives it through the
-// full protocol, closes. `conn_id` reuses `sshtest`'s own "server"
-// slot 1 -- only 2 TCP connection slots exist project-wide
-// (boot/tcp_state.S), and `sshtest`/`sshd` are never run concurrently
-// in this single-shell-command-at-a-time model.
+// 2026-12-12: the scripted one-shot server (ssh_real_*) that lived here
+// was removed: kernel/net/sshd.vani replaced it on 2026-12-04 and nothing
+// called it any more. Its parsers trusted every length the client sent
+// (no check against the payload or the destination buffers), so keeping
+// it reachable by accident would have been a remote memory-corruption bug.
+// See git history before this date for the code and its notes.
 // 2026-12-04: OpenSSH-style host key fingerprint, printed by `sshd` so a
 // client can pin it: "SHA256:" + unpadded base64(SHA-256(key blob)).
 fn ssh_b64_char(v: u32) -> u32 {
@@ -1470,117 +987,9 @@ fn ssh_print_host_fingerprint() -> i64 {
   return 0;
 }
 
-fn ssh_real_server_session(conn_id: u32, my_mac: mut ref i64) -> i64 {
-  let dst_mac: mut ref i64 = ssh_dst_mac_get();
-  let accept_status: i64 = ssh_real_accept(conn_id, my_mac, dst_mac);
-  if accept_status != 0 {
-    let _ = uart_puts("sshd: no real TCP connection accepted (timed out)\n");
-    return 0 - 1;
-  }
-  let _ = uart_puts("sshd: real TCP connection established, starting SSH handshake\n");
-
-  let r1: i64 = ssh_real_phase1_version_kexinit(conn_id, my_mac, dst_mac);
-  if r1 != 0 {
-    let _ = uart_puts("sshd: phase1 (version/kexinit) failed, code=");
-    let _ = uart_put_i64(r1);
-    let _ = uart_puts("\n");
-    return r1;
-  }
-
-  let r2a: i64 = ssh_real_phase2a_ecdh_and_reply(conn_id, my_mac, dst_mac);
-  if r2a != 0 {
-    let _ = uart_puts("sshd: phase2a (ecdh) failed, code=");
-    let _ = uart_put_i64(r2a);
-    let _ = uart_puts("\n");
-    return r2a;
-  }
-
-  let r2b: i64 = ssh_real_phase2b_newkeys_and_derive(conn_id, my_mac, dst_mac);
-  if r2b != 0 {
-    let _ = uart_puts("sshd: phase2b (newkeys) failed, code=");
-    let _ = uart_put_i64(r2b);
-    let _ = uart_puts("\n");
-    return r2b;
-  }
-
-  let r3a: i64 = ssh_real_phase3a_service_and_query(conn_id, my_mac, dst_mac);
-  if r3a != 0 {
-    let _ = uart_puts("sshd: phase3a (service/query) failed, code=");
-    let _ = uart_put_i64(r3a);
-    let _ = uart_puts("\n");
-    return r3a;
-  }
-
-  let r3b: i64 = ssh_real_phase3b_verify_signed(conn_id, my_mac, dst_mac);
-  if r3b != 0 {
-    let _ = uart_puts("sshd: phase3b (verify) failed, code=");
-    let _ = uart_put_i64(r3b);
-    let _ = uart_puts("\n");
-    return r3b;
-  }
-
-  let r4: i64 = ssh_real_phase4_channel(conn_id, my_mac, dst_mac);
-  if r4 != 0 {
-    let _ = uart_puts("sshd: phase4 (channel) failed, code=");
-    let _ = uart_put_i64(r4);
-    let _ = uart_puts("\n");
-    return r4;
-  }
-
-  let _ = uart_puts("sshd: full real SSH session completed OK\n");
-  return 0;
-}
-
-fn ssh_real_server_cmd() -> i64 {
-  let _ = netif_fg_session_set(1 as u32);
-  let r: i64 = ssh_real_server_cmd_inner();
-  let _ = netif_fg_session_set(0 as u32);
-  return r;
-}
-
-fn ssh_real_server_cmd_inner() -> i64 {
-  // 2026-10-23 (same fix as `ping`'s own entry-point comment, DWC2_
-  // MUTEX_ID's own header): drop shell_dispatch's OUTER dhruva_prio_
-  // lock(2) wrap immediately on entry -- sshd's own netif_recv_frame
-  // call sites below are being moved to a mutex specifically so they
-  // never block an unrelated kernelupload SD write, which only works
-  // if they're not ALSO nested inside the DharaFS ceiling the whole
-  // time. Safe for the same reason it was safe for ping: nothing in
-  // ssh_real_server_session's own call tree touches real DharaFS
-  // file-system state (dharafs_user_set, the one DharaFS-prefixed
-  // call anywhere in this whole function family, is simple UID/GID
-  // bookkeeping, not a file operation) -- verified by direct grep
-  // before relying on it, not assumed.
-  let _ = dhruva_prio_unlock(3);
-  let _ = fs_unlock();   // 2026-11-30: also release the real DharaFS mutex (no file state touched here)
-  let my_mac: mut ref i64 = shell_my_mac_scratch_get();
-  let _ = netif_get_mac(my_mac);
-  let _ = ssh_print_host_fingerprint();
-  let conn_id: u32 = 1 as u32;
-  let result: i64 = ssh_real_server_session(conn_id, my_mac);
-
-  let _ = tcp_conn_close(conn_id, my_mac, ssh_dst_mac_get());
-  let close_iter: i64 = 0;
-  while (close_iter < 50) && (tcp_conn_get_state(conn_id) != tcp_state_closed_final()) {
-    let frame: mut ref i64 = ssh_frame_scratch_get();
-    let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
-    let flen: i64 = netif_recv_frame(frame, 1514);
-    let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
-    if flen > 0 {
-      let discard: mut ref i64 = ssh_recv_chunk_scratch_get();
-      let _ = tcp_conn_handle_segment(conn_id, frame, flen, my_mac, ssh_dst_mac_get(), discard, 64);
-    }
-    // 2026-10-25 fix (same audit as wifi_real_join's own fix -- see
-    // wifi_scan_for_ssid's header comment for the full "why").
-    close_iter = close_iter + 1;
-  }
-
-  return result;
-}
-
 // Task #193: unit-level self-test for ssh_auth_check, the SSH server's
-// own actual access-control decision (see ssh_real_phase3b_verify_
-// signed's own comment for how this fits into the live protocol) --
+// own actual access-control decision (kernel/net/sshd.vani calls it
+// after the signature verifies) --
 // exercised directly against the table rather than via a full live SSH
 // handshake, since this table lookup IS the fix; a live-protocol test
 // would only prove the surrounding transport still works, which

@@ -26,12 +26,13 @@
 // host-key blob in the exchange hash, and two DIFFERENT padding-
 // alignment formulas for the unencrypted vs. AEAD/chacha packet-
 // framing phases).
-// buf_write_byte/buf_read_byte: NOT declared here -- Pi 1's own
-// kernel_main.vani already declares both and a duplicate declaration
-// is a compile error (vani resolves names globally).
+// buf_write_byte / buf_read_byte (heap-pointer byte access) are NOT
+// declared here: the consumer supplies or declares them (DhruvaOS's
+// kernel_main.vani already declares both, and vani resolves names
+// globally, so a second declaration would not compile). src/lib.vani is
+// this file plus those two extern "C" declarations, for a consumer that
+// has neither.
 
-// DhruvaOS-side note: sibling-vendor-path dedup, same pattern as
-// vendor/tls13/src/core.vani's own header comment explains.
 use "../../crypto_hash/src/core.vani";
 use "../../curve25519/src/core.vani";
 use "../../chacha20_poly1305/src/core.vani";
@@ -556,15 +557,20 @@ fn ssh_build_channel_window_adjust(peer_chan: u32, bytes_to_add: u32, out: mut r
 // specific transport layer's own job, matching vani-tls13's own
 // mechanism/policy split). ---
 
+// 1 when [off, off+n) lies inside a buffer holding `total` valid bytes.
+// Every parser below checks each peer-supplied length with this BEFORE
+// reading past it: the lengths come from the peer, the reads use raw
+// heap-pointer accessors with no bounds of their own.
+fn ssh_span_ok(off: i64, n: i64, total: i64) -> bool {
+  return (off >= 0) && (n >= 0) && (off <= total) && (n <= (total - off));
+}
+
 struct SshUserauthPubkeyRequest {
   ok: i64,           // 1 = parsed a well-formed publickey request, 0 = not (wrong method, or parse error)
   has_sig: i64,       // 1 = this is the real signed request, 0 = the "query" probe (no signature yet)
-  user_off: i64, user_len: i64,      // TASK #193: the username field this parser used to skip over
-                                      // without exposing -- see this project's own security-gap memory:
-                                      // with no identity ever visible to the caller, there was no way to
-                                      // check the presented key against anything beyond "is this signature
-                                      // valid for whatever key the client itself sent," i.e. proof-of-
-                                      // possession only, not real access control.
+  user_off: i64, user_len: i64,      // the user name (offset into payload, length): check the presented
+                                      // key against THIS user's authorized keys -- without it a server can
+                                      // only verify proof-of-possession of whatever key the client sent
   alg_off: i64, alg_len: i64,
   keyblob_off: i64, keyblob_len: i64,
   sig_off: i64, sig_len: i64,        // only meaningful if has_sig == 1
@@ -575,16 +581,22 @@ struct SshUserauthPubkeyRequest {
 // + string(method) + [publickey-specific fields]. Returns an all-zero
 // (ok=0) result for any other method -- caller should respond with
 // SSH2_MSG_USERAUTH_FAILURE in that case.
-fn ssh_parse_userauth_pubkey_request(payload: mut ref i64, _payload_len: i64) -> SshUserauthPubkeyRequest {
+fn ssh_parse_userauth_pubkey_request(payload: mut ref i64, payload_len: i64) -> SshUserauthPubkeyRequest {
   let bad: SshUserauthPubkeyRequest = SshUserauthPubkeyRequest { ok: 0, has_sig: 0, user_off: 0, user_len: 0, alg_off: 0, alg_len: 0, keyblob_off: 0, keyblob_len: 0, sig_off: 0, sig_len: 0, signed_data_end_off: 0 };
   let off: i64 = 1; // skip msg type byte
+  if !ssh_span_ok(off, 4, payload_len) { return bad; }
   let user_off: i64 = off + 4;
   let ulen: i64 = ssh_read_u32(payload, off) as i64;
-  off = off + 4 + ulen;
+  if !ssh_span_ok(user_off, ulen, payload_len) { return bad; }
+  off = user_off + ulen;
+  if !ssh_span_ok(off, 4, payload_len) { return bad; }
   let slen: i64 = ssh_read_u32(payload, off) as i64;
+  if !ssh_span_ok(off + 4, slen, payload_len) { return bad; }
   off = off + 4 + slen;
+  if !ssh_span_ok(off, 4, payload_len) { return bad; }
   let mlen: i64 = ssh_read_u32(payload, off) as i64;
   let method_off: i64 = off + 4;
+  if !ssh_span_ok(method_off, mlen, payload_len) { return bad; }
   off = method_off + mlen;
   if mlen != 9 { return bad; } // "publickey" is 9 bytes; anything else can't match
   let is_pubkey: i64 = 1;
@@ -596,32 +608,42 @@ fn ssh_parse_userauth_pubkey_request(payload: mut ref i64, _payload_len: i64) ->
   }
   if is_pubkey != 1 { return bad; }
 
+  if !ssh_span_ok(off, 1, payload_len) { return bad; }
   let has_sig: u32 = buf_read_byte(payload, off as u32);
   off = off + 1;
+  if !ssh_span_ok(off, 4, payload_len) { return bad; }
   let alg_len: i64 = ssh_read_u32(payload, off) as i64;
   let alg_off: i64 = off + 4;
+  if !ssh_span_ok(alg_off, alg_len, payload_len) { return bad; }
   off = alg_off + alg_len;
+  if !ssh_span_ok(off, 4, payload_len) { return bad; }
   let keyblob_len: i64 = ssh_read_u32(payload, off) as i64;
   let keyblob_off: i64 = off + 4;
+  if !ssh_span_ok(keyblob_off, keyblob_len, payload_len) { return bad; }
   off = keyblob_off + keyblob_len;
 
   if has_sig == (0 as u32) {
     return SshUserauthPubkeyRequest { ok: 1, has_sig: 0, user_off: user_off, user_len: ulen, alg_off: alg_off, alg_len: alg_len, keyblob_off: keyblob_off, keyblob_len: keyblob_len, sig_off: 0, sig_len: 0, signed_data_end_off: off };
   }
+  if !ssh_span_ok(off, 4, payload_len) { return bad; }
   let sig_len: i64 = ssh_read_u32(payload, off) as i64;
   let sig_off: i64 = off + 4;
+  if !ssh_span_ok(sig_off, sig_len, payload_len) { return bad; }
   return SshUserauthPubkeyRequest { ok: 1, has_sig: 1, user_off: user_off, user_len: ulen, alg_off: alg_off, alg_len: alg_len, keyblob_off: keyblob_off, keyblob_len: keyblob_len, sig_off: sig_off, sig_len: sig_len, signed_data_end_off: off };
 }
 
 // Builds the "signed data" a publickey userauth signature covers
 // (RFC 4252 7): string(session_id) || payload[0 .. signed_data_end_off).
-// Returns the total length written to `out`.
-fn ssh_build_userauth_signed_data(session_id32: mut ref i64, payload: mut ref i64, signed_data_end_off: i64, out: mut ref i64) -> i64 {
+// Returns the total length written to `out`, or -1 when it would not fit
+// in `out_cap` bytes.
+fn ssh_build_userauth_signed_data(session_id32: mut ref i64, payload: mut ref i64, signed_data_end_off: i64, out: mut ref i64, out_cap: i64) -> i64 {
+  if (signed_data_end_off < 0) || ((36 + signed_data_end_off) > out_cap) { return 0 - 1; }
   let o: i64 = ssh_write_string_heap(out, 0, session_id32, 32);
   return ssh_copy(out, o, payload, 0, signed_data_end_off);
 }
 
 struct SshChannelOpen {
+  ok: i64,           // 1 = well-formed (every field inside the payload)
   type_off: i64, type_len: i64,
   peer_chan: u32,
   init_window: u32,
@@ -631,20 +653,25 @@ struct SshChannelOpen {
 // Parses SSH2_MSG_CHANNEL_OPEN (90): string(channel_type) +
 // uint32(sender_channel) + uint32(initial_window_size) +
 // uint32(maximum_packet_size).
-fn ssh_parse_channel_open(payload: mut ref i64) -> SshChannelOpen {
+fn ssh_parse_channel_open(payload: mut ref i64, payload_len: i64) -> SshChannelOpen {
+  let bad: SshChannelOpen = SshChannelOpen { ok: 0, type_off: 0, type_len: 0, peer_chan: 0 as u32, init_window: 0 as u32, max_packet: 0 as u32 };
   let off: i64 = 1;
+  if !ssh_span_ok(off, 4, payload_len) { return bad; }
   let tlen: i64 = ssh_read_u32(payload, off) as i64;
   let toff: i64 = off + 4;
+  if !ssh_span_ok(toff, tlen, payload_len) { return bad; }
   off = toff + tlen;
+  if !ssh_span_ok(off, 12, payload_len) { return bad; }
   let peer_chan: u32 = ssh_read_u32(payload, off);
   off = off + 4;
   let init_window: u32 = ssh_read_u32(payload, off);
   off = off + 4;
   let max_packet: u32 = ssh_read_u32(payload, off);
-  return SshChannelOpen { type_off: toff, type_len: tlen, peer_chan: peer_chan, init_window: init_window, max_packet: max_packet };
+  return SshChannelOpen { ok: 1, type_off: toff, type_len: tlen, peer_chan: peer_chan, init_window: init_window, max_packet: max_packet };
 }
 
 struct SshChannelRequest {
+  ok: i64,           // 1 = well-formed (every field inside the payload)
   chan: u32,
   type_off: i64, type_len: i64,
   want_reply: i64
@@ -655,31 +682,39 @@ struct SshChannelRequest {
 // not parsed here -- the board-side caller reads it directly at the
 // returned offset if it cares, e.g. "exec"'s own trailing command
 // string].
-fn ssh_parse_channel_request(payload: mut ref i64) -> SshChannelRequest {
+fn ssh_parse_channel_request(payload: mut ref i64, payload_len: i64) -> SshChannelRequest {
+  let bad: SshChannelRequest = SshChannelRequest { ok: 0, chan: 0 as u32, type_off: 0, type_len: 0, want_reply: 0 };
   let off: i64 = 1;
+  if !ssh_span_ok(off, 8, payload_len) { return bad; }
   let chan: u32 = ssh_read_u32(payload, off);
   off = off + 4;
   let tlen: i64 = ssh_read_u32(payload, off) as i64;
   let toff: i64 = off + 4;
+  if !ssh_span_ok(toff, tlen, payload_len) { return bad; }
   off = toff + tlen;
+  if !ssh_span_ok(off, 1, payload_len) { return bad; }
   let want_reply: u32 = buf_read_byte(payload, off as u32);
-  return SshChannelRequest { chan: chan, type_off: toff, type_len: tlen, want_reply: want_reply as i64 };
+  return SshChannelRequest { ok: 1, chan: chan, type_off: toff, type_len: tlen, want_reply: want_reply as i64 };
 }
 
 struct SshChannelData {
+  ok: i64,           // 1 = well-formed (the data string lies inside the payload)
   chan: u32,
   data_off: i64, data_len: i64
 }
 
 // Parses SSH2_MSG_CHANNEL_DATA (94): uint32(recipient_channel) +
 // string(data).
-fn ssh_parse_channel_data(payload: mut ref i64) -> SshChannelData {
+fn ssh_parse_channel_data(payload: mut ref i64, payload_len: i64) -> SshChannelData {
+  let bad: SshChannelData = SshChannelData { ok: 0, chan: 0 as u32, data_off: 0, data_len: 0 };
   let off: i64 = 1;
+  if !ssh_span_ok(off, 8, payload_len) { return bad; }
   let chan: u32 = ssh_read_u32(payload, off);
   off = off + 4;
   let dlen: i64 = ssh_read_u32(payload, off) as i64;
   let doff: i64 = off + 4;
-  return SshChannelData { chan: chan, data_off: doff, data_len: dlen };
+  if !ssh_span_ok(doff, dlen, payload_len) { return bad; }
+  return SshChannelData { ok: 1, chan: chan, data_off: doff, data_len: dlen };
 }
 
 // --- Packet framing (RFC 4253 6 / OpenSSH packet.c). Two DIFFERENT
@@ -720,11 +755,17 @@ fn ssh_build_raw_packet(payload: mut ref i64, payload_len: i64, out: mut ref i64
 // already knows its total length via ssh_read_u32(buf,0)+4, e.g. from
 // an rx accumulator that waited for enough bytes), strips the
 // padding-length byte and trailing padding, copying just the payload
-// to `out_payload`.
-fn ssh_extract_raw_payload(buf: mut ref i64, out_payload: mut ref i64) -> i64 {
+// to `out_payload`. `buf_len` = bytes valid in `buf`, `out_cap` = room in
+// `out_payload`; a length or padding that doesn't fit returns -1.
+fn ssh_extract_raw_payload(buf: mut ref i64, buf_len: i64, out_payload: mut ref i64, out_cap: i64) -> i64 {
+  if buf_len < 5 { return 0 - 1; }
   let packet_length: i64 = ssh_read_u32(buf, 0) as i64;
+  // RFC 4253 6: at least 4 bytes of padding, so packet_length >= 5
+  if (packet_length < 5) || (packet_length > (buf_len - 4)) { return 0 - 1; }
   let pad_len: i64 = buf_read_byte(buf, 4 as u32) as i64;
+  if (pad_len < 4) || (pad_len > (packet_length - 1)) { return 0 - 1; }
   let payload_len: i64 = packet_length - 1 - pad_len;
+  if payload_len > out_cap { return 0 - 1; }
   let _ = ssh_copy(out_payload, 0, buf, 5, payload_len);
   return payload_len;
 }
@@ -786,7 +827,9 @@ fn ssh_peek_enc_length(header_key32: ref [u8; 32], seqnr: u32, buf: mut ref i64)
 // then decrypts length and payload+padding in place and strips
 // padding to `out_payload`. Returns -1 on tag mismatch (out_payload
 // untouched).
-fn ssh_decrypt_enc_packet(main_key32: ref [u8; 32], header_key32: ref [u8; 32], seqnr: u32, buf: mut ref i64, total_len: i64, out_payload: mut ref i64) -> i64 {
+fn ssh_decrypt_enc_packet(main_key32: ref [u8; 32], header_key32: ref [u8; 32], seqnr: u32, buf: mut ref i64, total_len: i64, out_payload: mut ref i64, out_cap: i64) -> i64 {
+  // smallest valid packet: length(4) + 8 (1 pad-length byte, >= 4 padding, aligned to 8) + tag(16)
+  if total_len < 28 { return 0 - 1; }
   let mac_off: i64 = total_len - 16;
   let poly_key: [u8; 32] = ssh_poly1305_key(main_key32, seqnr);
   let expected_tag: [u8; 16] = ssh_poly1305_tag(ref poly_key, buf, mac_off);
@@ -803,9 +846,13 @@ fn ssh_decrypt_enc_packet(main_key32: ref [u8; 32], header_key32: ref [u8; 32], 
   }
   let _ = ssh_chacha_length_xor(header_key32, seqnr, buf, 0);
   let packet_length: i64 = ssh_read_u32(buf, 0) as i64;
+  // the authenticated length must describe exactly the bytes we hold
+  if packet_length != (total_len - 20) { return 0 - 1; }
   let _ = ssh_chacha_payload_xor(main_key32, seqnr, buf, 4, packet_length);
   let pad_len: i64 = buf_read_byte(buf, 4 as u32) as i64;
+  if (pad_len < 4) || (pad_len > (packet_length - 1)) { return 0 - 1; }
   let payload_len: i64 = packet_length - 1 - pad_len;
+  if payload_len > out_cap { return 0 - 1; }
   let _ = ssh_copy(out_payload, 0, buf, 5, payload_len);
   return payload_len;
 }
@@ -831,6 +878,7 @@ fn ssh_build_ecdh_init(qc32: ref [u8; 32], out: mut ref i64) -> i64 {
 }
 
 struct SshEcdhReply {
+  ok: i64,           // 1 = well-formed: K_S, a 32-byte Q_S and the signature blob all inside the payload
   ks_off: i64, ks_len: i64,
   qs_off: i64,
   sigblob_off: i64, sigblob_len: i64
@@ -838,30 +886,48 @@ struct SshEcdhReply {
 
 // Parses SSH2_MSG_KEX_ECDH_REPLY (31): string(K_S) + string(Q_S) +
 // string(sigblob).
-fn ssh_parse_ecdh_reply(payload: mut ref i64) -> SshEcdhReply {
+fn ssh_parse_ecdh_reply(payload: mut ref i64, payload_len: i64) -> SshEcdhReply {
+  let bad: SshEcdhReply = SshEcdhReply { ok: 0, ks_off: 0, ks_len: 0, qs_off: 0, sigblob_off: 0, sigblob_len: 0 };
   let off: i64 = 1;
+  if !ssh_span_ok(off, 4, payload_len) { return bad; }
   let kslen: i64 = ssh_read_u32(payload, off) as i64;
   let ksoff: i64 = off + 4;
+  if !ssh_span_ok(ksoff, kslen, payload_len) { return bad; }
   off = ksoff + kslen;
-  off = off + 4; // Q_S's own length prefix, always 32
+  if !ssh_span_ok(off, 36, payload_len) { return bad; }
+  if ssh_read_u32(payload, off) != (32 as u32) { return bad; } // Q_S is a 32-byte X25519 key
+  off = off + 4;
   let qsoff: i64 = off;
   off = off + 32;
+  if !ssh_span_ok(off, 4, payload_len) { return bad; }
   let sigbloblen: i64 = ssh_read_u32(payload, off) as i64;
   let sigbloboff: i64 = off + 4;
-  return SshEcdhReply { ks_off: ksoff, ks_len: kslen, qs_off: qsoff, sigblob_off: sigbloboff, sigblob_len: sigbloblen };
+  if !ssh_span_ok(sigbloboff, sigbloblen, payload_len) { return bad; }
+  return SshEcdhReply { ok: 1, ks_off: ksoff, ks_len: kslen, qs_off: qsoff, sigblob_off: sigbloboff, sigblob_len: sigbloblen };
 }
 
 struct SshEd25519Blob {
-  // Offset of the raw 32-byte pubkey within a host-key blob, or the
-  // raw 64-byte signature within a sigblob -- both are
-  // string("ssh-ed25519") + string(raw value), same shape.
+  // string("ssh-ed25519") + string(raw value): a host-key blob (value =
+  // 32-byte public key) or a signature blob (value = 64-byte signature).
+  ok: i64,           // 1 = algorithm is ssh-ed25519 and the value has the expected length, inside the blob
   value_off: i64
 }
 
-fn ssh_parse_ed25519_blob(blob: mut ref i64) -> SshEd25519Blob {
-  let alglen: i64 = ssh_read_u32(blob, 0) as i64;
-  let off: i64 = 4 + alglen;
-  return SshEd25519Blob { value_off: off + 4 };
+fn ssh_parse_ed25519_blob(blob: mut ref i64, blob_len: i64, value_len: i64) -> SshEd25519Blob {
+  let bad: SshEd25519Blob = SshEd25519Blob { ok: 0, value_off: 0 };
+  if !ssh_span_ok(0, 4 + 11 + 4, blob_len) { return bad; }
+  if ssh_read_u32(blob, 0) != (11 as u32) { return bad; }
+  let name: [u8; 11] = [115 as u8, 115 as u8, 104 as u8, 45 as u8, 101 as u8, 100 as u8, 50 as u8, 53 as u8, 53 as u8, 49 as u8, 57 as u8]; // "ssh-ed25519"
+  let i: i64 = 0;
+  let same: i64 = 1;
+  while i < 11 {
+    if buf_read_byte(blob, (4 + i) as u32) != (name[i] as u32) { same = 0; }
+    i = i + 1;
+  }
+  if same != 1 { return bad; }
+  if (ssh_read_u32(blob, 15) as i64) != value_len { return bad; }
+  if !ssh_span_ok(19, value_len, blob_len) { return bad; }
+  return SshEd25519Blob { ok: 1, value_off: 19 };
 }
 
 // SSH2_MSG_SERVICE_REQUEST (5): string("ssh-userauth") -- this
@@ -919,18 +985,22 @@ fn ssh_build_channel_open_session(local_chan: u32, window: u32, max_packet: u32,
 }
 
 struct SshChannelOpenConfirmation {
+  ok: i64,          // 1 = all four fields inside the payload
   peer_chan: u32,   // the client's own local channel id, echoed back
   sender_chan: u32, // the server's local channel id -- use this as peer_chan in subsequent client->server messages
   window: u32,
   max_packet: u32
 }
 
-fn ssh_parse_channel_open_confirmation(payload: mut ref i64) -> SshChannelOpenConfirmation {
+fn ssh_parse_channel_open_confirmation(payload: mut ref i64, payload_len: i64) -> SshChannelOpenConfirmation {
+  if !ssh_span_ok(1, 16, payload_len) {
+    return SshChannelOpenConfirmation { ok: 0, peer_chan: 0 as u32, sender_chan: 0 as u32, window: 0 as u32, max_packet: 0 as u32 };
+  }
   let peer_chan: u32 = ssh_read_u32(payload, 1);
   let sender_chan: u32 = ssh_read_u32(payload, 5);
   let window: u32 = ssh_read_u32(payload, 9);
   let max_packet: u32 = ssh_read_u32(payload, 13);
-  return SshChannelOpenConfirmation { peer_chan: peer_chan, sender_chan: sender_chan, window: window, max_packet: max_packet };
+  return SshChannelOpenConfirmation { ok: 1, peer_chan: peer_chan, sender_chan: sender_chan, window: window, max_packet: max_packet };
 }
 
 // SSH2_MSG_CHANNEL_REQUEST (98), type "exec": uint32(recipient_channel)

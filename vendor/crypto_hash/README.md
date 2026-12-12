@@ -1,7 +1,14 @@
 # crypto_hash
 
-SHA-256 and SHA-512 (FIPS 180-4), pure vāṇी, hardware-agnostic and
-heap-free.
+SHA-256, SHA-512, and SHA-1 (FIPS 180-4), pure vāṇी, hardware-agnostic
+and heap-free.
+
+SHA-1 (added for Dhruva OS's own WPA2 groundwork, task #164) exists
+here ONLY for interop with legacy protocols that hardcode it and offer
+no substitute -- WPA2-PSK's own PBKDF2/PRF key derivation is specified
+with HMAC-SHA1, and there's no way to swap in a modern hash there and
+still interoperate with a real access point. Not recommended for any
+new design.
 
 Extracted from [Dhruva OS](https://github.com/enthusiasticgeek/dhruvaos)'s
 Pi 4/5 (AArch64) port, where SHA-256 (round 85) and SHA-512 (round 94)
