@@ -2,10 +2,10 @@
 // Security Manager -- LE legacy pairing (2026-12-12, Core v5.3 Vol 3
 // Part H): Just Works and Passkey Entry, STK encryption, LTK/EDIV/Rand
 // distribution both ways, bonds, re-encryption with a bond, Security
-// Request -- and LE Secure Connections (Just Works, Numeric Comparison;
-// P-256 ECDH with peer-key validation, f4/f5/f6/g2 in bth_smp_sc.vani).
-// SC is offered only when the method will not be Passkey Entry (SC
-// passkey is not implemented; such pairings use legacy passkey).
+// Request -- and LE Secure Connections (Just Works, Numeric Comparison,
+// Passkey Entry; P-256 ECDH with peer-key validation, f4/f5/f6/g2 in
+// bth_smp_sc.vani). SM_METHOD: 0 Just Works, 1 legacy passkey, 2 Numeric
+// Comparison, 3 SC passkey.
 //
 // Legacy Just Works gives no MITM protection and legacy pairing as a
 // whole is breakable by an eavesdropper on the pairing itself; BLE link
@@ -70,6 +70,10 @@ const SMS_R_SC_WPK: u32 = 41;
 const SMS_R_SC_WRAND: u32 = 42;
 const SMS_R_SC_WCHECK: u32 = 43;
 const SMS_R_SC_WENC: u32 = 44;
+const SMS_I_SC_PK_WCONF: u32 = 36;   // SC passkey: waiting for the responder's Cbi
+const SMS_I_SC_PK_WRAND: u32 = 37;   // SC passkey: waiting for Nbi
+const SMS_R_SC_PK_WCONF: u32 = 45;   // SC passkey: waiting for the initiator's Cai
+const SMS_R_SC_PK_WRAND: u32 = 46;   // SC passkey: waiting for Nai
 
 // SC area (BC_SC, 256 bytes)
 const SC_PRIV: i64 = 0;             // 32, our private key (LE)
@@ -81,6 +85,7 @@ const SC_LTK: i64 = 208;            // 16, LTK
 const SC_ON: i64 = 224;             // 1 = this pairing uses SC
 const SC_NC: i64 = 228;             // u32 numeric comparison value
 const SC_TMP: i64 = 232;            // 16 scratch (expected E/C values)
+const SC_ROUND: i64 = 248;          // SC passkey: round 0..19
 
 // global SMP settings
 const BSM_IOCAP: i64 = 0;           // our IO capability (0 DisplayOnly, 2 KeyboardOnly, 3 NoInputNoOutput)
@@ -312,7 +317,7 @@ fn bth_smp_pair(ci: i64) -> i64 {
   let _ = buf_write_byte(t, 1 as u32, bsm_g(BSM_IOCAP));
   let _ = buf_write_byte(t, 2 as u32, 0 as u32);                     // no OOB
   let my_io0: u32 = bsm_g(BSM_IOCAP);
-  let pk_only: bool = mitm && ((my_io0 == (0 as u32)) || (my_io0 == (2 as u32)));   // passkey: no SC (not implemented)
+  let pk_only: bool = false;                                         // SC Passkey Entry is supported (2026-12-12)
   let sc_bit: u32 = if (bsm_g(BSM_SC_ON) == (1 as u32)) && !pk_only { 8 as u32 } else { 0 as u32 };
   let _ = buf_write_byte(t, 3 as u32, (if bsm_g(BSM_BOND_ON) == (1 as u32) { 1 as u32 } else { 0 as u32 }) | (if mitm { 4 as u32 } else { 0 as u32 }) | sc_bit);
   let _ = buf_write_byte(t, 4 as u32, 16 as u32);
@@ -527,7 +532,7 @@ fn bth_smp_rx(ci: i64, f: mut ref i64, off: i64, n: i64) -> i64 {
     return 0;
   }
   // Secure Connections pairing in progress: its own handler
-  let sc_live: bool = (buf_read_byte(bth_conn_sc_ref(ci), SC_ON as u32) == (1 as u32)) && (st >= SMS_I_SC_WPK) && (st <= SMS_R_SC_WENC);
+  let sc_live: bool = (buf_read_byte(bth_conn_sc_ref(ci), SC_ON as u32) == (1 as u32)) && (st >= SMS_I_SC_WPK) && (st <= SMS_R_SC_PK_WRAND);
   if sc_live && ((code == (0x03 as u32)) || (code == (0x04 as u32)) || (code == (0x0C as u32)) || (code == (0x0D as u32))) {
     return bsm_sc_rx(ci, code, f, off, n);
   }
@@ -545,9 +550,10 @@ fn bth_smp_rx(ci: i64, f: mut ref i64, off: i64, n: i64) -> i64 {
     let my_io: u32 = bsm_g(BSM_IOCAP);
     let we_show: i64 = bsm_method(ci, my_io, peer_io, mitm);
     let _ = buf_write_byte(bth_conn_sc_ref(ci), SC_ON as u32, 0 as u32);
-    // Secure Connections when both offer it and the method is not passkey
-    let sc: bool = ((peer_auth & (8 as u32)) != (0 as u32)) && (bsm_g(BSM_SC_ON) == (1 as u32)) && (sm_b(ci, SM_METHOD) == (0 as u32));
-    if sc { let _ = bsm_sc_method(ci, my_io, peer_io, mitm); }
+    // Secure Connections when both offer it: passkey where the legacy
+    // rules say passkey (method 3), else Numeric Comparison / Just Works
+    let sc: bool = ((peer_auth & (8 as u32)) != (0 as u32)) && (bsm_g(BSM_SC_ON) == (1 as u32));
+    if sc { if sm_b(ci, SM_METHOD) == (1 as u32) { let _ = sm_bs(ci, SM_METHOD, 3 as u32); } else { let _ = bsm_sc_method(ci, my_io, peer_io, mitm); } }
     if mitm && (bsm_g(BSM_MITM) == (1 as u32)) && (sm_b(ci, SM_METHOD) == (0 as u32)) { return bsm_fail(ci, 0x03 as u32); }   // we need MITM, IO can't give it
     let ks: u32 = if peer_ks > (16 as u32) { 16 as u32 } else { peer_ks };
     let _ = sm_bs(ci, SM_KEYSZ, ks);
@@ -564,14 +570,8 @@ fn bth_smp_rx(ci: i64, f: mut ref i64, off: i64, n: i64) -> i64 {
     let _ = sm_bs(ci, SM_IDIST, sm_b(ci, SM_IDIST) * bond);
     let _ = sm_bs(ci, SM_RDIST, sm_b(ci, SM_RDIST) * bond);
     let _ = bsm_copy(s, SM_PRES, t, 0, 7);
-    if sc {
-      let _ = buf_write_byte(bth_conn_sc_ref(ci), SC_ON as u32, 1 as u32);
-      let _ = sm_bs(ci, SM_AUTH, if sm_b(ci, SM_METHOD) == (2 as u32) { 1 as u32 } else { 0 as u32 });
-      let _ = sm_bs(ci, SM_STATE, SMS_R_SC_WPK);
-      return bsm_send(ci, 7);
-    }
     let pk: u32 = 0 as u32;
-    if sm_b(ci, SM_METHOD) == (1 as u32) {
+    if (sm_b(ci, SM_METHOD) == (1 as u32)) || (sm_b(ci, SM_METHOD) == (3 as u32)) {
       if we_show == 1 {
         let rr: mut ref i64 = addr_ref(BSM_ST1);
         let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), rr, 4);
@@ -583,8 +583,14 @@ fn bth_smp_rx(ci: i64, f: mut ref i64, off: i64, n: i64) -> i64 {
       } else { pk = bsm_g(BSM_PASS_IN); }
     }
     if pk == (0xFFFFFFFF as u32) { return bsm_fail(ci, 0x01 as u32); }   // Passkey Entry Failed
-    let _ = sm_bs(ci, SM_AUTH, sm_b(ci, SM_METHOD));
     let _ = bsm_set_tk(ci, pk);
+    if sc {
+      let _ = buf_write_byte(bth_conn_sc_ref(ci), SC_ON as u32, 1 as u32);
+      let _ = sm_bs(ci, SM_AUTH, if sm_b(ci, SM_METHOD) >= (2 as u32) { 1 as u32 } else { 0 as u32 });
+      let _ = sm_bs(ci, SM_STATE, SMS_R_SC_WPK);
+      return bsm_send(ci, 7);
+    }
+    let _ = sm_bs(ci, SM_AUTH, sm_b(ci, SM_METHOD));
     let _ = sm_bs(ci, SM_STATE, SMS_R_WCONF);
     return bsm_send(ci, 7);
   }
@@ -602,10 +608,15 @@ fn bth_smp_rx(ci: i64, f: mut ref i64, off: i64, n: i64) -> i64 {
     let we_show: i64 = bsm_method(ci, bsm_g(BSM_IOCAP), peer_io, mitm);
     let sc: bool = ((buf_read_byte(s, (SM_PREQ + 3) as u32) & (8 as u32)) != (0 as u32)) && ((peer_auth & (8 as u32)) != (0 as u32));
     if sc {
-      let _ = bsm_sc_method(ci, bsm_g(BSM_IOCAP), peer_io, mitm);
+      if sm_b(ci, SM_METHOD) == (1 as u32) { let _ = sm_bs(ci, SM_METHOD, 3 as u32); } else { let _ = bsm_sc_method(ci, bsm_g(BSM_IOCAP), peer_io, mitm); }
       if (bsm_g(BSM_MITM) == (1 as u32)) && (sm_b(ci, SM_METHOD) == (0 as u32)) { return bsm_fail(ci, 0x03 as u32); }
+      if sm_b(ci, SM_METHOD) == (3 as u32) {
+        let pk3: u32 = if (we_show == 1) || (bsm_g(BSM_AUTOPASS) == (1 as u32)) { bsm_g(BSM_PASS_SHOWN) } else { bsm_g(BSM_PASS_IN) };
+        if pk3 == (0xFFFFFFFF as u32) { return bsm_fail(ci, 0x01 as u32); }
+        let _ = bsm_set_tk(ci, pk3);
+      }
       let _ = buf_write_byte(bth_conn_sc_ref(ci), SC_ON as u32, 1 as u32);
-      let _ = sm_bs(ci, SM_AUTH, if sm_b(ci, SM_METHOD) == (2 as u32) { 1 as u32 } else { 0 as u32 });
+      let _ = sm_bs(ci, SM_AUTH, if sm_b(ci, SM_METHOD) >= (2 as u32) { 1 as u32 } else { 0 as u32 });
       return bsm_sc_send_pubkey(ci, SMS_I_SC_WPK);
     }
     if (bsm_g(BSM_MITM) == (1 as u32)) && (sm_b(ci, SM_METHOD) == (0 as u32)) { return bsm_fail(ci, 0x03 as u32); }
@@ -912,6 +923,12 @@ fn bsm_sc_rx(ci: i64, code: u32, f: mut ref i64, off: i64, n: i64) -> i64 {
       let _ = buf_write_byte(t, 0 as u32, 0x0C as u32);
       let _ = bsm_copy(t, 1, sc, SC_PUB, 64);
       if bsm_send(ci, 65) != 0 { return 0 - 1; }
+      if sm_b(ci, SM_METHOD) == (3 as u32) {
+        // passkey: 20 rounds, the initiator commits first
+        let _ = buf_write_byte(sc, SC_ROUND as u32, 0 as u32);
+        let _ = sm_bs(ci, SM_STATE, SMS_R_SC_PK_WCONF);
+        return 0;
+      }
       // Nb and Cb = f4(PKbx, PKax, Nb, 0)
       let _ = bsm_random16(s, SM_RAND);
       let _ = buf_write_byte(t, 0 as u32, 0x03 as u32);
@@ -921,10 +938,65 @@ fn bsm_sc_rx(ci: i64, code: u32, f: mut ref i64, off: i64, n: i64) -> i64 {
     }
     if st == SMS_I_SC_WPK {
       if bsc_p256_dh(sc, SC_PRIV, sc, SC_PPUB, sc, SC_DH) != 0 { return bsm_fail(ci, 0x0B as u32); }
+      if sm_b(ci, SM_METHOD) == (3 as u32) {
+        let _ = buf_write_byte(sc, SC_ROUND as u32, 0 as u32);
+        return bsm_sc_pk_commit(ci);                                 // round 0: Ca0
+      }
       let _ = sm_bs(ci, SM_STATE, SMS_I_SC_WCONF);
       return 0;
     }
     return bsm_fail(ci, 0x08 as u32);
+  }
+  if (code == (0x03 as u32)) && (st == SMS_R_SC_PK_WCONF) {          // passkey: Cai -> answer with Cbi
+    if n < 17 { return bsm_fail(ci, 0x0A as u32); }
+    let _ = bsm_copy(s, SM_PCONF, f, off + 1, 16);
+    let _ = bsm_random16(s, SM_RAND);                                // Nbi
+    let _ = buf_write_byte(t, 0 as u32, 0x03 as u32);
+    let _ = bsc_f4(sc, SC_PUB, sc, SC_PPUB, s, SM_RAND, bsm_sc_pk_bit(ci), t, 1);   // Cbi = f4(PKbx, PKax, Nbi, rbi)
+    let _ = sm_bs(ci, SM_STATE, SMS_R_SC_PK_WRAND);
+    return bsm_send(ci, 17);
+  }
+  if (code == (0x03 as u32)) && (st == SMS_I_SC_PK_WCONF) {          // passkey: Cbi -> reveal Nai
+    if n < 17 { return bsm_fail(ci, 0x0A as u32); }
+    let _ = bsm_copy(s, SM_PCONF, f, off + 1, 16);
+    let _ = buf_write_byte(t, 0 as u32, 0x04 as u32);
+    let _ = bsm_copy(t, 1, s, SM_RAND, 16);
+    let _ = sm_bs(ci, SM_STATE, SMS_I_SC_PK_WRAND);
+    return bsm_send(ci, 17);
+  }
+  if (code == (0x04 as u32)) && (st == SMS_R_SC_PK_WRAND) {          // passkey: Nai -> check Cai, reveal Nbi
+    if n < 17 { return bsm_fail(ci, 0x0A as u32); }
+    let _ = bsm_copy(s, SM_PRAND, f, off + 1, 16);
+    let _ = bsc_f4(sc, SC_PPUB, sc, SC_PUB, s, SM_PRAND, bsm_sc_pk_bit(ci), sc, SC_TMP);   // Cai = f4(PKax, PKbx, Nai, rbi)
+    if !bsm_eq(sc, SC_TMP, s, SM_PCONF, 16) { return bsm_fail(ci, 0x04 as u32); }
+    let _ = buf_write_byte(t, 0 as u32, 0x04 as u32);
+    let _ = bsm_copy(t, 1, s, SM_RAND, 16);
+    if bsm_send(ci, 17) != 0 { return 0 - 1; }
+    let rnd: u32 = buf_read_byte(sc, SC_ROUND as u32) + (1 as u32);
+    let _ = buf_write_byte(sc, SC_ROUND as u32, rnd);
+    if rnd < (20 as u32) { let _ = sm_bs(ci, SM_STATE, SMS_R_SC_PK_WCONF); return 0; }
+    let _ = bsm_sc_ctx(ci);
+    let _ = bsc_f5(sc, SC_DH, s, SM_PRAND, s, SM_RAND, addr_ref(BSC_A), 0, addr_ref(BSC_B), 0, sc, SC_MAC);   // Na20, Nb20
+    let _ = bsm_sc_mask_ltk(ci);
+    let _ = sm_bs(ci, SM_STATE, SMS_R_SC_WCHECK);
+    return 0;
+  }
+  if (code == (0x04 as u32)) && (st == SMS_I_SC_PK_WRAND) {          // passkey: Nbi -> check Cbi, next round
+    if n < 17 { return bsm_fail(ci, 0x0A as u32); }
+    let _ = bsm_copy(s, SM_PRAND, f, off + 1, 16);
+    let _ = bsc_f4(sc, SC_PPUB, sc, SC_PUB, s, SM_PRAND, bsm_sc_pk_bit(ci), sc, SC_TMP);   // Cbi = f4(PKbx, PKax, Nbi, rai)
+    if !bsm_eq(sc, SC_TMP, s, SM_PCONF, 16) { return bsm_fail(ci, 0x04 as u32); }
+    let rnd2: u32 = buf_read_byte(sc, SC_ROUND as u32) + (1 as u32);
+    let _ = buf_write_byte(sc, SC_ROUND as u32, rnd2);
+    if rnd2 < (20 as u32) { return bsm_sc_pk_commit(ci); }
+    let _ = bsm_sc_ctx(ci);
+    let _ = bsc_f5(sc, SC_DH, s, SM_RAND, s, SM_PRAND, addr_ref(BSC_A), 0, addr_ref(BSC_B), 0, sc, SC_MAC);
+    let _ = bsm_sc_mask_ltk(ci);
+    // Ea = f6(MacKey, Na, Nb, rb = passkey, IOcapA, A, B)
+    let _ = buf_write_byte(t, 0 as u32, 0x0D as u32);
+    let _ = bsc_f6(sc, SC_MAC, s, SM_RAND, s, SM_PRAND, s, SM_TK, addr_ref(BSC_IOA), 0, addr_ref(BSC_A), 0, addr_ref(BSC_B), 0, t, 1);
+    let _ = sm_bs(ci, SM_STATE, SMS_I_SC_WCHECK);
+    return bsm_send(ci, 17);
   }
   if code == (0x03 as u32) {                                         // Pairing Confirm (Cb)
     if (st != SMS_I_SC_WCONF) || (n < 17) { return bsm_fail(ci, 0x08 as u32); }
@@ -971,17 +1043,21 @@ fn bsm_sc_rx(ci: i64, code: u32, f: mut ref i64, off: i64, n: i64) -> i64 {
     let _ = bsm_sc_ctx(ci);
     if st == SMS_R_SC_WCHECK {
       if (sm_b(ci, SM_METHOD) == (2 as u32)) && (bsm_g(BSM_AUTOCONFIRM) != (1 as u32)) { return bsm_fail(ci, 0x0C as u32); }
-      // Ea = f6(MacKey, Na, Nb, 0, IOcapA, A, B)
-      let _ = bsc_f6(sc, SC_MAC, s, SM_PRAND, s, SM_RAND, z, 0, addr_ref(BSC_IOA), 0, addr_ref(BSC_A), 0, addr_ref(BSC_B), 0, sc, SC_TMP);
+      // Ea = f6(MacKey, Na, Nb, rb, IOcapA, A, B); r = 0, or the passkey (method 3)
+      let ro: i64 = if sm_b(ci, SM_METHOD) == (3 as u32) { SM_TK } else { 0 };
+      let rr: mut ref i64 = if sm_b(ci, SM_METHOD) == (3 as u32) { s } else { z };
+      let _ = bsc_f6(sc, SC_MAC, s, SM_PRAND, s, SM_RAND, rr, ro, addr_ref(BSC_IOA), 0, addr_ref(BSC_A), 0, addr_ref(BSC_B), 0, sc, SC_TMP);
       if !bsm_eq(sc, SC_TMP, f, off + 1, 16) { return bsm_fail(ci, 0x0B as u32); }   // DHKey Check Failed
-      // Eb = f6(MacKey, Nb, Na, 0, IOcapB, B, A)
+      // Eb = f6(MacKey, Nb, Na, ra, IOcapB, B, A)
       let _ = buf_write_byte(t, 0 as u32, 0x0D as u32);
-      let _ = bsc_f6(sc, SC_MAC, s, SM_RAND, s, SM_PRAND, z, 0, addr_ref(BSC_IOB), 0, addr_ref(BSC_B), 0, addr_ref(BSC_A), 0, t, 1);
+      let _ = bsc_f6(sc, SC_MAC, s, SM_RAND, s, SM_PRAND, rr, ro, addr_ref(BSC_IOB), 0, addr_ref(BSC_B), 0, addr_ref(BSC_A), 0, t, 1);
       let _ = sm_bs(ci, SM_STATE, SMS_R_SC_WENC);
       return bsm_send(ci, 17);
     }
     if st == SMS_I_SC_WCHECK {
-      let _ = bsc_f6(sc, SC_MAC, s, SM_PRAND, s, SM_RAND, z, 0, addr_ref(BSC_IOB), 0, addr_ref(BSC_B), 0, addr_ref(BSC_A), 0, sc, SC_TMP);
+      let ro2: i64 = if sm_b(ci, SM_METHOD) == (3 as u32) { SM_TK } else { 0 };
+      let rr2: mut ref i64 = if sm_b(ci, SM_METHOD) == (3 as u32) { s } else { z };
+      let _ = bsc_f6(sc, SC_MAC, s, SM_PRAND, s, SM_RAND, rr2, ro2, addr_ref(BSC_IOB), 0, addr_ref(BSC_B), 0, addr_ref(BSC_A), 0, sc, SC_TMP);
       if !bsm_eq(sc, SC_TMP, f, off + 1, 16) { return bsm_fail(ci, 0x0B as u32); }
       let _ = sm_bs(ci, SM_STATE, SMS_I_SC_WENC);
       let _ = sm_bs(ci, SM_PEND, 4 as u32);                           // LE_Start_Encryption with the LTK, deferred
@@ -1001,3 +1077,21 @@ fn bsm_sc_mask_ltk(ci: i64) -> i64 {
 }
 fn bth_smp_sc_used(ci: i64) -> bool { return buf_read_byte(bth_conn_sc_ref(ci), SC_ON as u32) == (1 as u32); }
 fn bth_smp_nc_value(ci: i64) -> u32 { return buf_read_u32_le(bth_conn_sc_ref(ci), SC_NC); }
+
+// SC passkey: this round's bit of the passkey as f4's Z (0x80 | bit)
+fn bsm_sc_pk_bit(ci: i64) -> u32 {
+  let pk: u32 = buf_read_u32_le(bsm_s(ci), SM_TK);
+  let r: u32 = buf_read_byte(bth_conn_sc_ref(ci), SC_ROUND as u32);
+  return (0x80 as u32) | ((pk >> r) & (1 as u32));
+}
+// SC passkey, initiator: commit for the current round (Nai, Cai)
+fn bsm_sc_pk_commit(ci: i64) -> i64 {
+  let s: mut ref i64 = bsm_s(ci);
+  let sc: mut ref i64 = bth_conn_sc_ref(ci);
+  let t: mut ref i64 = addr_ref(BSM_TX);
+  let _ = bsm_random16(s, SM_RAND);                                  // Nai
+  let _ = buf_write_byte(t, 0 as u32, 0x03 as u32);
+  let _ = bsc_f4(sc, SC_PUB, sc, SC_PPUB, s, SM_RAND, bsm_sc_pk_bit(ci), t, 1);   // Cai = f4(PKax, PKbx, Nai, rai)
+  let _ = sm_bs(ci, SM_STATE, SMS_I_SC_PK_WCONF);
+  return bsm_send(ci, 17);
+}

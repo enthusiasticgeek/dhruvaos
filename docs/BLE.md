@@ -65,7 +65,7 @@ not usable on this bare-metal target).
 | ATT server: MTU exchange, Find Information, Find By Type Value, Read By Type, Read, Read Blob, Read By Group Type, Write Request/Command, notifications, indications + confirmation, permission and encryption checks | done 2026-12-12 |
 | GATT client: MTU, full discovery (16- and 128-bit UUIDs, CCCDs), read incl. long values, write, write without response, subscribe, notifications/indications | done 2026-12-12 |
 | SMP legacy pairing: Just Works, Passkey Entry (MITM), STK encryption, LTK/EDIV/Rand distribution both ways, bonds, re-encryption with a bond, Security Request, Pairing Failed reasons | done 2026-12-12; bonds persist across reboots (`ble bonds persist on`, QEMU-tested) |
-| SMP LE Secure Connections: Just Works, Numeric Comparison; P-256 ECDH with peer-key validation (CVE-2018-5383), f4/f5/f6/g2, DHKey checks, LTK from f5, SC bonds (EDIV 0, looked up by address) | done 2026-12-12 (`bth_smp_sc.vani`); SC Passkey Entry **todo** (such pairings use legacy passkey) |
+| SMP LE Secure Connections: Just Works, Numeric Comparison; P-256 ECDH with peer-key validation (CVE-2018-5383), f4/f5/f6/g2, DHKey checks, LTK from f5, SC bonds (EDIV 0, looked up by address) | done 2026-12-12 (`bth_smp_sc.vani`), incl. SC Passkey Entry (20 commitment rounds, one per passkey bit; the passkey as r in the DHKey checks). f4/f5/f6/g2 match the spec's sample data; the passkey round protocol is verified in loopback only (both sides share this code), so a phone pairing is its first independent check |
 | Privacy: our IRK, resolvable private addresses for advertising (new one per advertising set), Identity Information / Identity Address distribution both ways (legacy and SC), bonds keyed by identity, peers at an RPA resolved through their IRK | done 2026-12-12 (`bth_priv.vani`); central-side RPA (we connect from our public address) and the controller's resolving list **todo** |
 
 ## Profiles and services
@@ -120,7 +120,7 @@ whole host against itself through the virtual controller
 connecting to that address creates two linked connections, one where the
 kernel is central and one where it is peripheral; ACL data sent on one is
 delivered on the other; LE_Start_Encryption raises the LTK request on the
-other side and compares the keys, as two real controllers would. 58
+other side and compares the keys, as two real controllers would. 62
 checks:
 
 - SMP c1 and s1 against the specification's sample data
@@ -136,8 +136,9 @@ checks:
 - Secure Connections: f4/f5/f6/g2 and P-256 against the spec's sample
   data; Just Works; re-encryption from the SC bond; Numeric Comparison
   (both sides the same 6-digit value, authenticated); Numeric Comparison
-  without the user's confirmation failing (0x0C); an off-curve public key
-  refused (DHKey Check Failed)
+  without the user's confirmation failing (0x0C); Passkey Entry (20
+  rounds, authenticated); a wrong passkey failing a round's commitment
+  (0x04); an off-curve public key refused (DHKey Check Failed)
 - HID over GATT: the Report Map refused unencrypted -> pairing -> map read
   and classified as a keyboard -> a key press and release reach the HID
   input queue
