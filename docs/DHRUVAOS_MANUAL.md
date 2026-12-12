@@ -453,7 +453,7 @@ bytes lost to a full 16-byte UART FIFO), and `tasks` prints `lock misuse:
 bad unlocks N` (mutex unlocks refused because the caller did not own the
 mutex; non-zero means a locking bug).
 
-### WiFi receive diagnostics and network upload (2026-12-11)
+### WiFi and BLE diagnostics, network upload (2026-12-11, 12-12)
 
 All of these are off or read-only by default. Background and measurements:
 `WIFI_RX_DIAGNOSIS_2026_12_11.md`.
@@ -466,6 +466,8 @@ All of these are off or read-only by default. Background and measurements:
 | `wifi maxrate` | `wifi maxrate [<1-54 Mb/s>\|off]` | Highest rate the board offers in its Association Request, applied from the next join (`wifi drop` then `wifi join`). The AP's basic rates are always kept. No argument prints the setting; `off` removes the limit. Not persisted across reboot. |
 | `wifi autojoin` | `wifi autojoin [on\|off]` | Join WiFi at boot (2026-12-12). On (the default) the board joins by itself a few seconds after the USB probe finds the radio, when an SSID is configured (`critconfig set wifi_ssid ...`), and re-joins with backoff (5 s up to 5 min) if the link drops. `off` is stored in the critical config store and also stops automatic re-joins right away (until the next `wifi join`). No argument prints both states. |
 | `wifi rxhw` | `wifi rxhw on\|off` | Chip RX decryption (prints the resulting SECCFG register). Off: every frame is decrypted in software (slower), so the chip cannot discard a frame unseen. Default on; a reboot restores it. |
+| `ble loop` | `ble loop [small]` | BLE host self-test (2026-12-12): the whole stack (GAP, L2CAP, ATT/GATT client and server, Nordic UART Service, SMP legacy pairing, bonds) runs against itself through a virtual controller, no radio needed; 32 PASS/FAIL lines and a RESULT line. `small`: the controller reports 27-byte ACL buffers (as the real dongle), so larger PDUs are fragmented. Details: `BLE.md`. |
+| `ble host` | `ble host` | State of the new BLE host: transport, own address, ACL buffer size and credits, packet counters, open connections (role, peer, MTU, encryption). |
 | `kernelupload net` | `kernelupload net [port]` | Default port 4433. Receive a signed kernel image over TLS into the inactive slot. Since 2026-12-11 a dropped connection keeps the bytes already written: the board listens again (up to 3 times, 90 s each) and a resume-capable uploader (header flag bit 1, the default in `test/kernel_upload_net.py`; `--no-resume` turns it off) is told `AT <offset>` and sends only the rest. The commit still re-reads the whole slot and checks the signed digest. Uploaders without the flag start from zero as before. |
 | `kernelupload netresume` | `kernelupload netresume [on\|off]` | Off-switch for the resume above (no argument prints the setting). Off: a dropped connection ends the upload as before. Default on. |
 

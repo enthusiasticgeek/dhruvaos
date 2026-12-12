@@ -1,0 +1,444 @@
+// ===================================================================
+// Virtual BLE controller (2026-12-12) -- a software stand-in for the
+// radio below HCI, so the whole host stack above it (GAP, L2CAP, ATT,
+// GATT, SMP, profiles) runs end to end without Bluetooth hardware
+// (QEMU has none). It speaks real HCI: the host sends the same command
+// and ACL packets it sends to the USB dongle and gets the same events
+// back (Core spec v5.3 Vol 4 Part E).
+//
+// Loopback: the controller advertises with its own address when asked
+// to; an LE_Create_Connection to that same address creates TWO linked
+// connections -- one where the host is central, one where it is
+// peripheral -- and every ACL packet sent on one handle is delivered on
+// the other. One host instance therefore talks to itself through every
+// layer, with both roles exercised. Encryption: LE_Start_Encryption on
+// the central handle raises LE Long Term Key Request on the peripheral
+// handle; the host's reply is compared with the central's key and both
+// sides get Encryption Change (equal) or the link drops with MIC
+// failure (different), as two real controllers would.
+//
+// Not modelled: radio timing, connection-parameter updates, channel
+// selection, packet loss (loss is exercised by the TCP/WiFi path, not
+// here). Events are queued in a fixed ring; overflow is counted.
+// ===================================================================
+
+const VCTL_QN: i64 = 24;            // ring slots
+const VCTL_QSZ: i64 = 272;          // per slot: +0 kind u32, +4 len u32, +8 data (<=264)
+static VCTL_Q: [u8; 6528];          // 24 * 272
+
+// VCTL_ST layout
+const VC_ADV_ON: i64 = 0;
+const VC_SCAN_ON: i64 = 4;
+const VC_ADDR: i64 = 8;             // 6 bytes, own (= advertised) address
+const VC_CONNECTED: i64 = 16;       // 1 = the loopback pair exists
+const VC_H_C: i64 = 20;             // central-side handle
+const VC_H_P: i64 = 24;             // peripheral-side handle
+const VC_HEAD: i64 = 28;
+const VC_TAIL: i64 = 32;
+const VC_DROPS: i64 = 36;
+const VC_ENC_PEND: i64 = 40;        // 1 = central asked to encrypt, waiting for the peripheral host's LTK
+const VC_LTK: i64 = 44;             // 16 bytes, the central's key
+const VC_ADV_LEN: i64 = 60;
+const VC_ADV: i64 = 64;             // 31 bytes advertising data
+const VC_SRSP_LEN: i64 = 96;
+const VC_SRSP: i64 = 100;           // 31 bytes scan response data
+const VC_CREATE_PEND: i64 = 132;    // 1 = LE_Create_Connection outstanding (no matching advertiser)
+const VC_ENC_C: i64 = 136;          // central side encrypted
+const VC_ENC_P: i64 = 140;
+const VC_ACL_FWD: i64 = 144;        // ACL packets forwarded (diagnostics)
+const VC_CMDS: i64 = 148;           // commands handled
+static VCTL_ST: [u8; 160];
+
+fn vctl_st() -> mut ref i64 { return addr_ref(VCTL_ST); }
+fn vctl_get(off: i64) -> u32 { return buf_read_u32_le(vctl_st(), off); }
+fn vctl_set(off: i64, v: u32) -> i64 { return buf_write_u32_le(vctl_st(), off, v); }
+
+fn vctl_reset_state() -> i64 {
+  let st: mut ref i64 = vctl_st();
+  let i: i64 = 0;
+  while i < 160 { let _ = buf_write_byte(st, i as u32, 0 as u32); i = i + 1; }
+  // a fixed address, reported as the controller's public address
+  let _ = buf_write_byte(st, (VC_ADDR + 0) as u32, 0x5A as u32);
+  let _ = buf_write_byte(st, (VC_ADDR + 1) as u32, 0x4E as u32);
+  let _ = buf_write_byte(st, (VC_ADDR + 2) as u32, 0x41 as u32);
+  let _ = buf_write_byte(st, (VC_ADDR + 3) as u32, 0x56 as u32);
+  let _ = buf_write_byte(st, (VC_ADDR + 4) as u32, 0x48 as u32);
+  let _ = buf_write_byte(st, (VC_ADDR + 5) as u32, 0xC4 as u32);
+  let _ = vctl_set(VC_H_C, 0x0040 as u32);
+  let _ = vctl_set(VC_H_P, 0x0041 as u32);
+  return 0;
+}
+
+// ---- event/ACL ring ---------------------------------------------------
+fn vctl_slot(i: u32) -> i64 { return VCTL_Q + ((i as i64) % VCTL_QN) * VCTL_QSZ; }
+
+// Reserve the next slot; returns its data address (0 = full, counted).
+fn vctl_q_begin(kind: u32, n: i64) -> i64 {
+  let head: u32 = vctl_get(VC_HEAD);
+  let tail: u32 = vctl_get(VC_TAIL);
+  if (wrapping_sub(tail, head) >= (VCTL_QN as u32)) || (n > 264) {
+    let _ = vctl_set(VC_DROPS, vctl_get(VC_DROPS) + (1 as u32));
+    return 0;
+  }
+  let s: i64 = vctl_slot(tail);
+  let _ = mmio_write_u32(s, kind);
+  let _ = mmio_write_u32(s + 4, n as u32);
+  return s + 8;
+}
+fn vctl_q_commit() -> i64 { return vctl_set(VC_TAIL, wrapping_add(vctl_get(VC_TAIL), 1 as u32)); }
+
+// Copies the oldest packet out; returns its length (0 = empty) and its
+// kind (1 event, 2 ACL) through kind_out[0].
+fn vctl_rx(out: mut ref i64, cap: i64, kind_out: mut ref i64) -> i64 {
+  let head: u32 = vctl_get(VC_HEAD);
+  if head == vctl_get(VC_TAIL) { return 0; }
+  let s: i64 = vctl_slot(head);
+  let kind: u32 = mmio_read_u32(s);
+  let n: i64 = mmio_read_u32(s + 4) as i64;
+  let m: i64 = if n > cap { cap } else { n };
+  let src: mut ref i64 = addr_ref(s + 8);
+  let i: i64 = 0;
+  while i < m { let _ = buf_write_byte(out, i as u32, buf_read_byte(src, i as u32)); i = i + 1; }
+  let _ = buf_write_u32_le(kind_out, 0, kind);
+  let _ = vctl_set(VC_HEAD, wrapping_add(head, 1 as u32));
+  return m;
+}
+
+// ---- event builders ---------------------------------------------------
+fn vctl_ev_cc(opcode: u32, status: u32, extra: mut ref i64, extra_len: i64) -> i64 {
+  let d: i64 = vctl_q_begin(1 as u32, 6 + extra_len);
+  if d == 0 { return 0 - 1; }
+  let b: mut ref i64 = addr_ref(d);
+  let _ = buf_write_byte(b, 0 as u32, 0x0E as u32);              // Command Complete
+  let _ = buf_write_byte(b, 1 as u32, (4 + extra_len) as u32);
+  let _ = buf_write_byte(b, 2 as u32, 1 as u32);                 // Num_HCI_Command_Packets
+  let _ = buf_write_u16_le(b, 3, opcode);
+  let _ = buf_write_byte(b, 5 as u32, status);
+  let i: i64 = 0;
+  while i < extra_len { let _ = buf_write_byte(b, (6 + i) as u32, buf_read_byte(extra, i as u32)); i = i + 1; }
+  return vctl_q_commit();
+}
+fn vctl_ev_cc0(opcode: u32, status: u32) -> i64 {
+  let none: mut ref i64 = addr_ref(VCTL_TMP);
+  return vctl_ev_cc(opcode, status, none, 0);
+}
+fn vctl_ev_cs(opcode: u32, status: u32) -> i64 {
+  let d: i64 = vctl_q_begin(1 as u32, 6);
+  if d == 0 { return 0 - 1; }
+  let b: mut ref i64 = addr_ref(d);
+  let _ = buf_write_byte(b, 0 as u32, 0x0F as u32);              // Command Status
+  let _ = buf_write_byte(b, 1 as u32, 4 as u32);
+  let _ = buf_write_byte(b, 2 as u32, status);
+  let _ = buf_write_byte(b, 3 as u32, 1 as u32);
+  let _ = buf_write_u16_le(b, 4, opcode);
+  return vctl_q_commit();
+}
+// LE Connection Complete (subevent 0x01)
+fn vctl_ev_conn_complete(status: u32, handle: u32, role: u32) -> i64 {
+  let d: i64 = vctl_q_begin(1 as u32, 21);
+  if d == 0 { return 0 - 1; }
+  let b: mut ref i64 = addr_ref(d);
+  let st: mut ref i64 = vctl_st();
+  let _ = buf_write_byte(b, 0 as u32, 0x3E as u32);
+  let _ = buf_write_byte(b, 1 as u32, 19 as u32);
+  let _ = buf_write_byte(b, 2 as u32, 0x01 as u32);
+  let _ = buf_write_byte(b, 3 as u32, status);
+  let _ = buf_write_u16_le(b, 4, handle);
+  let _ = buf_write_byte(b, 6 as u32, role);
+  let _ = buf_write_byte(b, 7 as u32, 0 as u32);                 // peer address type: public (the host advertises and connects with its public address; SMP's c1 mixes both types in)
+  let i: i64 = 0;
+  while i < 6 { let _ = buf_write_byte(b, (8 + i) as u32, buf_read_byte(st, (VC_ADDR + i) as u32)); i = i + 1; }
+  let _ = buf_write_u16_le(b, 14, 24 as u32);                    // interval 30 ms
+  let _ = buf_write_u16_le(b, 16, 0 as u32);                     // latency
+  let _ = buf_write_u16_le(b, 18, 400 as u32);                   // supervision timeout 4 s
+  let _ = buf_write_byte(b, 20 as u32, 0 as u32);                // clock accuracy
+  return vctl_q_commit();
+}
+fn vctl_ev_disconn(handle: u32, reason: u32) -> i64 {
+  let d: i64 = vctl_q_begin(1 as u32, 6);
+  if d == 0 { return 0 - 1; }
+  let b: mut ref i64 = addr_ref(d);
+  let _ = buf_write_byte(b, 0 as u32, 0x05 as u32);
+  let _ = buf_write_byte(b, 1 as u32, 4 as u32);
+  let _ = buf_write_byte(b, 2 as u32, 0 as u32);
+  let _ = buf_write_u16_le(b, 3, handle);
+  let _ = buf_write_byte(b, 5 as u32, reason);
+  return vctl_q_commit();
+}
+fn vctl_ev_enc_change(status: u32, handle: u32, on: u32) -> i64 {
+  let d: i64 = vctl_q_begin(1 as u32, 6);
+  if d == 0 { return 0 - 1; }
+  let b: mut ref i64 = addr_ref(d);
+  let _ = buf_write_byte(b, 0 as u32, 0x08 as u32);
+  let _ = buf_write_byte(b, 1 as u32, 4 as u32);
+  let _ = buf_write_byte(b, 2 as u32, status);
+  let _ = buf_write_u16_le(b, 3, handle);
+  let _ = buf_write_byte(b, 5 as u32, on);
+  return vctl_q_commit();
+}
+fn vctl_ev_nocp(handle: u32) -> i64 {
+  let d: i64 = vctl_q_begin(1 as u32, 7);
+  if d == 0 { return 0 - 1; }
+  let b: mut ref i64 = addr_ref(d);
+  let _ = buf_write_byte(b, 0 as u32, 0x13 as u32);              // Number Of Completed Packets
+  let _ = buf_write_byte(b, 1 as u32, 5 as u32);
+  let _ = buf_write_byte(b, 2 as u32, 1 as u32);
+  let _ = buf_write_u16_le(b, 3, handle);
+  let _ = buf_write_u16_le(b, 5, 1 as u32);
+  return vctl_q_commit();
+}
+// LE Long Term Key Request (subevent 0x05)
+fn vctl_ev_ltk_req(handle: u32, rand_ediv: mut ref i64) -> i64 {
+  let d: i64 = vctl_q_begin(1 as u32, 15);
+  if d == 0 { return 0 - 1; }
+  let b: mut ref i64 = addr_ref(d);
+  let _ = buf_write_byte(b, 0 as u32, 0x3E as u32);
+  let _ = buf_write_byte(b, 1 as u32, 13 as u32);
+  let _ = buf_write_byte(b, 2 as u32, 0x05 as u32);
+  let _ = buf_write_u16_le(b, 3, handle);
+  let i: i64 = 0;
+  while i < 10 { let _ = buf_write_byte(b, (5 + i) as u32, buf_read_byte(rand_ediv, i as u32)); i = i + 1; }
+  return vctl_q_commit();
+}
+// LE Advertising Report (subevent 0x02), one report: our own advertising
+fn vctl_ev_adv_report(evtype: u32, data_off: i64, data_len: i64) -> i64 {
+  let d: i64 = vctl_q_begin(1 as u32, 13 + data_len);
+  if d == 0 { return 0 - 1; }
+  let b: mut ref i64 = addr_ref(d);
+  let st: mut ref i64 = vctl_st();
+  let _ = buf_write_byte(b, 0 as u32, 0x3E as u32);
+  let _ = buf_write_byte(b, 1 as u32, (11 + data_len) as u32);
+  let _ = buf_write_byte(b, 2 as u32, 0x02 as u32);
+  let _ = buf_write_byte(b, 3 as u32, 1 as u32);                 // one report
+  let _ = buf_write_byte(b, 4 as u32, evtype);                   // 0 ADV_IND, 4 SCAN_RSP
+  let _ = buf_write_byte(b, 5 as u32, 0 as u32);                 // public address
+  let i: i64 = 0;
+  while i < 6 { let _ = buf_write_byte(b, (6 + i) as u32, buf_read_byte(st, (VC_ADDR + i) as u32)); i = i + 1; }
+  let _ = buf_write_byte(b, 12 as u32, data_len as u32);
+  let j: i64 = 0;
+  while j < data_len { let _ = buf_write_byte(b, (13 + j) as u32, buf_read_byte(st, (data_off + j) as u32)); j = j + 1; }
+  // RSSI byte would follow; real reports carry it after the data
+  return vctl_q_commit();
+}
+
+static VCTL_TMP: [u8; 32];
+// 1 = report a small controller (27-byte ACL buffers, 2 of them), like the
+// real BT 4.0 dongle: exercises fragmentation, reassembly and credit waits
+static VCTL_SMALL: [u8; 4];
+fn vctl_set_small(on: u32) -> i64 { return mmio_write_u32(VCTL_SMALL, on); }
+
+fn vctl_create_pair() -> i64 {
+  let _ = vctl_set(VC_CONNECTED, 1 as u32);
+  let _ = vctl_set(VC_ADV_ON, 0 as u32);                        // a connectable advertiser stops on connect
+  let _ = vctl_set(VC_ENC_C, 0 as u32);
+  let _ = vctl_set(VC_ENC_P, 0 as u32);
+  let _ = vctl_ev_conn_complete(0 as u32, vctl_get(VC_H_C), 0 as u32);   // we are central
+  return vctl_ev_conn_complete(0 as u32, vctl_get(VC_H_P), 1 as u32);    // we are peripheral
+}
+
+fn vctl_drop_pair(reason_c: u32, reason_p: u32) -> i64 {
+  if vctl_get(VC_CONNECTED) != (1 as u32) { return 0; }
+  let _ = vctl_set(VC_CONNECTED, 0 as u32);
+  let _ = vctl_set(VC_ENC_PEND, 0 as u32);
+  let _ = vctl_ev_disconn(vctl_get(VC_H_C), reason_c);
+  return vctl_ev_disconn(vctl_get(VC_H_P), reason_p);
+}
+
+fn vctl_other(h: u32) -> u32 {
+  if h == vctl_get(VC_H_C) { return vctl_get(VC_H_P); }
+  if h == vctl_get(VC_H_P) { return vctl_get(VC_H_C); }
+  return 0xFFFF as u32;
+}
+
+// AES-128 per the HCI LE_Encrypt convention: key and data least
+// significant octet first on the wire, AES itself most significant first.
+static VCTL_AK: [u8; 16];
+static VCTL_AD: [u8; 16];
+static VCTL_AO: [u8; 16];
+fn vctl_le_encrypt(p: mut ref i64, out: mut ref i64) -> i64 {
+  let k: mut ref i64 = addr_ref(VCTL_AK);
+  let d: mut ref i64 = addr_ref(VCTL_AD);
+  let o: mut ref i64 = addr_ref(VCTL_AO);
+  let i: i64 = 0;
+  while i < 16 {
+    let _ = buf_write_byte(k, i as u32, buf_read_byte(p, (3 + 15 - i) as u32));
+    let _ = buf_write_byte(d, i as u32, buf_read_byte(p, (3 + 16 + 15 - i) as u32));
+    i = i + 1;
+  }
+  let _ = bth_aes(k, d, o);
+  let j: i64 = 0;
+  while j < 16 { let _ = buf_write_byte(out, j as u32, buf_read_byte(o, (15 - j) as u32)); j = j + 1; }
+  return 0;
+}
+
+// One HCI command packet from the host: [opcode u16][plen u8][params].
+fn vctl_cmd(p: mut ref i64, n: i64) -> i64 {
+  if n < 3 { return 0 - 1; }
+  let _ = vctl_set(VC_CMDS, vctl_get(VC_CMDS) + (1 as u32));
+  let op: u32 = buf_read_u16_le(p, 0);
+  let st: mut ref i64 = vctl_st();
+  let r: mut ref i64 = addr_ref(VCTL_TMP);
+  if op == (0x0C03 as u32) {                    // Reset
+    let _ = vctl_reset_state();
+    return vctl_ev_cc0(op, 0 as u32);
+  }
+  if (op == (0x0C01 as u32)) || (op == (0x2001 as u32)) || (op == (0x2006 as u32)) || (op == (0x200B as u32)) || (op == (0x0C63 as u32)) {
+    return vctl_ev_cc0(op, 0 as u32);           // event masks, adv/scan parameters
+  }
+  if op == (0x1009 as u32) {                    // Read_BD_ADDR
+    let i: i64 = 0;
+    while i < 6 { let _ = buf_write_byte(r, i as u32, buf_read_byte(st, (VC_ADDR + i) as u32)); i = i + 1; }
+    return vctl_ev_cc(op, 0 as u32, r, 6);
+  }
+  if op == (0x1001 as u32) {                    // Read_Local_Version_Information
+    let _ = buf_write_byte(r, 0 as u32, 9 as u32);               // HCI 5.0
+    let _ = buf_write_u16_le(r, 1, 0 as u32);
+    let _ = buf_write_byte(r, 3 as u32, 9 as u32);
+    let _ = buf_write_u16_le(r, 4, 0xFFFF as u32);               // manufacturer: none (virtual)
+    let _ = buf_write_u16_le(r, 6, 0 as u32);
+    return vctl_ev_cc(op, 0 as u32, r, 8);
+  }
+  if op == (0x2002 as u32) {                    // LE_Read_Buffer_Size
+    let small: bool = mmio_read_u32(VCTL_SMALL) == (1 as u32);
+    let _ = buf_write_u16_le(r, 0, if small { 27 as u32 } else { 251 as u32 });
+    let _ = buf_write_byte(r, 2 as u32, if small { 2 as u32 } else { 8 as u32 });
+    return vctl_ev_cc(op, 0 as u32, r, 3);
+  }
+  if op == (0x2003 as u32) {                    // LE_Read_Local_Supported_Features
+    let i: i64 = 0;
+    while i < 8 { let _ = buf_write_byte(r, i as u32, 0 as u32); i = i + 1; }
+    let _ = buf_write_byte(r, 0 as u32, 0x21 as u32);            // LE encryption, data length extension
+    return vctl_ev_cc(op, 0 as u32, r, 8);
+  }
+  if op == (0x2018 as u32) {                    // LE_Rand
+    let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), r, 8);
+    return vctl_ev_cc(op, 0 as u32, r, 8);
+  }
+  if op == (0x2017 as u32) {                    // LE_Encrypt
+    if n < 35 { return vctl_ev_cc0(op, 0x12 as u32); }
+    let _ = vctl_le_encrypt(p, r);
+    return vctl_ev_cc(op, 0 as u32, r, 16);
+  }
+  if (op == (0x2008 as u32)) || (op == (0x2009 as u32)) {        // LE_Set_Advertising / Scan_Response_Data
+    let dl: i64 = buf_read_byte(p, 3 as u32) as i64;
+    let len_off: i64 = if op == (0x2008 as u32) { VC_ADV_LEN } else { VC_SRSP_LEN };
+    let dat_off: i64 = if op == (0x2008 as u32) { VC_ADV } else { VC_SRSP };
+    let m: i64 = if dl > 31 { 31 } else { dl };
+    let _ = vctl_set(len_off, m as u32);
+    let i: i64 = 0;
+    while i < m { let _ = buf_write_byte(st, (dat_off + i) as u32, buf_read_byte(p, (4 + i) as u32)); i = i + 1; }
+    return vctl_ev_cc0(op, 0 as u32);
+  }
+  if op == (0x200A as u32) {                    // LE_Set_Advertising_Enable
+    let on: u32 = buf_read_byte(p, 3 as u32);
+    if (on == (1 as u32)) && (vctl_get(VC_CONNECTED) == (1 as u32)) { return vctl_ev_cc0(op, 0x0C as u32); }  // command disallowed: one link in this model
+    let _ = vctl_set(VC_ADV_ON, on);
+    let _ = vctl_ev_cc0(op, 0 as u32);
+    if (on == (1 as u32)) && (vctl_get(VC_CREATE_PEND) == (1 as u32)) {
+      let _ = vctl_set(VC_CREATE_PEND, 0 as u32);
+      return vctl_create_pair();
+    }
+    return 0;
+  }
+  if op == (0x200C as u32) {                    // LE_Set_Scan_Enable
+    let on: u32 = buf_read_byte(p, 3 as u32);
+    let _ = vctl_set(VC_SCAN_ON, on);
+    let _ = vctl_ev_cc0(op, 0 as u32);
+    if (on == (1 as u32)) && (vctl_get(VC_ADV_ON) == (1 as u32)) {
+      let _ = vctl_ev_adv_report(0 as u32, VC_ADV, vctl_get(VC_ADV_LEN) as i64);
+      if vctl_get(VC_SRSP_LEN) != (0 as u32) { let _ = vctl_ev_adv_report(4 as u32, VC_SRSP, vctl_get(VC_SRSP_LEN) as i64); }
+    }
+    return 0;
+  }
+  if op == (0x200D as u32) {                    // LE_Create_Connection
+    if vctl_get(VC_CONNECTED) == (1 as u32) { return vctl_ev_cs(op, 0x0C as u32); }
+    // peer address at params +6 (scan interval 2, window 2, filter 1, peer type 1)
+    let same: bool = true;
+    let i: i64 = 0;
+    while i < 6 {
+      if buf_read_byte(p, (3 + 6 + i) as u32) != buf_read_byte(st, (VC_ADDR + i) as u32) { same = false; }
+      i = i + 1;
+    }
+    let _ = vctl_ev_cs(op, 0 as u32);
+    if same && (vctl_get(VC_ADV_ON) == (1 as u32)) { return vctl_create_pair(); }
+    let _ = vctl_set(VC_CREATE_PEND, if same { 1 as u32 } else { 2 as u32 });
+    return 0;
+  }
+  if op == (0x200E as u32) {                    // LE_Create_Connection_Cancel
+    if vctl_get(VC_CREATE_PEND) == (0 as u32) { return vctl_ev_cc0(op, 0x0C as u32); }
+    let _ = vctl_set(VC_CREATE_PEND, 0 as u32);
+    let _ = vctl_ev_cc0(op, 0 as u32);
+    return vctl_ev_conn_complete(0x02 as u32, 0 as u32, 0 as u32);   // Unknown Connection Identifier
+  }
+  if op == (0x0406 as u32) {                    // Disconnect
+    let h: u32 = buf_read_u16_le(p, 3) & (0x0FFF as u32);
+    let reason: u32 = buf_read_byte(p, 5 as u32);
+    if (vctl_get(VC_CONNECTED) != (1 as u32)) || (vctl_other(h) == (0xFFFF as u32)) { return vctl_ev_cs(op, 0x02 as u32); }
+    let _ = vctl_ev_cs(op, 0 as u32);
+    // the initiator sees "local host terminated", the peer the given reason
+    if h == vctl_get(VC_H_C) { return vctl_drop_pair(0x16 as u32, reason); }
+    return vctl_drop_pair(reason, 0x16 as u32);
+  }
+  if op == (0x2019 as u32) {                    // LE_Start_Encryption (central only)
+    let h: u32 = buf_read_u16_le(p, 3) & (0x0FFF as u32);
+    if (vctl_get(VC_CONNECTED) != (1 as u32)) || (h != vctl_get(VC_H_C)) { return vctl_ev_cs(op, 0x0C as u32); }
+    let i: i64 = 0;
+    while i < 16 { let _ = buf_write_byte(st, (VC_LTK + i) as u32, buf_read_byte(p, (3 + 12 + i) as u32)); i = i + 1; }
+    let _ = vctl_set(VC_ENC_PEND, 1 as u32);
+    let _ = vctl_ev_cs(op, 0 as u32);
+    let re: mut ref i64 = addr_ref(VCTL_TMP);
+    let j: i64 = 0;
+    while j < 10 { let _ = buf_write_byte(re, j as u32, buf_read_byte(p, (3 + 2 + j) as u32)); j = j + 1; }   // Rand(8) + EDIV(2)
+    return vctl_ev_ltk_req(vctl_get(VC_H_P), re);
+  }
+  if (op == (0x201A as u32)) || (op == (0x201B as u32)) {        // LE_LTK_Request (Negative) Reply
+    let h: u32 = buf_read_u16_le(p, 3) & (0x0FFF as u32);
+    let _ = buf_write_u16_le(r, 0, h);
+    let _ = vctl_ev_cc(op, 0 as u32, r, 2);
+    if (vctl_get(VC_ENC_PEND) != (1 as u32)) || (h != vctl_get(VC_H_P)) { return 0; }
+    let _ = vctl_set(VC_ENC_PEND, 0 as u32);
+    if op == (0x201B as u32) {
+      return vctl_ev_enc_change(0x06 as u32, vctl_get(VC_H_C), 0 as u32);   // PIN or Key Missing
+    }
+    let same: bool = true;
+    let i: i64 = 0;
+    while i < 16 {
+      if buf_read_byte(p, (3 + 2 + i) as u32) != buf_read_byte(st, (VC_LTK + i) as u32) { same = false; }
+      i = i + 1;
+    }
+    if !same { return vctl_drop_pair(0x3D as u32, 0x3D as u32); }          // MIC failure
+    let _ = vctl_set(VC_ENC_C, 1 as u32);
+    let _ = vctl_set(VC_ENC_P, 1 as u32);
+    let _ = vctl_ev_enc_change(0 as u32, vctl_get(VC_H_C), 1 as u32);
+    return vctl_ev_enc_change(0 as u32, vctl_get(VC_H_P), 1 as u32);
+  }
+  return vctl_ev_cc0(op, 0x01 as u32);           // Unknown HCI Command
+}
+
+// One ACL packet from the host: [handle+flags u16][len u16][data].
+fn vctl_acl(p: mut ref i64, n: i64) -> i64 {
+  if n < 4 { return 0 - 1; }
+  let hf: u32 = buf_read_u16_le(p, 0);
+  let h: u32 = hf & (0x0FFF as u32);
+  let pb: u32 = (hf >> (12 as u32)) & (3 as u32);
+  let dl: i64 = buf_read_u16_le(p, 2) as i64;
+  if (dl + 4) > n { return 0 - 1; }
+  if vctl_get(VC_CONNECTED) != (1 as u32) { return 0 - 1; }
+  let dst_h: u32 = vctl_other(h);
+  if dst_h == (0xFFFF as u32) { return 0 - 1; }
+  let d: i64 = vctl_q_begin(2 as u32, 4 + dl);
+  if d == 0 { return 0 - 1; }
+  let b: mut ref i64 = addr_ref(d);
+  // host->controller PB 00 (first, non-flushable) arrives as 10 (first, flushable)
+  let pb_out: u32 = if pb == (1 as u32) { 1 as u32 } else { 2 as u32 };
+  let _ = buf_write_u16_le(b, 0, dst_h | (pb_out << (12 as u32)));
+  let _ = buf_write_u16_le(b, 2, dl as u32);
+  let i: i64 = 0;
+  while i < dl { let _ = buf_write_byte(b, (4 + i) as u32, buf_read_byte(p, (4 + i) as u32)); i = i + 1; }
+  let _ = vctl_q_commit();
+  let _ = vctl_set(VC_ACL_FWD, vctl_get(VC_ACL_FWD) + (1 as u32));
+  return vctl_ev_nocp(h);
+}
+
+fn vctl_drops() -> u32 { return vctl_get(VC_DROPS); }
+fn vctl_acl_forwarded() -> u32 { return vctl_get(VC_ACL_FWD); }

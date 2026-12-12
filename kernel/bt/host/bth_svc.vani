@@ -1,0 +1,163 @@
+// ===================================================================
+// Local GATT services and application callbacks (2026-12-12).
+//
+//   0x1800 GAP           Device Name (read), Appearance (read)
+//   0x1801 GATT          Service Changed (indicate)
+//   0x180A Device Info   Manufacturer, Model, Firmware Revision (read)
+//   0x180F Battery       Battery Level (read, notify)
+//   NUS                  Nordic UART Service 6E400001-B5A3-F393-E0A9-E50E24DCCA9E
+//                        RX 6E400002 (write, write without response)
+//                        TX 6E400003 (notify)
+//
+// NUS ("serial over BLE"): bytes a client writes to RX arrive in the
+// server ring; with echo on (the loopback test) they are sent straight
+// back as TX notifications. As a client, TX notifications from the peer
+// land in the client ring. Sensitive traffic over NUS must be protected
+// end to end (BLE link encryption alone is not trusted -- see
+// docs/BLE.md); this layer only moves bytes.
+// ===================================================================
+
+// UUIDs, little-endian as on the wire
+static BSV_NUS_SVC: [u8; 16] = [0x9E, 0xCA, 0xDC, 0x24, 0x0E, 0xE5, 0xA9, 0xE0,
+                                 0x93, 0xF3, 0xA3, 0xB5, 0x01, 0x00, 0x40, 0x6E];
+static BSV_NUS_RX: [u8; 16] = [0x9E, 0xCA, 0xDC, 0x24, 0x0E, 0xE5, 0xA9, 0xE0,
+                                0x93, 0xF3, 0xA3, 0xB5, 0x02, 0x00, 0x40, 0x6E];
+static BSV_NUS_TX: [u8; 16] = [0x9E, 0xCA, 0xDC, 0x24, 0x0E, 0xE5, 0xA9, 0xE0,
+                                0x93, 0xF3, 0xA3, 0xB5, 0x03, 0x00, 0x40, 0x6E];
+
+// handles + modes
+const BSV_H_NAME: i64 = 0;
+const BSV_H_APPEAR: i64 = 4;
+const BSV_H_SVC_CHG: i64 = 8;
+const BSV_H_MFR: i64 = 12;
+const BSV_H_MODEL: i64 = 16;
+const BSV_H_FW: i64 = 20;
+const BSV_H_BATT: i64 = 24;
+const BSV_H_NUS_RX: i64 = 28;
+const BSV_H_NUS_TX: i64 = 32;
+const BSV_ECHO: i64 = 36;           // 1 = NUS server echoes what it receives
+const BSV_CLI_TX_H: i64 = 40;       // peer's NUS TX value handle (client side)
+const BSV_LASTN_H: i64 = 44;        // last notification: handle
+const BSV_LASTN_LEN: i64 = 48;
+const BSV_SRV_HEAD: i64 = 52;       // server ring (bytes written to our RX)
+const BSV_SRV_TAIL: i64 = 56;
+const BSV_CLI_HEAD: i64 = 60;       // client ring (peer's TX notifications)
+const BSV_CLI_TAIL: i64 = 64;
+const BSV_RING_DROP: i64 = 68;
+const BSV_WRITES: i64 = 72;
+static BSV_ST: [u8; 96];
+static BSV_LASTN: [u8; 256];
+static BSV_SRV_RING: [u8; 1024];
+static BSV_CLI_RING: [u8; 1024];
+static BSV_TMP: [u8; 64];
+
+fn bsv_get(off: i64) -> u32 { return mmio_read_u32(BSV_ST + off); }
+fn bsv_set(off: i64, v: u32) -> i64 { return mmio_write_u32(BSV_ST + off, v); }
+
+fn bsv_str(s: Str) -> i64 {
+  let t: mut ref i64 = addr_ref(BSV_TMP);
+  let n: i64 = str_len_bytes(s);
+  let m: i64 = if n > 64 { 64 } else { n };
+  let i: i64 = 0;
+  while i < m { let _ = buf_write_byte(t, i as u32, str_byte_at(s, i) as u32); i = i + 1; }
+  return m;
+}
+
+// Builds the local database. Returns 0 or the failing step (negative).
+fn bth_svc_register(name: Str) -> i64 {
+  let _ = gdb_reset();
+  let t: mut ref i64 = addr_ref(BSV_TMP);
+  if gdb_add_service16(0x1800 as u32) == (0 as u32) { return 0 - 1; }
+  let nl: i64 = bsv_str(name);
+  let _ = bsv_set(BSV_H_NAME, gdb_add_char16(0x2A00 as u32, 0x02 as u32, GDB_P_READ, t, nl, 32));
+  let _ = buf_write_u16_le(t, 0, 0x0080 as u32);                  // Appearance: Generic Computer
+  let _ = bsv_set(BSV_H_APPEAR, gdb_add_char16(0x2A01 as u32, 0x02 as u32, GDB_P_READ, t, 2, 2));
+  if gdb_add_service16(0x1801 as u32) == (0 as u32) { return 0 - 2; }
+  let _ = buf_write_u16_le(t, 0, 0x0001 as u32);
+  let _ = buf_write_u16_le(t, 2, 0xFFFF as u32);
+  let _ = bsv_set(BSV_H_SVC_CHG, gdb_add_char16(0x2A05 as u32, 0x20 as u32, 0 as u32, t, 4, 4));
+  if gdb_add_service16(0x180A as u32) == (0 as u32) { return 0 - 3; }
+  let ml: i64 = bsv_str("DhruvaOS");
+  let _ = bsv_set(BSV_H_MFR, gdb_add_char16(0x2A29 as u32, 0x02 as u32, GDB_P_READ, t, ml, 32));
+  let mo: i64 = bsv_str("Raspberry Pi 1 B");
+  let _ = bsv_set(BSV_H_MODEL, gdb_add_char16(0x2A24 as u32, 0x02 as u32, GDB_P_READ, t, mo, 32));
+  let fw: i64 = bsv_str("dhruvaos-ble-host-1");
+  let _ = bsv_set(BSV_H_FW, gdb_add_char16(0x2A26 as u32, 0x02 as u32, GDB_P_READ, t, fw, 32));
+  if gdb_add_service16(0x180F as u32) == (0 as u32) { return 0 - 4; }
+  let _ = buf_write_byte(t, 0 as u32, 100 as u32);
+  let _ = bsv_set(BSV_H_BATT, gdb_add_char16(0x2A19 as u32, 0x12 as u32, GDB_P_READ, t, 1, 1));
+  if gdb_add_service128(addr_ref(BSV_NUS_SVC)) == (0 as u32) { return 0 - 5; }
+  let _ = bsv_set(BSV_H_NUS_RX, gdb_add_char128(addr_ref(BSV_NUS_RX), 0x0C as u32, GDB_P_WRITE | GDB_P_WNR | GDB_P_HOOK, t, 0, 244));
+  let _ = bsv_set(BSV_H_NUS_TX, gdb_add_char128(addr_ref(BSV_NUS_TX), 0x10 as u32, 0 as u32, t, 0, 244));
+  let i: i64 = 0;
+  while i <= BSV_H_NUS_TX {           // every handle slot (not the mode words after them)
+    if bsv_get(i) == (0 as u32) { return 0 - 10 - i; }
+    i = i + 4;
+  }
+  return 0;
+}
+
+fn bsv_ring_put(base: i64, head_off: i64, tail_off: i64, src: mut ref i64, off: i64, n: i64) -> i64 {
+  let rb: mut ref i64 = addr_ref(base);
+  let i: i64 = 0;
+  while i < n {
+    let head: u32 = bsv_get(head_off);
+    let tail: u32 = bsv_get(tail_off);
+    if wrapping_sub(tail, head) >= (1024 as u32) { let _ = bsv_set(BSV_RING_DROP, bsv_get(BSV_RING_DROP) + (1 as u32)); return i; }
+    let _ = buf_write_byte(rb, (tail % (1024 as u32)), buf_read_byte(src, (off + i) as u32));
+    let _ = bsv_set(tail_off, wrapping_add(tail, 1 as u32));
+    i = i + 1;
+  }
+  return n;
+}
+fn bsv_ring_get(base: i64, head_off: i64, tail_off: i64, out: mut ref i64, cap: i64) -> i64 {
+  let rb: mut ref i64 = addr_ref(base);
+  let n: i64 = 0;
+  while (n < cap) && (bsv_get(head_off) != bsv_get(tail_off)) {
+    let head: u32 = bsv_get(head_off);
+    let _ = buf_write_byte(out, n as u32, buf_read_byte(rb, head % (1024 as u32)));
+    let _ = bsv_set(head_off, wrapping_add(head, 1 as u32));
+    n = n + 1;
+  }
+  return n;
+}
+fn bsv_srv_read(out: mut ref i64, cap: i64) -> i64 { return bsv_ring_get(BSV_SRV_RING, BSV_SRV_HEAD, BSV_SRV_TAIL, out, cap); }
+fn bsv_cli_read(out: mut ref i64, cap: i64) -> i64 { return bsv_ring_get(BSV_CLI_RING, BSV_CLI_HEAD, BSV_CLI_TAIL, out, cap); }
+
+// a client wrote to one of our hooked values (after it was stored)
+fn bth_app_on_write(ci: i64, h: u32, q: mut ref i64, off: i64, n: i64) -> i64 {
+  let _ = bsv_set(BSV_WRITES, bsv_get(BSV_WRITES) + (1 as u32));
+  if h == bsv_get(BSV_H_NUS_RX) {
+    let _ = bsv_ring_put(BSV_SRV_RING, BSV_SRV_HEAD, BSV_SRV_TAIL, q, off, n);
+    if bsv_get(BSV_ECHO) == (1 as u32) {
+      let txh: u32 = bsv_get(BSV_H_NUS_TX);
+      let m: i64 = if n > (bth_conn_mtu(ci) - 3) { bth_conn_mtu(ci) - 3 } else { n };
+      let _ = gdb_set_value(txh, q, off, m);
+      let _ = gdb_notify(ci, txh, false);
+    }
+  }
+  return 0;
+}
+
+// a server notified/indicated us (client side)
+fn bth_app_on_notify(ci: i64, h: u32, f: mut ref i64, off: i64, n: i64) -> i64 {
+  let m: i64 = if n > 256 { 256 } else { n };
+  let lb: mut ref i64 = addr_ref(BSV_LASTN);
+  let i: i64 = 0;
+  while i < m { let _ = buf_write_byte(lb, i as u32, buf_read_byte(f, (off + i) as u32)); i = i + 1; }
+  let _ = bsv_set(BSV_LASTN_H, h);
+  let _ = bsv_set(BSV_LASTN_LEN, m as u32);
+  if (bsv_get(BSV_CLI_TX_H) != (0 as u32)) && (h == bsv_get(BSV_CLI_TX_H)) {
+    let _ = bsv_ring_put(BSV_CLI_RING, BSV_CLI_HEAD, BSV_CLI_TAIL, f, off, n);
+  }
+  return 0;
+}
+
+fn bsv_battery_set(level: u32, ci: i64) -> i64 {
+  let t: mut ref i64 = addr_ref(BSV_TMP);
+  let _ = buf_write_byte(t, 0 as u32, level);
+  let h: u32 = bsv_get(BSV_H_BATT);
+  let _ = gdb_set_value(h, t, 0, 1);
+  if ci >= 0 { return gdb_notify(ci, h, false); }
+  return 0;
+}

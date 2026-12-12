@@ -1,7 +1,10 @@
 # DhruvaOS Bluetooth Low Energy stack
 
 Status and plan. Started 2026-12-01 with the goal of a full BLE host stack,
-written entirely in vani.
+written entirely in vani. Since 2026-12-12 a new host core
+(`kernel/bt/host/`) runs every layer end to end in QEMU over a virtual
+controller; the older central code (`kernel/bt/central.vani`) still drives
+the real dongle until the new host is verified on it.
 
 ## Hardware
 
@@ -12,49 +15,119 @@ every transfer is a split transaction. A 4.0 controller supports:
 - LE encryption, legacy pairing, and `HCI_LE_Encrypt`, which runs AES-128
   in the controller.
 - LE Secure Connections only if the host does the P-256 ECDH itself.
+- 27-byte LE ACL buffers: everything above that is fragmented by the host.
 
 Plugging the dongle in reboots the board, a power dip. After reboot the
 hub-port re-attach recovery and on-demand scanning keep it stable.
+
+## Host architecture (kernel/bt/host/, 2026-12-12)
+
+| File | Role |
+|---|---|
+| `bth.vani` | Transport switch (virtual / USB), HCI command execution, event handling, connection table (4), ACL reassembly, L2CAP fixed channels (ATT, LE signalling, SMP), fragmentation to the controller's buffer size, credit flow control |
+| `bth_vctl.vani` | Virtual controller below HCI (see Testing) |
+| `bth_gatt_db.vani` | GATT server database and ATT server |
+| `bth_gattc.vani` | ATT receive dispatch, GATT client |
+| `bth_gap.vani` | Advertising, scanning, connect, disconnect |
+| `bth_smp.vani` | Security Manager: legacy pairing, keys, bonds |
+| `bth_svc.vani` | Local services and application callbacks |
+| `bth_loop.vani` | `ble loop`, the end-to-end self-test |
+
+One receive path: `bth_poll()` takes the next packet from the controller
+and routes it (events to GAP/SMP/flow control, ACL through reassembly to
+ATT, signalling or SMP), so traffic of several connections and channels
+interleaves. Nothing below `bth_poll()` waits for anything: handlers send
+(an L2CAP send that needs controller credits reads the controller itself,
+applies only Number Of Completed Packets and keeps the rest for
+`bth_poll()`), and HCI commands an event needs (the LTK reply, starting
+encryption) are deferred to `bth_pump()`, the top-level step. The kernel's
+stack checker proves the call graph acyclic (`#[bounded(N)]` recursion is
+not usable on this bare-metal target).
 
 ## Layers
 
 | Layer | State |
 |---|---|
-| HCI transport (commands, events, ACL over USB splits) | done |
-| GAP central: scan (`ble scan`) | done |
-| GAP central: connect by address + GATT dump + disconnect (`ble connect AA:BB:..`) | done 2026-12-01 (kernel/ble/central.vani) |
-| GAP peripheral: advertising, accepting connections | **todo (phase 1)** |
-| GAP/GATT mandatory services (Device Name, Appearance, Service Changed) | **todo (phase 1)** |
-| L2CAP fixed channels (ATT, signalling: connection parameter update) | done |
-| L2CAP LE credit-based connection-oriented channels | **todo (phase 7)** |
-| ATT | done |
-| GATT client: discovery, read, write, notifications (CCCD) | done |
-| GATT server: request handling, notifications | done (needs peripheral role to be reachable) |
-| SMP legacy pairing (Just Works, Passkey), encryption, bonding | **todo (phase 3)** |
-| SMP LE Secure Connections (P-256 ECDH, AES-CMAC f4/f5/f6/g2) | **todo (phase 4)** |
-| Privacy (RPA, IRK resolution), white list, multiple connections | **todo (phase 8)** |
+| HCI transport (commands, events, ACL over USB splits) | done (old code); new host's USB transport written, **not yet run on the dongle** |
+| HCI over the virtual controller | done 2026-12-12, QEMU-tested |
+| GAP central: scan, connect, disconnect | done (new host: virtual; old code: real dongle) |
+| GAP peripheral: advertising (flags, name; scan response with the NUS UUID), accepting connections | done 2026-12-12 (virtual) |
+| GAP/GATT mandatory services (Device Name, Appearance, Service Changed) | done 2026-12-12 |
+| L2CAP fixed channels, fragmentation/reassembly, credits, signalling (parameter update accepted, others rejected) | done 2026-12-12 |
+| L2CAP LE credit-based connection-oriented channels | **todo** |
+| ATT server: MTU exchange, Find Information, Find By Type Value, Read By Type, Read, Read Blob, Read By Group Type, Write Request/Command, notifications, indications + confirmation, permission and encryption checks | done 2026-12-12 |
+| GATT client: MTU, full discovery (16- and 128-bit UUIDs, CCCDs), read incl. long values, write, write without response, subscribe, notifications/indications | done 2026-12-12 |
+| SMP legacy pairing: Just Works, Passkey Entry (MITM), STK encryption, LTK/EDIV/Rand distribution both ways, bonds, re-encryption with a bond, Security Request, Pairing Failed reasons | done 2026-12-12 (bonds in RAM; persistence **todo**) |
+| SMP LE Secure Connections (P-256 ECDH, AES-CMAC f4/f5/f6/g2) | **todo** (needs new kosh packages, see below) |
+| Privacy (RPA, IRK resolution), filter list | **todo** |
 
 ## Profiles and services
 
 | Profile / service | State |
 |---|---|
-| Nordic UART Service (BLE "serial"), server and client | **todo (phase 2)** |
-| HID over GATT host (BLE keyboard and mouse into the UI HID queue) | **todo (phase 5)** |
-| Device Information, Battery (client and server) | **todo (phase 6)** |
+| Device Information (manufacturer, model, firmware), server | done 2026-12-12 |
+| Battery (level, read + notify), server | done 2026-12-12 |
+| Nordic UART Service (BLE "serial"), server and client | done 2026-12-12 (echo mode for tests; console attachment **todo**) |
+| HID over GATT host (BLE keyboard and mouse into the UI HID queue) | **todo** |
 
 Classic Bluetooth (BR/EDR: SPP/RFCOMM, A2DP and so on) is not part of BLE
 and is not planned.
 
+## Security stance
+
+BLE link encryption is treated as transport hygiene, not as the protection
+for anything sensitive:
+
+- Legacy pairing (what is implemented) can be broken by anyone who
+  records the pairing exchange; Just Works has no MITM protection at all.
+- LE Secure Connections is fixed by the Bluetooth specification to P-256.
+  There are unconfirmed reports (December 2026) of weaknesses in P-256 and
+  quantum estimates for 256-bit curves have dropped; BLE offers no
+  post-quantum option.
+- So anything sensitive carried over BLE (a shell over NUS, an upload) is
+  to run inside the board's own TLS 1.3 with the hybrid X25519 + ML-KEM-768
+  key exchange (as `tlsd` already does over TCP), end to end, on top of
+  whatever the link provides.
+
+LE Secure Connections will still be implemented for interoperability:
+phones and PCs require it to pair. It needs P-256 and AES-CMAC; kosh has
+neither (`vani-aes` has AES-128 and key wrap but no CMAC; `vani-bignum`
+is heap-based and not constant time), so they will be new kosh packages
+(`vani-aes` CMAC mode; a new fixed-size, heap-free `vani-p256`).
+
 ## Testing
 
-QEMU has no Bluetooth, so every BLE test runs on the real board.
+**`ble loop`** (QEMU: `test/qemu_ble_loop_test.py`, in the suite) runs the
+whole host against itself through the virtual controller
+(`bth_vctl.vani`): the controller advertises with its own address, and
+connecting to that address creates two linked connections, one where the
+kernel is central and one where it is peripheral; ACL data sent on one is
+delivered on the other; LE_Start_Encryption raises the LTK request on the
+other side and compares the keys, as two real controllers would. 32
+checks:
 
-- **Central role:** nearby advertisers will do. `ble scan` marks the
+- SMP c1 and s1 against the specification's sample data
+- advertising, scan (name, connectable, NUS UUID), connect, disconnect
+- MTU exchange, discovery of 6 services incl. 128-bit NUS, reads, error
+  responses (invalid handle, write not permitted)
+- NUS echo (14 bytes with Write Request, 200 bytes with Write Command)
+- Battery notification, Service Changed indication + confirmation
+- an attribute that needs encryption refused before pairing, readable after
+- Just Works pairing, bond stored, reconnect and re-encryption from the
+  bond without pairing, Passkey Entry with MITM, a wrong passkey failing
+  with Confirm Value Failed
+- no dropped or malformed packets
+
+`ble loop small` makes the controller report 27-byte ACL buffers and 2
+credits, like the dongle, so every larger PDU is fragmented and
+reassembled and sends wait for credits. `ble host` shows the host state.
+
+**Real radio:**
+
+- Central role: nearby advertisers will do. `ble scan` marks the
   connectable ones, and `ble connect <addr>` connects, dumps GATT, and
-  disconnects.
-- **Peripheral role and pairing:** these need a central that can be
-  controlled. Options:
-  - a second USB Bluetooth dongle on the development PC, driven by BlueZ
-    test scripts (the PC has no Bluetooth controller today; its "wireless"
-    mouse and keyboard use a proprietary 2.4 GHz receiver);
-  - a phone running nRF Connect.
+  disconnects (old code; the new host's USB transport is next).
+- Peripheral role and pairing need a central that can be controlled: a
+  second USB Bluetooth dongle on the development PC driven by BlueZ (the
+  PC has no Bluetooth controller today; its "wireless" mouse and keyboard
+  use a proprietary 2.4 GHz receiver), or a phone running nRF Connect.

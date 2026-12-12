@@ -1,0 +1,244 @@
+// ===================================================================
+// GAP (2026-12-12, Core v5.3 Vol 3 Part C): advertising (peripheral),
+// scanning (observer), connection setup/teardown (central).
+// ===================================================================
+
+// scan table: 12 entries x 40 bytes: +0 used, +1 addr type, +2 addr[6],
+// +8 connectable, +9 name len, +10 name[24], +34 has NUS uuid
+const BG_SCAN_N: i64 = 12;
+const BG_SCAN_SZ: i64 = 40;
+static BG_SCAN: [u8; 480];
+static BG_TX: [u8; 64];
+
+fn bg_scan(i: i64) -> mut ref i64 { return addr_ref(BG_SCAN + i * BG_SCAN_SZ); }
+fn bg_scan_count() -> i64 {
+  let n: i64 = 0;
+  let i: i64 = 0;
+  while i < BG_SCAN_N { if buf_read_byte(bg_scan(i), 0 as u32) == (1 as u32) { n = n + 1; } i = i + 1; }
+  return n;
+}
+fn bg_scan_clear() -> i64 {
+  let i: i64 = 0;
+  while i < BG_SCAN_N { let _ = buf_write_byte(bg_scan(i), 0 as u32, 0 as u32); i = i + 1; }
+  return 0;
+}
+
+fn bth_gap_on_connected(ci: i64) -> i64 { return 0; }
+
+// LE Advertising Report: first report only (controllers rarely batch)
+fn bth_gap_on_adv_report(p: mut ref i64, n: i64) -> i64 {
+  if n < 13 { return 0 - 1; }
+  let evtype: u32 = buf_read_byte(p, 4 as u32);
+  let atype: u32 = buf_read_byte(p, 5 as u32);
+  let dl: i64 = buf_read_byte(p, 12 as u32) as i64;
+  if (13 + dl) > n { return 0 - 1; }
+  // find or allocate the entry for this address
+  let slot: i64 = 0 - 1;
+  let free: i64 = 0 - 1;
+  let i: i64 = 0;
+  while i < BG_SCAN_N {
+    let e: mut ref i64 = bg_scan(i);
+    if buf_read_byte(e, 0 as u32) == (1 as u32) {
+      let same: bool = buf_read_byte(e, 1 as u32) == atype;
+      let k: i64 = 0;
+      while k < 6 { if buf_read_byte(e, (2 + k) as u32) != buf_read_byte(p, (6 + k) as u32) { same = false; } k = k + 1; }
+      if same { slot = i; }
+    } else { if free < 0 { free = i; } }
+    i = i + 1;
+  }
+  if slot < 0 {
+    if free < 0 { return 0; }
+    slot = free;
+    let e0: mut ref i64 = bg_scan(slot);
+    let z: i64 = 0;
+    while z < BG_SCAN_SZ { let _ = buf_write_byte(e0, z as u32, 0 as u32); z = z + 1; }
+    let _ = buf_write_byte(e0, 0 as u32, 1 as u32);
+    let _ = buf_write_byte(e0, 1 as u32, atype);
+    let k2: i64 = 0;
+    while k2 < 6 { let _ = buf_write_byte(e0, (2 + k2) as u32, buf_read_byte(p, (6 + k2) as u32)); k2 = k2 + 1; }
+  }
+  let e: mut ref i64 = bg_scan(slot);
+  if (evtype == (0 as u32)) || (evtype == (1 as u32)) { let _ = buf_write_byte(e, 8 as u32, 1 as u32); }
+  // AD structures: [len][type][data...]
+  let o: i64 = 0;
+  while o < dl {
+    let l: i64 = buf_read_byte(p, (13 + o) as u32) as i64;
+    if (l == 0) || ((o + 1 + l) > dl) { o = dl; } else {
+      let ty: u32 = buf_read_byte(p, (13 + o + 1) as u32);
+      if (ty == (0x08 as u32)) || (ty == (0x09 as u32)) {         // shortened / complete local name
+        let nl: i64 = if (l - 1) > 24 { 24 } else { l - 1 };
+        let _ = buf_write_byte(e, 9 as u32, nl as u32);
+        let j: i64 = 0;
+        while j < nl { let _ = buf_write_byte(e, (10 + j) as u32, buf_read_byte(p, (13 + o + 2 + j) as u32)); j = j + 1; }
+      }
+      if ((ty == (0x06 as u32)) || (ty == (0x07 as u32))) && (l >= 17) {   // 128-bit service UUIDs
+        let nus: mut ref i64 = addr_ref(BSV_NUS_SVC);
+        let same: bool = true;
+        let j: i64 = 0;
+        while j < 16 { if buf_read_byte(p, (13 + o + 2 + j) as u32) != buf_read_byte(nus, j as u32) { same = false; } j = j + 1; }
+        if same { let _ = buf_write_byte(e, 34 as u32, 1 as u32); }
+      }
+      o = o + 1 + l;
+    }
+  }
+  return 0;
+}
+
+// Advertising data: flags + complete local name; scan response: the
+// NUS 128-bit service UUID. Connectable undirected advertising.
+fn bth_adv_start(name: Str) -> i64 {
+  let t: mut ref i64 = addr_ref(BG_TX);
+  // parameters: interval 100 ms, ADV_IND, own public, all channels, no filter
+  let _ = buf_write_u16_le(t, 0, 160 as u32);
+  let _ = buf_write_u16_le(t, 2, 160 as u32);
+  let _ = buf_write_byte(t, 4 as u32, 0 as u32);
+  let _ = buf_write_byte(t, 5 as u32, 0 as u32);
+  let _ = buf_write_byte(t, 6 as u32, 0 as u32);
+  let z: i64 = 7;
+  while z < 13 { let _ = buf_write_byte(t, z as u32, 0 as u32); z = z + 1; }
+  let _ = buf_write_byte(t, 13 as u32, 7 as u32);
+  let _ = buf_write_byte(t, 14 as u32, 0 as u32);
+  if bth_cmd(0x2006 as u32, t, 15) != (0 as u32) { return 0 - 1; }
+  // advertising data (32 bytes: length + 31)
+  let i: i64 = 0;
+  while i < 32 { let _ = buf_write_byte(t, i as u32, 0 as u32); i = i + 1; }
+  let _ = buf_write_byte(t, 1 as u32, 2 as u32);
+  let _ = buf_write_byte(t, 2 as u32, 0x01 as u32);               // Flags
+  let _ = buf_write_byte(t, 3 as u32, 0x06 as u32);               // LE General Discoverable, BR/EDR not supported
+  let nl0: i64 = str_len_bytes(name);
+  let nl: i64 = if nl0 > 26 { 26 } else { nl0 };
+  let _ = buf_write_byte(t, 4 as u32, (nl + 1) as u32);
+  let _ = buf_write_byte(t, 5 as u32, 0x09 as u32);               // Complete Local Name
+  let j: i64 = 0;
+  while j < nl { let _ = buf_write_byte(t, (6 + j) as u32, str_byte_at(name, j) as u32); j = j + 1; }
+  let _ = buf_write_byte(t, 0 as u32, (5 + nl) as u32);
+  if bth_cmd(0x2008 as u32, t, 32) != (0 as u32) { return 0 - 2; }
+  // scan response: complete list of 128-bit service UUIDs (NUS)
+  let k: i64 = 0;
+  while k < 32 { let _ = buf_write_byte(t, k as u32, 0 as u32); k = k + 1; }
+  let _ = buf_write_byte(t, 0 as u32, 18 as u32);
+  let _ = buf_write_byte(t, 1 as u32, 17 as u32);
+  let _ = buf_write_byte(t, 2 as u32, 0x07 as u32);
+  let nus: mut ref i64 = addr_ref(BSV_NUS_SVC);
+  let u: i64 = 0;
+  while u < 16 { let _ = buf_write_byte(t, (3 + u) as u32, buf_read_byte(nus, u as u32)); u = u + 1; }
+  if bth_cmd(0x2009 as u32, t, 32) != (0 as u32) { return 0 - 3; }
+  let _ = buf_write_byte(t, 0 as u32, 1 as u32);
+  if bth_cmd(0x200A as u32, t, 1) != (0 as u32) { return 0 - 4; }
+  return 0;
+}
+fn bth_adv_stop() -> i64 {
+  let t: mut ref i64 = addr_ref(BG_TX);
+  let _ = buf_write_byte(t, 0 as u32, 0 as u32);
+  return if bth_cmd(0x200A as u32, t, 1) == (0 as u32) { 0 } else { 0 - 1 };
+}
+
+// Active scan for ms milliseconds; results in the scan table.
+fn bth_scan(ms: i64) -> i64 {
+  let t: mut ref i64 = addr_ref(BG_TX);
+  let _ = bg_scan_clear();
+  let _ = buf_write_byte(t, 0 as u32, 1 as u32);                  // active
+  let _ = buf_write_u16_le(t, 1, 0x0060 as u32);
+  let _ = buf_write_u16_le(t, 3, 0x0030 as u32);
+  let _ = buf_write_byte(t, 5 as u32, 0 as u32);
+  let _ = buf_write_byte(t, 6 as u32, 0 as u32);
+  if bth_cmd(0x200B as u32, t, 7) != (0 as u32) { return 0 - 1; }
+  let _ = buf_write_byte(t, 0 as u32, 1 as u32);
+  let _ = buf_write_byte(t, 1 as u32, 0 as u32);                  // no duplicate filter (we merge ourselves)
+  if bth_cmd(0x200C as u32, t, 2) != (0 as u32) { return 0 - 2; }
+  let t0: u32 = timer_now_us();
+  while wrapping_sub(timer_now_us(), t0) < ((ms * 1000) as u32) {
+    if bth_pump() == 0 { let _ = task_sleep_ms(2); }
+  }
+  let _ = buf_write_byte(t, 0 as u32, 0 as u32);
+  let _ = bth_cmd(0x200C as u32, t, 2);
+  return bg_scan_count();
+}
+
+// Connects as central to addr (6 bytes LE at a+off). Returns the
+// connection index or negative.
+fn bth_connect(a: mut ref i64, off: i64, atype: u32) -> i64 {
+  let t: mut ref i64 = addr_ref(BG_TX);
+  let _ = buf_write_u16_le(t, 0, 0x0060 as u32);                  // scan interval
+  let _ = buf_write_u16_le(t, 2, 0x0030 as u32);                  // scan window
+  let _ = buf_write_byte(t, 4 as u32, 0 as u32);                  // no filter list
+  let _ = buf_write_byte(t, 5 as u32, atype);
+  let i: i64 = 0;
+  while i < 6 { let _ = buf_write_byte(t, (6 + i) as u32, buf_read_byte(a, (off + i) as u32)); i = i + 1; }
+  let _ = buf_write_byte(t, 12 as u32, 0 as u32);                 // own address: public
+  let _ = buf_write_u16_le(t, 13, 24 as u32);                     // interval min 30 ms
+  let _ = buf_write_u16_le(t, 15, 40 as u32);                     // interval max 50 ms
+  let _ = buf_write_u16_le(t, 17, 0 as u32);
+  let _ = buf_write_u16_le(t, 19, 400 as u32);                    // supervision 4 s
+  let _ = buf_write_u16_le(t, 21, 0 as u32);
+  let _ = buf_write_u16_le(t, 23, 0 as u32);
+  let _ = bth_set(BS_LAST_CONN, 0xFFFFFFFF as u32);
+  if bth_cmd(0x200D as u32, t, 25) != (0 as u32) { return 0 - 1; }
+  let t0: u32 = timer_now_us();
+  while bth_get(BS_LAST_CONN) == (0xFFFFFFFF as u32) {
+    if bth_pump() == 0 {
+      if wrapping_sub(timer_now_us(), t0) > (5000000 as u32) {
+        let _ = bth_cmd0(0x200E as u32);                           // cancel
+        let _ = bth_wait_flag_change(BTH_ST + BS_LAST_CONN, 0xFFFFFFFF as u32, 1000000 as u32);
+        return 0 - 2;
+      }
+      let _ = task_sleep_ms(1);
+    }
+  }
+  let r: u32 = bth_get(BS_LAST_CONN);
+  if r == (0xFFFFFFFE as u32) { return 0 - 3; }
+  // let the peripheral-side completion (loopback) arrive too
+  let _ = bth_drain(20);
+  return r as i64;
+}
+
+fn bth_wait_flag_change(addr: i64, from_v: u32, budget_us: u32) -> i64 {
+  let t0: u32 = timer_now_us();
+  while mmio_read_u32(addr) == from_v {
+    if bth_pump() == 0 {
+      if wrapping_sub(timer_now_us(), t0) > budget_us { return 0 - 1; }
+      let _ = task_sleep_ms(1);
+    }
+  }
+  return 0;
+}
+
+// handles whatever is queued (up to max packets)
+fn bth_drain(max: i64) -> i64 {
+  let n: i64 = 0;
+  while (n < max) && (bth_pump() == 1) { n = n + 1; }
+  return n;
+}
+
+fn bth_disconnect(ci: i64, reason: u32) -> i64 {
+  if !bth_conn_used(ci) { return 0 - 1; }
+  let t: mut ref i64 = addr_ref(BG_TX);
+  let _ = buf_write_u16_le(t, 0, bth_conn_handle(ci));
+  let _ = buf_write_byte(t, 2 as u32, reason);
+  if bth_cmd(0x0406 as u32, t, 3) != (0 as u32) { return 0 - 2; }
+  return bth_wait_flag_change(bth_conn_base(ci) + BC_USED, 1 as u32, 3000000 as u32);
+}
+
+fn bth_scan_print() -> i64 {
+  let i: i64 = 0;
+  while i < BG_SCAN_N {
+    let e: mut ref i64 = bg_scan(i);
+    if buf_read_byte(e, 0 as u32) == (1 as u32) {
+      let _ = uart_puts("  ");
+      let _ = bth_put_addr_at(e, 2);
+      let _ = uart_puts(if buf_read_byte(e, 1 as u32) == (0 as u32) { " public" } else { " random" });
+      let _ = uart_puts(if buf_read_byte(e, 8 as u32) == (1 as u32) { " connectable" } else { "" });
+      let _ = uart_puts(if buf_read_byte(e, 34 as u32) == (1 as u32) { " [NUS]" } else { "" });
+      let nl: i64 = buf_read_byte(e, 9 as u32) as i64;
+      if nl > 0 {
+        let _ = uart_puts(" \"");
+        let j: i64 = 0;
+        while j < nl { let _ = uart_putc(buf_read_byte(e, (10 + j) as u32) as i64); j = j + 1; }
+        let _ = uart_puts("\"");
+      }
+      let _ = uart_puts("\n");
+    }
+    i = i + 1;
+  }
+  return 0;
+}

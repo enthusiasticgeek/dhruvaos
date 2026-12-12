@@ -1,0 +1,611 @@
+// ===================================================================
+// BLE host core (2026-12-12): HCI transport switch, command/event
+// handling, connection table, ACL reassembly and L2CAP fixed-channel
+// demultiplexing (ATT 0x0004, LE signalling 0x0005, SMP 0x0006).
+//
+// Replaces the per-type blocking receive of kernel/bt/l2cap.vani /
+// gatt.vani (one frame of one channel at a time, 64-byte frames, one
+// connection) with one receive path: bth_poll() takes the next packet
+// from the transport and routes it, so ATT, signalling and SMP traffic
+// on several connections can interleave. Requests that wait for an
+// answer (HCI commands, ATT client requests, SMP steps) pump bth_poll()
+// until their answer arrives -- which also serves the other side's
+// requests in loopback (kernel/bt/host/bth_vctl.vani).
+//
+// Transports: 2 = virtual controller (bth_vctl.vani, QEMU-testable),
+// 1 = the USB HCI dongle (kernel/hal/usb.vani contracts; real hardware).
+// The older central code (kernel/bt/central.vani) keeps driving the
+// dongle directly until this host is verified on the board.
+// ===================================================================
+
+const BTH_TP_NONE: u32 = 0;
+const BTH_TP_USB: u32 = 1;
+const BTH_TP_VIRT: u32 = 2;
+
+const BTH_MAX_CONN: i64 = 4;
+const BTH_CONN_SZ: i64 = 768;
+
+// BTH_ST layout
+const BS_TP: i64 = 0;
+const BS_INIT: i64 = 4;
+const BS_ACL_MAX: i64 = 8;          // controller ACL data length (LE_Read_Buffer_Size)
+const BS_ACL_CREDITS: i64 = 12;
+const BS_ADDR: i64 = 16;            // 6 bytes, own address
+const BS_CMD_OP: i64 = 24;          // opcode being waited for
+const BS_CMD_DONE: i64 = 28;        // 1 complete, 2 status
+const BS_CMD_STATUS: i64 = 32;
+const BS_CMD_RLEN: i64 = 36;
+const BS_CMD_RET: i64 = 40;         // 64 bytes return parameters
+const BS_RX_EVENTS: i64 = 104;
+const BS_RX_ACL: i64 = 108;
+const BS_RX_BAD: i64 = 112;
+const BS_LAST_CONN: i64 = 116;      // index of the last connection completed (or -1)
+const BS_LAST_CONN_STATUS: i64 = 120;
+const BS_SCAN_N: i64 = 124;         // scan table entries
+const BS_ACL_MAXPKT: i64 = 128;
+const BS_LTK_REQ: i64 = 132;        // LTK requests seen
+const BS_ACL_TX: i64 = 136;
+const BS_ACL_RX_DROP: i64 = 140;
+const BS_CMD_DEPTH: i64 = 144;      // >0 while an HCI command waits (no deferred work then)
+static BTH_ST: [u8; 160];
+
+static BTH_CONN: [u8; 3072];        // BTH_MAX_CONN * BTH_CONN_SZ
+
+// per-connection layout (offsets in one BTH_CONN_SZ record)
+const BC_USED: i64 = 0;
+const BC_HANDLE: i64 = 4;
+const BC_ROLE: i64 = 8;             // 0 central, 1 peripheral
+const BC_PEER_TYPE: i64 = 12;
+const BC_PEER: i64 = 16;            // 6 bytes
+const BC_MTU: i64 = 24;
+const BC_ENC: i64 = 28;             // 1 = link encrypted
+const BC_RX_LEN: i64 = 32;          // reassembly: bytes held
+const BC_RX_EXP: i64 = 36;          // reassembly: whole L2CAP frame length
+const BC_RSP_READY: i64 = 40;       // ATT client: 1 = a response is waiting
+const BC_RSP_LEN: i64 = 44;
+const BC_DISC_REASON: i64 = 48;
+const BC_ENC_STATUS: i64 = 52;      // last Encryption Change status (0xFF none yet)
+const BC_KEY_SIZE: i64 = 56;
+const BC_AUTH: i64 = 60;            // 1 = keys from authenticated (MITM) pairing
+const BC_IND_PEND: i64 = 64;        // ATT server: indication awaiting confirmation
+const BC_CONF_SEEN: i64 = 68;       // ATT client side: confirmations sent
+const BC_NOTIF_N: i64 = 72;         // notifications/indications received (client)
+const BC_SMP: i64 = 76;             // SMP state, 160 bytes (bth_smp.vani)
+const BC_CCCD: i64 = 240;           // 16 CCCD slots x u16 (server, per connection)
+const BC_RX_BUF: i64 = 272;         // reassembly buffer, 260 bytes
+const BC_RSP_BUF: i64 = 536;        // ATT client response, 232 bytes
+const BTH_L2_MAX: i64 = 260;        // largest L2CAP frame we reassemble (header + 256)
+const BTH_RSP_MAX: i64 = 232;
+
+fn bth_st() -> mut ref i64 { return addr_ref(BTH_ST); }
+fn bth_get(off: i64) -> u32 { return buf_read_u32_le(bth_st(), off); }
+fn bth_set(off: i64, v: u32) -> i64 { return buf_write_u32_le(bth_st(), off, v); }
+fn bth_bump(off: i64) -> i64 { return bth_set(off, wrapping_add(bth_get(off), 1 as u32)); }
+
+fn bth_conn_base(ci: i64) -> i64 { return BTH_CONN + ci * BTH_CONN_SZ; }
+fn bth_conn_ref(ci: i64) -> mut ref i64 { return addr_ref(bth_conn_base(ci)); }
+fn bth_cget(ci: i64, off: i64) -> u32 { return mmio_read_u32(bth_conn_base(ci) + off); }
+fn bth_cset(ci: i64, off: i64, v: u32) -> i64 { return mmio_write_u32(bth_conn_base(ci) + off, v); }
+fn bth_conn_rx_ref(ci: i64) -> mut ref i64 { return addr_ref(bth_conn_base(ci) + BC_RX_BUF); }
+fn bth_conn_rsp_ref(ci: i64) -> mut ref i64 { return addr_ref(bth_conn_base(ci) + BC_RSP_BUF); }
+fn bth_conn_smp_ref(ci: i64) -> mut ref i64 { return addr_ref(bth_conn_base(ci) + BC_SMP); }
+
+fn bth_conn_used(ci: i64) -> bool { return (ci >= 0) && (ci < BTH_MAX_CONN) && (bth_cget(ci, BC_USED) == (1 as u32)); }
+fn bth_conn_handle(ci: i64) -> u32 { return bth_cget(ci, BC_HANDLE); }
+fn bth_conn_role(ci: i64) -> u32 { return bth_cget(ci, BC_ROLE); }
+fn bth_conn_mtu(ci: i64) -> i64 { return bth_cget(ci, BC_MTU) as i64; }
+fn bth_conn_encrypted(ci: i64) -> bool { return bth_cget(ci, BC_ENC) == (1 as u32); }
+
+fn bth_conn_by_handle(h: u32) -> i64 {
+  let i: i64 = 0;
+  while i < BTH_MAX_CONN {
+    if bth_conn_used(i) && (bth_conn_handle(i) == h) { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+// the connection in a given role (loopback: one of each), or -1
+fn bth_conn_by_role(role: u32) -> i64 {
+  let i: i64 = 0;
+  while i < BTH_MAX_CONN {
+    if bth_conn_used(i) && (bth_conn_role(i) == role) { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+fn bth_conn_count() -> i64 {
+  let n: i64 = 0;
+  let i: i64 = 0;
+  while i < BTH_MAX_CONN { if bth_conn_used(i) { n = n + 1; } i = i + 1; }
+  return n;
+}
+
+fn bth_conn_clear(ci: i64) -> i64 {
+  let c: mut ref i64 = bth_conn_ref(ci);
+  let i: i64 = 0;
+  while i < BC_RX_BUF { let _ = buf_write_byte(c, i as u32, 0 as u32); i = i + 1; }
+  return 0;
+}
+
+// ---- transport -------------------------------------------------------
+static BTH_RXPKT: [u8; 272];
+// unused scratch arguments of aes128_encrypt_block_heap (three distinct buffers)
+static BTH_AES_S1: [u8; 16];
+static BTH_AES_S2: [u8; 16];
+static BTH_AES_S3: [u8; 16];
+fn bth_aes(k: mut ref i64, d: mut ref i64, o: mut ref i64) -> i64 {
+  return aes128_encrypt_block_heap(k, d, o, addr_ref(BTH_AES_S1), addr_ref(BTH_AES_S2), addr_ref(BTH_AES_S3));
+}
+static BTH_KIND: [u8; 8];
+static BTH_TXPKT: [u8; 272];
+
+fn bth_tp() -> u32 { return bth_get(BS_TP); }
+
+fn bth_tp_cmd(pkt: mut ref i64, n: i64) -> i64 {
+  if bth_tp() == BTH_TP_VIRT { return vctl_cmd(pkt, n); }
+  if bth_tp() == BTH_TP_USB {
+    let st: i64 = usb_bt_hci_command(ble_radio_get_devaddr(), ble_radio_get_mps_ctrl(), pkt, n as u32);
+    return if st == 0 { 0 } else { 0 - 1 };
+  }
+  return 0 - 1;
+}
+fn bth_tp_acl(pkt: mut ref i64, n: i64) -> i64 {
+  let _ = bth_bump(BS_ACL_TX);
+  if bth_tp() == BTH_TP_VIRT { return vctl_acl(pkt, n); }
+  // (same endpoint size the proven central code passes; the dongle's LE ACL packets are 27 + 4 bytes)
+  if bth_tp() == BTH_TP_USB { return usb_bt_acl_out(ble_radio_get_devaddr(), ble_radio_get_mps_ctrl(), pkt, n); }
+  return 0 - 1;
+}
+// next packet from the controller into BTH_RXPKT; returns its length
+// (0 = none) and sets BTH_KIND[0] (1 event, 2 ACL)
+fn bth_tp_rx() -> i64 { return bth_tp_rx_into(addr_ref(BTH_RXPKT), addr_ref(BTH_KIND)); }
+fn bth_tp_rx_into(out: mut ref i64, kind: mut ref i64) -> i64 {
+  if bth_tp() == BTH_TP_VIRT { return vctl_rx(out, 264, kind); }
+  if bth_tp() == BTH_TP_USB {
+    let devaddr: u32 = ble_radio_get_devaddr();
+    let en: i64 = usb_bt_event_in(devaddr, ble_radio_get_mps_intr_in(), out, 64);
+    if en > 0 { let _ = buf_write_u32_le(kind, 0, 1 as u32); return en; }
+    let an: i64 = usb_bt_acl_in(devaddr, ble_radio_get_mps_ctrl(), out, 64);
+    if an > 0 { let _ = buf_write_u32_le(kind, 0, 2 as u32); return an; }
+  }
+  return 0;
+}
+
+// ---- receive path ----------------------------------------------------
+// Takes one packet from the controller and routes it. Returns 1 if a
+// packet was handled, 0 if none was waiting.
+// Never waits and is never re-entered: nothing below it (event/ACL
+// handlers) calls bth_poll, bth_pump or bth_cmd -- they send (bth_l2_send
+// takes its own credits without dispatching) or leave deferred work for
+// bth_pump. The kernel's stack checker proves the call graph acyclic.
+fn bth_poll() -> i64 {
+  let n: i64 = bth_stash_pop();
+  if n <= 0 { n = bth_tp_rx(); }
+  if n <= 0 { return 0; }
+  let p: mut ref i64 = addr_ref(BTH_RXPKT);
+  let kind: u32 = buf_read_u32_le(addr_ref(BTH_KIND), 0);
+  if kind == (1 as u32) {
+    let _ = bth_bump(BS_RX_EVENTS);
+    let _ = bth_on_event(p, n);
+  } else {
+    let _ = bth_bump(BS_RX_ACL);
+    let _ = bth_on_acl(p, n);
+  }
+  return 1;
+}
+
+// Top-level receive step for code that is not itself inside the receive
+// path: one packet, then the deferred HCI work (LTK replies, starting
+// encryption) that handlers may not issue themselves (a command sent
+// while another waits would take over its completion).
+fn bth_pump() -> i64 {
+  let r: i64 = bth_poll();
+  if bth_get(BS_CMD_DEPTH) == (0 as u32) { let _ = bth_smp_service(); }
+  return r;
+}
+
+// ---- packets read while waiting for ACL credits --------------------------
+// bth_l2_send may run inside the receive path, so it must not dispatch:
+// it reads the controller itself, applies Number Of Completed Packets,
+// and keeps everything else here for bth_poll, in arrival order.
+const BTH_STASH_N: i64 = 8;
+const BTH_STASH_SZ: i64 = 272;     // +0 kind u32, +4 len u32, +8 data
+static BTH_STASH: [u8; 2176];
+static BTH_STASH_ST: [u8; 16];      // +0 head, +4 tail, +8 drops
+static BTH_CWPKT: [u8; 272];
+static BTH_CWKIND: [u8; 8];
+
+fn bth_stash_push(src: mut ref i64, n: i64, kind: u32) -> i64 {
+  let head: u32 = mmio_read_u32(BTH_STASH_ST);
+  let tail: u32 = mmio_read_u32(BTH_STASH_ST + 4);
+  if (wrapping_sub(tail, head) >= (BTH_STASH_N as u32)) || (n > 264) {
+    let _ = mmio_write_u32(BTH_STASH_ST + 8, mmio_read_u32(BTH_STASH_ST + 8) + (1 as u32));
+    return 0 - 1;
+  }
+  let s: i64 = BTH_STASH + ((tail as i64) % BTH_STASH_N) * BTH_STASH_SZ;
+  let _ = mmio_write_u32(s, kind);
+  let _ = mmio_write_u32(s + 4, n as u32);
+  let d: mut ref i64 = addr_ref(s + 8);
+  let i: i64 = 0;
+  while i < n { let _ = buf_write_byte(d, i as u32, buf_read_byte(src, i as u32)); i = i + 1; }
+  return mmio_write_u32(BTH_STASH_ST + 4, wrapping_add(tail, 1 as u32));
+}
+// next stashed packet into BTH_RXPKT/BTH_KIND; returns its length (0 none)
+fn bth_stash_pop() -> i64 {
+  let head: u32 = mmio_read_u32(BTH_STASH_ST);
+  if head == mmio_read_u32(BTH_STASH_ST + 4) { return 0; }
+  let s: i64 = BTH_STASH + ((head as i64) % BTH_STASH_N) * BTH_STASH_SZ;
+  let n: i64 = mmio_read_u32(s + 4) as i64;
+  let _ = buf_write_u32_le(addr_ref(BTH_KIND), 0, mmio_read_u32(s));
+  let src: mut ref i64 = addr_ref(s + 8);
+  let out: mut ref i64 = addr_ref(BTH_RXPKT);
+  let i: i64 = 0;
+  while i < n { let _ = buf_write_byte(out, i as u32, buf_read_byte(src, i as u32)); i = i + 1; }
+  let _ = mmio_write_u32(BTH_STASH_ST, wrapping_add(head, 1 as u32));
+  return n;
+}
+fn bth_stash_drops() -> u32 { return mmio_read_u32(BTH_STASH_ST + 8); }
+
+fn bth_apply_nocp(p: mut ref i64) -> i64 {
+  let nh: i64 = buf_read_byte(p, 2 as u32) as i64;
+  let i: i64 = 0;
+  while i < nh {
+    let c: u32 = buf_read_u16_le(p, 3 + i * 4 + 2);
+    let _ = bth_set(BS_ACL_CREDITS, bth_get(BS_ACL_CREDITS) + c);
+    i = i + 1;
+  }
+  let mx: u32 = bth_get(BS_ACL_MAXPKT);
+  if bth_get(BS_ACL_CREDITS) > mx { let _ = bth_set(BS_ACL_CREDITS, mx); }
+  return 0;
+}
+
+// waits for one controller ACL buffer without dispatching anything
+fn bth_credit_wait() -> i64 {
+  let t0: u32 = timer_now_us();
+  let out: mut ref i64 = addr_ref(BTH_CWPKT);
+  let kind: mut ref i64 = addr_ref(BTH_CWKIND);
+  while bth_get(BS_ACL_CREDITS) == (0 as u32) {
+    let n: i64 = bth_tp_rx_into(out, kind);
+    if n > 0 {
+      let k: u32 = buf_read_u32_le(kind, 0);
+      if (k == (1 as u32)) && (buf_read_byte(out, 0 as u32) == (0x13 as u32)) { let _ = bth_apply_nocp(out); }
+      else { let _ = bth_stash_push(out, n, k); }
+    } else {
+      if wrapping_sub(timer_now_us(), t0) > (2000000 as u32) { return 0 - 1; }
+      let _ = task_sleep_ms(1);
+    }
+  }
+  return 0;
+}
+
+// Pumps the receive path until *flag (an address) becomes nonzero or
+// the time budget runs out. Returns 0 on success, -1 on timeout.
+fn bth_wait_flag(flag_addr: i64, budget_us: u32) -> i64 {
+  let t0: u32 = timer_now_us();
+  let idle: i64 = 0;
+  while mmio_read_u32(flag_addr) == (0 as u32) {
+    if bth_poll() == 0 {
+      idle = idle + 1;
+      if wrapping_sub(timer_now_us(), t0) > budget_us { return 0 - 1; }
+      if idle > 50 { let _ = task_sleep_ms(1); idle = 0; }
+    }
+  }
+  return 0;
+}
+
+// Sends an HCI command and waits for its Command Complete / Status.
+// Returns the status (0 = success; 0x100 = timeout). Return parameters
+// (after the status byte) are at BTH_ST + BS_CMD_RET, length BS_CMD_RLEN.
+fn bth_cmd(opcode: u32, params: mut ref i64, plen: i64) -> u32 {
+  let pkt: mut ref i64 = addr_ref(BTH_TXPKT);
+  let _ = buf_write_u16_le(pkt, 0, opcode);
+  let _ = buf_write_byte(pkt, 2 as u32, plen as u32);
+  let i: i64 = 0;
+  while i < plen { let _ = buf_write_byte(pkt, (3 + i) as u32, buf_read_byte(params, i as u32)); i = i + 1; }
+  if bth_get(BS_CMD_DEPTH) != (0 as u32) { return 0x101 as u32; }   // never nested (see bth_poll)
+  let _ = bth_set(BS_CMD_OP, opcode);
+  let _ = bth_set(BS_CMD_DONE, 0 as u32);
+  let _ = bth_set(BS_CMD_DEPTH, 1 as u32);
+  if bth_tp_cmd(pkt, 3 + plen) != 0 { let _ = bth_set(BS_CMD_DEPTH, 0 as u32); return 0x100 as u32; }
+  let w: i64 = bth_wait_flag(BTH_ST + BS_CMD_DONE, 2000000 as u32);
+  let _ = bth_set(BS_CMD_DEPTH, 0 as u32);
+  if w != 0 { return 0x100 as u32; }
+  return bth_get(BS_CMD_STATUS);
+}
+static BTH_NOPARAM: [u8; 4];
+fn bth_cmd0(opcode: u32) -> u32 { return bth_cmd(opcode, addr_ref(BTH_NOPARAM), 0); }
+fn bth_cmd_ret() -> mut ref i64 { return addr_ref(BTH_ST + BS_CMD_RET); }
+
+fn bth_on_event(p: mut ref i64, n: i64) -> i64 {
+  if n < 2 { let _ = bth_bump(BS_RX_BAD); return 0 - 1; }
+  let code: u32 = buf_read_byte(p, 0 as u32);
+  let plen: i64 = buf_read_byte(p, 1 as u32) as i64;
+  if (2 + plen) > n { let _ = bth_bump(BS_RX_BAD); return 0 - 1; }
+  if code == (0x0E as u32) {                                    // Command Complete
+    let op: u32 = buf_read_u16_le(p, 3);
+    if (op == bth_get(BS_CMD_OP)) && (plen >= 4) {
+      let rl: i64 = if (plen - 4) > 64 { 64 } else { plen - 4 };
+      let r: mut ref i64 = bth_cmd_ret();
+      let i: i64 = 0;
+      while i < rl { let _ = buf_write_byte(r, i as u32, buf_read_byte(p, (6 + i) as u32)); i = i + 1; }
+      let _ = bth_set(BS_CMD_RLEN, rl as u32);
+      let _ = bth_set(BS_CMD_STATUS, buf_read_byte(p, 5 as u32));
+      let _ = bth_set(BS_CMD_DONE, 1 as u32);
+    }
+    return 0;
+  }
+  if code == (0x0F as u32) {                                    // Command Status
+    let op: u32 = buf_read_u16_le(p, 4);
+    if op == bth_get(BS_CMD_OP) {
+      let _ = bth_set(BS_CMD_RLEN, 0 as u32);
+      let _ = bth_set(BS_CMD_STATUS, buf_read_byte(p, 2 as u32));
+      let _ = bth_set(BS_CMD_DONE, 2 as u32);
+    }
+    return 0;
+  }
+  if code == (0x13 as u32) { return bth_apply_nocp(p); }       // Number Of Completed Packets
+  if code == (0x05 as u32) {                                    // Disconnection Complete
+    let h: u32 = buf_read_u16_le(p, 3) & (0x0FFF as u32);
+    let ci: i64 = bth_conn_by_handle(h);
+    if ci >= 0 {
+      let _ = bth_cset(ci, BC_DISC_REASON, buf_read_byte(p, 5 as u32));
+      let _ = bth_smp_on_disconnect(ci);
+      let _ = bth_cset(ci, BC_USED, 0 as u32);
+    }
+    return 0;
+  }
+  if code == (0x08 as u32) {                                    // Encryption Change
+    let h: u32 = buf_read_u16_le(p, 3) & (0x0FFF as u32);
+    let ci: i64 = bth_conn_by_handle(h);
+    if ci >= 0 {
+      let status: u32 = buf_read_byte(p, 2 as u32);
+      let _ = bth_cset(ci, BC_ENC_STATUS, status);
+      let _ = bth_cset(ci, BC_ENC, if (status == (0 as u32)) && (buf_read_byte(p, 5 as u32) != (0 as u32)) { 1 as u32 } else { 0 as u32 });
+      let _ = bth_smp_on_encryption(ci, status);
+    }
+    return 0;
+  }
+  if code == (0x3E as u32) { return bth_on_le_meta(p, n); }
+  return 0;
+}
+
+fn bth_on_le_meta(p: mut ref i64, n: i64) -> i64 {
+  let sub: u32 = buf_read_byte(p, 2 as u32);
+  if sub == (0x01 as u32) {                                     // LE Connection Complete
+    let status: u32 = buf_read_byte(p, 3 as u32);
+    let _ = bth_set(BS_LAST_CONN_STATUS, status);
+    if status != (0 as u32) { let _ = bth_set(BS_LAST_CONN, 0xFFFFFFFE as u32); return 0; }
+    let ci: i64 = bth_conn_alloc();
+    if ci < 0 { let _ = bth_set(BS_LAST_CONN, 0xFFFFFFFE as u32); return 0 - 1; }
+    let _ = bth_cset(ci, BC_HANDLE, buf_read_u16_le(p, 4) & (0x0FFF as u32));
+    let _ = bth_cset(ci, BC_ROLE, buf_read_byte(p, 6 as u32));
+    let _ = bth_cset(ci, BC_PEER_TYPE, buf_read_byte(p, 7 as u32));
+    let c: mut ref i64 = bth_conn_ref(ci);
+    let i: i64 = 0;
+    while i < 6 { let _ = buf_write_byte(c, (BC_PEER + i) as u32, buf_read_byte(p, (8 + i) as u32)); i = i + 1; }
+    // the connection a pending bth_connect waits for is the one where we
+    // are central (loopback also completes a peripheral one)
+    if bth_conn_role(ci) == (0 as u32) { let _ = bth_set(BS_LAST_CONN, ci as u32); }
+    let _ = bth_gap_on_connected(ci);
+    return 0;
+  }
+  if sub == (0x02 as u32) { return bth_gap_on_adv_report(p, n); }
+  if sub == (0x05 as u32) {                                     // LE Long Term Key Request
+    let _ = bth_bump(BS_LTK_REQ);
+    let h: u32 = buf_read_u16_le(p, 3) & (0x0FFF as u32);
+    let ci: i64 = bth_conn_by_handle(h);
+    return bth_smp_on_ltk_request(ci, h, p);
+  }
+  return 0;
+}
+
+fn bth_conn_alloc() -> i64 {
+  let i: i64 = 0;
+  while i < BTH_MAX_CONN {
+    if !bth_conn_used(i) {
+      let _ = bth_conn_clear(i);
+      let _ = bth_cset(i, BC_USED, 1 as u32);
+      let _ = bth_cset(i, BC_MTU, 23 as u32);
+      let _ = bth_cset(i, BC_ENC_STATUS, 0xFF as u32);
+      return i;
+    }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+// ACL data from the controller: reassemble one L2CAP frame per connection
+fn bth_on_acl(p: mut ref i64, n: i64) -> i64 {
+  if n < 4 { let _ = bth_bump(BS_RX_BAD); return 0 - 1; }
+  let hf: u32 = buf_read_u16_le(p, 0);
+  let h: u32 = hf & (0x0FFF as u32);
+  let pb: u32 = (hf >> (12 as u32)) & (3 as u32);
+  let dl: i64 = buf_read_u16_le(p, 2) as i64;
+  if (4 + dl) > n { let _ = bth_bump(BS_RX_BAD); return 0 - 1; }
+  let ci: i64 = bth_conn_by_handle(h);
+  if ci < 0 { let _ = bth_bump(BS_ACL_RX_DROP); return 0 - 1; }
+  let rx: mut ref i64 = bth_conn_rx_ref(ci);
+  let have: i64 = bth_cget(ci, BC_RX_LEN) as i64;
+  if pb != (1 as u32) {
+    // start of a frame
+    if dl < 4 { let _ = bth_bump(BS_RX_BAD); return 0 - 1; }
+    let exp: i64 = (buf_read_u16_le(p, 4) as i64) + 4;
+    if exp > BTH_L2_MAX { let _ = bth_bump(BS_ACL_RX_DROP); let _ = bth_cset(ci, BC_RX_LEN, 0 as u32); return 0 - 1; }
+    let _ = bth_cset(ci, BC_RX_EXP, exp as u32);
+    have = 0;
+  } else {
+    if have == 0 { let _ = bth_bump(BS_ACL_RX_DROP); return 0 - 1; }   // continuation without a start
+  }
+  let exp2: i64 = bth_cget(ci, BC_RX_EXP) as i64;
+  if (have + dl) > exp2 { let _ = bth_bump(BS_ACL_RX_DROP); let _ = bth_cset(ci, BC_RX_LEN, 0 as u32); return 0 - 1; }
+  let i: i64 = 0;
+  while i < dl { let _ = buf_write_byte(rx, (have + i) as u32, buf_read_byte(p, (4 + i) as u32)); i = i + 1; }
+  have = have + dl;
+  if have < exp2 { let _ = bth_cset(ci, BC_RX_LEN, have as u32); return 0; }
+  let _ = bth_cset(ci, BC_RX_LEN, 0 as u32);
+  let cid: u32 = buf_read_u16_le(rx, 2);
+  let pdu_len: i64 = exp2 - 4;
+  if cid == (0x0004 as u32) { return bth_att_rx(ci, rx, 4, pdu_len); }
+  if cid == (0x0005 as u32) { return bth_sig_rx(ci, rx, 4, pdu_len); }
+  if cid == (0x0006 as u32) { return bth_smp_rx(ci, rx, 4, pdu_len); }
+  return 0;
+}
+
+// ---- L2CAP send --------------------------------------------------------
+static BTH_L2TX: [u8; 272];
+
+// Sends one L2CAP frame on a fixed channel, fragmented to the
+// controller's ACL size, waiting for controller buffer credits.
+fn bth_l2_send(ci: i64, cid: u32, pdu: mut ref i64, pdu_off: i64, pdu_len: i64) -> i64 {
+  if !bth_conn_used(ci) { return 0 - 1; }
+  if (pdu_len + 4) > BTH_L2_MAX { return 0 - 1; }
+  let acl_max: i64 = bth_get(BS_ACL_MAX) as i64;
+  let total: i64 = pdu_len + 4;
+  let sent: i64 = 0;
+  let pkt: mut ref i64 = addr_ref(BTH_L2TX);
+  while sent < total {
+    // controller buffer credit (no dispatch: this can run inside the receive path)
+    if bth_credit_wait() != 0 { return 0 - 1; }
+    let chunk: i64 = if (total - sent) > acl_max { acl_max } else { total - sent };
+    let pb: u32 = if sent == 0 { 0 as u32 } else { 1 as u32 };
+    let _ = buf_write_u16_le(pkt, 0, bth_conn_handle(ci) | (pb << (12 as u32)));
+    let _ = buf_write_u16_le(pkt, 2, chunk as u32);
+    let i: i64 = 0;
+    while i < chunk {
+      let k: i64 = sent + i;
+      let plen32: u32 = pdu_len as u32;
+      let b: u32 = if k == 0 { plen32 & (0xFF as u32) } else { if k == 1 { (plen32 >> (8 as u32)) & (0xFF as u32) } else { if k == 2 { cid & (0xFF as u32) } else { if k == 3 { (cid >> (8 as u32)) & (0xFF as u32) } else { buf_read_byte(pdu, (pdu_off + k - 4) as u32) } } } };
+      let _ = buf_write_byte(pkt, (4 + i) as u32, b);
+      i = i + 1;
+    }
+    let _ = bth_set(BS_ACL_CREDITS, bth_get(BS_ACL_CREDITS) - (1 as u32));
+    if bth_tp_acl(pkt, 4 + chunk) != 0 { return 0 - 1; }
+    sent = sent + chunk;
+  }
+  return 0;
+}
+
+// ---- LE signalling (CID 5) ---------------------------------------------
+static BTH_SIGTX: [u8; 16];
+fn bth_sig_rx(ci: i64, f: mut ref i64, off: i64, n: i64) -> i64 {
+  if n < 4 { return 0 - 1; }
+  let code: u32 = buf_read_byte(f, off as u32);
+  let ident: u32 = buf_read_byte(f, (off + 1) as u32);
+  let r: mut ref i64 = addr_ref(BTH_SIGTX);
+  if code == (0x12 as u32) {
+    // Connection Parameter Update Request: we accept (only a central
+    // receives it; the controller then applies it)
+    let _ = buf_write_byte(r, 0 as u32, 0x13 as u32);
+    let _ = buf_write_byte(r, 1 as u32, ident);
+    let _ = buf_write_u16_le(r, 2, 2 as u32);
+    let _ = buf_write_u16_le(r, 4, 0 as u32);
+    return bth_l2_send(ci, 0x0005 as u32, r, 0, 6);
+  }
+  if (code == (0x01 as u32)) || (code == (0x13 as u32)) { return 0; }   // reject / update response: nothing to do
+  // Command Reject: command not understood
+  let _ = buf_write_byte(r, 0 as u32, 0x01 as u32);
+  let _ = buf_write_byte(r, 1 as u32, ident);
+  let _ = buf_write_u16_le(r, 2, 2 as u32);
+  let _ = buf_write_u16_le(r, 4, 0 as u32);
+  return bth_l2_send(ci, 0x0005 as u32, r, 0, 6);
+}
+
+// ---- init -----------------------------------------------------------------
+// Resets the controller and reads what the host needs. Returns 0 on success.
+fn bth_init(tp: u32) -> i64 {
+  let _ = bth_set(BS_TP, tp);
+  let _ = bth_set(BS_INIT, 0 as u32);
+  let _ = bth_set(BS_CMD_DEPTH, 0 as u32);
+  let _ = mmio_write_u32(BTH_STASH_ST, 0 as u32);
+  let _ = mmio_write_u32(BTH_STASH_ST + 4, 0 as u32);
+  let i: i64 = 0;
+  while i < BTH_MAX_CONN { let _ = bth_cset(i, BC_USED, 0 as u32); i = i + 1; }
+  if tp == BTH_TP_VIRT { let _ = vctl_reset_state(); }
+  if bth_cmd0(0x0C03 as u32) != (0 as u32) { return 0 - 1; }              // Reset
+  // event mask: everything we handle, plus LE meta
+  let em: mut ref i64 = addr_ref(BTH_TXPKT + 200);
+  let j: i64 = 0;
+  while j < 8 { let _ = buf_write_byte(em, j as u32, 0xFF as u32); j = j + 1; }
+  let _ = buf_write_byte(em, 7 as u32, 0x3F as u32);
+  if bth_cmd(0x0C01 as u32, em, 8) != (0 as u32) { return 0 - 2; }
+  let k: i64 = 0;
+  while k < 8 { let _ = buf_write_byte(em, k as u32, 0 as u32); k = k + 1; }
+  let _ = buf_write_byte(em, 0 as u32, 0x1F as u32);                      // conn complete, adv report, update, features, LTK request
+  if bth_cmd(0x2001 as u32, em, 8) != (0 as u32) { return 0 - 3; }
+  if bth_cmd0(0x2002 as u32) != (0 as u32) { return 0 - 4; }              // LE_Read_Buffer_Size
+  let r: mut ref i64 = bth_cmd_ret();
+  let acl: u32 = buf_read_u16_le(r, 0);
+  let npk: u32 = buf_read_byte(r, 2 as u32);
+  let _ = bth_set(BS_ACL_MAX, if acl == (0 as u32) { 27 as u32 } else { if acl > (251 as u32) { 251 as u32 } else { acl } });
+  let _ = bth_set(BS_ACL_MAXPKT, if npk == (0 as u32) { 1 as u32 } else { npk });
+  let _ = bth_set(BS_ACL_CREDITS, bth_get(BS_ACL_MAXPKT));
+  if bth_cmd0(0x1009 as u32) != (0 as u32) { return 0 - 5; }              // Read_BD_ADDR
+  let st: mut ref i64 = bth_st();
+  let a: i64 = 0;
+  while a < 6 { let _ = buf_write_byte(st, (BS_ADDR + a) as u32, buf_read_byte(bth_cmd_ret(), a as u32)); a = a + 1; }
+  let _ = bth_set(BS_INIT, 1 as u32);
+  return 0;
+}
+
+fn bth_own_addr_ref() -> mut ref i64 { return addr_ref(BTH_ST + BS_ADDR); }
+
+fn bth_put_addr_at(b: mut ref i64, off: i64) -> i64 {
+  let i: i64 = 5;
+  while i >= 0 {
+    let v: u32 = buf_read_byte(b, (off + i) as u32);
+    let _ = uart_putc(bth_hexdig(v >> (4 as u32)));
+    let _ = uart_putc(bth_hexdig(v & (15 as u32)));
+    if i > 0 { let _ = uart_putc(58); }
+    i = i - 1;
+  }
+  return 0;
+}
+fn bth_hexdig(v: u32) -> i64 { return if v < (10 as u32) { (48 + v) as i64 } else { (55 + v) as i64 }; }
+
+fn bth_status_print() -> i64 {
+  let _ = uart_puts("bth: transport=");
+  let _ = uart_puts(if bth_tp() == BTH_TP_VIRT { "virtual" } else { if bth_tp() == BTH_TP_USB { "usb" } else { "none" } });
+  let _ = uart_puts(" init=");
+  let _ = uart_put_i64(bth_get(BS_INIT) as i64);
+  let _ = uart_puts(" addr=");
+  let _ = bth_put_addr_at(bth_st(), BS_ADDR);
+  let _ = uart_puts(" acl_max=");
+  let _ = uart_put_i64(bth_get(BS_ACL_MAX) as i64);
+  let _ = uart_puts(" credits=");
+  let _ = uart_put_i64(bth_get(BS_ACL_CREDITS) as i64);
+  let _ = uart_puts(" conns=");
+  let _ = uart_put_i64(bth_conn_count());
+  let _ = uart_puts("\nbth: rx events=");
+  let _ = uart_put_i64(bth_get(BS_RX_EVENTS) as i64);
+  let _ = uart_puts(" acl=");
+  let _ = uart_put_i64(bth_get(BS_RX_ACL) as i64);
+  let _ = uart_puts(" bad=");
+  let _ = uart_put_i64(bth_get(BS_RX_BAD) as i64);
+  let _ = uart_puts(" acl_rx_drop=");
+  let _ = uart_put_i64(bth_get(BS_ACL_RX_DROP) as i64);
+  let _ = uart_puts(" acl_tx=");
+  let _ = uart_put_i64(bth_get(BS_ACL_TX) as i64);
+  if bth_tp() == BTH_TP_VIRT {
+    let _ = uart_puts(" vctl_drops=");
+    let _ = uart_put_i64(vctl_drops() as i64);
+  }
+  let _ = uart_puts("\n");
+  let i: i64 = 0;
+  while i < BTH_MAX_CONN {
+    if bth_conn_used(i) {
+      let _ = uart_puts("bth: conn ");
+      let _ = uart_put_i64(i);
+      let _ = uart_puts(" handle=0x");
+      let _ = uart_put_hex32(bth_conn_handle(i));
+      let _ = uart_puts(if bth_conn_role(i) == (0 as u32) { " central" } else { " peripheral" });
+      let _ = uart_puts(" peer=");
+      let _ = bth_put_addr_at(bth_conn_ref(i), BC_PEER);
+      let _ = uart_puts(" mtu=");
+      let _ = uart_put_i64(bth_conn_mtu(i));
+      let _ = uart_puts(if bth_conn_encrypted(i) { " encrypted" } else { " plain" });
+      let _ = uart_puts("\n");
+    }
+    i = i + 1;
+  }
+  return 0;
+}

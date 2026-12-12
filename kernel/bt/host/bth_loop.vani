@@ -1,0 +1,225 @@
+// ===================================================================
+// `ble loop` -- the BLE host stack end to end over the virtual
+// controller (kernel/bt/host/bth_vctl.vani): this kernel is central and
+// peripheral at once, so GAP, L2CAP, ATT, GATT client+server, NUS and
+// SMP all run against themselves with no radio. QEMU-tested
+// (test/qemu_ble_loop_test.py). Leaves the virtual transport selected.
+// ===================================================================
+
+static BLP_ST: [u8; 16];            // +0 passed, +4 failed
+static BLP_BUF: [u8; 256];
+static BLP_SECRET: [u8; 8] = [0x73, 0x65, 0x63, 0x72, 0x65, 0x74, 0x21, 0x00];   // "secret!"
+
+fn blp_check(name: Str, ok: bool) -> bool {
+  let _ = uart_puts("ble loop: ");
+  let _ = uart_puts(name);
+  let _ = uart_puts(if ok { ": PASS\n" } else { ": FAIL\n" });
+  let off: i64 = if ok { 0 } else { 4 };
+  let _ = mmio_write_u32(BLP_ST + off, mmio_read_u32(BLP_ST + off) + (1 as u32));
+  return ok;
+}
+
+fn blp_buf() -> mut ref i64 { return addr_ref(BLP_BUF); }
+fn blp_eq_str(b: mut ref i64, n: i64, s: Str) -> bool {
+  if n != str_len_bytes(s) { return false; }
+  let i: i64 = 0;
+  while i < n { if buf_read_byte(b, i as u32) != (str_byte_at(s, i) as u32) { return false; } i = i + 1; }
+  return true;
+}
+
+// pumps the receive path for up to ms (stops early when idle for a while)
+fn blp_pump(ms: i64) -> i64 {
+  let t0: u32 = timer_now_us();
+  let idle: i64 = 0;
+  while (wrapping_sub(timer_now_us(), t0) < ((ms * 1000) as u32)) && (idle < 40) {
+    if bth_pump() == 0 { idle = idle + 1; let _ = task_sleep_ms(1); } else { idle = 0; }
+  }
+  return 0;
+}
+
+// waits until both connections' SMP state is final (or the budget ends)
+fn blp_wait_smp(ci_c: i64, ci_p: i64, ms: i64) -> i64 {
+  let t0: u32 = timer_now_us();
+  while wrapping_sub(timer_now_us(), t0) < ((ms * 1000) as u32) {
+    let a: u32 = bth_smp_state(ci_c);
+    let b: u32 = bth_smp_state(ci_p);
+    let a_fin: bool = (a == SMS_DONE) || (a == SMS_FAILED);
+    let b_fin: bool = (b == SMS_DONE) || (b == SMS_FAILED);
+    if a_fin && b_fin { return 0; }
+    if bth_pump() == 0 { let _ = task_sleep_ms(1); }
+  }
+  return 0 - 1;
+}
+fn blp_wait_enc(ci_c: i64, ci_p: i64, ms: i64) -> i64 {
+  let t0: u32 = timer_now_us();
+  while wrapping_sub(timer_now_us(), t0) < ((ms * 1000) as u32) {
+    if bth_conn_encrypted(ci_c) && bth_conn_encrypted(ci_p) { return 0; }
+    if bth_pump() == 0 { let _ = task_sleep_ms(1); }
+  }
+  return 0 - 1;
+}
+
+// connect to ourselves (advertising first); returns the central index
+fn blp_connect() -> i64 {
+  if bth_adv_start("DhruvaOS-loop") != 0 { return 0 - 1; }
+  let ci: i64 = bth_connect(bth_own_addr_ref(), 0, 0 as u32);
+  let _ = blp_pump(20);
+  return ci;
+}
+
+fn blp_disconnect_all() -> i64 {
+  let c: i64 = bth_conn_by_role(0 as u32);
+  if c >= 0 { let _ = bth_disconnect(c, 0x13 as u32); }
+  let _ = blp_pump(20);
+  return bth_conn_count();
+}
+
+fn ble_loop_run(small: bool) -> i64 {
+  let _ = vctl_set_small(if small { 1 as u32 } else { 0 as u32 });
+  let _ = mmio_write_u32(BLP_ST, 0 as u32);
+  let _ = mmio_write_u32(BLP_ST + 4, 0 as u32);
+  let b: mut ref i64 = blp_buf();
+
+  let _ = blp_check("SMP c1/s1 match the spec's sample data", bth_smp_selftest() == 0);
+  let _ = blp_check("virtual controller: reset, buffer size, address", (bth_init(BTH_TP_VIRT) == 0) && (bth_get(BS_ACL_MAX) == (if small { 27 as u32 } else { 251 as u32 })));
+  let _ = bth_smp_init();
+  let _ = bth_smp_forget_bonds();
+  let rg: i64 = bth_svc_register("DhruvaOS-loop");
+  // a characteristic that needs an encrypted link (custom service 0xFFF0)
+  let _ = gdb_add_service16(0xFFF0 as u32);
+  let secret_h: u32 = gdb_add_char16(0xFFF1 as u32, 0x02 as u32, GDB_P_READ | GDB_P_ENC_R, addr_ref(BLP_SECRET), 7, 16);
+  let _ = blp_check("GATT database: GAP, GATT, DIS, Battery, NUS, protected", (rg == 0) && (secret_h != (0 as u32)));
+  let _ = bsv_set(BSV_ECHO, 1 as u32);
+
+  // GAP: advertise, discover ourselves, connect
+  let _ = blp_check("advertising", bth_adv_start("DhruvaOS-loop") == 0);
+  let found: i64 = bth_scan(30);
+  let e0: mut ref i64 = bg_scan(0);
+  let name_ok: bool = (found >= 1) && (buf_read_byte(e0, 9 as u32) == (13 as u32)) && (buf_read_byte(e0, 10 as u32) == (68 as u32));
+  let _ = blp_check("scan finds our advertising: name, connectable, NUS UUID", name_ok && (buf_read_byte(e0, 8 as u32) == (1 as u32)) && (buf_read_byte(e0, 34 as u32) == (1 as u32)));
+  let ci_c: i64 = bth_connect(bth_own_addr_ref(), 0, 0 as u32);
+  let _ = blp_pump(20);
+  let ci_p: i64 = bth_conn_by_role(1 as u32);
+  if !blp_check("connect: central and peripheral links", (ci_c >= 0) && (ci_p >= 0) && (bth_conn_count() == 2)) {
+    return blp_done();
+  }
+
+  // ATT / GATT client against our own server
+  let mtu: i64 = gcl_exchange_mtu(ci_c, 247);
+  let _ = blp_check("MTU exchange (247 both sides)", (mtu == 247) && (bth_conn_mtu(ci_p) == 247));
+  let ns: i64 = gcl_discover_all(ci_c);
+  let nus_tx: i64 = gcl_find_char128(addr_ref(BSV_NUS_TX));
+  let nus_rx: i64 = gcl_find_char128(addr_ref(BSV_NUS_RX));
+  let svc_ok: bool = (ns >= 6) && (gcl_find_service16(0x1800 as u32) >= 0) && (gcl_find_service16(0x1801 as u32) >= 0)
+                     && (gcl_find_service16(0x180A as u32) >= 0) && (gcl_find_service16(0x180F as u32) >= 0)
+                     && (gcl_find_service128(addr_ref(BSV_NUS_SVC)) >= 0);
+  let _ = blp_check("discovery: 6 services incl. 128-bit NUS", svc_ok);
+  let _ = blp_check("discovery: NUS RX/TX, TX notify descriptor",
+                    (nus_tx >= 0) && (nus_rx >= 0) && (gcl_chr_cccd(nus_tx) != (0 as u32))
+                    && (gcl_chr_value_handle(nus_rx) == bsv_get(BSV_H_NUS_RX)) && (gcl_chr_value_handle(nus_tx) == bsv_get(BSV_H_NUS_TX)));
+  let dn: i64 = gcl_find_char16(0x2A00 as u32);
+  let rn: i64 = if dn >= 0 { gcl_read(ci_c, gcl_chr_value_handle(dn), b, 64) } else { 0 - 1 };
+  let _ = blp_check("read Device Name", blp_eq_str(b, rn, "DhruvaOS-loop"));
+  let mf: i64 = gcl_find_char16(0x2A29 as u32);
+  let rm: i64 = if mf >= 0 { gcl_read(ci_c, gcl_chr_value_handle(mf), b, 64) } else { 0 - 1 };
+  let _ = blp_check("read Device Information: manufacturer", blp_eq_str(b, rm, "DhruvaOS"));
+  let bl: i64 = gcl_find_char16(0x2A19 as u32);
+  let rb: i64 = if bl >= 0 { gcl_read(ci_c, gcl_chr_value_handle(bl), b, 8) } else { 0 - 1 };
+  let _ = blp_check("read Battery Level", (rb == 1) && (buf_read_byte(b, 0 as u32) == (100 as u32)));
+  let _ = blp_check("error: read of a missing handle -> Invalid Handle", gcl_read(ci_c, 0x0FF0 as u32, b, 8) == (0 - 0x101));
+  let wn: i64 = gcl_write(ci_c, gcl_chr_value_handle(dn), b, 0, 3, true);
+  let _ = blp_check("error: write to Device Name -> Write Not Permitted", wn == (0 - 0x103));
+
+  // NUS serial: subscribe, write, receive the echo as a notification
+  let _ = bsv_set(BSV_CLI_TX_H, gcl_chr_value_handle(nus_tx));
+  let _ = blp_check("NUS: subscribe to TX notifications", gcl_subscribe(ci_c, gcl_chr_cccd(nus_tx), 1 as u32) == 0);
+  let msg: Str = "hello over ble";
+  let mn: i64 = str_len_bytes(msg);
+  let i: i64 = 0;
+  while i < mn { let _ = buf_write_byte(b, i as u32, str_byte_at(msg, i) as u32); i = i + 1; }
+  let w1: i64 = gcl_write(ci_c, gcl_chr_value_handle(nus_rx), b, 0, mn, true);
+  let _ = blp_pump(20);
+  let got1: i64 = bsv_cli_read(b, 256);
+  let _ = blp_check("NUS: write request, echo notification", (w1 == 0) && blp_eq_str(b, got1, "hello over ble"));
+  let j: i64 = 0;
+  while j < 200 { let _ = buf_write_byte(b, j as u32, ((j * 7 + 3) % 251) as u32); j = j + 1; }
+  let w2: i64 = gcl_write(ci_c, gcl_chr_value_handle(nus_rx), b, 0, 200, false);
+  let _ = blp_pump(20);
+  let got2: i64 = bsv_cli_read(b, 256);
+  let same2: bool = got2 == 200;
+  let k: i64 = 0;
+  while same2 && (k < 200) { if buf_read_byte(b, k as u32) != (((k * 7 + 3) % 251) as u32) { same2 = false; } k = k + 1; }
+  let _ = blp_check("NUS: 200-byte write command, echo (MTU 247, ACL fragmentation off)", (w2 == 0) && same2);
+
+  // notifications and indications from our server
+  let _ = gcl_subscribe(ci_c, gcl_chr_cccd(bl), 1 as u32);
+  let _ = bsv_battery_set(55 as u32, ci_p);
+  let _ = blp_pump(20);
+  let _ = blp_check("Battery Level notification", (bsv_get(BSV_LASTN_H) == gcl_chr_value_handle(bl)) && (bsv_get(BSV_LASTN_LEN) == (1 as u32)) && (buf_read_byte(addr_ref(BSV_LASTN), 0 as u32) == (55 as u32)));
+  let sc: i64 = gcl_find_char16(0x2A05 as u32);
+  let _ = gcl_subscribe(ci_c, gcl_chr_cccd(sc), 2 as u32);
+  let ind0: i64 = gdb_notify(ci_p, bsv_get(BSV_H_SVC_CHG), true);
+  let ind: i64 = if ind0 == 0 { gdb_indication_wait(ci_p, 3000000 as u32) } else { ind0 };
+  let _ = blp_check("Service Changed indication confirmed", (ind == 0) && (bth_cget(ci_c, BC_CONF_SEEN) >= (1 as u32)));
+
+  // security: encryption-required attribute, Just Works pairing, bond
+  let rs0: i64 = gcl_read(ci_c, secret_h, b, 16);
+  let _ = blp_check("protected attribute refused before pairing (Insufficient Authentication)", rs0 == (0 - 0x105));
+  let _ = bsm_gs(BSM_IOCAP, 3 as u32);
+  let _ = bsm_gs(BSM_MITM, 0 as u32);
+  let _ = bth_smp_pair(ci_c);
+  let _ = blp_wait_smp(ci_c, ci_p, 3000);
+  let _ = blp_check("Just Works pairing completes on both sides", (bth_smp_state(ci_c) == SMS_DONE) && (bth_smp_state(ci_p) == SMS_DONE));
+  let _ = blp_check("link encrypted (both sides)", bth_conn_encrypted(ci_c) && bth_conn_encrypted(ci_p));
+  let rs1: i64 = gcl_read(ci_c, secret_h, b, 16);
+  let _ = blp_check("protected attribute readable once encrypted", blp_eq_str(b, rs1, "secret!"));
+  let _ = blp_check("bond stored", bth_smp_bond_count() >= 1);
+  let _ = blp_check("disconnect", blp_disconnect_all() == 0);
+
+  // re-encryption from the bond, no pairing
+  let c2: i64 = blp_connect();
+  let p2: i64 = bth_conn_by_role(1 as u32);
+  let rb2: i64 = if (c2 >= 0) && (p2 >= 0) { bth_smp_encrypt_bonded(c2) } else { 0 - 1 };
+  let _ = if (c2 >= 0) && (p2 >= 0) { blp_wait_enc(c2, p2, 3000) } else { 0 - 1 };
+  let _ = blp_check("reconnect, encryption from the bond (no pairing)", (rb2 == 0) && (c2 >= 0) && (p2 >= 0) && bth_conn_encrypted(c2) && bth_conn_encrypted(p2) && (bth_smp_state(c2) == SMS_IDLE));
+  let _ = blp_check("disconnect", blp_disconnect_all() == 0);
+
+  // Passkey Entry (MITM), auto-entered passkey (loopback)
+  let _ = bth_smp_forget_bonds();
+  let c3: i64 = blp_connect();
+  let p3: i64 = bth_conn_by_role(1 as u32);
+  let _ = bsm_gs(BSM_IOCAP, 2 as u32);
+  let _ = bsm_gs(BSM_MITM, 1 as u32);
+  let _ = bsm_gs(BSM_AUTOPASS, 1 as u32);
+  if (c3 >= 0) && (p3 >= 0) { let _ = bth_smp_pair(c3); let _ = blp_wait_smp(c3, p3, 3000); }
+  let _ = blp_check("Passkey Entry pairing (MITM) completes, authenticated", (c3 >= 0) && (p3 >= 0) && (bth_smp_state(c3) == SMS_DONE) && (bth_smp_state(p3) == SMS_DONE) && (bth_cget(c3, BC_AUTH) == (1 as u32)) && bth_conn_encrypted(c3));
+  let _ = blp_check("disconnect", blp_disconnect_all() == 0);
+
+  // wrong passkey: the confirm check must fail, no encryption
+  let c4: i64 = blp_connect();
+  let p4: i64 = bth_conn_by_role(1 as u32);
+  let _ = bsm_gs(BSM_AUTOPASS, 0 as u32);
+  let _ = bsm_gs(BSM_PASS_IN, 999999 as u32);
+  if (c4 >= 0) && (p4 >= 0) { let _ = bth_smp_pair(c4); let _ = blp_wait_smp(c4, p4, 3000); let _ = blp_pump(20); }
+  let wrong_ok: bool = (c4 >= 0) && (p4 >= 0) && (bth_smp_state(c4) == SMS_FAILED) && (bth_smp_state(p4) == SMS_FAILED) && !bth_conn_encrypted(c4) && (bsm_g(BSM_PASS_SHOWN) != (999999 as u32));
+  let _ = blp_check("wrong passkey: pairing fails (Confirm Value Failed), link stays plain", wrong_ok && (bth_smp_fail_reason(p4) == (0x04 as u32)));
+  let _ = blp_check("disconnect", blp_disconnect_all() == 0);
+  let _ = bsm_gs(BSM_IOCAP, 3 as u32);
+  let _ = bsm_gs(BSM_MITM, 0 as u32);
+  let _ = bsm_gs(BSM_PASS_IN, 0xFFFFFFFF as u32);
+
+  let _ = blp_check("no dropped or malformed packets", (vctl_drops() == (0 as u32)) && (bth_get(BS_RX_BAD) == (0 as u32)) && (bth_get(BS_ACL_RX_DROP) == (0 as u32)));
+  return blp_done();
+}
+
+fn blp_done() -> i64 {
+  let pass: u32 = mmio_read_u32(BLP_ST);
+  let fail: u32 = mmio_read_u32(BLP_ST + 4);
+  let _ = uart_puts("ble loop: RESULT ");
+  let _ = uart_puts(if fail == (0 as u32) { "PASS (" } else { "FAIL (" });
+  let _ = uart_put_i64(pass as i64);
+  let _ = uart_puts(" passed, ");
+  let _ = uart_put_i64(fail as i64);
+  let _ = uart_puts(" failed)\n");
+  return if fail == (0 as u32) { 0 } else { 0 - 1 };
+}
