@@ -1336,3 +1336,81 @@ fn aes_key_unwrap(kek: ref [u8; 16], ciphertext: ref [u8; 72], ciphertext_len: i
   }
   return 0;
 }
+
+// ===================================================================
+// AES-CMAC (RFC 4493 / NIST SP 800-38B), v0.2.0. Messages up to
+// AES_CMAC_MAX_MSG bytes in a fixed array (no heap): enough for every
+// fixed-size use this package knows of -- Bluetooth LE Secure
+// Connections' f4/f5/f6/g2 (at most 80 bytes), RFC 4615 PRF inputs.
+// Byte order as in the RFCs: x[0] is the most significant byte.
+// Constant time in the key and data (no data-dependent branches; the
+// subkey doubling's conditional XOR uses a mask).
+// ===================================================================
+const AES_CMAC_MAX_MSG: i64 = 256;
+
+fn aes_zero256_bytes() -> [u8; 256] {
+  return [0 as u8; 256];
+}
+
+// out = x << 1 in GF(2^128), reduced with Rb = 0x87 (RFC 4493 2.3)
+fn aes_cmac_dbl(x: ref [u8; 16], out: mut ref [u8; 16]) -> i64 {
+  let carry: u32 = 0 as u32;
+  let i: i64 = 15;
+  while i >= 0 {
+    let b: u32 = x[i] as u32;
+    out[i] = (((b << (1 as u32)) | carry) & (0xFF as u32)) as u8;
+    carry = b >> (7 as u32);
+    i = i - 1;
+  }
+  let rb: u32 = (0x87 as u32) & wrapping_sub(0 as u32, carry);
+  out[15] = ((out[15] as u32) ^ rb) as u8;
+  return 0;
+}
+
+// mac_out = AES-CMAC(key, msg[0..msg_len)). Returns 0, or -1 if msg_len
+// is outside 0..=AES_CMAC_MAX_MSG (mac_out untouched then).
+fn aes_cmac(key: ref [u8; 16], msg: ref [u8; 256], msg_len: i64, mac_out: mut ref [u8; 16]) -> i64 {
+  if (msg_len < 0) || (msg_len > AES_CMAC_MAX_MSG) { return 0 - 1; }
+  let w: [u8; 176] = zero176_bytes();
+  let _ = aes128_key_expansion(key, mut ref w);
+  let zero: [u8; 16] = zero16_bytes();
+  let l: [u8; 16] = zero16_bytes();
+  let _ = aes128_encrypt_block_w(ref w, ref zero, mut ref l);
+  let k1: [u8; 16] = zero16_bytes();
+  let k2: [u8; 16] = zero16_bytes();
+  let _ = aes_cmac_dbl(ref l, mut ref k1);
+  let _ = aes_cmac_dbl(ref k1, mut ref k2);
+  let n: i64 = (msg_len + 15) / 16;
+  let complete: bool = (n > 0) && ((msg_len % 16) == 0);
+  if n == 0 { n = 1; }
+  let x: [u8; 16] = zero16_bytes();
+  let y: [u8; 16] = zero16_bytes();
+  let blk: i64 = 0;
+  while blk < (n - 1) {
+    let i: i64 = 0;
+    while i < 16 {
+      y[i] = ((x[i] as u32) ^ (msg[blk * 16 + i] as u32)) as u8;
+      i = i + 1;
+    }
+    let _ = aes128_encrypt_block_w(ref w, ref y, mut ref x);
+    blk = blk + 1;
+  }
+  // last block: XOR K1 if complete, else pad (10*) and XOR K2
+  let base: i64 = (n - 1) * 16;
+  let j: i64 = 0;
+  while j < 16 {
+    let k: i64 = base + j;
+    let m: u32 = if k < msg_len { msg[k] as u32 } else { if k == msg_len { 0x80 as u32 } else { 0 as u32 } };
+    let sub: u32 = if complete { k1[j] as u32 } else { k2[j] as u32 };
+    y[j] = ((m ^ sub) ^ (x[j] as u32)) as u8;
+    j = j + 1;
+  }
+  let t: [u8; 16] = zero16_bytes();
+  let _ = aes128_encrypt_block_w(ref w, ref y, mut ref t);
+  let q: i64 = 0;
+  while q < 16 {
+    mac_out[q] = t[q];
+    q = q + 1;
+  }
+  return 0;
+}

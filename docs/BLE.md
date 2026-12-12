@@ -29,7 +29,8 @@ hub-port re-attach recovery and on-demand scanning keep it stable.
 | `bth_gatt_db.vani` | GATT server database and ATT server |
 | `bth_gattc.vani` | ATT receive dispatch, GATT client |
 | `bth_gap.vani` | Advertising, scanning, connect, disconnect |
-| `bth_smp.vani` | Security Manager: legacy pairing, keys, bonds |
+| `bth_smp.vani` | Security Manager: legacy and Secure Connections pairing, keys, bonds |
+| `bth_smp_sc.vani` | SC toolbox: AES-CMAC and P-256 on little-endian values, f4/f5/f6/g2, self-test |
 | `bth_svc.vani` | Local services and application callbacks |
 | `bth_loop.vani` | `ble loop`, the end-to-end self-test |
 
@@ -58,7 +59,7 @@ not usable on this bare-metal target).
 | ATT server: MTU exchange, Find Information, Find By Type Value, Read By Type, Read, Read Blob, Read By Group Type, Write Request/Command, notifications, indications + confirmation, permission and encryption checks | done 2026-12-12 |
 | GATT client: MTU, full discovery (16- and 128-bit UUIDs, CCCDs), read incl. long values, write, write without response, subscribe, notifications/indications | done 2026-12-12 |
 | SMP legacy pairing: Just Works, Passkey Entry (MITM), STK encryption, LTK/EDIV/Rand distribution both ways, bonds, re-encryption with a bond, Security Request, Pairing Failed reasons | done 2026-12-12 (bonds in RAM; persistence **todo**) |
-| SMP LE Secure Connections (P-256 ECDH, AES-CMAC f4/f5/f6/g2) | **todo** (needs new kosh packages, see below) |
+| SMP LE Secure Connections: Just Works, Numeric Comparison; P-256 ECDH with peer-key validation (CVE-2018-5383), f4/f5/f6/g2, DHKey checks, LTK from f5, SC bonds (EDIV 0, looked up by address) | done 2026-12-12 (`bth_smp_sc.vani`); SC Passkey Entry **todo** (such pairings use legacy passkey) |
 | Privacy (RPA, IRK resolution), filter list | **todo** |
 
 ## Profiles and services
@@ -89,11 +90,20 @@ for anything sensitive:
   key exchange (as `tlsd` already does over TCP), end to end, on top of
   whatever the link provides.
 
-LE Secure Connections will still be implemented for interoperability:
-phones and PCs require it to pair. It needs P-256 and AES-CMAC; kosh has
-neither (`vani-aes` has AES-128 and key wrap but no CMAC; `vani-bignum`
-is heap-based and not constant time), so they will be new kosh packages
-(`vani-aes` CMAC mode; a new fixed-size, heap-free `vani-p256`).
+LE Secure Connections is implemented for interoperability: phones and PCs
+require it to pair. Its cryptography comes from kosh packages:
+
+- `vendor/aes` = `vani-aes` v0.2.0: RFC 4493 AES-CMAC added (and the
+  kernel's bitsliced S-box, which had drifted from the package, merged
+  back into it).
+- `vendor/p256` = new `vani-p256` v0.1.0: P-256 ECDH, heap-free, constant
+  time (Montgomery field arithmetic, complete addition formulas, Montgomery
+  ladder), mandatory peer-point validation. RFC 5903 and the Bluetooth SC
+  sample checked. (Repository created locally; not yet on GitHub or kosh.)
+
+f4/f5/f6/g2 are checked against the specification's sample data (as
+carried by Linux's SMP self-test, each value reproduced independently with
+Python's cryptography before use).
 
 ## Testing
 
@@ -103,7 +113,7 @@ whole host against itself through the virtual controller
 connecting to that address creates two linked connections, one where the
 kernel is central and one where it is peripheral; ACL data sent on one is
 delivered on the other; LE_Start_Encryption raises the LTK request on the
-other side and compares the keys, as two real controllers would. 32
+other side and compares the keys, as two real controllers would. 43
 checks:
 
 - SMP c1 and s1 against the specification's sample data
@@ -113,9 +123,14 @@ checks:
 - NUS echo (14 bytes with Write Request, 200 bytes with Write Command)
 - Battery notification, Service Changed indication + confirmation
 - an attribute that needs encryption refused before pairing, readable after
-- Just Works pairing, bond stored, reconnect and re-encryption from the
-  bond without pairing, Passkey Entry with MITM, a wrong passkey failing
-  with Confirm Value Failed
+- legacy: Just Works pairing, bond stored, reconnect and re-encryption
+  from the bond without pairing, Passkey Entry with MITM, a wrong passkey
+  failing with Confirm Value Failed
+- Secure Connections: f4/f5/f6/g2 and P-256 against the spec's sample
+  data; Just Works; re-encryption from the SC bond; Numeric Comparison
+  (both sides the same 6-digit value, authenticated); Numeric Comparison
+  without the user's confirmation failing (0x0C); an off-curve public key
+  refused (DHKey Check Failed)
 - no dropped or malformed packets
 
 `ble loop small` makes the controller report 27-byte ACL buffers and 2

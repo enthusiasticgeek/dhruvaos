@@ -81,6 +81,7 @@ fn ble_loop_run(small: bool) -> i64 {
   let b: mut ref i64 = blp_buf();
 
   let _ = blp_check("SMP c1/s1 match the spec's sample data", bth_smp_selftest() == 0);
+  let _ = blp_check("SC f4/f5/f6/g2 and P-256 match the spec's sample data", bth_smp_sc_selftest() == 0);
   let _ = blp_check("virtual controller: reset, buffer size, address", (bth_init(BTH_TP_VIRT) == 0) && (bth_get(BS_ACL_MAX) == (if small { 27 as u32 } else { 251 as u32 })));
   let _ = bth_smp_init();
   let _ = bth_smp_forget_bonds();
@@ -167,6 +168,7 @@ fn ble_loop_run(small: bool) -> i64 {
   let _ = blp_check("protected attribute refused before pairing (Insufficient Authentication)", rs0 == (0 - 0x105));
   let _ = bsm_gs(BSM_IOCAP, 3 as u32);
   let _ = bsm_gs(BSM_MITM, 0 as u32);
+  let _ = bsm_gs(BSM_SC_ON, 0 as u32);                               // legacy first
   let _ = bth_smp_pair(ci_c);
   let _ = blp_wait_smp(ci_c, ci_p, 3000);
   let _ = blp_check("Just Works pairing completes on both sides", (bth_smp_state(ci_c) == SMS_DONE) && (bth_smp_state(ci_p) == SMS_DONE));
@@ -207,6 +209,56 @@ fn ble_loop_run(small: bool) -> i64 {
   let _ = bsm_gs(BSM_IOCAP, 3 as u32);
   let _ = bsm_gs(BSM_MITM, 0 as u32);
   let _ = bsm_gs(BSM_PASS_IN, 0xFFFFFFFF as u32);
+
+  // ---- LE Secure Connections ----
+  let _ = bsm_gs(BSM_SC_ON, 1 as u32);
+  let _ = bth_smp_forget_bonds();
+  let c5: i64 = blp_connect();
+  let p5: i64 = bth_conn_by_role(1 as u32);
+  if (c5 >= 0) && (p5 >= 0) { let _ = bth_smp_pair(c5); let _ = blp_wait_smp(c5, p5, 10000); }
+  let _ = blp_check("SC Just Works: P-256 exchange, DHKey checks, encrypted",
+                    (c5 >= 0) && (p5 >= 0) && (bth_smp_state(c5) == SMS_DONE) && (bth_smp_state(p5) == SMS_DONE)
+                    && bth_smp_sc_used(c5) && bth_smp_sc_used(p5) && bth_conn_encrypted(c5) && bth_conn_encrypted(p5));
+  let _ = blp_check("disconnect", blp_disconnect_all() == 0);
+  let c6: i64 = blp_connect();
+  let p6: i64 = bth_conn_by_role(1 as u32);
+  let rb6: i64 = if (c6 >= 0) && (p6 >= 0) { bth_smp_encrypt_bonded(c6) } else { 0 - 1 };
+  let _ = if (c6 >= 0) && (p6 >= 0) { blp_wait_enc(c6, p6, 3000) } else { 0 - 1 };
+  let _ = blp_check("reconnect, encryption from the SC bond (EDIV 0, by address)", (rb6 == 0) && (c6 >= 0) && (p6 >= 0) && bth_conn_encrypted(c6) && bth_conn_encrypted(p6));
+  let _ = blp_check("disconnect", blp_disconnect_all() == 0);
+
+  let _ = bth_smp_forget_bonds();
+  let _ = bsm_gs(BSM_IOCAP, 1 as u32);                               // DisplayYesNo
+  let _ = bsm_gs(BSM_MITM, 1 as u32);
+  let _ = bsm_gs(BSM_AUTOCONFIRM, 1 as u32);
+  let c7: i64 = blp_connect();
+  let p7: i64 = bth_conn_by_role(1 as u32);
+  if (c7 >= 0) && (p7 >= 0) { let _ = bth_smp_pair(c7); let _ = blp_wait_smp(c7, p7, 10000); }
+  let _ = blp_check("SC Numeric Comparison: same 6-digit value both sides, authenticated",
+                    (c7 >= 0) && (p7 >= 0) && (bth_smp_state(c7) == SMS_DONE) && (bth_smp_state(p7) == SMS_DONE)
+                    && (bth_smp_nc_value(c7) == bth_smp_nc_value(p7)) && (bth_smp_nc_value(c7) < (1000000 as u32))
+                    && (bth_cget(c7, BC_AUTH) == (1 as u32)) && (bth_cget(p7, BC_AUTH) == (1 as u32)) && bth_conn_encrypted(c7));
+  let _ = blp_check("disconnect", blp_disconnect_all() == 0);
+
+  let _ = bsm_gs(BSM_AUTOCONFIRM, 0 as u32);
+  let c8: i64 = blp_connect();
+  let p8: i64 = bth_conn_by_role(1 as u32);
+  if (c8 >= 0) && (p8 >= 0) { let _ = bth_smp_pair(c8); let _ = blp_wait_smp(c8, p8, 10000); let _ = blp_pump(20); }
+  let _ = blp_check("SC Numeric Comparison without confirmation fails (0x0C), link plain",
+                    (c8 >= 0) && (bth_smp_state(c8) == SMS_FAILED) && (bth_smp_fail_reason(c8) == (0x0C as u32)) && !bth_conn_encrypted(c8));
+  let _ = blp_check("disconnect", blp_disconnect_all() == 0);
+
+  let _ = bsm_gs(BSM_IOCAP, 3 as u32);
+  let _ = bsm_gs(BSM_MITM, 0 as u32);
+  let _ = bsm_gs(BSM_TEST_BADPK, 1 as u32);
+  let c9: i64 = blp_connect();
+  let p9: i64 = bth_conn_by_role(1 as u32);
+  if (c9 >= 0) && (p9 >= 0) { let _ = bth_smp_pair(c9); let _ = blp_wait_smp(c9, p9, 10000); let _ = blp_pump(20); }
+  let _ = bsm_gs(BSM_TEST_BADPK, 0 as u32);
+  let _ = blp_check("off-curve public key refused (DHKey Check Failed), link plain",
+                    (c9 >= 0) && (p9 >= 0) && (bth_smp_state(p9) == SMS_FAILED) && (bth_smp_fail_reason(p9) == (0x0B as u32))
+                    && (bth_smp_state(c9) == SMS_FAILED) && !bth_conn_encrypted(c9));
+  let _ = blp_check("disconnect", blp_disconnect_all() == 0);
 
   let _ = blp_check("no dropped or malformed packets", (vctl_drops() == (0 as u32)) && (bth_get(BS_RX_BAD) == (0 as u32)) && (bth_get(BS_ACL_RX_DROP) == (0 as u32)));
   return blp_done();

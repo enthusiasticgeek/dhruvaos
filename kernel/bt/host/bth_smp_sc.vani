@@ -1,0 +1,188 @@
+// ===================================================================
+// LE Secure Connections toolbox (2026-12-12, Core v5.3 Vol 3 Part H
+// 2.2.5-2.2.8): AES-CMAC (vendor/aes, RFC 4493) and P-256 ECDH
+// (vendor/p256) on little-endian values, as on the wire.
+//
+// The spec writes every function MSB first; with all values kept LSB
+// first, each message is the byte-reverse of the spec's concatenation
+// and AES-CMAC reverses key, message and MAC (the same convention as
+// Linux net/bluetooth/smp.c). The self-test uses the specification's
+// sample data as carried by Linux's SMP self-test (each value was also
+// reproduced with Python's cryptography CMAC before being written here).
+// ===================================================================
+
+static BSC_K: [u8; 16];
+static BSC_M: [u8; 96];
+static BSC_T: [u8; 16];
+
+// out = AES-CMAC(key, m[off..off+n)), all little-endian (n <= 96)
+fn bsc_cmac(key: mut ref i64, koff: i64, m: mut ref i64, moff: i64, n: i64, out: mut ref i64, ooff: i64) -> i64 {
+  let kb: [u8; 16] = [0 as u8; 16];
+  let mb: [u8; 256] = aes_zero256_bytes();
+  let i: i64 = 0;
+  while i < 16 { kb[i] = buf_read_byte(key, (koff + 15 - i) as u32) as u8; i = i + 1; }
+  let j: i64 = 0;
+  while j < n { mb[j] = buf_read_byte(m, (moff + n - 1 - j) as u32) as u8; j = j + 1; }
+  let mac: [u8; 16] = [0 as u8; 16];
+  let r: i64 = aes_cmac(ref kb, ref mb, n, mut ref mac);
+  let q: i64 = 0;
+  while q < 16 { let _ = buf_write_byte(out, (ooff + q) as u32, mac[15 - q] as u32); q = q + 1; }
+  return r;
+}
+
+fn bsc_cp(dst: mut ref i64, doff: i64, src: mut ref i64, soff: i64, n: i64) -> i64 {
+  let i: i64 = 0;
+  while i < n { let _ = buf_write_byte(dst, (doff + i) as u32, buf_read_byte(src, (soff + i) as u32)); i = i + 1; }
+  return 0;
+}
+
+// f4(U, V, X, Z) = AES-CMAC_X(U || V || Z): LE message Z || V || U
+fn bsc_f4(u: mut ref i64, uoff: i64, v: mut ref i64, voff: i64, x: mut ref i64, xoff: i64, z: u32, out: mut ref i64, ooff: i64) -> i64 {
+  let m: mut ref i64 = addr_ref(BSC_M);
+  let _ = buf_write_byte(m, 0 as u32, z);
+  let _ = bsc_cp(m, 1, v, voff, 32);
+  let _ = bsc_cp(m, 33, u, uoff, 32);
+  return bsc_cmac(x, xoff, m, 0, 65, out, ooff);
+}
+
+// f5(W, N1, N2, A1, A2) -> MacKey (out+0), LTK (out+16)
+static BSC_SALT: [u8; 16] = [0xbe, 0x83, 0x60, 0x5a, 0xdb, 0x0b, 0x37, 0x60, 0x38, 0xa5, 0xf5, 0xaa, 0x91, 0x83, 0x88, 0x6c];
+fn bsc_f5(w: mut ref i64, woff: i64, n1: mut ref i64, n1off: i64, n2: mut ref i64, n2off: i64,
+          a1: mut ref i64, a1off: i64, a2: mut ref i64, a2off: i64, out: mut ref i64, ooff: i64) -> i64 {
+  let t: mut ref i64 = addr_ref(BSC_T);
+  let _ = bsc_cmac(addr_ref(BSC_SALT), 0, w, woff, 32, t, 0);
+  let m: mut ref i64 = addr_ref(BSC_M);
+  let _ = buf_write_byte(m, 0 as u32, 0x00 as u32);              // Length = 256
+  let _ = buf_write_byte(m, 1 as u32, 0x01 as u32);
+  let _ = bsc_cp(m, 2, a2, a2off, 7);
+  let _ = bsc_cp(m, 9, a1, a1off, 7);
+  let _ = bsc_cp(m, 16, n2, n2off, 16);
+  let _ = bsc_cp(m, 32, n1, n1off, 16);
+  let _ = buf_write_byte(m, 48 as u32, 0x65 as u32);             // keyID "btle"
+  let _ = buf_write_byte(m, 49 as u32, 0x6c as u32);
+  let _ = buf_write_byte(m, 50 as u32, 0x74 as u32);
+  let _ = buf_write_byte(m, 51 as u32, 0x62 as u32);
+  let _ = buf_write_byte(m, 52 as u32, 0 as u32);                // Counter 0: MacKey
+  let _ = bsc_cmac(t, 0, m, 0, 53, out, ooff);
+  let _ = buf_write_byte(m, 52 as u32, 1 as u32);                // Counter 1: LTK
+  return bsc_cmac(t, 0, m, 0, 53, out, ooff + 16);
+}
+
+// f6(W, N1, N2, R, IOcap, A1, A2): LE message A2 || A1 || IOcap || R || N2 || N1
+fn bsc_f6(w: mut ref i64, woff: i64, n1: mut ref i64, n1off: i64, n2: mut ref i64, n2off: i64, r: mut ref i64, roff: i64,
+          io: mut ref i64, iooff: i64, a1: mut ref i64, a1off: i64, a2: mut ref i64, a2off: i64, out: mut ref i64, ooff: i64) -> i64 {
+  let m: mut ref i64 = addr_ref(BSC_M);
+  let _ = bsc_cp(m, 0, a2, a2off, 7);
+  let _ = bsc_cp(m, 7, a1, a1off, 7);
+  let _ = bsc_cp(m, 14, io, iooff, 3);
+  let _ = bsc_cp(m, 17, r, roff, 16);
+  let _ = bsc_cp(m, 33, n2, n2off, 16);
+  let _ = bsc_cp(m, 49, n1, n1off, 16);
+  return bsc_cmac(w, woff, m, 0, 65, out, ooff);
+}
+
+// g2(U, V, X, Y) mod 10^6: LE message Y || V || U, low 32 bits
+fn bsc_g2(u: mut ref i64, uoff: i64, v: mut ref i64, voff: i64, x: mut ref i64, xoff: i64, y: mut ref i64, yoff: i64) -> u32 {
+  let m: mut ref i64 = addr_ref(BSC_M);
+  let _ = bsc_cp(m, 0, y, yoff, 16);
+  let _ = bsc_cp(m, 16, v, voff, 32);
+  let _ = bsc_cp(m, 48, u, uoff, 32);
+  let o: mut ref i64 = addr_ref(BSC_K);
+  let _ = bsc_cmac(x, xoff, m, 0, 80, o, 0);
+  return buf_read_u32_le(o, 0) % (1000000 as u32);
+}
+
+// ---- P-256 on little-endian 32-byte values -----------------------------------
+// private key (LE) -> public X, Y (LE); returns 0 on success
+fn bsc_p256_pub(priv_le: mut ref i64, poff: i64, out_xy: mut ref i64, ooff: i64) -> i64 {
+  let k: [u8; 32] = p256_zero32_bytes();
+  let i: i64 = 0;
+  while i < 32 { k[i] = buf_read_byte(priv_le, (poff + 31 - i) as u32) as u8; i = i + 1; }
+  let r: P256Result = p256_public_key(ref k);
+  if r.ok != 1 { return 0 - 1; }
+  let j: i64 = 0;
+  while j < 32 {
+    let _ = buf_write_byte(out_xy, (ooff + j) as u32, r.x[31 - j] as u32);
+    let _ = buf_write_byte(out_xy, (ooff + 32 + j) as u32, r.y[31 - j] as u32);
+    j = j + 1;
+  }
+  return 0;
+}
+// DHKey (LE) = x of priv * peer; validates the peer key. 0 on success.
+fn bsc_p256_dh(priv_le: mut ref i64, poff: i64, peer_xy: mut ref i64, qoff: i64, out: mut ref i64, ooff: i64) -> i64 {
+  let k: [u8; 32] = p256_zero32_bytes();
+  let px: [u8; 32] = p256_zero32_bytes();
+  let py: [u8; 32] = p256_zero32_bytes();
+  let i: i64 = 0;
+  while i < 32 {
+    k[i] = buf_read_byte(priv_le, (poff + 31 - i) as u32) as u8;
+    px[i] = buf_read_byte(peer_xy, (qoff + 31 - i) as u32) as u8;
+    py[i] = buf_read_byte(peer_xy, (qoff + 63 - i) as u32) as u8;
+    i = i + 1;
+  }
+  let r: P256Result = p256_ecdh(ref k, ref px, ref py);
+  if r.ok != 1 { return 0 - 1; }
+  let j: i64 = 0;
+  while j < 32 { let _ = buf_write_byte(out, (ooff + j) as u32, r.x[31 - j] as u32); j = j + 1; }
+  return 0;
+}
+// a fresh private key (LE) valid for P-256
+fn bsc_p256_keygen(priv_le: mut ref i64, poff: i64) -> i64 {
+  let tries: i64 = 0;
+  while tries < 8 {
+    let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), addr_ref(ref_addr(priv_le) + poff), 32);
+    let k: [u8; 32] = p256_zero32_bytes();
+    let i: i64 = 0;
+    while i < 32 { k[i] = buf_read_byte(priv_le, (poff + 31 - i) as u32) as u8; i = i + 1; }
+    if p256_scalar_valid(ref k) { return 0; }
+    tries = tries + 1;
+  }
+  return 0 - 1;
+}
+
+// ---- self-test ---------------------------------------------------------------
+static BSC_V_U: [u8; 32] = [0xe6, 0x9d, 0x35, 0x0e, 0x48, 0x01, 0x03, 0xcc, 0xdb, 0xfd, 0xf4, 0xac, 0x11, 0x91, 0xf4, 0xef,
+                            0xb9, 0xa5, 0xf9, 0xe9, 0xa7, 0x83, 0x2c, 0x5e, 0x2c, 0xbe, 0x97, 0xf2, 0xd2, 0x03, 0xb0, 0x20];
+static BSC_V_V: [u8; 32] = [0xfd, 0xc5, 0x7f, 0xf4, 0x49, 0xdd, 0x4f, 0x6b, 0xfb, 0x7c, 0x9d, 0xf1, 0xc2, 0x9a, 0xcb, 0x59,
+                            0x2a, 0xe7, 0xd4, 0xee, 0xfb, 0xfc, 0x0a, 0x90, 0x9a, 0xbb, 0xf6, 0x32, 0x3d, 0x8b, 0x18, 0x55];
+static BSC_V_X: [u8; 16] = [0xab, 0xae, 0x2b, 0x71, 0xec, 0xb2, 0xff, 0xff, 0x3e, 0x73, 0x77, 0xd1, 0x54, 0x84, 0xcb, 0xd5];
+static BSC_V_N2: [u8; 16] = [0xcf, 0xc4, 0x3d, 0xff, 0xf7, 0x83, 0x65, 0x21, 0x6e, 0x5f, 0xa7, 0x25, 0xcc, 0xe7, 0xe8, 0xa6];
+static BSC_V_F4: [u8; 16] = [0x2d, 0x87, 0x74, 0xa9, 0xbe, 0xa1, 0xed, 0xf1, 0x1c, 0xbd, 0xa9, 0x07, 0xf1, 0x16, 0xc9, 0xf2];
+static BSC_V_W: [u8; 32] = [0x98, 0xa6, 0xbf, 0x73, 0xf3, 0x34, 0x8d, 0x86, 0xf1, 0x66, 0xf8, 0xb4, 0x13, 0x6b, 0x79, 0x99,
+                            0x9b, 0x7d, 0x39, 0x0a, 0xa6, 0x10, 0x10, 0x34, 0x05, 0xad, 0xc8, 0x57, 0xa3, 0x34, 0x02, 0xec];
+static BSC_V_A1: [u8; 8] = [0xce, 0xbf, 0x37, 0x37, 0x12, 0x56, 0x00, 0x00];
+static BSC_V_A2: [u8; 8] = [0xc1, 0xcf, 0x2d, 0x70, 0x13, 0xa7, 0x00, 0x00];
+static BSC_V_MACKEY: [u8; 16] = [0x20, 0x6e, 0x63, 0xce, 0x20, 0x6a, 0x3f, 0xfd, 0x02, 0x4a, 0x08, 0xa1, 0x76, 0xf1, 0x65, 0x29];
+static BSC_V_LTK: [u8; 16] = [0x38, 0x0a, 0x75, 0x94, 0xb5, 0x22, 0x05, 0x98, 0x23, 0xcd, 0xd7, 0x69, 0x11, 0x79, 0x86, 0x69];
+static BSC_V_R: [u8; 16] = [0xc8, 0x0f, 0x2d, 0x0c, 0xd2, 0x42, 0xda, 0x08, 0x54, 0xbb, 0x53, 0xb4, 0x3b, 0x34, 0xa3, 0x12];
+static BSC_V_IO: [u8; 4] = [0x02, 0x01, 0x01, 0x00];
+static BSC_V_F6: [u8; 16] = [0x61, 0x8f, 0x95, 0xda, 0x09, 0x0b, 0x6c, 0xd2, 0xc5, 0xe8, 0xd0, 0x9c, 0x98, 0x73, 0xc4, 0xe3];
+// Bluetooth debug key pair (Part H 2.3.5.6.1), LE: private, public X
+static BSC_V_DPRIV: [u8; 32] = [0xbd, 0x1a, 0x3c, 0xcd, 0xa6, 0xb8, 0x99, 0x58, 0x99, 0xb7, 0x40, 0xeb, 0x7b, 0x60, 0xff, 0x4a,
+                                0x50, 0x3f, 0x10, 0xd2, 0xe3, 0xb3, 0xc9, 0x74, 0x38, 0x5f, 0xc5, 0xa3, 0xd4, 0xf6, 0x49, 0x3f];
+static BSC_OUT: [u8; 96];
+
+fn bsc_eq(a: mut ref i64, aoff: i64, b: mut ref i64, boff: i64, n: i64) -> bool {
+  let i: i64 = 0;
+  while i < n { if buf_read_byte(a, (aoff + i) as u32) != buf_read_byte(b, (boff + i) as u32) { return false; } i = i + 1; }
+  return true;
+}
+
+// 0 = all of f4, f5 (MacKey, LTK), f6, g2 and the P-256 debug public key match
+fn bth_smp_sc_selftest() -> i64 {
+  let o: mut ref i64 = addr_ref(BSC_OUT);
+  let bad: i64 = 0;
+  let _ = bsc_f4(addr_ref(BSC_V_U), 0, addr_ref(BSC_V_V), 0, addr_ref(BSC_V_X), 0, 0 as u32, o, 0);
+  if !bsc_eq(o, 0, addr_ref(BSC_V_F4), 0, 16) { bad = bad + 1; }
+  let _ = bsc_f5(addr_ref(BSC_V_W), 0, addr_ref(BSC_V_X), 0, addr_ref(BSC_V_N2), 0, addr_ref(BSC_V_A1), 0, addr_ref(BSC_V_A2), 0, o, 0);
+  if !bsc_eq(o, 0, addr_ref(BSC_V_MACKEY), 0, 16) { bad = bad + 1; }
+  if !bsc_eq(o, 16, addr_ref(BSC_V_LTK), 0, 16) { bad = bad + 1; }
+  let _ = bsc_f6(addr_ref(BSC_V_MACKEY), 0, addr_ref(BSC_V_X), 0, addr_ref(BSC_V_N2), 0, addr_ref(BSC_V_R), 0,
+                 addr_ref(BSC_V_IO), 0, addr_ref(BSC_V_A1), 0, addr_ref(BSC_V_A2), 0, o, 0);
+  if !bsc_eq(o, 0, addr_ref(BSC_V_F6), 0, 16) { bad = bad + 1; }
+  if bsc_g2(addr_ref(BSC_V_U), 0, addr_ref(BSC_V_V), 0, addr_ref(BSC_V_X), 0, addr_ref(BSC_V_N2), 0) != (938554 as u32) { bad = bad + 1; }
+  // debug private key -> public X must be the f4 sample's U (same spec key)
+  if bsc_p256_pub(addr_ref(BSC_V_DPRIV), 0, o, 0) != 0 { bad = bad + 1; }
+  if !bsc_eq(o, 0, addr_ref(BSC_V_U), 0, 32) { bad = bad + 1; }
+  return bad;
+}
