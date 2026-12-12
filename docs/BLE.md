@@ -8,8 +8,9 @@ the real dongle until the new host is verified on it.
 
 ## Hardware
 
-The radio is a USB HCI dongle, a CSR-type part. It reports HCI version 6,
-which is Bluetooth 4.0. It sits behind the LAN9512 hub as USB device 4, so
+The radio is a USB HCI dongle, a Broadcom part (manufacturer 0x000F,
+BD_ADDR 5C:F3:70:...; earlier notes called it CSR-type). It reports HCI
+version 6, which is Bluetooth 4.0. It sits behind the LAN9512 hub as USB device 4, so
 every transfer is a split transaction. A 4.0 controller supports:
 
 - LE encryption, legacy pairing, and `HCI_LE_Encrypt`, which runs AES-128
@@ -49,7 +50,7 @@ not usable on this bare-metal target).
 
 | Layer | State |
 |---|---|
-| HCI transport (commands, events, ACL over USB splits) | done (old code); new host's USB transport written, **not yet run on the dongle** |
+| HCI transport (commands, events, ACL over USB splits) | done; new host on the dongle verified 2026-12-12: init (27-byte ACL, 15 credits), scan (11 advertisers), connect to a real peripheral, MTU 120, discovery of its 5 services / 18 characteristics incl. 128-bit UUIDs and notify descriptors, disconnect |
 | HCI over the virtual controller | done 2026-12-12, QEMU-tested |
 | GAP central: scan, connect, disconnect | done (new host: virtual; old code: real dongle) |
 | GAP peripheral: advertising (flags, name; scan response with the NUS UUID), accepting connections | done 2026-12-12 (virtual) |
@@ -139,9 +140,10 @@ reassembled and sends wait for credits. `ble host` shows the host state.
 
 **Real radio:**
 
-- Central role: nearby advertisers will do. `ble scan` marks the
-  connectable ones, and `ble connect <addr>` connects, dumps GATT, and
-  disconnects (old code; the new host's USB transport is next).
+- Central role: nearby advertisers will do. `ble host usb`, `ble hscan`
+  (connectable ones are marked), `ble hconnect <addr>` (connects, MTU,
+  full discovery), `ble hdisconnect` (new host); the older `ble scan` /
+  `ble connect` still work.
 - Peripheral role and pairing need a central that can be controlled: a
   second USB Bluetooth dongle on the development PC driven by BlueZ (the
   PC has no Bluetooth controller today; its "wireless" mouse and keyboard
