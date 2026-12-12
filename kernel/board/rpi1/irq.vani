@@ -275,7 +275,16 @@ fn irq_dispatch() -> i64 {
       // exactly where it left off once streaming ends (nothing to
       // re-arm: the budget was never consulted or decremented while
       // kernelupload_stream_active was 1).
-    } else {
+    } else if ((mmio_read_u32(uart_ris) & mmio_read_u32(UART_IMSC) & (0x50 as u32)) != (0 as u32)) || ((mmio_read_u32(uart_fr) & (0x10 as u32)) == (0 as u32)) {
+    // 2026-12-11: only RX work is charged to the RX budget. The UART has
+    // one interrupt line for TX and RX, and since the TX queue became
+    // interrupt-driven (2026-12-01) every TX-FIFO refill entered here and
+    // spent RX budget: while the board printed (boot, DharaFS compaction)
+    // its own output used up the budget, RX was masked and typed input was
+    // lost -- a `kernelupload commit` arrived with its digest cut short
+    // (`diagnose`: "uart rx budget exhausted 695x" within minutes of boot,
+    // with no input at all). Now an entry with no RX/RT interrupt pending
+    // and an empty RX FIFO leaves the budget alone.
     let rx_budget: u32 = uart_rx_irq_budget_get();
     if rx_budget > (0 as u32) {
       // ROUND (2026-10-23): same clear-before-drain reorder as the
@@ -319,6 +328,7 @@ fn irq_dispatch() -> i64 {
       // there's no reason this path should silently leave a latched
       // OERIS around if it ever does.
       if (mmio_read_u32(uart_ris) & (0x400 as u32)) != (0 as u32) {
+        let _ = uart_rx_overruns_bump();   // 2026-12-11: counted (`diagnose`)
         let _ = mmio_write_u32(uart_rsr_ecr, 0 as u32);
         // 2026-10-23: same ACTUAL root-cause fix (UART_ICR's own OEIC
         // bit, not just UART_RSR_ECR, actually clears the LATCHED
@@ -333,6 +343,7 @@ fn irq_dispatch() -> i64 {
       }
     } else {
       let _ = mmio_write_u32(UART_IMSC, mmio_read_u32(UART_IMSC) & (0x20 as u32));   // RX off, keep TXIM
+      if uart_rx_deferred_get() == (0 as u32) { let _ = uart_rx_exhausted_bump(); }   // 2026-12-11: counted once per masking (`diagnose`)
       let _ = uart_rx_deferred_set(1 as u32);
     }
     }

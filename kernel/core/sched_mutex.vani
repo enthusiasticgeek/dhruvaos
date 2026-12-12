@@ -63,6 +63,8 @@ fn mx_released(id: u32, owner: u32) -> i64 {
 }
 static MX_NEST: [u8; 16];      // +0 count, +4 held<<8|wanted, +8 task<<8|owner of wanted, +12 caller lr
 fn mx_nest_get(i: u32) -> u32 { return mmio_read_u32(MX_NEST + ((i & (3 as u32)) as i64) * 4); }
+static MX_BADUNLOCK: [u8; 8];  // 2026-12-11: +0 unlocks refused (caller not the owner), +4 last task<<8|mutex
+fn mx_badunlock_get(i: u32) -> u32 { return mmio_read_u32(MX_BADUNLOCK + ((i & (1 as u32)) as i64) * 4); }
 static MX_SELF: [u8; 16];      // per mutex: times a task locked it while already holding it
 static MX_SELF_LR: [u8; 16];   // per mutex: the last such caller's return address
 fn mx_self_count(id: u32) -> u32 { return if id < SCHED_MUTEXES { mmio_read_u32(MX_SELF + (id as i64) * 4) } else { 0 as u32 }; }
@@ -139,6 +141,16 @@ fn sched_mutex_unlock(id: u32) -> i64 {
   if id >= SCHED_MUTEXES { return 0 - 1; }
   let tok: u32 = cpu_mask_if();
   let cur: u32 = mmio_read_u32(current_task) & TASK_IDX_MASK;
+  // 2026-12-11: only the owner may unlock. A non-owner's unlock used to hand
+  // the mutex to a waiter (or free it) out from under the real holder --
+  // reached when a blocked waiter was woken without the mutex (heartbeat
+  // eviction, sched.vani). Refused and counted (`tasks`: "bad unlocks").
+  if mmio_read_u32(sm_mslot(mutex_owner_table, id)) != cur {
+    let _ = mmio_write_u32(MX_BADUNLOCK, wrapping_add(mmio_read_u32(MX_BADUNLOCK), 1 as u32));
+    let _ = mmio_write_u32(MX_BADUNLOCK + 4, (cur << (8 as u32)) | id);
+    let _ = cpu_restore_if(tok);
+    return 0 - 1;
+  }
   if mmio_read_u32(sm_slot(ceiling_depth_table, cur)) == (0 as u32) {
     let _ = mmio_write_u32(sm_slot(eff_prio_table, cur), mmio_read_u32(sm_slot(base_prio_table, cur)));
     let _ = rq_relevel(cur);

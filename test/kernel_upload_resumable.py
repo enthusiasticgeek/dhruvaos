@@ -135,6 +135,9 @@ def main() -> int:
                      help="seconds to wait for the final DONE once a chunk's own bytes are all sent")
     ap.add_argument("--commit-timeout", type=float, default=60)
     ap.add_argument("--log", default="/tmp/kernel_upload_resumable.log")
+    ap.add_argument("--sig", default=None,
+                    help="64-byte Ed25519 signature file from test/kernel_sign.py (default: <kernel_img>.sig if it "
+                         "exists); sent as kernelupload sig1/sig2 + kernelsig authorize before commit")
     args = ap.parse_args()
 
     data = open(args.kernel_img, "rb").read()
@@ -300,10 +303,38 @@ def main() -> int:
                 chunk_index += 1
 
         print(f"  ...all chunks verified and stitched ({time.time() - t0:.1f}s elapsed)")
+        # 2026-12-11: same signature step as kernel_upload.py -- a board with
+        # a trusted key refuses an unsigned commit, and a refused commit
+        # discards the stitched chunks (the whole upload had to be redone).
+        sig_path = args.sig if args.sig else (args.kernel_img + ".sig" if os.path.exists(args.kernel_img + ".sig") else None)
+        if sig_path:
+            sig = open(sig_path, "rb").read()
+            if len(sig) != 64:
+                print(f"[FAIL] {sig_path} is {len(sig)} bytes, expected a 64-byte Ed25519 signature")
+                return 1
+            print(f"sending image signature from {sig_path}...")
+            if not session.step(f"kernelupload sig1 {sig[:32].hex()}", "ok, sig1 stored", timeout=10, attempts=2) or \
+               not session.step(f"kernelupload sig2 {sig[32:].hex()}", "ok, sig2 stored", timeout=10, attempts=2):
+                print(f"[FAIL] board did not accept the signature halves -- check {args.log}")
+                return 1
+            if not session.step(f"kernelsig authorize {real_len} {final_sha256}", "authorized for commit",
+                                timeout=60, attempts=1):
+                print(f"[FAIL] board did not authorize the signature -- check {args.log} (wrong key? not provisioned?)")
+                return 1
+            print("[ok] signature verified by the board")
+        else:
+            print("no signature file -- committing unsigned (only accepted while the board has no trusted key)")
         print("committing (board re-reads every written block from SD and re-verifies -- may take a while)...")
         commit_needle = "verified and marked ready"
-        if not session.step(f"kernelupload commit {real_len} {final_sha256}", commit_needle,
-                             timeout=args.commit_timeout, attempts=1):
+        commit_line = f"kernelupload commit {real_len} {final_sha256}"
+        ok_commit = session.step(commit_line, commit_needle, timeout=args.commit_timeout, attempts=1)
+        if not ok_commit and session.read_until("expected a 64-char", timeout=0.1):
+            # 2026-12-11: the line reached the board garbled (input lost) and
+            # was refused before anything happened -- safe to send once more
+            print("  commit line arrived garbled -- resending it")
+            time.sleep(1.0)
+            ok_commit = session.step(commit_line, commit_needle, timeout=args.commit_timeout, attempts=1)
+        if not ok_commit:
             print(f"[FAIL] commit did not report success ({commit_needle!r}) -- check {args.log} for the real error")
             return 1
 

@@ -1341,6 +1341,291 @@ fn wifi_link_send_eth(eth: mut ref i64, eth_len: i64) -> i64 {
   return 0;
 }
 
+// 2026-12-11: receive-path accounting (`wifi rxdiag`). Bulk TCP to the
+// board stalls since 3be902f while USB transfers keep arriving; these
+// say where each received frame goes. 64 u32 counters (see
+// wifi_rxdiag_print for the meaning of each index); the radio driver
+// bumps 20-27 and 32-63, wifi_link_recv_eth the rest.
+static WIFI_RXDIAG: [u8; 512];
+fn wifi_rxdiag_inc(i: u32) -> i64 {
+  if i >= (128 as u32) { return 0; }
+  let a: i64 = WIFI_RXDIAG + ((i * (4 as u32)) as i64);
+  return mmio_write_u32(a, wrapping_add(mmio_read_u32(a), 1 as u32));
+}
+fn wifi_rxdiag_add(i: u32, v: u32) -> i64 {
+  if i >= (128 as u32) { return 0; }
+  let a: i64 = WIFI_RXDIAG + ((i * (4 as u32)) as i64);
+  return mmio_write_u32(a, wrapping_add(mmio_read_u32(a), v));
+}
+fn wifi_rxdiag_get(i: u32) -> u32 { return mmio_read_u32(WIFI_RXDIAG + ((i * (4 as u32)) as i64)); }
+// Rate of the frame being received, as the radio reports it, in the
+// generic order 0-3 = CCK 1/2/5.5/11 Mb/s, 4-11 = OFDM 6/9/12/18/24/36/48/54,
+// 12+ = HT MCS (rtl8xxxu DESC_RATE_* uses this order).
+fn wifi_rxdiag_note_rate(rate: u32) -> i64 { return mmio_write_u32(WIFI_RXDIAG + 508, rate); }
+fn wifi_rxdiag_rate_bucket() -> u32 {
+  let r: u32 = mmio_read_u32(WIFI_RXDIAG + 508);
+  return if r > (12 as u32) { 12 as u32 } else { r };
+}
+fn wifi_rxdiag_reset() -> i64 {
+  let i: u32 = 0 as u32;
+  while i < (128 as u32) { let _ = mmio_write_u32(WIFI_RXDIAG + ((i * (4 as u32)) as i64), 0 as u32); i = i + (1 as u32); }
+  return 0;
+}
+fn wifi_rxdiag_kv(name: Str, i: u32) -> i64 {
+  let _ = uart_puts(name);
+  return uart_put_i64(wifi_rxdiag_get(i) as i64);
+}
+fn wifi_rxdiag_rates(title: Str, base: u32) -> i64 {
+  let _ = uart_puts(title);
+  let k: u32 = 0 as u32;
+  while k < (13 as u32) {
+    if wifi_rxdiag_get(base + k) != (0 as u32) {
+      let _ = uart_puts(if k == (0 as u32) { " 1M=" } else { if k == (1 as u32) { " 2M=" } else { if k == (2 as u32) { " 5.5M=" } else { if k == (3 as u32) { " 11M=" } else { if k == (4 as u32) { " 6M=" } else { if k == (5 as u32) { " 9M=" } else { if k == (6 as u32) { " 12M=" } else { if k == (7 as u32) { " 18M=" } else { if k == (8 as u32) { " 24M=" } else { if k == (9 as u32) { " 36M=" } else { if k == (10 as u32) { " 48M=" } else { if k == (11 as u32) { " 54M=" } else { " HT=" } } } } } } } } } } } });
+      let _ = uart_put_i64(wifi_rxdiag_get(base + k) as i64);
+    }
+    k = k + (1 as u32);
+  }
+  return 0;
+}
+fn wifi_rxdiag_print() -> i64 {
+  let _ = wifi_rxdiag_kv("wifi rxdiag: usb_xfers=", 20 as u32);
+  let _ = wifi_rxdiag_kv(" multi_frame_xfers=", 21 as u32);
+  let _ = wifi_rxdiag_kv(" pkt_cnt_sum=", 26 as u32);
+  let _ = wifi_rxdiag_kv(" bundle_frames=", 22 as u32);
+  let _ = wifi_rxdiag_kv(" bundle_giveup=", 23 as u32);
+  let _ = wifi_rxdiag_kv(" bounds_drop=", 24 as u32);
+  let _ = wifi_rxdiag_kv(" too_long=", 25 as u32);
+  let _ = wifi_rxdiag_kv("\nwifi rxdiag: link_frames=", 0 as u32);
+  let _ = wifi_rxdiag_kv(" mgmt=", 1 as u32);
+  let _ = wifi_rxdiag_kv(" ctrl=", 2 as u32);
+  let _ = wifi_rxdiag_kv(" nodata=", 3 as u32);
+  let _ = wifi_rxdiag_kv(" not_fromds=", 4 as u32);
+  let _ = wifi_rxdiag_kv(" frag=", 5 as u32);
+  let _ = wifi_rxdiag_kv(" a1_other=", 6 as u32);
+  let _ = wifi_rxdiag_kv(" a2_other=", 7 as u32);
+  let _ = wifi_rxdiag_kv(" group=", 8 as u32);
+  let _ = wifi_rxdiag_kv(" unprot=", 14 as u32);
+  let _ = wifi_rxdiag_kv("\nwifi rxdiag: to_us=", 9 as u32);
+  let _ = wifi_rxdiag_kv(" accepted=", 12 as u32);
+  let _ = wifi_rxdiag_kv(" dropped=", 10 as u32);
+  let _ = wifi_rxdiag_kv(" dropped_retry=", 11 as u32);
+  let _ = wifi_rxdiag_kv(" dropped_too_big=", 13 as u32);
+  let _ = wifi_rxdiag_kv(" link_down_frames=", 15 as u32);
+  let _ = wifi_rxdiag_kv("\nwifi rxdiag: fcs_bad (crc on only)=", 27 as u32);
+  let _ = wifi_rxdiag_kv(" claiming_to_us=", 28 as u32);
+  let _ = wifi_rxdiag_kv(" to_us_from_ap=", 29 as u32);
+  let _ = wifi_rxdiag_kv(" of_them_ge1000B=", 30 as u32);
+  let _ = wifi_rxdiag_kv(" to_us_rssi_sum(-dBm)=", 31 as u32);
+  let _ = wifi_rxdiag_kv("\nwifi rxdiag: our_ap_beacons=", 16 as u32);
+  let _ = wifi_rxdiag_kv(" tim_buffered_for_us=", 17 as u32);
+  let _ = wifi_rxdiag_kv(" tim_any_unicast=", 18 as u32);
+  let _ = wifi_rxdiag_rates("\nwifi rxdiag: rates of frames to us:", 80 as u32);
+  let _ = wifi_rxdiag_rates("\nwifi rxdiag: rates of our AP's beacons:", 96 as u32);
+  let _ = wifi_rxdiag_kv("\nwifi rxdiag: (promisc) relayed_to_ap_for_us=", 64 as u32);
+  let _ = wifi_rxdiag_kv(" of_them_retry=", 65 as u32);
+  let _ = wifi_rxdiag_kv(" ge1000B=", 66 as u32);
+  let _ = wifi_rxdiag_kv(" 4addr=", 68 as u32);
+  let _ = uart_puts(" first_ta_low4=");
+  let _ = uart_put_hex32(wifi_rxdiag_get(67 as u32));
+  let _ = uart_puts(" other_ta_low4=");
+  let _ = uart_put_hex32(wifi_rxdiag_get(69 as u32));
+  let _ = uart_puts(" aid=");
+  let _ = uart_put_i64(((buf_read_byte(wifi_join_ctx_scratch_get(), 2 as u32) | (buf_read_byte(wifi_join_ctx_scratch_get(), 3 as u32) << (8 as u32))) & (0x3FFF as u32)) as i64);
+  let _ = uart_puts("\nwifi rxdiag: per task (frames taken / USB transfers taken):");
+  let t: u32 = 0 as u32;
+  while t < (16 as u32) {
+    if (wifi_rxdiag_get((32 as u32) + t) != (0 as u32)) || (wifi_rxdiag_get((48 as u32) + t) != (0 as u32)) {
+      let _ = uart_puts(" t");
+      let _ = uart_put_i64(t as i64);
+      let _ = uart_puts("=");
+      let _ = uart_put_i64(wifi_rxdiag_get((32 as u32) + t) as i64);
+      let _ = uart_puts("/");
+      let _ = uart_put_i64(wifi_rxdiag_get((48 as u32) + t) as i64);
+    }
+    t = t + (1 as u32);
+  }
+  return uart_puts("\n");
+}
+// `wifi maxrate [<Mb/s>|off]` (shell): see wifi_maxrate_filter (wpa.vani)
+fn wifi_maxrate_cmd(line_buf: mut ref i64, sub_end: i64, line_len: i64) -> i64 {
+  let a0: i64 = sub_end + 1;
+  if a0 < line_len {
+    let a1: i64 = shell_find_space(line_buf, a0, line_len);
+    if shell_word_matches(line_buf, a0, a1, "off") == 1 {
+      let _ = wifi_maxrate_set(0 as u32);
+    } else {
+      let mb: i64 = shell_parse_decimal(line_buf, a0, a1);
+      if (mb < 1) || (mb > 54) { return uart_puts("usage: wifi maxrate [<1-54 Mb/s>|off]  (applies from the next join)\n"); }
+      let _ = wifi_maxrate_set((mb * 2) as u32);
+    }
+  }
+  let lim: u32 = wifi_maxrate_get();
+  if lim == (0 as u32) { return uart_puts("wifi maxrate: off (offer every rate the AP supports)\n"); }
+  let _ = uart_puts("wifi maxrate: ");
+  let _ = uart_put_i64((lim / (2 as u32)) as i64);
+  return uart_puts(" Mb/s (AP basic rates always kept; applies from the next join)\n");
+}
+
+// `wifi rxdiag [reset]` (shell): its own function, off the shell's
+// stack-critical dispatcher frame
+fn wifi_rxdiag_cmd(line_buf: mut ref i64, sub_end: i64, line_len: i64) -> i64 {
+  let r0: i64 = sub_end + 1;
+  if (r0 < line_len) && (shell_word_matches(line_buf, r0, shell_find_space(line_buf, r0, line_len), "reset") == 1) {
+    let _ = wifi_rxdiag_reset();
+    if wifi_radio_get_present() == (1 as u32) { let _ = wifi_radio_phystat(wifi_radio_get_devaddr(), wifi_radio_get_mps_out(), 1 as u32); }
+    return uart_puts("wifi rxdiag: counters cleared\n");
+  }
+  // `wifi rxdiag crc on|off`: have the radio deliver frames that failed
+  // FCS (counted by wifi_rxdiag_fcs_bad, then dropped as before)
+  if (r0 < line_len) && (shell_word_matches(line_buf, r0, shell_find_space(line_buf, r0, line_len), "crc") == 1) {
+    let r1: i64 = shell_find_space(line_buf, r0, line_len) + 1;
+    let on: bool = (r1 < line_len) && (shell_word_matches(line_buf, r1, shell_find_space(line_buf, r1, line_len), "on") == 1);
+    if wifi_radio_get_present() != (1 as u32) { return uart_puts("wifi rxdiag: no radio\n"); }
+    return wifi_radio_phystat(wifi_radio_get_devaddr(), wifi_radio_get_mps_out(), if on { 2 as u32 } else { 3 as u32 });
+  }
+  // `wifi rxdiag promisc on|off`: the radio delivers every frame it hears
+  // (other stations' traffic is counted by wifi_rxdiag_classify, then
+  // dropped by wifi_link_parse_mpdu exactly as before)
+  if (r0 < line_len) && (shell_word_matches(line_buf, r0, shell_find_space(line_buf, r0, line_len), "promisc") == 1) {
+    let r1: i64 = shell_find_space(line_buf, r0, line_len) + 1;
+    let on: bool = (r1 < line_len) && (shell_word_matches(line_buf, r1, shell_find_space(line_buf, r1, line_len), "on") == 1);
+    if wifi_radio_get_present() != (1 as u32) { return uart_puts("wifi rxdiag: no radio\n"); }
+    return wifi_radio_phystat(wifi_radio_get_devaddr(), wifi_radio_get_mps_out(), if on { 4 as u32 } else { 5 as u32 });
+  }
+  let _ = wifi_rxdiag_print();
+  // the radio's own view of the air (hardware counters), when it has one
+  if wifi_radio_get_present() == (1 as u32) { let _ = wifi_radio_phystat(wifi_radio_get_devaddr(), wifi_radio_get_mps_out(), 0 as u32); }
+  return 0;
+}
+// A frame the radio received with a bad FCS (only delivered under
+// `wifi rxdiag crc on`). Its header bytes may themselves be corrupt, so
+// these are "claims": A1 = our MAC, A2 = our AP. Tells "our frames reach
+// the antenna but arrive damaged" (interference, collisions) from "our
+// frames are not on the air at all" (never sent to us).
+fn wifi_rxdiag_fcs_bad(raw: mut ref i64, off: i64, plen: i64, rssi_dbm: i64) -> i64 {
+  let _ = wifi_rxdiag_inc(27 as u32);
+  if plen < 24 { return 0; }
+  let link: mut ref i64 = wifi_link_state_scratch_get();
+  let i: i64 = 0;
+  let a1_us: bool = true;
+  let a2_ap: bool = true;
+  while i < 6 {
+    if buf_read_byte(raw, (off + 4 + i) as u32) != buf_read_byte(link, (WIFI_LINK_OWN_MAC_OFF + i) as u32) { a1_us = false; }
+    if buf_read_byte(raw, (off + 10 + i) as u32) != buf_read_byte(link, (WIFI_LINK_BSSID_OFF + i) as u32) { a2_ap = false; }
+    i = i + 1;
+  }
+  if !a1_us { return 0; }
+  let _ = wifi_rxdiag_inc(28 as u32);
+  let _ = wifi_rxdiag_add(31 as u32, (0 - rssi_dbm) as u32);
+  if !a2_ap { return 0; }
+  let _ = wifi_rxdiag_inc(29 as u32);
+  if plen >= 1000 { let _ = wifi_rxdiag_inc(30 as u32); }
+  return 0;
+}
+
+// A beacon from our AP: does its TIM (element 5) say the AP is holding
+// buffered unicast frames for our AID? (802.11-2016 9.4.2.6: bitmap
+// control bits 7:1 = N1/2, the partial virtual bitmap covers octets
+// N1..N1+len-4.) Set while we never wake = the AP thinks we are asleep.
+fn wifi_rxdiag_beacon_tim(link: mut ref i64, frame: mut ref i64, frame_len: i64) -> i64 {
+  let i: i64 = 0;
+  while i < 6 {
+    if buf_read_byte(frame, (16 + i) as u32) != buf_read_byte(link, (WIFI_LINK_BSSID_OFF + i) as u32) { return 0; }
+    i = i + 1;
+  }
+  let _ = wifi_rxdiag_inc(16 as u32);
+  let _ = wifi_rxdiag_inc((96 as u32) + wifi_rxdiag_rate_bucket());   // rate histogram, our AP's beacons
+  let aid: i64 = ((buf_read_byte(wifi_join_ctx_scratch_get(), 2 as u32) | (buf_read_byte(wifi_join_ctx_scratch_get(), 3 as u32) << (8 as u32))) & (0x3FFF as u32)) as i64;
+  let p: i64 = 36;   // 24-byte header + timestamp/interval/capability
+  while (p + 2) <= frame_len {
+    let id: u32 = buf_read_byte(frame, p as u32);
+    let el: i64 = buf_read_byte(frame, (p + 1) as u32) as i64;
+    if (p + 2 + el) > frame_len { return 0; }
+    if (id == (5 as u32)) && (el >= 4) {
+      let bmctl: i64 = buf_read_byte(frame, (p + 4) as u32) as i64;
+      let n1: i64 = bmctl & 0xFE;
+      let pvb_len: i64 = el - 3;
+      let any: bool = false;
+      let k: i64 = 0;
+      while k < pvb_len {
+        let b: u32 = buf_read_byte(frame, (p + 5 + k) as u32);
+        if (n1 + k) == 0 { if (b & (0xFE as u32)) != (0 as u32) { any = true; } } else { if b != (0 as u32) { any = true; } }
+        k = k + 1;
+      }
+      if any { let _ = wifi_rxdiag_inc(18 as u32); }
+      let byte_i: i64 = aid / 8;
+      if (aid > 0) && (byte_i >= n1) && (byte_i < (n1 + pvb_len)) {
+        if (buf_read_byte(frame, (p + 5 + byte_i - n1) as u32) & ((1 << ((aid % 8) as u32)) as u32)) != (0 as u32) { let _ = wifi_rxdiag_inc(17 as u32); }
+      }
+      return 0;
+    }
+    p = p + 2 + el;
+  }
+  return 0;
+}
+
+// what wifi_link_parse_mpdu will do with this frame (counting only)
+fn wifi_rxdiag_classify(link: mut ref i64, frame: mut ref i64, frame_len: i64, eth_len: i64, max_len: i64) -> i64 {
+  let _ = wifi_rxdiag_inc(0 as u32);
+  if frame_len < 24 { return wifi_rxdiag_inc(2 as u32); }
+  let fc0: u32 = buf_read_byte(frame, 0 as u32);
+  let fc1: u32 = buf_read_byte(frame, 1 as u32);
+  let ftype: u32 = (fc0 >> (2 as u32)) & (3 as u32);
+  if ftype == (0 as u32) {
+    if fc0 == (0x80 as u32) { let _ = wifi_rxdiag_beacon_tim(link, frame, frame_len); }
+    return wifi_rxdiag_inc(1 as u32);
+  }
+  if ftype != (2 as u32) { return wifi_rxdiag_inc(2 as u32); }
+  if (fc0 & (0x40 as u32)) != (0 as u32) { return wifi_rxdiag_inc(3 as u32); }
+  if (fc1 & (0x03 as u32)) != (0x02 as u32) {
+    // ToDS: another station handing the AP a frame. A3 = final
+    // destination; only seen in promiscuous mode (`wifi rxdiag promisc on`).
+    if ((fc1 & (0x01 as u32)) == (0x01 as u32)) && (frame_len >= 24) {
+      let j: i64 = 0;
+      let a3_us: bool = true;
+      while j < 6 {
+        if buf_read_byte(frame, (16 + j) as u32) != buf_read_byte(link, (WIFI_LINK_OWN_MAC_OFF + j) as u32) { a3_us = false; }
+        j = j + 1;
+      }
+      if a3_us {
+        let _ = wifi_rxdiag_inc(64 as u32);
+        if (fc1 & (0x02 as u32)) != (0 as u32) { let _ = wifi_rxdiag_inc(68 as u32); }   // 4-address (WDS)
+        if (fc1 & (0x08 as u32)) != (0 as u32) { let _ = wifi_rxdiag_inc(65 as u32); }
+        if frame_len >= 1000 { let _ = wifi_rxdiag_inc(66 as u32); }
+        if wifi_rxdiag_get(67 as u32) == (0 as u32) {
+          // remember the first relay's transmitter (A2), low 4 bytes
+          let ta: u32 = (buf_read_byte(frame, 12 as u32) << (24 as u32)) | (buf_read_byte(frame, 13 as u32) << (16 as u32)) | (buf_read_byte(frame, 14 as u32) << (8 as u32)) | buf_read_byte(frame, 15 as u32);
+          let _ = wifi_rxdiag_add(67 as u32, ta);
+        } else {
+          let ta2: u32 = (buf_read_byte(frame, 12 as u32) << (24 as u32)) | (buf_read_byte(frame, 13 as u32) << (16 as u32)) | (buf_read_byte(frame, 14 as u32) << (8 as u32)) | buf_read_byte(frame, 15 as u32);
+          if (ta2 != wifi_rxdiag_get(67 as u32)) && (wifi_rxdiag_get(69 as u32) == (0 as u32)) { let _ = wifi_rxdiag_add(69 as u32, ta2); }
+        }
+      }
+    }
+    return wifi_rxdiag_inc(4 as u32);
+  }
+  if ((fc1 & (0x04 as u32)) != (0 as u32)) || ((buf_read_byte(frame, 22 as u32) & (0x0f as u32)) != (0 as u32)) { return wifi_rxdiag_inc(5 as u32); }
+  let i: i64 = 0;
+  let a1_is_us: bool = true;
+  let a2_is_bssid: bool = true;
+  while i < 6 {
+    if buf_read_byte(frame, (4 + i) as u32) != buf_read_byte(link, (WIFI_LINK_OWN_MAC_OFF + i) as u32) { a1_is_us = false; }
+    if buf_read_byte(frame, (10 + i) as u32) != buf_read_byte(link, (WIFI_LINK_BSSID_OFF + i) as u32) { a2_is_bssid = false; }
+    i = i + 1;
+  }
+  if (buf_read_byte(frame, 4 as u32) & (1 as u32)) != (0 as u32) { return wifi_rxdiag_inc(8 as u32); }
+  if !a1_is_us { return wifi_rxdiag_inc(6 as u32); }
+  if !a2_is_bssid { return wifi_rxdiag_inc(7 as u32); }
+  if (fc1 & (0x40 as u32)) == (0 as u32) { return wifi_rxdiag_inc(14 as u32); }
+  let _ = wifi_rxdiag_inc(9 as u32);
+  let _ = wifi_rxdiag_inc((80 as u32) + wifi_rxdiag_rate_bucket());   // rate histogram, frames to us
+  if eth_len >= 0 { return wifi_rxdiag_inc(12 as u32); }
+  let _ = wifi_rxdiag_inc(10 as u32);
+  if (fc1 & (0x08 as u32)) != (0 as u32) { let _ = wifi_rxdiag_inc(11 as u32); }
+  if frame_len > max_len + 40 { let _ = wifi_rxdiag_inc(13 as u32); }
+  return 0;
+}
+
 // netif backend RX: one radio poll; returns an Ethernet frame length,
 // or 0 - 1 if nothing for us arrived this poll.
 fn wifi_link_recv_eth(out_buf: mut ref i64, max_len: i64) -> i64 {
@@ -1349,6 +1634,7 @@ fn wifi_link_recv_eth(out_buf: mut ref i64, max_len: i64) -> i64 {
   let rx_len: i64 = wifi_radio_rx_frame(wifi_radio_get_devaddr(), wifi_radio_get_mps_in(), frame);
   if rx_len < 0 { return 0 - 1; }
   let eth_len: i64 = wifi_link_parse_mpdu(link, frame, rx_len, out_buf, max_len);
+  let _ = wifi_rxdiag_classify(link, frame, rx_len, eth_len, max_len);
   if eth_len == (0 - 2) {
     let _ = wifi_link_down(2);
     return 0 - 1;

@@ -1793,6 +1793,7 @@ fn rtl_rx_desc_parse(buf: mut ref i64, off: i64) -> RtlRxDescInfo {
   let dword3: i64 = buf_read_u32_le(buf, (off + 12) as u32) as i64;
   let rpt_sel: i64 = (dword3 >> 14) & 0x3;
   let rxmcs: i64 = dword3 & 0x3f;
+  let _ = wifi_rxdiag_note_rate(rxmcs as u32);   // 2026-12-11: `wifi rxdiag` rate histogram
 
   let fcs_ok: i64 = if crc32_bad == 0 { 1 } else { 0 };
   let is_report: i64 = if rpt_sel != 0 { 1 } else { 0 };
@@ -2049,16 +2050,19 @@ struct RtlRxFrameResult { ok: i64, frame_len: i64 }
 const RTL_RX_RAW_MAX: i64 = 2048;
 
 fn rtl8188cu_rx_frame_from_desc(raw: mut ref i64, got: i64, info: RtlRxDescInfo, frame_out: mut ref i64) -> RtlRxFrameResult {
-  if info.pkt_len > WIFI_RX_FRAME_MAX { return RtlRxFrameResult { ok: 0, frame_len: 0 }; }
+  if info.pkt_len > WIFI_RX_FRAME_MAX { let _ = wifi_rxdiag_inc(25 as u32); return RtlRxFrameResult { ok: 0, frame_len: 0 }; }
   if info.fcs_ok != 1 {
     let _ = wifi_stat_fcs_bad_count_set(wrapping_add(wifi_stat_fcs_bad_count_get(), 1 as u32));
+    // 2026-12-11: only delivered at all under `wifi rxdiag crc on` (RCR ACRC32)
+    if (info.frame_start_off + info.pkt_len) <= got { let _ = wifi_rxdiag_fcs_bad(raw, info.frame_start_off, info.pkt_len, info.rssi_dbm); }
     return RtlRxFrameResult { ok: 0, frame_len: 0 };
   }
   if info.is_report != 0 {
     let _ = wifi_stat_report_frame_count_set(wrapping_add(wifi_stat_report_frame_count_get(), 1 as u32));
     return RtlRxFrameResult { ok: 0, frame_len: 0 };
   }
-  if (info.frame_start_off + info.pkt_len) > got { return RtlRxFrameResult { ok: 0, frame_len: 0 }; }
+  if (info.frame_start_off + info.pkt_len) > got { let _ = wifi_rxdiag_inc(24 as u32); return RtlRxFrameResult { ok: 0, frame_len: 0 }; }
+  let _ = wifi_rxdiag_inc((32 as u32) + (current_task_get() & (15 as u32)));   // 2026-12-11: `wifi rxdiag`
 
   // 2026-11-29: one C copy, not two calls per byte (bounds checked above)
   let _ = dh_memcpy_off(frame_out, 0 as u32, raw, info.frame_start_off as u32, info.pkt_len as u32);
@@ -2109,6 +2113,7 @@ fn rtl8188cu_rx_frame(devaddr: u32, mps: u32, frame_out: mut ref i64) -> RtlRxFr
     let bundle_total: i64 = rtl_rx_bundle_total_len_get() as i64;
     if (bundle_total - bundle_off) >= RTL_RXDESC_LEN {
       let info: RtlRxDescInfo = rtl_rx_desc_parse(raw, bundle_off);
+      let _ = wifi_rxdiag_inc(22 as u32);
       let _ = rtl_rx_bundle_remaining_set(bundle_remaining - (1 as u32));
       let _ = rtl_rx_bundle_offset_set((bundle_off + info.pkt_offset) as u32);
       return rtl8188cu_rx_frame_from_desc(raw, bundle_total, info, frame_out);
@@ -2116,6 +2121,7 @@ fn rtl8188cu_rx_frame(devaddr: u32, mps: u32, frame_out: mut ref i64) -> RtlRxFr
     // Not enough data left for even one more real descriptor -- the
     // bundle's own pkt_cnt was wrong, or this is the last partial
     // remainder. Give up on it rather than misparse garbage.
+    let _ = wifi_rxdiag_add(23 as u32, bundle_remaining);
     let _ = rtl_rx_bundle_remaining_set(0 as u32);
   }
 
@@ -2174,6 +2180,10 @@ fn rtl8188cu_rx_frame(devaddr: u32, mps: u32, frame_out: mut ref i64) -> RtlRxFr
     return RtlRxFrameResult { ok: 0, frame_len: 0 };
   }
   let info: RtlRxDescInfo = rtl_rx_desc_parse(raw, 0);
+  let _ = wifi_rxdiag_inc(20 as u32);
+  let _ = wifi_rxdiag_inc((48 as u32) + (current_task_get() & (15 as u32)));
+  let _ = wifi_rxdiag_add(26 as u32, info.pkt_cnt as u32);
+  if info.pkt_cnt > 1 { let _ = wifi_rxdiag_inc(21 as u32); }
   // Remember this bundle's own remaining frames (if any) BEFORE acting
   // on frame 1's own accept/reject outcome below -- frame 1 being bad
   // (FCS/report/bounds) says nothing about frames 2..N, which are each
@@ -5329,6 +5339,62 @@ fn wifi_txtrace_dump() -> i64 {
   return 0;
 }
 
+// 2026-12-11: MAC RX error report (REG_RXERR_RPT 0x0664, Linux rtlwifi
+// rtl8192ce/reg.h): the counter type goes in bits 31:28, bit 27 resets the
+// selected counter, the value is bits 19:0. Distinguishes "frames reached
+// the antenna but failed FCS" (interference / weak signal) from "frames
+// never on the air for us" -- neither ever reaches the host.
+const RTL_REG_RXERR_RPT: u32 = 0x0664;
+fn rtl_rxerr_get(devaddr: u32, mps: u32, kind: u32) -> u32 {
+  let _ = rtl_reg_write8(devaddr, mps, RTL_REG_RXERR_RPT + (3 as u32), (kind & (15 as u32)) << (4 as u32));
+  return rtl_reg_read32(devaddr, mps, RTL_REG_RXERR_RPT) & (0xFFFFF as u32);
+}
+fn rtl_rxerr_kv(devaddr: u32, mps: u32, name: Str, kind: u32) -> i64 {
+  let _ = uart_puts(name);
+  return uart_put_i64(rtl_rxerr_get(devaddr, mps, kind) as i64);
+}
+// mode: 0 print, 1 reset, 2/3 deliver frames that failed FCS to the host
+// on/off (RCR bit 8 ACRC32, rtl8xxxu RCR_ACCEPT_CRC32) -- diagnosis only.
+fn rtl8188cu_phystat(devaddr: u32, mps: u32, reset: u32) -> i64 {
+  // 4/5: accept all packets on/off (RCR bit 0 AAP, rtl8xxxu RCR_ACCEPT_AP)
+  if (reset >= (2 as u32)) && (reset <= (5 as u32)) {
+    let rcr: u32 = rtl_reg_read32(devaddr, mps, RTL_REG_RCR);
+    // promiscuous needs AAP (bit 0) AND accept-data-frames (bit 11, ADF):
+    // without ADF the MAC still delivers only data frames matching our address
+    let bit: u32 = if reset <= (3 as u32) { 0x100 as u32 } else { 0x801 as u32 };
+    let nv: u32 = if (reset == (2 as u32)) || (reset == (4 as u32)) { rcr | bit } else { rcr & (bit ^ (0xFFFFFFFF as u32)) };
+    let _ = rtl_reg_write32(devaddr, mps, RTL_REG_RCR, nv);
+    let _ = uart_puts("wifi rxdiag: RCR 0x");
+    let _ = uart_put_hex32(rcr);
+    let _ = uart_puts(" -> 0x");
+    let _ = uart_put_hex32(rtl_reg_read32(devaddr, mps, RTL_REG_RCR));
+    return uart_puts("\n");
+  }
+  if reset == (1 as u32) {
+    let k: u32 = 0 as u32;
+    while k < (16 as u32) {
+      let _ = rtl_reg_write8(devaddr, mps, RTL_REG_RXERR_RPT + (3 as u32), (k << (4 as u32)) | (0x08 as u32));
+      let _ = rtl_reg_write8(devaddr, mps, RTL_REG_RXERR_RPT + (3 as u32), k << (4 as u32));
+      k = k + (1 as u32);
+    }
+    return 0;
+  }
+  let _ = uart_puts("wifi phystat:");
+  let _ = rtl_rxerr_kv(devaddr, mps, " ofdm_ok=", 2 as u32);
+  let _ = rtl_rxerr_kv(devaddr, mps, " ofdm_fail=", 3 as u32);
+  let _ = rtl_rxerr_kv(devaddr, mps, " cck_ok=", 6 as u32);
+  let _ = rtl_rxerr_kv(devaddr, mps, " cck_fail=", 7 as u32);
+  let _ = rtl_rxerr_kv(devaddr, mps, " ht_total=", 10 as u32);
+  let _ = rtl_rxerr_kv(devaddr, mps, " ht_ok=", 11 as u32);
+  let _ = rtl_rxerr_kv(devaddr, mps, " ht_fail=", 12 as u32);
+  let _ = rtl_rxerr_kv(devaddr, mps, " rxfifo_full_drop=", 15 as u32);
+  let _ = uart_puts("\nwifi phystat: false_alarm ofdm=");
+  let _ = uart_put_i64(rtl_rxerr_get(devaddr, mps, 1 as u32) as i64);
+  let _ = rtl_rxerr_kv(devaddr, mps, " cck=", 5 as u32);
+  let _ = rtl_rxerr_kv(devaddr, mps, " ht=", 9 as u32);
+  return uart_puts("\n");
+}
+
 // Detects a real RTL8188CU and registers it as the active radio.
 // Returns 1 if a device was found and registered, 0 otherwise (no
 // USB WiFi device enumerated -- the expected, ordinary state on any
@@ -5347,6 +5413,7 @@ fn wifi_radio_bind() -> i64 {
   let _ = wifi_radio_set_rx_fn(rtl8188cu_rx_frame_adapter);
   let _ = wifi_radio_set_channel_fn(rtl8188cu_set_channel);
   let _ = wifi_radio_set_report_connect_fn(rtl8188cu_report_connect_adapter);
+  let _ = wifi_radio_set_phystat_fn(rtl8188cu_phystat);
   let _ = wifi_radio_set_present(1 as u32);
   return 1;
 }
@@ -5605,6 +5672,19 @@ fn wifi_radio_hw_tx_encrypt_set(want: i64) -> u32 {
   let sc: u32 = rtl_reg_read8(dev, 64 as u32, 0x0680 as u32);
   // TX_SEC_ENABLE (2) + TX_USE_DEFKEY (0) + TXBC_USE_DEFKEY (6), as rtl8xxxu
   let nsc: u32 = if want == 1 { sc | (0x45 as u32) } else { sc & (0xBA as u32) };
+  let _ = rtl_reg_write8(dev, 64 as u32, 0x0680 as u32, nsc);
+  return nsc;
+}
+
+// 2026-12-11: RX decryption by the chip on/off (`wifi rxhw`): RX_SEC_ENABLE
+// (bit 1) + RX_USE_DEFKEY (3) + RXBC_USE_DEFKEY (7). Off, frames arrive
+// still encrypted and wifi_link_parse_mpdu decrypts them in software
+// (slower) -- and nothing is dropped unseen: the engine discards a frame
+// whose MIC it cannot verify without telling the host.
+fn wifi_radio_hw_rx_decrypt_set(want: i64) -> u32 {
+  let dev: u32 = wifi_radio_get_devaddr();
+  let sc: u32 = rtl_reg_read8(dev, 64 as u32, 0x0680 as u32);
+  let nsc: u32 = if want == 1 { sc | (0x8A as u32) } else { sc & (0x75 as u32) };
   let _ = rtl_reg_write8(dev, 64 as u32, 0x0680 as u32, nsc);
   return nsc;
 }

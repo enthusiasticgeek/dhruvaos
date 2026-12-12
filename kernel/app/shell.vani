@@ -1945,6 +1945,66 @@ fn shell_dispatch_kernelsig(line_buf: mut ref i64, cmd_end: i64, line_len: i64) 
   return 0;
 }
 
+// 2026-12-11: the whole-image "stitch" (see the long comment at its
+// resumeverify call site): re-hash the slot's full blocks from SD, re-read
+// the tail block, and arm `kernelupload commit` for (target_slot,
+// total_len). Shared by resumeverify's last chunk and by resumebegin when
+// the card already records every chunk done -- that path used to answer
+// ALLDONE without arming commit, so a commit after any failed one (e.g. a
+// missing signature) always said "nothing to commit" until resumeabort and
+// a full re-upload. 0 = armed, -1 = SD readback failed.
+fn kernelupload_stitch(target_slot: u32, total_len: u32) -> i64 {
+  let whole_base_block: i64 = if target_slot == (0 as u32) { kernelslot_a_base_block() } else { kernelslot_b_base_block() };
+  let whole_len: i64 = total_len as i64;
+  let stitch_ctx: Sha256Ctx = sha256_init();
+  let stitch_block_buf: mut ref i64 = kernelupload_block_buf_get();
+  let stitch_full_blocks: i64 = whole_len / 512;
+  let sbi: i64 = 0;
+  let stitch_failed: i64 = 0;
+  while (sbi < stitch_full_blocks) && (stitch_failed == 0) {
+    let srstatus: i64 = blockdev_read(whole_base_block + sbi, stitch_block_buf);
+    if srstatus != 0 {
+      stitch_failed = 1;
+    } else {
+      let schunk1: [u8; 256] = zero256_bytes();
+      let schunk2: [u8; 256] = zero256_bytes();
+      let sci: i64 = 0;
+      while sci < 256 {
+        schunk1[sci] = buf_read_byte(stitch_block_buf, sci as u32) as u8;
+        sci = sci + 1;
+      }
+      stitch_ctx = sha256_update(ref stitch_ctx, mut ref schunk1, 256 as i64);
+      let scj: i64 = 0;
+      while scj < 256 {
+        schunk2[scj] = buf_read_byte(stitch_block_buf, (256 + scj) as u32) as u8;
+        scj = scj + 1;
+      }
+      stitch_ctx = sha256_update(ref stitch_ctx, mut ref schunk2, 256 as i64);
+    }
+    sbi = sbi + 1;
+  }
+  if stitch_failed == 1 { return 0 - 1; }
+  // ANOTHER real bug this same audit caught: kernelupload_block_
+  // buf_get() is ONE shared scratch buffer -- both the per-chunk
+  // tail pad-and-write above (this same function, the non-ALLDONE
+  // path a call earlier) and this stitch loop's own repeated
+  // sdhost_read_block calls have long since overwritten whatever
+  // it held. commit's own EXISTING code (right after this
+  // function returns) assumes block_buf's first `partial_bytes`
+  // already hold the REAL trailing data verbatim -- re-read that
+  // exact tail block fresh from SD right here, so commit finds
+  // the real bytes it expects, not leftover content from
+  // whichever full block this loop happened to read last.
+  if (whole_len % (512 as i64)) != (0 as i64) {
+    let _ = blockdev_read(whole_base_block + stitch_full_blocks, stitch_block_buf);
+  }
+  let _ = kernelupload_target_slot_set(target_slot);
+  let _ = kernelupload_total_len_set(total_len);
+  let _ = kernelupload_ctx_store(ref stitch_ctx);
+  let _ = kernelupload_active_set(1 as u32);
+  return 0;
+}
+
 fn shell_dispatch_kernelupload(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   if dharafs_user_get_uid() != (0 as u32) {
     let _ = uart_puts("kernelupload: permission denied (root only)\n");
@@ -2029,6 +2089,12 @@ fn shell_dispatch_kernelupload(line_buf: mut ref i64, cmd_end: i64, line_len: i6
     return 0;
   }
 
+  if shell_word_matches(line_buf, sub_start, sub_end, "netresume") == 1 {
+    let ns: i64 = sub_end + 1;
+    if (ns < line_len) && (shell_word_matches(line_buf, ns, shell_find_space(line_buf, ns, line_len), "off") == 1) { return kunet_resume_set(false); }
+    if (ns < line_len) && (shell_word_matches(line_buf, ns, shell_find_space(line_buf, ns, line_len), "on") == 1) { return kunet_resume_set(true); }
+    return uart_puts(if kunet_resume_enabled() { "kernelupload netresume: ON\n" } else { "kernelupload netresume: OFF\n" });
+  }
   if shell_word_matches(line_buf, sub_start, sub_end, "net") == 1 {
     if CONFIG_TLS == 0 {
       return shell_feature_off("kernelupload net", "CONFIG_TLS");
@@ -2249,6 +2315,10 @@ fn shell_dispatch_kernelupload(line_buf: mut ref i64, cmd_end: i64, line_len: i6
         // record is stale leftover) -- tell the host so it goes
         // straight to `kernelupload commit` instead of re-streaming
         // anything.
+        if kernelupload_stitch(target, prog.total_len) != 0 {
+          let _ = uart_puts("kernelupload: whole-image readback failed -- send 'kernelupload resumeabort' and upload again\n");
+          return 0;
+        }
         let _ = uart_puts("ALLDONE ");
         let _ = uart_put_i64(prog.chunks_confirmed as i64);
         let _ = uart_puts("\n");
@@ -2533,59 +2603,13 @@ fn shell_dispatch_kernelupload(line_buf: mut ref i64, cmd_end: i64, line_len: i6
       // non-ALLDONE path of this same function) -- commit's own
       // readback-verify pass (separate from this ctx) reads them
       // correctly regardless.
-      let whole_base_block: i64 = if advanced.target_slot == (0 as u32) { kernelslot_a_base_block() } else { kernelslot_b_base_block() };
-      let whole_len: i64 = advanced.total_len as i64;
-      let stitch_ctx: Sha256Ctx = sha256_init();
-      let stitch_block_buf: mut ref i64 = kernelupload_block_buf_get();
-      let stitch_full_blocks: i64 = whole_len / 512;
-      let sbi: i64 = 0;
-      let stitch_failed: i64 = 0;
-      while (sbi < stitch_full_blocks) && (stitch_failed == 0) {
-        let srstatus: i64 = blockdev_read(whole_base_block + sbi, stitch_block_buf);
-        if srstatus != 0 {
-          stitch_failed = 1;
-        } else {
-          let schunk1: [u8; 256] = zero256_bytes();
-          let schunk2: [u8; 256] = zero256_bytes();
-          let sci: i64 = 0;
-          while sci < 256 {
-            schunk1[sci] = buf_read_byte(stitch_block_buf, sci as u32) as u8;
-            sci = sci + 1;
-          }
-          stitch_ctx = sha256_update(ref stitch_ctx, mut ref schunk1, 256 as i64);
-          let scj: i64 = 0;
-          while scj < 256 {
-            schunk2[scj] = buf_read_byte(stitch_block_buf, (256 + scj) as u32) as u8;
-            scj = scj + 1;
-          }
-          stitch_ctx = sha256_update(ref stitch_ctx, mut ref schunk2, 256 as i64);
-        }
-        sbi = sbi + 1;
-      }
-      if stitch_failed == 1 {
+      if kernelupload_stitch(advanced.target_slot, advanced.total_len) != 0 {
         let _ = uart_puts("CHUNKFAIL ");
         let _ = uart_put_i64(chunk_index);
         let _ = uart_puts(" (whole-image stitch readback failed after the last chunk -- resend this same chunk)\n");
         return 0;
       }
-      // ANOTHER real bug this same audit caught: kernelupload_block_
-      // buf_get() is ONE shared scratch buffer -- both the per-chunk
-      // tail pad-and-write above (this same function, the non-ALLDONE
-      // path a call earlier) and this stitch loop's own repeated
-      // sdhost_read_block calls have long since overwritten whatever
-      // it held. commit's own EXISTING code (right after this
-      // function returns) assumes block_buf's first `partial_bytes`
-      // already hold the REAL trailing data verbatim -- re-read that
-      // exact tail block fresh from SD right here, so commit finds
-      // the real bytes it expects, not leftover content from
-      // whichever full block this loop happened to read last.
-      if (whole_len % (512 as i64)) != (0 as i64) {
-        let _ = blockdev_read(whole_base_block + stitch_full_blocks, stitch_block_buf);
-      }
-      let _ = kernelupload_target_slot_set(advanced.target_slot);
-      let _ = kernelupload_total_len_set(advanced.total_len);
-      let _ = kernelupload_ctx_store(ref stitch_ctx);
-      let _ = kernelupload_active_set(1 as u32);
+      let whole_len: i64 = advanced.total_len as i64;
       let _ = uart_puts("ALLDONE ");
       let _ = uart_put_i64(whole_len);
       let _ = uart_puts(" -- all chunks verified and stitched, send 'kernelupload commit' next\n");
@@ -4893,6 +4917,20 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
       let _ = uart_puts(" (0-3 CCK 1/2/5.5/11M, 4-11 OFDM 6/9/12/18/24/36/48/54M; management stays 1M)\n");
       return 0;
     }
+    if shell_word_matches(line_buf, sub_start, sub_end, "rxhw") == 1 {
+      // 2026-12-11: `wifi rxhw on|off` -- chip RX decryption (see
+      // wifi_radio_hw_rx_decrypt_set); off = software CCMP for every frame
+      let r_start: i64 = sub_end + 1;
+      let r_end: i64 = if r_start < line_len { shell_find_space(line_buf, r_start, line_len) } else { r_start };
+      let rwant: i64 = if (r_start < line_len) && (shell_word_matches(line_buf, r_start, r_end, "on") == 1) { 1 } else { if (r_start < line_len) && (shell_word_matches(line_buf, r_start, r_end, "off") == 1) { 0 } else { 0 - 1 } };
+      if rwant < 0 { return uart_puts("usage: wifi rxhw on|off  (chip RX decryption; off = software CCMP)\n"); }
+      let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
+      let rsc: u32 = wifi_radio_hw_rx_decrypt_set(rwant);
+      let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
+      let _ = uart_puts(if rwant == 1 { "wifi rxhw: ON, SECCFG=0x" } else { "wifi rxhw: OFF (software CCMP), SECCFG=0x" });
+      let _ = uart_put_hex32(rsc);
+      return uart_puts("\n");
+    }
     if shell_word_matches(line_buf, sub_start, sub_end, "txhw") == 1 {
       let a_start: i64 = sub_end + 1;
       let a_end: i64 = if a_start < line_len { shell_find_space(line_buf, a_start, line_len) } else { a_start };
@@ -5047,6 +5085,14 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
     // reflect wifi_mgmtlog_record's own state -- see that function's
     // header comment. Neither one touches the radio or transmits
     // anything; safe to run at any time, including mid-join.
+    // 2026-12-11: `wifi rxdiag [reset]` -- receive-path accounting
+    // (wifi/link.vani wifi_rxdiag_print). Read-only unless "reset".
+    if shell_word_matches(line_buf, sub_start, sub_end, "rxdiag") == 1 {
+      return wifi_rxdiag_cmd(line_buf, sub_end, line_len);
+    }
+    if shell_word_matches(line_buf, sub_start, sub_end, "maxrate") == 1 {
+      return wifi_maxrate_cmd(line_buf, sub_end, line_len);
+    }
     if shell_word_matches(line_buf, sub_start, sub_end, "rxstats") == 1 {
       let _ = uart_puts("wifi rxstats: beacon=");
       let _ = uart_put_i64(wifi_stat_beacon_count_get() as i64);
@@ -6877,6 +6923,13 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
     let _ = uart_puts(" deferred=");
     let _ = uart_put_i64(uart_rx_deferred_get() as i64);
     let _ = uart_puts(" (1 = RX currently masked, a real burst exhausted the budget)\n");
+    // 2026-12-11: input over the budget is lost once the 16-byte FIFO
+    // fills (a scripted sender must pace long lines, ~400 bytes / 500 ms)
+    let _ = uart_puts("  uart rx budget exhausted ");
+    let _ = uart_put_i64(uart_rx_exhausted_get() as i64);
+    let _ = uart_puts("x, FIFO overruns ");
+    let _ = uart_put_i64(uart_rx_overruns_get() as i64);
+    let _ = uart_puts(" (input bytes lost)\n");
 
     // ROUND 2026-09-18 (task #243): real measured worst-case cost of
     // one full timer-tick IRQ dispatch under QEMU (TIMER_CLO-measured)
@@ -8398,6 +8451,16 @@ fn shell_tasks_print() -> i64 {
     let _ = uart_put_i64(storage_lockchk_get(1 as u32) as i64);
     let _ = uart_puts(" block ");
     let _ = uart_put_i64(storage_lockchk_get(2 as u32) as i64);
+    let _ = uart_puts("\n");
+  }
+  if mx_badunlock_get(0 as u32) != (0 as u32) {
+    // 2026-12-11: an unlock by a task that did not own the mutex (refused)
+    let _ = uart_puts("lock misuse: bad unlocks ");
+    let _ = uart_put_i64(mx_badunlock_get(0 as u32) as i64);
+    let _ = uart_puts(", last task ");
+    let _ = uart_put_i64((mx_badunlock_get(1 as u32) >> (8 as u32)) as i64);
+    let _ = uart_puts(" mutex ");
+    let _ = uart_put_i64((mx_badunlock_get(1 as u32) & (0xFF as u32)) as i64);
     let _ = uart_puts("\n");
   }
   if mx_nest_get(0 as u32) != (0 as u32) {

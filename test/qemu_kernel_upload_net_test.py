@@ -159,6 +159,19 @@ def main() -> int:
         st = cmd("kernelslot status", b"slot_b", 10)
         ok1 = rc == 0 and "OK slot=b activated" in host and "preferred_slot=B" in st
         results.append(("signed upload committed + activated", ok1, host + st))
+        # 2026-12-11: resumable upload -- the connection is cut once after
+        # 100 KB; the board keeps the partial upload and listens again, the
+        # uploader reconnects and the board answers "AT <offset>": only the
+        # rest is sent, and the commit (full SD readback + signed digest)
+        # must still verify.
+        rimg = os.path.join(tmp, "resume.img")
+        open(rimg, "wb").write(with_ident(260 * 1024 + 77))
+        rrc, rhost, rboard = upload(rimg, key, ("--pq", "no", "--drop-after", "100000"))
+        m = re.search(r"resuming the interrupted upload at byte (\d+)", rboard)
+        resumed_at = int(m.group(1)) if m else -1
+        print(f"  resume: board resumed at {resumed_at}; host rc={rrc}")
+        results.append(("dropped upload resumed where it stopped and committed",
+                        rrc == 0 and "OK slot" in rhost and 0 < resumed_at <= 100000 and "board has" in rhost, rhost[-600:] + rboard[-900:]))
 
         img2 = os.path.join(tmp, "evil.img")
         open(img2, "wb").write(os.urandom(64 * 1024))
@@ -223,6 +236,8 @@ def main() -> int:
         # DharaFS mutex (sd_lock_assert), uploads included
         out = cmd("tasks", b"mutex 3", 20)
         results.append(("no SD transfer without the DharaFS mutex (lock assertion)", "lock assert" not in out, out[-400:]))
+        # 2026-12-11: and no unlock by a task that did not own the mutex
+        results.append(("no mutex unlocked by a non-owner", "lock misuse" not in out, out[-400:]))
     finally:
         q.kill()
         shutil.rmtree(tmp, ignore_errors=True)
@@ -231,7 +246,7 @@ def main() -> int:
         print(("[PASS] " if good else "[FAIL] ") + name)
         if not good:
             print("   ", "\n    ".join(detail.strip().splitlines()[-12:]))
-    ok = len(results) == 9 + ("--rxdrop" in sys.argv) + ("--sdmb" in sys.argv) and all(g for _, g, _ in results)
+    ok = len(results) == 11 + ("--rxdrop" in sys.argv) + ("--sdmb" in sys.argv) and all(g for _, g, _ in results)
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

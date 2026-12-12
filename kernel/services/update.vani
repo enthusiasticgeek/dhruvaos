@@ -1361,9 +1361,68 @@ fn kunet_reply(my_mac: mut ref i64, txt: Str) -> i64 {
   return 0;
 }
 
+// 2026-12-11: resumable network upload. A connection that drops mid-stream
+// (WiFi loss, the uploader's network path changing) no longer throws the
+// upload away: what reached the SD card, the running SHA-256 and the length
+// stay as they are (kernelupload's own RAM state), this record names the
+// upload they belong to, and the board listens again by itself. An uploader
+// that sets header flag bit 1 ("resume-capable") is told "AT <offset>" and
+// sends only the rest -- when its header (signed digest, length, target slot)
+// is the one saved here; anything else starts fresh. The commit still
+// re-reads the whole slot from SD and checks the signed digest, so a wrong
+// resume can only fail the commit, never mark a bad slot ready.
+static KUNET_RS: [u8; 48];   // +0 valid, +4 total, +8 target, +12 bytes received, +16 sha256(image)
+const KUNET_RELISTENS: i64 = 3;   // each up to 90 s: the console is busy meanwhile
+// console off-switch: `kernelupload netresume on|off` (default on)
+static KUNET_RESUME_OFF: [u8; 4];
+fn kunet_resume_enabled() -> bool { return mmio_read_u32(KUNET_RESUME_OFF) == (0 as u32); }
+fn kunet_resume_set(on: bool) -> i64 {
+  let _ = mmio_write_u32(KUNET_RESUME_OFF, if on { 0 as u32 } else { 1 as u32 });
+  if !on { let _ = kunet_rs_clear(); }
+  return uart_puts(if on { "kernelupload netresume: ON (a dropped network upload is kept and resumed)\n" } else { "kernelupload netresume: OFF\n" });
+}
+const KUNET_RESUMABLE: i64 = 0 - 2;
+fn kunet_rs_clear() -> i64 { return mmio_write_u32(KUNET_RS, 0 as u32); }
+fn kunet_rs_save(total: i64, target: u32, received: i64, digest: mut ref i64, digest_off: i64) -> i64 {
+  let _ = mmio_write_u32(KUNET_RS + 4, total as u32);
+  let _ = mmio_write_u32(KUNET_RS + 8, target);
+  let _ = mmio_write_u32(KUNET_RS + 12, received as u32);
+  for k from 0 to 32 { let _ = mmio_write_u8(KUNET_RS + 16 + (k as i64), buf_read_byte(digest, (digest_off + (k as i64)) as u32) as u8); }
+  return mmio_write_u32(KUNET_RS, 1 as u32);
+}
+// bytes already received for this exact upload, or -1 (nothing to resume)
+fn kunet_rs_match(total: i64, target: u32, digest: mut ref i64, digest_off: i64) -> i64 {
+  if mmio_read_u32(KUNET_RS) != (1 as u32) { return 0 - 1; }
+  if (mmio_read_u32(KUNET_RS + 4) as i64) != total { return 0 - 1; }
+  if mmio_read_u32(KUNET_RS + 8) != target { return 0 - 1; }
+  let same: bool = true;
+  for k from 0 to 32 {
+    if (mmio_read_u8(KUNET_RS + 16 + (k as i64)) as u32) != buf_read_byte(digest, (digest_off + (k as i64)) as u32) { same = false; }
+  }
+  if !same { return 0 - 1; }
+  // kernelupload's own state must still be exactly where the drop left it
+  let got: i64 = mmio_read_u32(KUNET_RS + 12) as i64;
+  if (kernelupload_active_get() != (1 as u32)) || (kernelupload_target_slot_get() != target) || ((kernelupload_total_len_get() as i64) != got) { return 0 - 1; }
+  return got;
+}
+
 fn kernelupload_net_cmd(line_buf: mut ref i64, port: u32) -> i64 {
   let _ = netif_fg_session_set(1 as u32);
-  let r: i64 = kernelupload_net_inner(line_buf, port);
+  let r: i64 = kernelupload_net_inner(line_buf, port, 300000000 as u32);
+  let tries: i64 = 0;
+  while (r == KUNET_RESUMABLE) && (tries < KUNET_RELISTENS) {
+    tries = tries + 1;
+    let _ = uart_puts("kernelupload net: listening again for the uploader to resume (");
+    let _ = uart_put_i64(tries);
+    let _ = uart_puts(" of ");
+    let _ = uart_put_i64(KUNET_RELISTENS);
+    let _ = uart_puts(")\n");
+    r = kernelupload_net_inner(line_buf, port, 90000000 as u32);
+  }
+  if r == KUNET_RESUMABLE {
+    let _ = uart_puts("kernelupload net: uploader did not come back -- the partial upload stays resumable until another upload or a reboot (run `kernelupload net` again)\n");
+    r = 0 - 1;
+  }
   let _ = netif_fg_session_set(0 as u32);
   return r;
 }
@@ -1387,7 +1446,7 @@ fn kuprof_label(pk: u32) -> Str {
   return " midpump_frames=";
 }
 
-fn kernelupload_net_inner(line_buf: mut ref i64, port: u32) -> i64 {
+fn kernelupload_net_inner(line_buf: mut ref i64, port: u32, accept_us: u32) -> i64 {
   let my_mac: mut ref i64 = shell_my_mac_scratch_get();
   let _ = netif_get_mac(my_mac);
   if tlsd_load_identity() != 0 { return 0 - 1; }
@@ -1408,7 +1467,7 @@ fn kernelupload_net_inner(line_buf: mut ref i64, port: u32) -> i64 {
   let _ = uart_puts(" (target slot ");
   let _ = uart_puts(if target == (0 as u32) { "A" } else { "B" });
   let _ = uart_puts(")\n");
-  if tlsd_accept(my_mac, port, 300000000 as u32) != 0 { return 0 - 1; }
+  if tlsd_accept(my_mac, port, accept_us) != 0 { return 0 - 1; }
   // ---- header ----
   let rec: mut ref i64 = tlsd_p(TLSD_REC_OFF);
   let have: i64 = 0;
@@ -1419,7 +1478,7 @@ fn kernelupload_net_inner(line_buf: mut ref i64, port: u32) -> i64 {
     if n <= 0 {
       let _ = uart_puts("kernelupload net: connection ended inside the header\n");
       let _ = tlsd_close(my_mac);
-      return 0 - 1;
+      return if mmio_read_u32(KUNET_RS) == (1 as u32) { KUNET_RESUMABLE } else { 0 - 1 };
     }
     pos = 0;
     while (pos < n) && (have < 108) {
@@ -1447,7 +1506,7 @@ fn kernelupload_net_inner(line_buf: mut ref i64, port: u32) -> i64 {
         if n <= 0 {
           let _ = uart_puts("kernelupload net: connection ended inside the post-quantum signature\n");
           let _ = tlsd_close(my_mac);
-          return 0 - 1;
+          return if mmio_read_u32(KUNET_RS) == (1 as u32) { KUNET_RESUMABLE } else { 0 - 1 };
         }
         pos = 0;
       }
@@ -1477,31 +1536,57 @@ fn kernelupload_net_inner(line_buf: mut ref i64, port: u32) -> i64 {
   let _ = buf_write_byte(sigb, 65 as u32, 1 as u32);
   k = 0;
   while k < 32 { let _ = buf_write_byte(sigb, (KERNELSIG_AUTH_DIGEST_OFF + k) as u32, buf_read_byte(line_buf, (12 + k) as u32)); k = k + 1; }
-  // ---- stream state: same fields `kernelupload stream` initializes ----
-  let _ = kernelslot_invalidate_target(target);
-  let _ = kernelupload_target_slot_set(target);
-  let _ = kernelupload_total_len_set(0 as u32);
-  let _ = kernelupload_chunk_base_block_offset_set(0 as u32);
-  let fresh_ctx: Sha256Ctx = sha256_init();
-  let _ = kernelupload_ctx_store(ref fresh_ctx);
-  let _ = kernelupload_active_set(1 as u32);
-  let _ = kernelupload_sd_write_worst_us_set(0 as u32);
+  // 2026-12-11: flags bit 1 = the uploader can resume (see KUNET_RS)
+  let resumable_peer: bool = (flags & (2 as u32)) != (0 as u32);
+  let resume_at: i64 = if resumable_peer { kunet_rs_match(total, target, line_buf, 12) } else { 0 - 1 };
+  if resume_at < 0 {
+    let _ = kunet_rs_clear();
+    // ---- stream state: same fields `kernelupload stream` initializes ----
+    let _ = kernelslot_invalidate_target(target);
+    let _ = kernelupload_target_slot_set(target);
+    let _ = kernelupload_total_len_set(0 as u32);
+    let _ = kernelupload_chunk_base_block_offset_set(0 as u32);
+    let fresh_ctx: Sha256Ctx = sha256_init();
+    let _ = kernelupload_ctx_store(ref fresh_ctx);
+    let _ = kernelupload_active_set(1 as u32);
+    let _ = kernelupload_sd_write_worst_us_set(0 as u32);
+  } else {
+    let _ = uart_puts("kernelupload net: resuming the interrupted upload at byte ");
+    let _ = uart_put_i64(resume_at);
+    let _ = uart_puts("\n");
+  }
   let _ = kuprof_reset();
   let t_start: u32 = timer_now_us();
   let net_us: u32 = 0 as u32;
   let acc_us: u32 = 0 as u32;
   let records: i64 = 0;
-  let received: i64 = 0;
+  let received: i64 = if resume_at > 0 { resume_at } else { 0 };
+  if resumable_peer {
+    // the uploader waits for this line before sending image bytes
+    if pos < n {
+      let _ = kunet_rs_clear();
+      let _ = kunet_reply(my_mac, "FAIL image bytes before the AT reply\n");
+      let _ = tlsd_close(my_mac);
+      return 0 - 1;
+    }
+    let rb: mut ref i64 = tlsd_s(TS_TMP);
+    let e0: i64 = kunet_put_str(rb, 0, "AT ");
+    let e1: i64 = kunet_put_dec(rb, e0, received);
+    let _ = buf_write_byte(rb, e1 as u32, 10 as u32);
+    let _ = tlsd_app_write(my_mac, rb, 0, e1 + 1);
+  }
   if pos < n {
     let first: i64 = n - pos;
     if first > total {
-      let _ = kunet_reply(my_mac, "FAIL more data than the header length\n");
+      let _ = kunet_rs_clear();
+    let _ = kunet_reply(my_mac, "FAIL more data than the header length\n");
       let _ = tlsd_close(my_mac);
       return 0 - 1;
     }
     let _ = tlsd_copy(rec, 0, rec, pos, first);
     if kernelupload_accumulate_bytes(rec, first) != 0 {
-      let _ = kunet_reply(my_mac, "FAIL SD write\n");
+      let _ = kunet_rs_clear();
+    let _ = kunet_reply(my_mac, "FAIL SD write\n");
       let _ = tlsd_close(my_mac);
       return 0 - 1;
     }
@@ -1519,15 +1604,26 @@ fn kernelupload_net_inner(line_buf: mut ref i64, port: u32) -> i64 {
       let _ = uart_put_i64(received);
       let _ = uart_puts(" bytes\n");
       let _ = tlsd_close(my_mac);
+      let _ = kunet_pump_set(0 as u32);
+      // 2026-12-11: keep it resumable (KUNET_RS) and let the caller listen
+      // again -- only for an uploader that said it can resume (an older one
+      // never reconnects) and while resuming is switched on
+      if resumable_peer && kunet_resume_enabled() {
+        let _ = kunet_rs_save(total, target, received, line_buf, 12);
+        return KUNET_RESUMABLE;
+      }
+      let _ = kunet_rs_clear();
       return 0 - 1;
     }
     if (received + n) > total {
-      let _ = kunet_reply(my_mac, "FAIL more data than the header length\n");
+      let _ = kunet_rs_clear();
+    let _ = kunet_reply(my_mac, "FAIL more data than the header length\n");
       let _ = tlsd_close(my_mac);
       return 0 - 1;
     }
     if kernelupload_accumulate_bytes(rec, n) != 0 {
-      let _ = kunet_reply(my_mac, "FAIL SD write\n");
+      let _ = kunet_rs_clear();
+    let _ = kunet_reply(my_mac, "FAIL SD write\n");
       let _ = tlsd_close(my_mac);
       return 0 - 1;
     }
@@ -1570,6 +1666,7 @@ fn kernelupload_net_inner(line_buf: mut ref i64, port: u32) -> i64 {
   let _ = uart_puts("\n");
   // ---- signature (mandatory), then the unchanged commit handler ----
   if kernelsig_authorize_staged(total) != 0 {
+    let _ = kunet_rs_clear();
     let _ = kunet_reply(my_mac, "FAIL signature not valid for the trusted key -- nothing committed\n");
     let _ = kernelupload_active_set(0 as u32);
     let _ = tlsd_close(my_mac);
@@ -1617,6 +1714,7 @@ fn kernelupload_net_inner(line_buf: mut ref i64, port: u32) -> i64 {
     let _ = uart_puts(" got=");
     let _ = uart_put_hex32((if target == (0 as u32) { after.slot_a_sha256[0] } else { after.slot_b_sha256[0] }) as u32);
     let _ = uart_puts("\n");
+    let _ = kunet_rs_clear();
     let _ = kunet_reply(my_mac, "FAIL commit did not verify (see board UART) -- slot not marked ready\n");
     let _ = tlsd_close(my_mac);
     return 0 - 1;
@@ -1628,6 +1726,7 @@ fn kernelupload_net_inner(line_buf: mut ref i64, port: u32) -> i64 {
     let a2: KernelSlotRecord = kernelslot_lookup();
     if (a2.valid == 1) && ((a2.preferred_slot as u32) == target) { activated = 1; }
   }
+  let _ = kunet_rs_clear();
   let _ = kunet_reply(my_mac, if target == (0 as u32) { if activated == 1 { "OK slot=a activated\n" } else { "OK slot=a\n" } } else { if activated == 1 { "OK slot=b activated\n" } else { "OK slot=b\n" } });
   let _ = tlsd_close(my_mac);
   return 0;

@@ -229,8 +229,37 @@ class ShellSession:
         with self.lock:
             return bytes(self.buf[-n:]).decode(errors="replace")
 
+    # 2026-12-11: the board's console takes typed input under an interrupt
+    # budget (kernel/drivers/uart/pl011.vani UART_RX_IRQ_BUDGET_PER_TICK, 80
+    # RX interrupts per 500 ms -- part of its real-time schedulability
+    # bound). Long command lines sent back to back exceeded it on real
+    # hardware: measured, ~470 bytes per window got through and the rest
+    # was lost in the 16-byte FIFO -- a `kernelupload commit` arrived with
+    # its digest cut short. (The bigger cause, the board's own TX interrupts
+    # being charged to that budget, is fixed in kernel/board/rpi1/irq.vani;
+    # the budget itself remains.) Command lines are paced to SEND_BUDGET bytes per
+    # SEND_WINDOW seconds (the stream payload has its own path, send_raw).
+    SEND_BUDGET = 256
+    SEND_WINDOW = 0.55
+
     def send(self, line: str):
-        os.write(self.fd, (line + "\r").encode())
+        data = (line + "\r").encode()
+        hist = getattr(self, "_send_hist", [])
+        while True:
+            now = time.time()
+            hist = [(t, n) for (t, n) in hist if now - t < self.SEND_WINDOW]
+            if not hist or sum(n for _, n in hist) + len(data) <= self.SEND_BUDGET:
+                break
+            time.sleep(max(0.01, self.SEND_WINDOW - (now - hist[0][0])))
+        mv = memoryview(data)
+        done = 0
+        while done < len(mv):
+            n = os.write(self.fd, mv[done:])
+            if n <= 0:
+                raise IOError(f"os.write returned {n} sending a command line")
+            done += n
+        hist.append((time.time(), len(data)))
+        self._send_hist = hist
 
     def send_raw(self, data: bytes):
         """Write raw bytes with no line framing at all -- used only
