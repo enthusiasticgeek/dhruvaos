@@ -98,13 +98,16 @@ const BSM_TEST_BADPK: i64 = 44;     // test: send an off-curve public key (must 
 static BSM_G: [u8; 64];
 
 // bonds: keys peers gave us (to encrypt as central) and keys we gave
-// (to answer LTK requests as peripheral). 4 entries each, 40 bytes:
+// (to answer LTK requests as peripheral). 4 entries each, 64 bytes:
 // +0 used, +1 addr type, +2 addr[6], +8 auth, +9 keysize,
-// +10 ltk[16], +26 ediv u16, +28 rand[8]
+// +10 ltk[16], +26 ediv u16, +28 rand[8], +36 has IRK, +37 identity
+// type, +38 identity addr[6], +44 IRK[16]. Once a peer gave its identity
+// (IdKey), entries are keyed by the identity address; a peer seen at a
+// resolvable private address is mapped to it through its IRK.
 const BSM_BOND_N: i64 = 4;
-const BSM_BOND_SZ: i64 = 40;
-static BSM_PEER_KEYS: [u8; 160];
-static BSM_OUR_KEYS: [u8; 160];
+const BSM_BOND_SZ: i64 = 64;
+static BSM_PEER_KEYS: [u8; 256];
+static BSM_OUR_KEYS: [u8; 256];
 
 static BSM_TX: [u8; 80];
 static BSM_A: [u8; 16];
@@ -132,7 +135,7 @@ fn bth_smp_init() -> i64 {
 }
 fn bth_smp_forget_bonds() -> i64 {
   let i: i64 = 0;
-  while i < 160 {
+  while i < 256 {
     let _ = buf_write_byte(addr_ref(BSM_PEER_KEYS), i as u32, 0 as u32);
     let _ = buf_write_byte(addr_ref(BSM_OUR_KEYS), i as u32, 0 as u32);
     i = i + 1;
@@ -263,12 +266,13 @@ fn bsm_random16(dst: mut ref i64, off: i64) -> i64 {
 fn bsm_c1_for(ci: i64, rnd: mut ref i64, roff: i64, out: mut ref i64, ooff: i64) -> i64 {
   let s: mut ref i64 = bsm_s(ci);
   let c: mut ref i64 = bth_conn_ref(ci);
-  let own: mut ref i64 = bth_own_addr_ref();
+  let own: mut ref i64 = bth_conn_own_ref(ci);
+  let own_t: u32 = bth_conn_own_type(ci);
   let peer_t: u32 = bth_cget(ci, BC_PEER_TYPE);
   if sm_b(ci, SM_ROLE) == (0 as u32) {
-    return bth_c1(s, SM_TK, rnd, roff, s, SM_PREQ, s, SM_PRES, 0 as u32, peer_t, own, 0, c, BC_PEER, out, ooff);
+    return bth_c1(s, SM_TK, rnd, roff, s, SM_PREQ, s, SM_PRES, own_t, peer_t, own, 0, c, BC_PEER, out, ooff);
   }
-  return bth_c1(s, SM_TK, rnd, roff, s, SM_PREQ, s, SM_PRES, peer_t, 0 as u32, c, BC_PEER, own, 0, out, ooff);
+  return bth_c1(s, SM_TK, rnd, roff, s, SM_PREQ, s, SM_PRES, peer_t, own_t, c, BC_PEER, own, 0, out, ooff);
 }
 
 // TK for the agreed method (0 for Just Works, the passkey for Passkey Entry)
@@ -312,8 +316,8 @@ fn bth_smp_pair(ci: i64) -> i64 {
   let sc_bit: u32 = if (bsm_g(BSM_SC_ON) == (1 as u32)) && !pk_only { 8 as u32 } else { 0 as u32 };
   let _ = buf_write_byte(t, 3 as u32, (if bsm_g(BSM_BOND_ON) == (1 as u32) { 1 as u32 } else { 0 as u32 }) | (if mitm { 4 as u32 } else { 0 as u32 }) | sc_bit);
   let _ = buf_write_byte(t, 4 as u32, 16 as u32);
-  let _ = buf_write_byte(t, 5 as u32, 0x01 as u32);                  // we distribute EncKey
-  let _ = buf_write_byte(t, 6 as u32, 0x01 as u32);                  // we want the peer's EncKey
+  let _ = buf_write_byte(t, 5 as u32, 0x03 as u32);                  // we distribute EncKey + IdKey
+  let _ = buf_write_byte(t, 6 as u32, 0x03 as u32);                  // we want the peer's EncKey + IdKey
   let _ = bsm_copy(s, SM_PREQ, t, 0, 7);
   let _ = buf_write_byte(bth_conn_sc_ref(ci), SC_ON as u32, 0 as u32);
   let _ = sm_bs(ci, SM_STATE, SMS_I_WRSP);
@@ -329,7 +333,7 @@ fn bth_smp_encrypt_bonded(ci: i64) -> i64 {
 }
 
 fn bsm_entry(tab: i64, i: i64) -> mut ref i64 { return addr_ref(tab + i * BSM_BOND_SZ); }
-fn bsm_find(tab: i64, a: mut ref i64, aoff: i64, at: u32) -> i64 {
+fn bsm_find_direct(tab: i64, a: mut ref i64, aoff: i64, at: u32) -> i64 {
   let i: i64 = 0;
   while i < BSM_BOND_N {
     let e: mut ref i64 = bsm_entry(tab, i);
@@ -337,6 +341,69 @@ fn bsm_find(tab: i64, a: mut ref i64, aoff: i64, at: u32) -> i64 {
     i = i + 1;
   }
   return 0 - 1;
+}
+// by address; a resolvable private address is first mapped to the
+// identity of the bonded peer whose IRK resolves it
+fn bsm_find(tab: i64, a: mut ref i64, aoff: i64, at: u32) -> i64 {
+  let d: i64 = bsm_find_direct(tab, a, aoff, at);
+  if (d >= 0) || (at != (1 as u32)) { return d; }
+  let i: i64 = 0;
+  while i < BSM_BOND_N {
+    let e: mut ref i64 = bsm_entry(BSM_PEER_KEYS, i);
+    if (buf_read_byte(e, 0 as u32) == (1 as u32)) && (buf_read_byte(e, 36 as u32) == (1 as u32)) && bth_priv_resolve(e, 44, a, aoff) {
+      return bsm_find_direct(tab, e, 38, buf_read_byte(e, 37 as u32));
+    }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+// the peer gave its identity: key both tables' entries for it by the
+// identity address and keep its IRK
+fn bsm_set_identity(ci: i64) -> i64 {
+  let pv: mut ref i64 = bth_conn_priv_ref(ci);
+  let t: i64 = 0;
+  while t < 2 {
+    let tab: i64 = if t == 0 { BSM_PEER_KEYS } else { BSM_OUR_KEYS };
+    let i: i64 = bsm_find_direct(tab, bth_conn_ref(ci), BC_PEER, bth_cget(ci, BC_PEER_TYPE));
+    if i >= 0 {
+      let e: mut ref i64 = bsm_entry(tab, i);
+      let _ = buf_write_byte(e, 1 as u32, buf_read_byte(pv, 16 as u32));
+      let _ = bsm_copy(e, 2, pv, 17, 6);
+      let _ = buf_write_byte(e, 36 as u32, 1 as u32);
+      let _ = buf_write_byte(e, 37 as u32, buf_read_byte(pv, 16 as u32));
+      let _ = bsm_copy(e, 38, pv, 17, 6);
+      let _ = bsm_copy(e, 44, pv, 0, 16);
+      // one entry per identity: an older entry for the same peer (known
+      // under another address before it gave its identity) goes
+      let j: i64 = 0;
+      while j < BSM_BOND_N {
+        let o: mut ref i64 = bsm_entry(tab, j);
+        if (j != i) && (buf_read_byte(o, 0 as u32) == (1 as u32)) && (buf_read_byte(o, 1 as u32) == buf_read_byte(e, 1 as u32)) && bsm_eq(o, 2, e, 2, 6) {
+          let _ = buf_write_byte(o, 0 as u32, 0 as u32);
+        }
+        j = j + 1;
+      }
+    }
+    t = t + 1;
+  }
+  return bth_bonds_mark_dirty();
+}
+
+// all expected key PDUs in?
+fn bsm_check_keys(ci: i64) -> i64 {
+  let exp: u32 = bsm_expect(ci);
+  if (exp != (0 as u32)) && ((sm_b(ci, SM_GOT) & exp) == exp) { return bsm_peer_keys_complete(ci); }
+  return 0;
+}
+fn bth_smp_bond_identity_known() -> bool {
+  let i: i64 = 0;
+  while i < BSM_BOND_N {
+    let e: mut ref i64 = bsm_entry(BSM_PEER_KEYS, i);
+    if (buf_read_byte(e, 0 as u32) == (1 as u32)) && (buf_read_byte(e, 36 as u32) == (1 as u32)) { return true; }
+    i = i + 1;
+  }
+  return false;
 }
 // stores (or replaces) the entry for address a in table tab
 fn bsm_store(tab: i64, a: mut ref i64, aoff: i64, at: u32, ltk: mut ref i64, loff: i64, ediv: u32, rnd: mut ref i64, roff: i64, auth: u32) -> i64 {
@@ -366,8 +433,43 @@ fn bth_smp_bond_count() -> i64 {
   return n;
 }
 
-// sends our EncKey (Encryption Information + Master Identification) and records it
+// pairing used Secure Connections (no EncKey distribution then)
+fn bsm_is_sc(ci: i64) -> bool { return buf_read_byte(bth_conn_sc_ref(ci), SC_ON as u32) == (1 as u32); }
+// what we distribute / what the peer distributes (agreed bits; SC drops EncKey)
+fn bsm_our_dist(ci: i64) -> u32 {
+  let d: u32 = if sm_b(ci, SM_ROLE) == (0 as u32) { sm_b(ci, SM_IDIST) } else { sm_b(ci, SM_RDIST) };
+  return if bsm_is_sc(ci) { d & (2 as u32) } else { d };
+}
+fn bsm_peer_dist(ci: i64) -> u32 {
+  let d: u32 = if sm_b(ci, SM_ROLE) == (0 as u32) { sm_b(ci, SM_RDIST) } else { sm_b(ci, SM_IDIST) };
+  return if bsm_is_sc(ci) { d & (2 as u32) } else { d };
+}
+// key PDUs expected from the peer: 1 EncInfo, 2 MasterId, 4 IdInfo, 8 IdAddr
+fn bsm_expect(ci: i64) -> u32 {
+  let d: u32 = bsm_peer_dist(ci);
+  return (if (d & (1 as u32)) != (0 as u32) { 3 as u32 } else { 0 as u32 }) | (if (d & (2 as u32)) != (0 as u32) { 12 as u32 } else { 0 as u32 });
+}
+
+// sends what we distribute: EncKey (legacy only) and IdKey (our IRK and identity address)
 fn bsm_send_keys(ci: i64) -> i64 {
+  let d: u32 = bsm_our_dist(ci);
+  if (d & (1 as u32)) != (0 as u32) { if bsm_send_enckey(ci) != 0 { return 0 - 1; } }
+  if (d & (2 as u32)) != (0 as u32) {
+    let t2: mut ref i64 = addr_ref(BSM_TX);
+    let _ = bth_priv_ensure_irk();
+    let _ = buf_write_byte(t2, 0 as u32, 0x08 as u32);                // Identity Information (IRK)
+    let _ = bsm_copy(t2, 1, bth_priv_irk_ref(), 0, 16);
+    if bsm_send(ci, 17) != 0 { return 0 - 1; }
+    let _ = buf_write_byte(t2, 0 as u32, 0x09 as u32);                // Identity Address Information
+    let _ = buf_write_byte(t2, 1 as u32, 0 as u32);                   // public
+    let _ = bsm_copy(t2, 2, bth_own_addr_ref(), 0, 6);
+    if bsm_send(ci, 8) != 0 { return 0 - 1; }
+  }
+  return 0;
+}
+
+// Encryption Information + Master Identification, recorded in our-keys
+fn bsm_send_enckey(ci: i64) -> i64 {
   let t: mut ref i64 = addr_ref(BSM_TX);
   let _ = buf_write_byte(t, 0 as u32, 0x06 as u32);
   let _ = bsm_random16(t, 1);
@@ -391,14 +493,21 @@ fn bsm_finish(ci: i64) -> i64 {
   return 0;
 }
 
-// after both EncKey PDUs from the peer arrived
+// after every key PDU the peer distributes arrived
 fn bsm_peer_keys_complete(ci: i64) -> i64 {
   let s: mut ref i64 = bsm_s(ci);
-  let _ = bsm_store(BSM_PEER_KEYS, bth_conn_ref(ci), BC_PEER, bth_cget(ci, BC_PEER_TYPE), s, SM_PLTK, buf_read_u16_le(s, SM_PEDIV), s, SM_PRNDK, sm_b(ci, SM_AUTH));
+  let exp: u32 = bsm_expect(ci);
+  if (exp & (3 as u32)) != (0 as u32) {
+    let _ = bsm_store(BSM_PEER_KEYS, bth_conn_ref(ci), BC_PEER, bth_cget(ci, BC_PEER_TYPE), s, SM_PLTK, buf_read_u16_le(s, SM_PEDIV), s, SM_PRNDK, sm_b(ci, SM_AUTH));
+  }
+  if (exp & (12 as u32)) != (0 as u32) { let _ = bsm_set_identity(ci); }
   let _ = sm_bs(ci, SM_GOT, 0 as u32);
   if sm_b(ci, SM_STATE) == SMS_I_KEYS {
     // initiator: the responder has distributed; now ours
-    if (sm_b(ci, SM_IDIST) & (1 as u32)) != (0 as u32) { let _ = bsm_send_keys(ci); }
+    if bsm_our_dist(ci) != (0 as u32) { let _ = bsm_send_keys(ci); }
+    // the EncKey we just gave was recorded under the address seen on this
+    // link: key it by the peer's identity too
+    if (exp & (12 as u32)) != (0 as u32) { let _ = bsm_set_identity(ci); }
     return bsm_finish(ci);
   }
   return bsm_finish(ci);                                             // responder: the initiator's keys were the last step
@@ -442,8 +551,8 @@ fn bth_smp_rx(ci: i64, f: mut ref i64, off: i64, n: i64) -> i64 {
     if mitm && (bsm_g(BSM_MITM) == (1 as u32)) && (sm_b(ci, SM_METHOD) == (0 as u32)) { return bsm_fail(ci, 0x03 as u32); }   // we need MITM, IO can't give it
     let ks: u32 = if peer_ks > (16 as u32) { 16 as u32 } else { peer_ks };
     let _ = sm_bs(ci, SM_KEYSZ, ks);
-    let _ = sm_bs(ci, SM_IDIST, buf_read_byte(f, (off + 5) as u32) & (1 as u32));
-    let _ = sm_bs(ci, SM_RDIST, buf_read_byte(f, (off + 6) as u32) & (1 as u32));
+    let _ = sm_bs(ci, SM_IDIST, buf_read_byte(f, (off + 5) as u32) & (3 as u32));
+    let _ = sm_bs(ci, SM_RDIST, buf_read_byte(f, (off + 6) as u32) & (3 as u32));
     let bond: u32 = if (bsm_g(BSM_BOND_ON) == (1 as u32)) && ((peer_auth & (1 as u32)) != (0 as u32)) { 1 as u32 } else { 0 as u32 };
     let _ = buf_write_byte(t, 0 as u32, 0x02 as u32);                // Pairing Response
     let _ = buf_write_byte(t, 1 as u32, my_io);
@@ -487,8 +596,8 @@ fn bth_smp_rx(ci: i64, f: mut ref i64, off: i64, n: i64) -> i64 {
     let ks: u32 = buf_read_byte(f, (off + 4) as u32);
     if (ks < (7 as u32)) || (ks > (16 as u32)) { return bsm_fail(ci, 0x06 as u32); }
     let _ = sm_bs(ci, SM_KEYSZ, ks);
-    let _ = sm_bs(ci, SM_IDIST, buf_read_byte(f, (off + 5) as u32) & (1 as u32));
-    let _ = sm_bs(ci, SM_RDIST, buf_read_byte(f, (off + 6) as u32) & (1 as u32));
+    let _ = sm_bs(ci, SM_IDIST, buf_read_byte(f, (off + 5) as u32) & (3 as u32));
+    let _ = sm_bs(ci, SM_RDIST, buf_read_byte(f, (off + 6) as u32) & (3 as u32));
     let mitm: bool = ((peer_auth & (4 as u32)) != (0 as u32)) || (bsm_g(BSM_MITM) == (1 as u32));
     let we_show: i64 = bsm_method(ci, bsm_g(BSM_IOCAP), peer_io, mitm);
     let sc: bool = ((buf_read_byte(s, (SM_PREQ + 3) as u32) & (8 as u32)) != (0 as u32)) && ((peer_auth & (8 as u32)) != (0 as u32));
@@ -559,15 +668,27 @@ fn bth_smp_rx(ci: i64, f: mut ref i64, off: i64, n: i64) -> i64 {
     if (n < 17) || !bth_conn_encrypted(ci) { return bsm_fail(ci, 0x08 as u32); }
     let _ = bsm_copy(s, SM_PLTK, f, off + 1, 16);
     let _ = sm_bs(ci, SM_GOT, sm_b(ci, SM_GOT) | (1 as u32));
-    return 0;
+    return bsm_check_keys(ci);
   }
   if code == (0x07 as u32) {                                         // Master Identification (EDIV, Rand)
     if (n < 11) || !bth_conn_encrypted(ci) { return bsm_fail(ci, 0x08 as u32); }
     let _ = buf_write_u16_le(s, SM_PEDIV, buf_read_u16_le(f, off + 1));
     let _ = bsm_copy(s, SM_PRNDK, f, off + 3, 8);
     let _ = sm_bs(ci, SM_GOT, sm_b(ci, SM_GOT) | (2 as u32));
-    if sm_b(ci, SM_GOT) == (3 as u32) { return bsm_peer_keys_complete(ci); }
-    return 0;
+    return bsm_check_keys(ci);
+  }
+  if code == (0x08 as u32) {                                         // Identity Information (IRK)
+    if (n < 17) || !bth_conn_encrypted(ci) { return bsm_fail(ci, 0x08 as u32); }
+    let _ = bsm_copy(bth_conn_priv_ref(ci), 0, f, off + 1, 16);
+    let _ = sm_bs(ci, SM_GOT, sm_b(ci, SM_GOT) | (4 as u32));
+    return bsm_check_keys(ci);
+  }
+  if code == (0x09 as u32) {                                         // Identity Address Information
+    if (n < 8) || !bth_conn_encrypted(ci) { return bsm_fail(ci, 0x08 as u32); }
+    let _ = buf_write_byte(bth_conn_priv_ref(ci), 16 as u32, buf_read_byte(f, (off + 1) as u32) & (1 as u32));
+    let _ = bsm_copy(bth_conn_priv_ref(ci), 17, f, off + 2, 6);
+    let _ = sm_bs(ci, SM_GOT, sm_b(ci, SM_GOT) | (8 as u32));
+    return bsm_check_keys(ci);
   }
   if code == (0x0B as u32) {                                         // Security Request (we are central)
     if bth_conn_role(ci) != (0 as u32) { return 0; }
@@ -575,7 +696,7 @@ fn bth_smp_rx(ci: i64, f: mut ref i64, off: i64, n: i64) -> i64 {
     if bth_smp_encrypt_bonded(ci) == 1 { let _ = sm_bs(ci, SM_PEND, 3 as u32); }
     return 0;
   }
-  if (code == (0x08 as u32)) || (code == (0x09 as u32)) || (code == (0x0A as u32)) { return 0; }   // identity/signing keys: not requested, ignored
+  if code == (0x0A as u32) { return 0; }                            // signing keys: not requested, ignored
   return bsm_fail(ci, 0x07 as u32);                                  // Command Not Supported
 }
 
@@ -632,17 +753,16 @@ fn bth_smp_on_encryption(ci: i64, status: u32) -> i64 {
     let z: mut ref i64 = addr_ref(BSC_ZERO);
     let _ = bsm_store(BSM_PEER_KEYS, bth_conn_ref(ci), BC_PEER, bth_cget(ci, BC_PEER_TYPE), sc, SC_LTK, 0 as u32, z, 0, sm_b(ci, SM_AUTH));
     let _ = bsm_store(BSM_OUR_KEYS, bth_conn_ref(ci), BC_PEER, bth_cget(ci, BC_PEER_TYPE), sc, SC_LTK, 0 as u32, z, 0, sm_b(ci, SM_AUTH));
+  }
+  if (st == SMS_R_WENC) || (st == SMS_R_SC_WENC) {
+    // responder distributes first, then waits for the initiator's keys
+    if bsm_our_dist(ci) != (0 as u32) { let _ = bsm_send_keys(ci); }
+    if bsm_expect(ci) != (0 as u32) { let _ = sm_bs(ci, SM_STATE, SMS_R_KEYS); return 0; }
     return bsm_finish(ci);
   }
-  if st == SMS_R_WENC {
-    // responder distributes first
-    if (sm_b(ci, SM_RDIST) & (1 as u32)) != (0 as u32) { let _ = bsm_send_keys(ci); }
-    if (sm_b(ci, SM_IDIST) & (1 as u32)) != (0 as u32) { let _ = sm_bs(ci, SM_STATE, SMS_R_KEYS); return 0; }
-    return bsm_finish(ci);
-  }
-  if st == SMS_I_WENC {
-    if (sm_b(ci, SM_RDIST) & (1 as u32)) != (0 as u32) { let _ = sm_bs(ci, SM_STATE, SMS_I_KEYS); return 0; }
-    if (sm_b(ci, SM_IDIST) & (1 as u32)) != (0 as u32) { let _ = bsm_send_keys(ci); }
+  if (st == SMS_I_WENC) || (st == SMS_I_SC_WENC) {
+    if bsm_expect(ci) != (0 as u32) { let _ = sm_bs(ci, SM_STATE, SMS_I_KEYS); return 0; }
+    if bsm_our_dist(ci) != (0 as u32) { let _ = bsm_send_keys(ci); }
     return bsm_finish(ci);
   }
   // re-encryption with a bond: authenticated if the bond was
@@ -728,21 +848,22 @@ fn bsm_sc_method(ci: i64, my_io: u32, peer_io: u32, mitm: bool) -> i64 {
 
 // A, B (address LE + type) and IOcapA/B (IOcap, OOB, AuthReq) for f5/f6
 fn bsm_sc_ctx(ci: i64) -> i64 {
-  let own: mut ref i64 = bth_own_addr_ref();
+  let own: mut ref i64 = bth_conn_own_ref(ci);
+  let ot: u32 = bth_conn_own_type(ci);
   let c: mut ref i64 = bth_conn_ref(ci);
   let a: mut ref i64 = addr_ref(BSC_A);
   let b: mut ref i64 = addr_ref(BSC_B);
   let pt: u32 = bth_cget(ci, BC_PEER_TYPE);
   if bth_conn_role(ci) == (0 as u32) {
     let _ = bsm_copy(a, 0, own, 0, 6);
-    let _ = buf_write_byte(a, 6 as u32, 0 as u32);
+    let _ = buf_write_byte(a, 6 as u32, ot);
     let _ = bsm_copy(b, 0, c, BC_PEER, 6);
     let _ = buf_write_byte(b, 6 as u32, pt);
   } else {
     let _ = bsm_copy(a, 0, c, BC_PEER, 6);
     let _ = buf_write_byte(a, 6 as u32, pt);
     let _ = bsm_copy(b, 0, own, 0, 6);
-    let _ = buf_write_byte(b, 6 as u32, 0 as u32);
+    let _ = buf_write_byte(b, 6 as u32, ot);
   }
   let _ = bsm_copy(addr_ref(BSC_IOA), 0, bsm_s(ci), SM_PREQ + 1, 3);
   let _ = bsm_copy(addr_ref(BSC_IOB), 0, bsm_s(ci), SM_PRES + 1, 3);

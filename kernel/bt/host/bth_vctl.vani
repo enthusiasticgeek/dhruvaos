@@ -47,6 +47,9 @@ const VC_ENC_C: i64 = 136;          // central side encrypted
 const VC_ENC_P: i64 = 140;
 const VC_ACL_FWD: i64 = 144;        // ACL packets forwarded (diagnostics)
 const VC_CMDS: i64 = 148;           // commands handled
+const VC_RAND: i64 = 152;           // 6 bytes, LE_Set_Random_Address
+const VC_ADV_OT: i64 = 158;         // advertiser's own address type (byte)
+const VC_INIT_OT: i64 = 159;        // initiator's own address type (byte)
 static VCTL_ST: [u8; 160];
 
 fn vctl_st() -> mut ref i64 { return addr_ref(VCTL_ST); }
@@ -133,8 +136,17 @@ fn vctl_ev_cs(opcode: u32, status: u32) -> i64 {
   let _ = buf_write_u16_le(b, 4, opcode);
   return vctl_q_commit();
 }
-// LE Connection Complete (subevent 0x01)
+// the address (offset in VCTL_ST) for an own-address type: 1 random, else public
+fn vctl_addr_off(ot: u32) -> i64 { return if ot == (1 as u32) { VC_RAND } else { VC_ADDR }; }
+fn vctl_byte(off: i64) -> u32 { return buf_read_byte(vctl_st(), off as u32); }
+
+// LE Connection Complete (subevent 0x01). The peer address each side sees:
+// the central sees the advertiser's address, the peripheral the initiator's.
 fn vctl_ev_conn_complete(status: u32, handle: u32, role: u32) -> i64 {
+  let peer_ot: u32 = if role == (0 as u32) { vctl_byte(VC_ADV_OT) } else { vctl_byte(VC_INIT_OT) };
+  return vctl_ev_conn_complete_peer(status, handle, role, peer_ot, vctl_addr_off(peer_ot));
+}
+fn vctl_ev_conn_complete_peer(status: u32, handle: u32, role: u32, peer_ot: u32, peer_off: i64) -> i64 {
   let d: i64 = vctl_q_begin(1 as u32, 21);
   if d == 0 { return 0 - 1; }
   let b: mut ref i64 = addr_ref(d);
@@ -145,9 +157,9 @@ fn vctl_ev_conn_complete(status: u32, handle: u32, role: u32) -> i64 {
   let _ = buf_write_byte(b, 3 as u32, status);
   let _ = buf_write_u16_le(b, 4, handle);
   let _ = buf_write_byte(b, 6 as u32, role);
-  let _ = buf_write_byte(b, 7 as u32, 0 as u32);                 // peer address type: public (the host advertises and connects with its public address; SMP's c1 mixes both types in)
+  let _ = buf_write_byte(b, 7 as u32, peer_ot);                  // peer address type (SMP's c1/f5/f6 mix it in)
   let i: i64 = 0;
-  while i < 6 { let _ = buf_write_byte(b, (8 + i) as u32, buf_read_byte(st, (VC_ADDR + i) as u32)); i = i + 1; }
+  while i < 6 { let _ = buf_write_byte(b, (8 + i) as u32, buf_read_byte(st, (peer_off + i) as u32)); i = i + 1; }
   let _ = buf_write_u16_le(b, 14, 24 as u32);                    // interval 30 ms
   let _ = buf_write_u16_le(b, 16, 0 as u32);                     // latency
   let _ = buf_write_u16_le(b, 18, 400 as u32);                   // supervision timeout 4 s
@@ -211,9 +223,11 @@ fn vctl_ev_adv_report(evtype: u32, data_off: i64, data_len: i64) -> i64 {
   let _ = buf_write_byte(b, 2 as u32, 0x02 as u32);
   let _ = buf_write_byte(b, 3 as u32, 1 as u32);                 // one report
   let _ = buf_write_byte(b, 4 as u32, evtype);                   // 0 ADV_IND, 4 SCAN_RSP
-  let _ = buf_write_byte(b, 5 as u32, 0 as u32);                 // public address
+  let ot: u32 = vctl_byte(VC_ADV_OT);
+  let _ = buf_write_byte(b, 5 as u32, ot);                       // advertiser's address type
+  let ao: i64 = vctl_addr_off(ot);
   let i: i64 = 0;
-  while i < 6 { let _ = buf_write_byte(b, (6 + i) as u32, buf_read_byte(st, (VC_ADDR + i) as u32)); i = i + 1; }
+  while i < 6 { let _ = buf_write_byte(b, (6 + i) as u32, buf_read_byte(st, (ao + i) as u32)); i = i + 1; }
   let _ = buf_write_byte(b, 12 as u32, data_len as u32);
   let j: i64 = 0;
   while j < data_len { let _ = buf_write_byte(b, (13 + j) as u32, buf_read_byte(st, (data_off + j) as u32)); j = j + 1; }
@@ -282,7 +296,16 @@ fn vctl_cmd(p: mut ref i64, n: i64) -> i64 {
     let _ = vctl_reset_state();
     return vctl_ev_cc0(op, 0 as u32);
   }
-  if (op == (0x0C01 as u32)) || (op == (0x2001 as u32)) || (op == (0x2006 as u32)) || (op == (0x200B as u32)) || (op == (0x0C63 as u32)) {
+  if op == (0x2005 as u32) {                    // LE_Set_Random_Address
+    let i5: i64 = 0;
+    while i5 < 6 { let _ = buf_write_byte(st, (VC_RAND + i5) as u32, buf_read_byte(p, (3 + i5) as u32)); i5 = i5 + 1; }
+    return vctl_ev_cc0(op, 0 as u32);
+  }
+  if op == (0x2006 as u32) {                    // LE_Set_Advertising_Parameters: keep the own address type
+    let _ = buf_write_byte(st, VC_ADV_OT as u32, buf_read_byte(p, (3 + 5) as u32) & (1 as u32));
+    return vctl_ev_cc0(op, 0 as u32);
+  }
+  if (op == (0x0C01 as u32)) || (op == (0x2001 as u32)) || (op == (0x200B as u32)) || (op == (0x0C63 as u32)) {
     return vctl_ev_cc0(op, 0 as u32);           // event masks, adv/scan parameters
   }
   if op == (0x1009 as u32) {                    // Read_BD_ADDR
@@ -352,13 +375,16 @@ fn vctl_cmd(p: mut ref i64, n: i64) -> i64 {
   }
   if op == (0x200D as u32) {                    // LE_Create_Connection
     if vctl_get(VC_CONNECTED) == (1 as u32) { return vctl_ev_cs(op, 0x0C as u32); }
-    // peer address at params +6 (scan interval 2, window 2, filter 1, peer type 1)
-    let same: bool = true;
+    // peer address at params +6 (scan interval 2, window 2, filter 1, peer type 1); it must be
+    // the address we advertise from; own address type at params +12
+    let ao: i64 = vctl_addr_off(vctl_byte(VC_ADV_OT));
+    let same: bool = buf_read_byte(p, (3 + 5) as u32) == vctl_byte(VC_ADV_OT);
     let i: i64 = 0;
     while i < 6 {
-      if buf_read_byte(p, (3 + 6 + i) as u32) != buf_read_byte(st, (VC_ADDR + i) as u32) { same = false; }
+      if buf_read_byte(p, (3 + 6 + i) as u32) != buf_read_byte(st, (ao + i) as u32) { same = false; }
       i = i + 1;
     }
+    let _ = buf_write_byte(st, VC_INIT_OT as u32, buf_read_byte(p, (3 + 12) as u32) & (1 as u32));
     let _ = vctl_ev_cs(op, 0 as u32);
     if same && (vctl_get(VC_ADV_ON) == (1 as u32)) { return vctl_create_pair(); }
     let _ = vctl_set(VC_CREATE_PEND, if same { 1 as u32 } else { 2 as u32 });

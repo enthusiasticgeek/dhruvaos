@@ -1,0 +1,366 @@
+// ===================================================================
+// L2CAP LE credit-based connection-oriented channels (2026-12-12, Core
+// v5.3 Vol 3 Part A 4.22-4.24, 3.4): dynamic channels with their own
+// MTU and flow control -- for bulk/stream traffic over BLE (a TLS
+// session or an upload), which ATT's request/response cannot carry well.
+//
+// Up to 4 channels. Each SDU (<= 512 bytes) is sent as K-frames of at
+// most the peer's MPS; the first carries the 2-byte SDU length; every
+// K-frame costs one credit the peer granted. We grant credits for our
+// receive side and top them up as frames arrive.
+//
+// Sending (bth_coc_send) may wait for credits, so it is top-level only.
+// The echo server used by the self-test does not send from the receive
+// path: received SDUs are queued and bth_coc_service (bth_pump) echoes
+// them.
+// ===================================================================
+
+const BCO_N: i64 = 4;
+const BCO_SZ: i64 = 1120;           // per channel
+// fields
+const CO_USED: i64 = 0;             // 0 free, 1 connecting, 2 open
+const CO_CI: i64 = 4;
+const CO_LCID: i64 = 8;
+const CO_RCID: i64 = 12;
+const CO_PSM: i64 = 16;
+const CO_PMTU: i64 = 20;            // peer's MTU
+const CO_PMPS: i64 = 24;            // peer's MPS
+const CO_TXCR: i64 = 28;            // credits the peer granted us
+const CO_RXCR: i64 = 32;            // credits we granted, not yet used
+const CO_RXEXP: i64 = 36;           // SDU being reassembled: total length
+const CO_RXGOT: i64 = 40;
+const CO_RESULT: i64 = 44;          // connect result (client)
+const CO_IDENT: i64 = 48;
+const CO_SDUS: i64 = 52;            // complete SDUs received
+const CO_PEND: i64 = 56;            // echo: an SDU is waiting to go back (length)
+const CO_SRV: i64 = 60;             // 1 = accepted by our server (only those echo)
+const CO_RXBUF: i64 = 64;           // 512, reassembly
+const CO_ECHO: i64 = 576;           // 512, the SDU to echo
+const BCO_MTU: u32 = 512;
+const BCO_MPS: u32 = 240;           // K-frame payload: fits bth_l2_send's 260-byte frame
+const BCO_INIT_CREDITS: u32 = 4;
+static BCO_CH: [u8; 4480];
+static BCO_ST: [u8; 32];            // +0 listen PSM, +4 echo on, +8 next ident, +12 next local CID, +16 last rx len, +20 refused
+static BCO_TX: [u8; 272];
+static BCO_SIG: [u8; 32];
+
+fn bco_base(k: i64) -> i64 { return BCO_CH + k * BCO_SZ; }
+fn bco_get(k: i64, off: i64) -> u32 { return mmio_read_u32(bco_base(k) + off); }
+fn bco_set(k: i64, off: i64, v: u32) -> i64 { return mmio_write_u32(bco_base(k) + off, v); }
+fn bco_g(off: i64) -> u32 { return mmio_read_u32(BCO_ST + off); }
+fn bco_gs(off: i64, v: u32) -> i64 { return mmio_write_u32(BCO_ST + off, v); }
+
+fn bth_coc_init() -> i64 {
+  let k: i64 = 0;
+  while k < BCO_N { let _ = bco_set(k, CO_USED, 0 as u32); k = k + 1; }
+  let _ = bco_gs(0, 0 as u32);
+  let _ = bco_gs(4, 0 as u32);
+  let _ = bco_gs(8, 1 as u32);
+  let _ = bco_gs(12, 0x0040 as u32);
+  let _ = bco_gs(20, 0 as u32);
+  return 0;
+}
+fn bth_coc_listen(psm: u32, echo: bool) -> i64 {
+  let _ = bco_gs(0, psm);
+  return bco_gs(4, if echo { 1 as u32 } else { 0 as u32 });
+}
+
+fn bco_alloc(ci: i64) -> i64 {
+  let k: i64 = 0;
+  while k < BCO_N {
+    if bco_get(k, CO_USED) == (0 as u32) {
+      let z: i64 = 0;
+      while z < CO_RXBUF { let _ = mmio_write_u32(bco_base(k) + z, 0 as u32); z = z + 4; }
+      let _ = bco_set(k, CO_USED, 1 as u32);
+      let _ = bco_set(k, CO_CI, ci as u32);
+      let lc: u32 = bco_g(12);
+      let _ = bco_gs(12, if lc >= (0x007F as u32) { 0x0040 as u32 } else { lc + (1 as u32) });
+      let _ = bco_set(k, CO_LCID, lc);
+      return k;
+    }
+    k = k + 1;
+  }
+  return 0 - 1;
+}
+fn bco_by_lcid(ci: i64, cid: u32) -> i64 {
+  let k: i64 = 0;
+  while k < BCO_N {
+    if (bco_get(k, CO_USED) != (0 as u32)) && ((bco_get(k, CO_CI) as i64) == ci) && (bco_get(k, CO_LCID) == cid) { return k; }
+    k = k + 1;
+  }
+  return 0 - 1;
+}
+// channels of a dropped connection go away
+fn bth_coc_on_disconnect(ci: i64) -> i64 {
+  let k: i64 = 0;
+  while k < BCO_N {
+    if (bco_get(k, CO_USED) != (0 as u32)) && ((bco_get(k, CO_CI) as i64) == ci) { let _ = bco_set(k, CO_USED, 0 as u32); }
+    k = k + 1;
+  }
+  return 0;
+}
+
+fn bco_sig(ci: i64, n: i64) -> i64 { return bth_l2_send(ci, 0x0005 as u32, addr_ref(BCO_SIG), 0, n); }
+
+// LE Flow Control Credit for channel k
+fn bco_grant(k: i64, credits: u32) -> i64 {
+  let s: mut ref i64 = addr_ref(BCO_SIG);
+  let id: u32 = bco_g(8);
+  let _ = bco_gs(8, if id >= (0xFE as u32) { 1 as u32 } else { id + (1 as u32) });
+  let _ = buf_write_byte(s, 0 as u32, 0x16 as u32);
+  let _ = buf_write_byte(s, 1 as u32, id);
+  let _ = buf_write_u16_le(s, 2, 4 as u32);
+  let _ = buf_write_u16_le(s, 4, bco_get(k, CO_LCID));
+  let _ = buf_write_u16_le(s, 6, credits);
+  let _ = bco_set(k, CO_RXCR, bco_get(k, CO_RXCR) + credits);
+  return bco_sig(bco_get(k, CO_CI) as i64, 8);
+}
+
+// LE signalling codes 0x14-0x16 and disconnection (0x06/0x07) of
+// dynamic channels; returns 1 if handled here
+fn bth_coc_sig(ci: i64, f: mut ref i64, off: i64, n: i64) -> i64 {
+  let code: u32 = buf_read_byte(f, off as u32);
+  let ident: u32 = buf_read_byte(f, (off + 1) as u32);
+  let s: mut ref i64 = addr_ref(BCO_SIG);
+  if (code == (0x14 as u32)) && (n >= 14) {                         // LE Credit Based Connection Request
+    let psm: u32 = buf_read_u16_le(f, off + 4);
+    let scid: u32 = buf_read_u16_le(f, off + 6);
+    let k: i64 = if (bco_g(0) != (0 as u32)) && (psm == bco_g(0)) { bco_alloc(ci) } else { 0 - 1 };
+    let _ = buf_write_byte(s, 0 as u32, 0x15 as u32);
+    let _ = buf_write_byte(s, 1 as u32, ident);
+    let _ = buf_write_u16_le(s, 2, 10 as u32);
+    if k < 0 {
+      let _ = bco_gs(20, bco_g(20) + (1 as u32));
+      let z: i64 = 4;
+      while z < 12 { let _ = buf_write_byte(s, z as u32, 0 as u32); z = z + 1; }
+      let _ = buf_write_u16_le(s, 12, if psm == bco_g(0) { 0x0004 as u32 } else { 0x0002 as u32 });   // no resources / PSM not supported
+      return bco_sig(ci, 14);
+    }
+    let _ = bco_set(k, CO_RCID, scid);
+    let _ = bco_set(k, CO_PSM, psm);
+    let _ = bco_set(k, CO_PMTU, buf_read_u16_le(f, off + 8));
+    let _ = bco_set(k, CO_PMPS, buf_read_u16_le(f, off + 10));
+    let _ = bco_set(k, CO_TXCR, buf_read_u16_le(f, off + 12));
+    let _ = bco_set(k, CO_RXCR, BCO_INIT_CREDITS);
+    let _ = bco_set(k, CO_USED, 2 as u32);
+    let _ = bco_set(k, CO_SRV, 1 as u32);
+    let _ = buf_write_u16_le(s, 4, bco_get(k, CO_LCID));
+    let _ = buf_write_u16_le(s, 6, BCO_MTU);
+    let _ = buf_write_u16_le(s, 8, BCO_MPS);
+    let _ = buf_write_u16_le(s, 10, BCO_INIT_CREDITS);
+    let _ = buf_write_u16_le(s, 12, 0 as u32);
+    let _ = bco_sig(ci, 14);
+    return 1;
+  }
+  if (code == (0x15 as u32)) && (n >= 14) {                         // response to our request
+    let k2: i64 = 0;
+    while k2 < BCO_N {
+      if (bco_get(k2, CO_USED) == (1 as u32)) && ((bco_get(k2, CO_CI) as i64) == ci) && (bco_get(k2, CO_IDENT) == ident) {
+        let result: u32 = buf_read_u16_le(f, off + 12);
+        let _ = bco_set(k2, CO_RESULT, result + (1 as u32));       // +1: 0 = no answer yet
+        if result == (0 as u32) {
+          let _ = bco_set(k2, CO_RCID, buf_read_u16_le(f, off + 4));
+          let _ = bco_set(k2, CO_PMTU, buf_read_u16_le(f, off + 6));
+          let _ = bco_set(k2, CO_PMPS, buf_read_u16_le(f, off + 8));
+          let _ = bco_set(k2, CO_TXCR, buf_read_u16_le(f, off + 10));
+          let _ = bco_set(k2, CO_USED, 2 as u32);
+        }
+      }
+      k2 = k2 + 1;
+    }
+    return 1;
+  }
+  if (code == (0x16 as u32)) && (n >= 8) {                          // credits for our sending
+    let cid: u32 = buf_read_u16_le(f, off + 4);
+    let k3: i64 = 0;
+    while k3 < BCO_N {
+      if (bco_get(k3, CO_USED) == (2 as u32)) && ((bco_get(k3, CO_CI) as i64) == ci) && (bco_get(k3, CO_RCID) == cid) {
+        let nc: u32 = bco_get(k3, CO_TXCR) + buf_read_u16_le(f, off + 6);
+        let _ = bco_set(k3, CO_TXCR, if nc > (0xFFFF as u32) { 0xFFFF as u32 } else { nc });
+      }
+      k3 = k3 + 1;
+    }
+    return 1;
+  }
+  if (code == (0x06 as u32)) && (n >= 8) {                          // Disconnection Request (DCID = ours)
+    let dcid: u32 = buf_read_u16_le(f, off + 4);
+    let scid2: u32 = buf_read_u16_le(f, off + 6);
+    let k4: i64 = bco_by_lcid(ci, dcid);
+    if k4 >= 0 { let _ = bco_set(k4, CO_USED, 0 as u32); }
+    let _ = buf_write_byte(s, 0 as u32, 0x07 as u32);
+    let _ = buf_write_byte(s, 1 as u32, ident);
+    let _ = buf_write_u16_le(s, 2, 4 as u32);
+    let _ = buf_write_u16_le(s, 4, dcid);
+    let _ = buf_write_u16_le(s, 6, scid2);
+    let _ = bco_sig(ci, 8);
+    return 1;
+  }
+  if code == (0x07 as u32) { return 1; }                            // Disconnection Response
+  return 0;
+}
+
+// a K-frame on a dynamic CID
+fn bth_coc_rx(ci: i64, cid: u32, f: mut ref i64, off: i64, n: i64) -> i64 {
+  let k: i64 = bco_by_lcid(ci, cid);
+  if (k < 0) || (bco_get(k, CO_USED) != (2 as u32)) { return 0 - 1; }
+  if bco_get(k, CO_RXCR) == (0 as u32) { return 0 - 1; }            // peer sent without credit: drop
+  let _ = bco_set(k, CO_RXCR, bco_get(k, CO_RXCR) - (1 as u32));
+  let p: i64 = off;
+  let m: i64 = n;
+  if bco_get(k, CO_RXEXP) == (0 as u32) {
+    if n < 2 { return 0 - 1; }
+    let sl: u32 = buf_read_u16_le(f, off);
+    if (sl == (0 as u32)) || (sl > BCO_MTU) { return 0 - 1; }
+    let _ = bco_set(k, CO_RXEXP, sl);
+    let _ = bco_set(k, CO_RXGOT, 0 as u32);
+    p = off + 2;
+    m = n - 2;
+  }
+  let got: i64 = bco_get(k, CO_RXGOT) as i64;
+  let exp: i64 = bco_get(k, CO_RXEXP) as i64;
+  if (got + m) > exp { let _ = bco_set(k, CO_RXEXP, 0 as u32); return 0 - 1; }
+  let rb: mut ref i64 = addr_ref(bco_base(k) + CO_RXBUF);
+  let i: i64 = 0;
+  while i < m { let _ = buf_write_byte(rb, (got + i) as u32, buf_read_byte(f, (p + i) as u32)); i = i + 1; }
+  let _ = bco_set(k, CO_RXGOT, (got + m) as u32);
+  if (got + m) == exp {
+    let _ = bco_set(k, CO_RXEXP, 0 as u32);
+    let _ = bco_set(k, CO_SDUS, bco_get(k, CO_SDUS) + (1 as u32));
+    let _ = bco_gs(16, exp as u32);
+    if (bco_g(4) == (1 as u32)) && (bco_get(k, CO_SRV) == (1 as u32)) && (bco_get(k, CO_PEND) == (0 as u32)) {
+      let eb: mut ref i64 = addr_ref(bco_base(k) + CO_ECHO);
+      let j: i64 = 0;
+      while j < exp { let _ = buf_write_byte(eb, j as u32, buf_read_byte(rb, j as u32)); j = j + 1; }
+      let _ = bco_set(k, CO_PEND, exp as u32);
+    }
+  }
+  // keep the sender going: top up when half the grant is used
+  if bco_get(k, CO_RXCR) < (BCO_INIT_CREDITS / (2 as u32)) { let _ = bco_grant(k, BCO_INIT_CREDITS - bco_get(k, CO_RXCR)); }
+  return 0;
+}
+
+// Opens a channel to psm on connection ci (top level). Returns the
+// channel index, or -(0x100 + result) if refused, -1 on timeout.
+fn bth_coc_connect(ci: i64, psm: u32) -> i64 {
+  let k: i64 = bco_alloc(ci);
+  if k < 0 { return 0 - 2; }
+  let id: u32 = bco_g(8);
+  let _ = bco_gs(8, if id >= (0xFE as u32) { 1 as u32 } else { id + (1 as u32) });
+  let _ = bco_set(k, CO_IDENT, id);
+  let _ = bco_set(k, CO_PSM, psm);
+  let _ = bco_set(k, CO_RXCR, BCO_INIT_CREDITS);
+  let s: mut ref i64 = addr_ref(BCO_SIG);
+  let _ = buf_write_byte(s, 0 as u32, 0x14 as u32);
+  let _ = buf_write_byte(s, 1 as u32, id);
+  let _ = buf_write_u16_le(s, 2, 10 as u32);
+  let _ = buf_write_u16_le(s, 4, psm);
+  let _ = buf_write_u16_le(s, 6, bco_get(k, CO_LCID));
+  let _ = buf_write_u16_le(s, 8, BCO_MTU);
+  let _ = buf_write_u16_le(s, 10, BCO_MPS);
+  let _ = buf_write_u16_le(s, 12, BCO_INIT_CREDITS);
+  if bco_sig(ci, 14) != 0 { let _ = bco_set(k, CO_USED, 0 as u32); return 0 - 1; }
+  let t0: u32 = timer_now_us();
+  while bco_get(k, CO_RESULT) == (0 as u32) {
+    if !bth_conn_used(ci) { let _ = bco_set(k, CO_USED, 0 as u32); return 0 - 1; }
+    if bth_pump() == 0 {
+      if wrapping_sub(timer_now_us(), t0) > (5000000 as u32) { let _ = bco_set(k, CO_USED, 0 as u32); return 0 - 1; }
+      let _ = task_sleep_ms(1);
+    }
+  }
+  let res: u32 = bco_get(k, CO_RESULT) - (1 as u32);
+  if res != (0 as u32) { let _ = bco_set(k, CO_USED, 0 as u32); return 0 - (0x100 + (res as i64)); }
+  return k;
+}
+
+// Sends the K-frame of SDU d[doff..doff+n) that starts at byte `sent`
+// (never waits; the caller made sure a credit is there). Returns the
+// number of SDU bytes it carried, or negative.
+fn bco_send_frame(k: i64, d: mut ref i64, doff: i64, n: i64, sent: i64) -> i64 {
+  let ci: i64 = bco_get(k, CO_CI) as i64;
+  let mps0: i64 = bco_get(k, CO_PMPS) as i64;
+  let mps: i64 = if mps0 > (BCO_MPS as i64) { BCO_MPS as i64 } else { mps0 };
+  let tx: mut ref i64 = addr_ref(BCO_TX);
+  let hdr: i64 = if sent == 0 { 2 } else { 0 };
+  let room: i64 = mps - hdr;
+  let chunk: i64 = if (n - sent) > room { room } else { n - sent };
+  if sent == 0 { let _ = buf_write_u16_le(tx, 0, n as u32); }
+  let i: i64 = 0;
+  while i < chunk { let _ = buf_write_byte(tx, (hdr + i) as u32, buf_read_byte(d, (doff + sent + i) as u32)); i = i + 1; }
+  let _ = bco_set(k, CO_TXCR, bco_get(k, CO_TXCR) - (1 as u32));
+  if bth_l2_send(ci, bco_get(k, CO_RCID), tx, 0, hdr + chunk) != 0 { return 0 - 5; }
+  return chunk;
+}
+
+// K-frames an n-byte SDU needs on channel k
+fn bco_frames(k: i64, n: i64) -> i64 {
+  let mps0: i64 = bco_get(k, CO_PMPS) as i64;
+  let mps: i64 = if mps0 > (BCO_MPS as i64) { BCO_MPS as i64 } else { mps0 };
+  return (n + 2 + mps - 1) / mps;
+}
+
+// Sends one SDU (top level: waits for credits). 0 sent, negative error.
+fn bth_coc_send(k: i64, d: mut ref i64, doff: i64, n: i64) -> i64 {
+  if (k < 0) || (k >= BCO_N) || (bco_get(k, CO_USED) != (2 as u32)) { return 0 - 1; }
+  if (n <= 0) || ((n as u32) > bco_get(k, CO_PMTU)) { return 0 - 2; }
+  let ci: i64 = bco_get(k, CO_CI) as i64;
+  let sent: i64 = 0;
+  while sent < n {
+    let t0: u32 = timer_now_us();
+    while bco_get(k, CO_TXCR) == (0 as u32) {
+      if (bco_get(k, CO_USED) != (2 as u32)) || !bth_conn_used(ci) { return 0 - 3; }
+      if bth_pump() == 0 {
+        if wrapping_sub(timer_now_us(), t0) > (10000000 as u32) { return 0 - 4; }
+        let _ = task_sleep_ms(1);
+      }
+    }
+    let c: i64 = bco_send_frame(k, d, doff, n, sent);
+    if c < 0 { return c; }
+    sent = sent + c;
+  }
+  return 0;
+}
+
+// deferred echo (bth_pump): sends back an SDU the echo server received,
+// once the credits for all its K-frames are there (never waits)
+fn bth_coc_service() -> i64 {
+  let k: i64 = 0;
+  while k < BCO_N {
+    let pend: i64 = bco_get(k, CO_PEND) as i64;
+    if (pend != 0) && (bco_get(k, CO_USED) == (2 as u32)) && ((bco_get(k, CO_TXCR) as i64) >= bco_frames(k, pend)) {
+      let _ = bco_set(k, CO_PEND, 0 as u32);
+      let eb: mut ref i64 = addr_ref(bco_base(k) + CO_ECHO);
+      let sent: i64 = 0;
+      while sent < pend {
+        let c: i64 = bco_send_frame(k, eb, 0, pend, sent);
+        if c <= 0 { sent = pend; } else { sent = sent + c; }
+      }
+    }
+    k = k + 1;
+  }
+  return 0;
+}
+
+// closes channel k (Disconnection Request; the peer's response is not waited for)
+fn bth_coc_close(k: i64) -> i64 {
+  if (k < 0) || (k >= BCO_N) || (bco_get(k, CO_USED) == (0 as u32)) { return 0 - 1; }
+  let s: mut ref i64 = addr_ref(BCO_SIG);
+  let id: u32 = bco_g(8);
+  let _ = bco_gs(8, if id >= (0xFE as u32) { 1 as u32 } else { id + (1 as u32) });
+  let _ = buf_write_byte(s, 0 as u32, 0x06 as u32);
+  let _ = buf_write_byte(s, 1 as u32, id);
+  let _ = buf_write_u16_le(s, 2, 4 as u32);
+  let _ = buf_write_u16_le(s, 4, bco_get(k, CO_RCID));
+  let _ = buf_write_u16_le(s, 6, bco_get(k, CO_LCID));
+  let ci: i64 = bco_get(k, CO_CI) as i64;
+  let _ = bco_set(k, CO_USED, 0 as u32);
+  return bco_sig(ci, 8);
+}
+
+fn bth_coc_sdus(k: i64) -> u32 { return bco_get(k, CO_SDUS); }
+fn bth_coc_rx_byte(k: i64, i: i64) -> u32 { return buf_read_byte(addr_ref(bco_base(k) + CO_RXBUF), i as u32); }
+fn bth_coc_open_count() -> i64 {
+  let c: i64 = 0;
+  let k: i64 = 0;
+  while k < BCO_N { if bco_get(k, CO_USED) == (2 as u32) { c = c + 1; } k = k + 1; }
+  return c;
+}

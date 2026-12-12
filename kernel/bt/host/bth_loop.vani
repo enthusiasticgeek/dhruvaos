@@ -7,7 +7,7 @@
 // ===================================================================
 
 static BLP_ST: [u8; 16];            // +0 passed, +4 failed
-static BLP_BUF: [u8; 256];
+static BLP_BUF: [u8; 512];           // largest use: a CoC SDU (512); a 400-byte pattern once overran a 256-byte buffer into the bond state
 static BLP_SECRET: [u8; 8] = [0x73, 0x65, 0x63, 0x72, 0x65, 0x74, 0x21, 0x00];   // "secret!"
 
 fn blp_check(name: Str, ok: bool) -> bool {
@@ -82,6 +82,8 @@ fn ble_loop_run(small: bool) -> i64 {
 
   let _ = blp_check("SMP c1/s1 match the spec's sample data", bth_smp_selftest() == 0);
   let _ = blp_check("SC f4/f5/f6/g2 and P-256 match the spec's sample data", bth_smp_sc_selftest() == 0);
+  let _ = bth_priv_enable(false);
+  let _ = blp_check("privacy: ah() matches the spec's sample data; an RPA resolves only with its IRK", bth_priv_selftest() == 0);
   let _ = blp_check("virtual controller: reset, buffer size, address", (bth_init(BTH_TP_VIRT) == 0) && (bth_get(BS_ACL_MAX) == (if small { 27 as u32 } else { 251 as u32 })));
   let _ = bth_smp_init();
   let _ = bth_smp_forget_bonds();
@@ -280,7 +282,67 @@ fn ble_loop_run(small: bool) -> i64 {
   let _ = bth_hogp_detach();
   let _ = blp_check("disconnect", blp_disconnect_all() == 0);
 
-  let _ = blp_check("no dropped or malformed packets", (vctl_drops() == (0 as u32)) && (bth_get(BS_RX_BAD) == (0 as u32)) && (bth_get(BS_ACL_RX_DROP) == (0 as u32)));
+  // ---- L2CAP LE credit-based channels: echo server on PSM 0x0080
+  let _ = bth_coc_listen(0x0080 as u32, true);
+  let c11: i64 = blp_connect();
+  let ch: i64 = if c11 >= 0 { bth_coc_connect(c11, 0x0080 as u32) } else { 0 - 9 };
+  let _ = blp_check("CoC: channel opened (MTU 512, MPS 240, credits)", (ch >= 0) && (bth_coc_open_count() == 2));
+  let j2: i64 = 0;
+  while j2 < 400 { let _ = buf_write_byte(b, j2 as u32, ((j2 * 13 + 7) % 253) as u32); j2 = j2 + 1; }
+  let s0: u32 = if ch >= 0 { bth_coc_sdus(ch) } else { 0 as u32 };
+  let w11: i64 = if ch >= 0 { bth_coc_send(ch, b, 0, 400) } else { 0 - 1 };
+  let _ = blp_pump(50);
+  let echo_ok: bool = (w11 == 0) && (ch >= 0) && (bth_coc_sdus(ch) == wrapping_add(s0, 1 as u32));
+  let q2: i64 = 0;
+  let same11: bool = echo_ok;
+  while same11 && (q2 < 400) { if bth_coc_rx_byte(ch, q2) != (((q2 * 13 + 7) % 253) as u32) { same11 = false; } q2 = q2 + 1; }
+  let _ = blp_check("CoC: 400-byte SDU (2 K-frames) echoed back intact", same11);
+  let r6: i64 = 0;
+  let w6: i64 = 0;
+  while (r6 < 6) && (w6 == 0) && (ch >= 0) { w6 = bth_coc_send(ch, b, 0, 400); let _ = blp_pump(20); r6 = r6 + 1; }
+  let _ = blp_pump(50);
+  let _ = blp_check("CoC: 6 more SDUs, credits replenished, all echoed", (w6 == 0) && (ch >= 0) && (bth_coc_sdus(ch) == wrapping_add(s0, 7 as u32)));
+  let bad_psm: i64 = if c11 >= 0 { bth_coc_connect(c11, 0x0081 as u32) } else { 0 };
+  let _ = blp_check("CoC: unknown PSM refused (PSM not supported)", bad_psm == (0 - 0x102));
+  let _ = if ch >= 0 { bth_coc_close(ch) } else { 0 };
+  let _ = blp_pump(20);
+  let _ = blp_check("CoC: channel closed on both sides", bth_coc_open_count() == 0);
+  let _ = blp_check("disconnect", blp_disconnect_all() == 0);
+
+  // ---- privacy: advertise from a resolvable private address
+  let _ = bth_smp_forget_bonds();
+  let _ = bth_priv_enable(true);
+  let _ = bsm_gs(BSM_SC_ON, 1 as u32);
+  let _ = bsm_gs(BSM_IOCAP, 3 as u32);
+  let _ = bsm_gs(BSM_MITM, 0 as u32);
+  let adv_ok: bool = bth_adv_start("DhruvaOS-loop") == 0;
+  let found2: i64 = bth_scan(30);
+  let e2: mut ref i64 = bg_scan(0);
+  let rpa_seen: bool = adv_ok && (found2 >= 1) && (buf_read_byte(e2, 1 as u32) == (1 as u32)) && bth_priv_resolve(bth_priv_irk_ref(), 0, e2, 2)
+                       && !bsm_eq(e2, 2, bth_own_addr_ref(), 0, 6);
+  let _ = blp_check("privacy: advertising address is random and resolves with our IRK (not the public address)", rpa_seen);
+  let c12: i64 = bth_connect(bth_priv_rpa_ref(), 0, 1 as u32);
+  let _ = blp_pump(20);
+  let p12: i64 = bth_conn_by_role(1 as u32);
+  if (c12 >= 0) && (p12 >= 0) { let _ = bth_smp_pair(c12); let _ = blp_wait_smp(c12, p12, 10000); }
+  let _ = blp_check("privacy: connect to the RPA, pair (SC), identity keys exchanged",
+                    (c12 >= 0) && (p12 >= 0) && (bth_smp_state(c12) == SMS_DONE) && (bth_smp_state(p12) == SMS_DONE) && bth_smp_bond_identity_known()
+                    && (bsm_find_direct(BSM_PEER_KEYS, bth_own_addr_ref(), 0, 0 as u32) >= 0));
+  let _ = blp_check("disconnect", blp_disconnect_all() == 0);
+  // a NEW private address: the bond must still be found (resolved through the IRK)
+  let adv2: bool = bth_adv_start("DhruvaOS-loop") == 0;
+  let c13: i64 = if adv2 { bth_connect(bth_priv_rpa_ref(), 0, 1 as u32) } else { 0 - 1 };
+  let _ = blp_pump(20);
+  let p13: i64 = bth_conn_by_role(1 as u32);
+  let new_addr: bool = (c13 >= 0) && !bsm_eq(bth_conn_ref(c13), BC_PEER, bth_own_addr_ref(), 0, 6);
+  let rb13: i64 = if (c13 >= 0) && (p13 >= 0) { bth_smp_encrypt_bonded(c13) } else { 0 - 1 };
+  let _ = if (c13 >= 0) && (p13 >= 0) { blp_wait_enc(c13, p13, 3000) } else { 0 - 1 };
+  let _ = blp_check("privacy: new RPA, the bond is found through the IRK, link encrypted",
+                    new_addr && (rb13 == 0) && bth_conn_encrypted(c13) && bth_conn_encrypted(p13));
+  let _ = blp_check("disconnect", blp_disconnect_all() == 0);
+  let _ = bth_priv_enable(false);
+
+  let _ = blp_check("no dropped or malformed packets", (vctl_drops() == (0 as u32)) && (bth_get(BS_RX_BAD) == (0 as u32)) && (bth_get(BS_ACL_RX_DROP) == (0 as u32)) && (bth_stash_drops() == (0 as u32)));
   return blp_done();
 }
 

@@ -23,7 +23,7 @@ const BTH_TP_USB: u32 = 1;
 const BTH_TP_VIRT: u32 = 2;
 
 const BTH_MAX_CONN: i64 = 4;
-const BTH_CONN_SZ: i64 = 1024;
+const BTH_CONN_SZ: i64 = 1152;
 
 // BTH_ST layout
 const BS_TP: i64 = 0;
@@ -47,9 +47,12 @@ const BS_LTK_REQ: i64 = 132;        // LTK requests seen
 const BS_ACL_TX: i64 = 136;
 const BS_ACL_RX_DROP: i64 = 140;
 const BS_CMD_DEPTH: i64 = 144;      // >0 while an HCI command waits (no deferred work then)
-static BTH_ST: [u8; 160];
+const BS_ADV_OWN_TYPE: i64 = 148;   // own address type we advertise with (0 public, 1 random)
+const BS_CONN_OWN_TYPE: i64 = 152;  // own address type we connect with
+const BS_RAND_ADDR: i64 = 156;      // 6 bytes, the random address set in the controller
+static BTH_ST: [u8; 192];
 
-static BTH_CONN: [u8; 4096];        // BTH_MAX_CONN * BTH_CONN_SZ
+static BTH_CONN: [u8; 4608];        // BTH_MAX_CONN * BTH_CONN_SZ
 
 // per-connection layout (offsets in one BTH_CONN_SZ record)
 const BC_USED: i64 = 0;
@@ -75,6 +78,7 @@ const BC_CCCD: i64 = 240;           // 16 CCCD slots x u16 (server, per connecti
 const BC_RX_BUF: i64 = 272;         // reassembly buffer, 260 bytes
 const BC_RSP_BUF: i64 = 536;        // ATT client response, 232 bytes
 const BC_SC: i64 = 768;             // LE Secure Connections state, 256 bytes (bth_smp.vani)
+const BC_PRIV: i64 = 1024;          // privacy: +0 peer IRK (16), +16 peer identity type, +17 identity addr (6), +24 own addr type used, +25 own addr (6)
 const BTH_L2_MAX: i64 = 260;        // largest L2CAP frame we reassemble (header + 256)
 const BTH_RSP_MAX: i64 = 232;
 
@@ -91,6 +95,10 @@ fn bth_conn_rx_ref(ci: i64) -> mut ref i64 { return addr_ref(bth_conn_base(ci) +
 fn bth_conn_rsp_ref(ci: i64) -> mut ref i64 { return addr_ref(bth_conn_base(ci) + BC_RSP_BUF); }
 fn bth_conn_smp_ref(ci: i64) -> mut ref i64 { return addr_ref(bth_conn_base(ci) + BC_SMP); }
 fn bth_conn_sc_ref(ci: i64) -> mut ref i64 { return addr_ref(bth_conn_base(ci) + BC_SC); }
+fn bth_conn_priv_ref(ci: i64) -> mut ref i64 { return addr_ref(bth_conn_base(ci) + BC_PRIV); }
+// the address and type WE used on this connection (public, or our RPA when advertising privately)
+fn bth_conn_own_type(ci: i64) -> u32 { return buf_read_byte(bth_conn_priv_ref(ci), 24 as u32); }
+fn bth_conn_own_ref(ci: i64) -> mut ref i64 { return addr_ref(bth_conn_base(ci) + BC_PRIV + 25); }
 
 fn bth_conn_used(ci: i64) -> bool { return (ci >= 0) && (ci < BTH_MAX_CONN) && (bth_cget(ci, BC_USED) == (1 as u32)); }
 fn bth_conn_handle(ci: i64) -> u32 { return bth_cget(ci, BC_HANDLE); }
@@ -126,6 +134,8 @@ fn bth_conn_clear(ci: i64) -> i64 {
   let c: mut ref i64 = bth_conn_ref(ci);
   let i: i64 = 0;
   while i < BC_RX_BUF { let _ = buf_write_byte(c, i as u32, 0 as u32); i = i + 1; }
+  let k: i64 = BC_PRIV;
+  while k < BTH_CONN_SZ { let _ = buf_write_byte(c, k as u32, 0 as u32); k = k + 1; }
   return 0;
 }
 
@@ -205,6 +215,7 @@ fn bth_pump() -> i64 {
   if bth_get(BS_CMD_DEPTH) == (0 as u32) {
     let _ = bth_smp_service();
     let _ = bth_bonds_service();                 // deferred bond save (SD I/O)
+    let _ = bth_coc_service();                   // deferred channel echo
   }
   // long radio waits (scans, pairing) run in the shell task: keep the
   // hardware watchdog fed as the older BLE code does
@@ -216,9 +227,14 @@ fn bth_pump() -> i64 {
 // bth_l2_send may run inside the receive path, so it must not dispatch:
 // it reads the controller itself, applies Number Of Completed Packets,
 // and keeps everything else here for bth_poll, in arrival order.
-const BTH_STASH_N: i64 = 8;
+// Sized for the worst case: while a top-level send of one maximum SDU
+// (512 bytes = 3 K-frames of up to 260 bytes = ~30 ACL fragments at the
+// dongle's 27 bytes) waits for credits, everything the controller delivers
+// meanwhile is kept here -- in loopback that is the SDU's own fragments.
+// (8 slots overflowed exactly there: caught by `ble loop small`.)
+const BTH_STASH_N: i64 = 48;
 const BTH_STASH_SZ: i64 = 272;     // +0 kind u32, +4 len u32, +8 data
-static BTH_STASH: [u8; 2176];
+static BTH_STASH: [u8; 13056];
 static BTH_STASH_ST: [u8; 16];      // +0 head, +4 tail, +8 drops
 static BTH_CWPKT: [u8; 272];
 static BTH_CWKIND: [u8; 8];
@@ -358,6 +374,7 @@ fn bth_on_event(p: mut ref i64, n: i64) -> i64 {
     if ci >= 0 {
       let _ = bth_cset(ci, BC_DISC_REASON, buf_read_byte(p, 5 as u32));
       let _ = bth_smp_on_disconnect(ci);
+      let _ = bth_coc_on_disconnect(ci);
       let _ = bth_cset(ci, BC_USED, 0 as u32);
     }
     return 0;
@@ -394,6 +411,13 @@ fn bth_on_le_meta(p: mut ref i64, n: i64) -> i64 {
     // the connection a pending bth_connect waits for is the one where we
     // are central (loopback also completes a peripheral one)
     if bth_conn_role(ci) == (0 as u32) { let _ = bth_set(BS_LAST_CONN, ci as u32); }
+    // our own address on this link: what we connected with (central) or advertised with (peripheral)
+    let ot: u32 = if bth_conn_role(ci) == (0 as u32) { bth_get(BS_CONN_OWN_TYPE) } else { bth_get(BS_ADV_OWN_TYPE) };
+    let pv: mut ref i64 = bth_conn_priv_ref(ci);
+    let _ = buf_write_byte(pv, 24 as u32, ot);
+    let src_off: i64 = if ot == (1 as u32) { BS_RAND_ADDR } else { BS_ADDR };
+    let q: i64 = 0;
+    while q < 6 { let _ = buf_write_byte(pv, (25 + q) as u32, buf_read_byte(bth_st(), (src_off + q) as u32)); q = q + 1; }
     let _ = bth_gap_on_connected(ci);
     return 0;
   }
@@ -456,6 +480,7 @@ fn bth_on_acl(p: mut ref i64, n: i64) -> i64 {
   if cid == (0x0004 as u32) { return bth_att_rx(ci, rx, 4, pdu_len); }
   if cid == (0x0005 as u32) { return bth_sig_rx(ci, rx, 4, pdu_len); }
   if cid == (0x0006 as u32) { return bth_smp_rx(ci, rx, 4, pdu_len); }
+  if cid >= (0x0040 as u32) { return bth_coc_rx(ci, cid, rx, 4, pdu_len); }   // LE credit-based channel
   return 0;
 }
 
@@ -497,6 +522,7 @@ fn bth_l2_send(ci: i64, cid: u32, pdu: mut ref i64, pdu_off: i64, pdu_len: i64) 
 static BTH_SIGTX: [u8; 16];
 fn bth_sig_rx(ci: i64, f: mut ref i64, off: i64, n: i64) -> i64 {
   if n < 4 { return 0 - 1; }
+  if bth_coc_sig(ci, f, off, n) == 1 { return 0; }       // credit-based channels (bth_coc.vani)
   let code: u32 = buf_read_byte(f, off as u32);
   let ident: u32 = buf_read_byte(f, (off + 1) as u32);
   let r: mut ref i64 = addr_ref(BTH_SIGTX);
@@ -525,7 +551,9 @@ fn bth_init(tp: u32) -> i64 {
   let _ = bth_set(BS_INIT, 0 as u32);
   let _ = bth_set(BS_CMD_DEPTH, 0 as u32);
   let _ = mmio_write_u32(BTH_STASH_ST, 0 as u32);
+  let _ = bth_coc_init();
   let _ = mmio_write_u32(BTH_STASH_ST + 4, 0 as u32);
+  let _ = mmio_write_u32(BTH_STASH_ST + 8, 0 as u32);
   let i: i64 = 0;
   while i < BTH_MAX_CONN { let _ = bth_cset(i, BC_USED, 0 as u32); i = i + 1; }
   if tp == BTH_TP_VIRT { let _ = vctl_reset_state(); }
@@ -593,6 +621,8 @@ fn bth_status_print() -> i64 {
   let _ = uart_put_i64(bth_get(BS_ACL_RX_DROP) as i64);
   let _ = uart_puts(" acl_tx=");
   let _ = uart_put_i64(bth_get(BS_ACL_TX) as i64);
+  let _ = uart_puts(" stash_drops=");
+  let _ = uart_put_i64(bth_stash_drops() as i64);
   if bth_tp() == BTH_TP_VIRT {
     let _ = uart_puts(" vctl_drops=");
     let _ = uart_put_i64(vctl_drops() as i64);

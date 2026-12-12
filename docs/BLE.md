@@ -34,6 +34,8 @@ hub-port re-attach recovery and on-demand scanning keep it stable.
 | `bth_smp_sc.vani` | SC toolbox: AES-CMAC and P-256 on little-endian values, f4/f5/f6/g2, self-test |
 | `bth_svc.vani` | Local services and application callbacks |
 | `bth_hid.vani` | HID service (keyboard role) and HOGP host |
+| `bth_coc.vani` | L2CAP LE credit-based channels |
+| `bth_priv.vani` | Privacy: IRK, ah(), resolvable private addresses |
 | `bth_bonds.vani` | Bonds in the critical config store (encrypted under the device key) |
 | `bth_cmds.vani` | `ble host / hscan / hconnect / hpair / hdisconnect / bonds` |
 | `bth_loop.vani` | `ble loop`, the end-to-end self-test |
@@ -59,12 +61,12 @@ not usable on this bare-metal target).
 | GAP peripheral: advertising (flags, name; scan response with the NUS UUID), accepting connections | done 2026-12-12 (virtual) |
 | GAP/GATT mandatory services (Device Name, Appearance, Service Changed) | done 2026-12-12 |
 | L2CAP fixed channels, fragmentation/reassembly, credits, signalling (parameter update accepted, others rejected) | done 2026-12-12 |
-| L2CAP LE credit-based connection-oriented channels | **todo** |
+| L2CAP LE credit-based connection-oriented channels: connect request/response, K-frames with SDU segmentation (MTU 512, MPS 240), credits both ways with replenishment, disconnect, PSM refusal | done 2026-12-12 (`bth_coc.vani`); echo server for tests |
 | ATT server: MTU exchange, Find Information, Find By Type Value, Read By Type, Read, Read Blob, Read By Group Type, Write Request/Command, notifications, indications + confirmation, permission and encryption checks | done 2026-12-12 |
 | GATT client: MTU, full discovery (16- and 128-bit UUIDs, CCCDs), read incl. long values, write, write without response, subscribe, notifications/indications | done 2026-12-12 |
 | SMP legacy pairing: Just Works, Passkey Entry (MITM), STK encryption, LTK/EDIV/Rand distribution both ways, bonds, re-encryption with a bond, Security Request, Pairing Failed reasons | done 2026-12-12; bonds persist across reboots (`ble bonds persist on`, QEMU-tested) |
 | SMP LE Secure Connections: Just Works, Numeric Comparison; P-256 ECDH with peer-key validation (CVE-2018-5383), f4/f5/f6/g2, DHKey checks, LTK from f5, SC bonds (EDIV 0, looked up by address) | done 2026-12-12 (`bth_smp_sc.vani`); SC Passkey Entry **todo** (such pairings use legacy passkey) |
-| Privacy (RPA, IRK resolution), filter list | **todo** |
+| Privacy: our IRK, resolvable private addresses for advertising (new one per advertising set), Identity Information / Identity Address distribution both ways (legacy and SC), bonds keyed by identity, peers at an RPA resolved through their IRK | done 2026-12-12 (`bth_priv.vani`); central-side RPA (we connect from our public address) and the controller's resolving list **todo** |
 
 ## Profiles and services
 
@@ -118,7 +120,7 @@ whole host against itself through the virtual controller
 connecting to that address creates two linked connections, one where the
 kernel is central and one where it is peripheral; ACL data sent on one is
 delivered on the other; LE_Start_Encryption raises the LTK request on the
-other side and compares the keys, as two real controllers would. 46
+other side and compares the keys, as two real controllers would. 58
 checks:
 
 - SMP c1 and s1 against the specification's sample data
@@ -139,11 +141,19 @@ checks:
 - HID over GATT: the Report Map refused unencrypted -> pairing -> map read
   and classified as a keyboard -> a key press and release reach the HID
   input queue
+- L2CAP credit-based channel: open, a 400-byte SDU (2 K-frames) echoed
+  intact, 6 more SDUs through credit replenishment, an unknown PSM refused,
+  close on both sides
+- privacy: ah() against the spec's sample data; advertising from an RPA
+  that resolves with our IRK; pairing with identity exchange; a new RPA,
+  and the bond is still found through the IRK and re-encrypts
 - no dropped or malformed packets
 
 `ble loop small` makes the controller report 27-byte ACL buffers and 2
 credits, like the dongle, so every larger PDU is fragmented and
-reassembled and sends wait for credits. `ble host` shows the host state.
+reassembled and sends wait for credits. (It found the credit-wait stash
+too small: 8 slots overflowed while a 400-byte SDU's ~20 fragments came
+back; now 48, sized for one maximum SDU, and overflows are counted.) `ble host` shows the host state.
 
 **Real radio:**
 

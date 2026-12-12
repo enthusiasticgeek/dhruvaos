@@ -7,7 +7,9 @@
    (pairs many times; its last successful pairing leaves one bond) ->
    the bond is saved (deferred, by bth_pump), save status 0
 3. reboot on the same card, same device key: `ble bonds load` restores it
-4. `ble bonds forget` + `ble bonds save` clears the card: load finds none
+4. our IRK (privacy: bonded peers resolve our private addresses with it)
+   is restored with the bonds
+5. `ble bonds forget` + `ble bonds save` clears the card: load finds none
 
 Usage: python3 test/qemu_ble_bonds_test.py build/dhruva.elf
 """
@@ -69,6 +71,7 @@ def main() -> int:
         check(dp.provision(make_qsend(cmd), secret) == 0, "same device key after reboot")
         out = cmd("ble bonds load", b"last save status", 60) + cmd("", b"\x00never", 2)
         check("ble bonds: loaded 1" in out, "the bond is back after a reboot")
+        check("own IRK restored" in out, "our IRK (privacy) is back after a reboot")
         out = cmd("ble bonds forget", b"last save status", 20)
         out = cmd("ble bonds save", b"last save status", 60)
         out = cmd("ble bonds load", b"last save status", 60) + cmd("", b"\x00never", 2)
