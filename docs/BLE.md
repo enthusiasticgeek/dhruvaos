@@ -120,7 +120,7 @@ whole host against itself through the virtual controller
 connecting to that address creates two linked connections, one where the
 kernel is central and one where it is peripheral; ACL data sent on one is
 delivered on the other; LE_Start_Encryption raises the LTK request on the
-other side and compares the keys, as two real controllers would. 62
+other side and compares the keys, as two real controllers would. 63
 checks:
 
 - SMP c1 and s1 against the specification's sample data

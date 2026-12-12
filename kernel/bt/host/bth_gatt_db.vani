@@ -165,6 +165,46 @@ fn gdb_cccd_of(vh: u32) -> u32 {
   if (idx < gdb_count()) && ((gdb_flags(idx) & GDB_F_CCCD) != (0 as u32)) { return (idx + 1) as u32; }
   return 0 as u32;
 }
+// CCCD values of BONDED clients persist across connections (Core v5.3
+// Vol 3 Part G 3.3.3.3): Android does not rewrite them on a bonded
+// reconnect, so a keyboard went silent (2026-12-12). One 32-byte row (the
+// 16 per-connection slots) per bond slot of BSM_OUR_KEYS; saved with the
+// bonds by bth_bonds.vani.
+static GDB_BOND_CCCD: [u8; 128];
+fn gdb_cccd_row(e: i64) -> mut ref i64 { return addr_ref(GDB_BOND_CCCD + e * 32); }
+fn gdb_cccd_bond_of(ci: i64) -> i64 {
+  if !bth_conn_used(ci) { return 0 - 1; }
+  let e: i64 = bsm_find(BSM_OUR_KEYS, bth_conn_ref(ci), BC_PEER, bth_cget(ci, BC_PEER_TYPE));
+  return if (e >= 0) && (e < BSM_BOND_N) { e } else { 0 - 1 };
+}
+fn gdb_cccd_save(ci: i64) -> i64 {
+  let e: i64 = gdb_cccd_bond_of(ci);
+  if e < 0 { return 0; }
+  let _ = bsm_copy(gdb_cccd_row(e), 0, bth_conn_ref(ci), BC_CCCD, 32);
+  return bth_bonds_mark_dirty();
+}
+// at bond creation: remember subscriptions written before the bond existed;
+// a connection with none (e.g. our central side of the same peer) must not
+// overwrite a remembered row with zeros (a fresh bond's row starts cleared)
+fn gdb_cccd_save_if_set(ci: i64) -> i64 {
+  let k: i64 = 0;
+  while k < 32 { if buf_read_byte(bth_conn_ref(ci), (BC_CCCD + k) as u32) != (0 as u32) { return gdb_cccd_save(ci); } k = k + 1; }
+  return 0;
+}
+// on an encrypted reconnect: only into a connection that wrote no CCCD yet
+fn gdb_cccd_restore(ci: i64) -> i64 {
+  let e: i64 = gdb_cccd_bond_of(ci);
+  if e < 0 { return 0; }
+  let k: i64 = 0;
+  while k < 32 { if buf_read_byte(bth_conn_ref(ci), (BC_CCCD + k) as u32) != (0 as u32) { return 0; } k = k + 1; }
+  return bsm_copy(bth_conn_ref(ci), BC_CCCD, gdb_cccd_row(e), 0, 32);
+}
+fn gdb_cccd_clear_row(e: i64) -> i64 {
+  let k: i64 = 0;
+  while k < 32 { let _ = buf_write_byte(gdb_cccd_row(e), k as u32, 0 as u32); k = k + 1; }
+  return 0;
+}
+
 fn gdb_cccd_value(ci: i64, cccd_h: u32) -> u32 {
   let slot: i64 = gdb_cccd_slot((cccd_h as i64) - 1);
   if (slot < 0) || (slot >= 16) { return 0 as u32; }
@@ -415,6 +455,7 @@ fn att_server_rx(ci: i64, q: mut ref i64, off: i64, n: i64) -> i64 {
       if vl != 2 { if op == (0x12 as u32) { return att_err(ci, op, h, 0x0D as u32); } return 0; }
       let slot: i64 = gdb_cccd_slot(idx);
       let _ = buf_write_u16_le(bth_conn_ref(ci), BC_CCCD + slot * 2, buf_read_u16_le(q, off + 3) & (3 as u32));
+      let _ = gdb_cccd_save(ci);                                    // bonded client: remembered
     } else {
       if vl > gdb_vmax(idx) { if op == (0x12 as u32) { return att_err(ci, op, h, 0x0D as u32); } return 0; }
       let _ = gdb_set_value(h, q, off + 3, vl);
