@@ -10,6 +10,13 @@
 //   ble hpair [sc|legacy]         pair the central link (Just Works)
 //   ble hdisconnect
 //   ble bonds [load|save|forget|persist on|off]
+//   ble hadv [seconds] [display] [kbd]
+//                                 peripheral session for a phone: advertise as
+//                                 "DhruvaOS", serve GATT (GAP, DIS, Battery, NUS
+//                                 echo), accept pairing; `display` = we show a
+//                                 passkey (authenticated pairing), `kbd` = also a
+//                                 HID keyboard that types a test line once the
+//                                 link is encrypted and the phone subscribed
 //
 // The USB transport shares the USB host controller with WiFi: every
 // command holds the USB host mutex for its whole duration (WiFi traffic
@@ -65,6 +72,143 @@ fn btc_list_gatt() -> i64 {
     i = i + 1;
   }
   return 0;
+}
+
+// ---- ble hadv: peripheral session ---------------------------------------
+static BTC_SH: [u8; 32];     // per connection: +0 seen used, +1 seen encrypted (bytes ci*2, ci*2+1)
+static BTC_NUS: [u8; 72];
+
+// HID usage for an ASCII byte (letters, digits, space, '.', '!', Enter); bit 8 = shift
+fn btc_hid_usage(c: i64) -> i64 {
+  if (c >= 97) && (c <= 122) { return c - 97 + 4; }
+  if (c >= 65) && (c <= 90) { return (c - 65 + 4) | 256; }
+  if (c >= 49) && (c <= 57) { return c - 49 + 30; }
+  if c == 48 { return 39; }
+  if c == 32 { return 44; }
+  if c == 46 { return 55; }
+  if c == 33 { return 30 | 256; }
+  if c == 10 { return 40; }
+  return 0;
+}
+// types s on connection ci; 0 = typed, 1 = phone not subscribed yet, <0 error
+fn btc_type(ci: i64, s: Str) -> i64 {
+  let n: i64 = str_len_bytes(s);
+  let i: i64 = 0;
+  while i < n {
+    let u: i64 = btc_hid_usage(str_byte_at(s, i) as i64);
+    if u != 0 {
+      let mods: u32 = if (u & 256) != 0 { 0x02 as u32 } else { 0 as u32 };
+      let r: i64 = bth_hid_send_key(ci, mods, (u & 255) as u32);
+      if r != 0 { return if i == 0 { 1 } else { 0 - 1 }; }
+      let _ = bth_drain(8);
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn btc_hadv_events(kbd: bool) -> i64 {
+  let sh: mut ref i64 = addr_ref(BTC_SH);
+  let ci: i64 = 0;
+  while ci < BTH_MAX_CONN {
+    let used: bool = bth_conn_used(ci);
+    let was: bool = buf_read_byte(sh, (ci * 2) as u32) == (1 as u32);
+    if used && !was {
+      let _ = buf_write_byte(sh, (ci * 2) as u32, 1 as u32);
+      let _ = buf_write_byte(sh, (ci * 2 + 1) as u32, 0 as u32);
+      let _ = uart_puts("ble hadv: connected ");
+      let _ = bth_put_addr_at(bth_conn_ref(ci), BC_PEER);
+      let _ = uart_puts(if bth_cget(ci, BC_PEER_TYPE) == (0 as u32) { " (public)" } else { " (random)" });
+      let _ = uart_puts(if bth_cget(ci, BC_ROLE) == (1 as u32) { " -- we are peripheral\n" } else { " -- we are central\n" });
+    }
+    if !used && was {
+      let _ = buf_write_byte(sh, (ci * 2) as u32, 0 as u32);
+      let _ = uart_puts("ble hadv: disconnected, reason 0x");
+      let _ = uart_put_hex32(bth_cget(ci, BC_DISC_REASON));
+      let _ = uart_puts("\n");
+    }
+    if used && bth_conn_encrypted(ci) && (buf_read_byte(sh, (ci * 2 + 1) as u32) == (0 as u32)) {
+      let _ = buf_write_byte(sh, (ci * 2 + 1) as u32, 1 as u32);
+      let _ = uart_puts("ble hadv: link encrypted, key size ");
+      let _ = uart_put_i64(bth_cget(ci, BC_KEY_SIZE) as i64);
+      let _ = uart_puts(if bth_cget(ci, BC_AUTH) == (1 as u32) { ", authenticated (MITM-protected)" } else { ", unauthenticated (Just Works)" });
+      let _ = uart_puts(", MTU ");
+      let _ = uart_put_i64(bth_conn_mtu(ci));
+      let _ = uart_puts(", bonds ");
+      let _ = uart_put_i64(bth_smp_bond_count());
+      let _ = uart_puts("\n");
+    }
+    if kbd && used && bth_conn_encrypted(ci) && (buf_read_byte(sh, (ci * 2 + 1) as u32) == (1 as u32)) {
+      let r: i64 = btc_type(ci, "Hello from DhruvaOS\n");
+      if r == 0 { let _ = buf_write_byte(sh, (ci * 2 + 1) as u32, 2 as u32); let _ = uart_puts("ble hadv: typed \"Hello from DhruvaOS\" as a BLE keyboard\n"); }
+      if r < 0 { let _ = buf_write_byte(sh, (ci * 2 + 1) as u32, 2 as u32); let _ = uart_puts("ble hadv: keyboard notification failed\n"); }
+    }
+    ci = ci + 1;
+  }
+  // what the phone wrote to the NUS RX characteristic (echoed back as TX notifications)
+  let nb: mut ref i64 = addr_ref(BTC_NUS);
+  let n: i64 = bsv_srv_read(nb, 64);
+  if n > 0 {
+    let _ = uart_puts("ble hadv: NUS received ");
+    let _ = uart_put_i64(n);
+    let _ = uart_puts(" byte(s): \"");
+    let k: i64 = 0;
+    while k < n {
+      let c: u32 = buf_read_byte(nb, k as u32);
+      let _ = uart_putc(if (c >= (32 as u32)) && (c < (127 as u32)) { c as i64 } else { 46 });
+      k = k + 1;
+    }
+    let _ = uart_puts("\" (echoed)\n");
+  }
+  return 0;
+}
+
+fn btc_hadv(secs: i64, display: bool, kbd: bool) -> i64 {
+  if kbd && (bh_get(BH_SRV_REPORT) == (0 as u32)) {
+    let hr: i64 = bth_hid_register();
+    if hr != 0 { let _ = uart_puts("ble hadv: HID service not added ("); let _ = uart_put_i64(hr); let _ = uart_puts(")\n"); }
+  }
+  let _ = bsm_gs(BSM_IOCAP, if display { 0 as u32 } else { 3 as u32 });
+  let _ = bsv_set(BSV_ECHO, 1 as u32);
+  let z: i64 = 0;
+  while z < 32 { let _ = buf_write_byte(addr_ref(BTC_SH), z as u32, 0 as u32); z = z + 1; }
+  let _ = btc_lock();
+  let ar: i64 = bth_adv_start("DhruvaOS");
+  let _ = btc_unlock();
+  if ar != 0 { let _ = uart_puts("ble hadv: advertising failed ("); let _ = uart_put_i64(ar); return uart_puts(")\n"); }
+  let _ = uart_puts("ble hadv: advertising as \"DhruvaOS\" for ");
+  let _ = uart_put_i64(secs);
+  let _ = uart_puts(" s, pairing ");
+  let _ = uart_puts(if display { "with a passkey shown here" } else { "Just Works" });
+  let _ = uart_puts(if kbd { ", HID keyboard on" } else { "" });
+  let _ = uart_puts("\n");
+  let t0: u32 = timer_now_us();
+  let readv: bool = false;
+  while wrapping_sub(timer_now_us(), t0) < ((secs * 1000000) as u32) {
+    // hold the USB host (shared with WiFi) for at most 50 ms at a time
+    let _ = btc_lock();
+    let t1: u32 = timer_now_us();
+    while wrapping_sub(timer_now_us(), t1) < (50000 as u32) {
+      if bth_pump() == 0 { let _ = task_sleep_ms(1); }
+    }
+    let _ = btc_hadv_events(kbd);
+    // a connection stops advertising in the controller; advertise again once it ends
+    let any: bool = false;
+    let c2: i64 = 0;
+    while c2 < BTH_MAX_CONN { if bth_conn_used(c2) { any = true; } c2 = c2 + 1; }
+    if any { readv = true; }
+    if (!any) && readv { readv = false; let _ = bth_adv_start("DhruvaOS"); }
+    let _ = btc_unlock();
+    let _ = task_sleep_ms(1);
+  }
+  let _ = btc_lock();
+  let _ = bth_adv_stop();
+  let c3: i64 = 0;
+  while c3 < BTH_MAX_CONN { if bth_conn_used(c3) { let _ = bth_disconnect(c3, 0x13 as u32); } c3 = c3 + 1; }
+  let _ = btc_unlock();
+  let _ = bsv_set(BSV_ECHO, 0 as u32);
+  let _ = bsm_gs(BSM_IOCAP, 3 as u32);   // back to the default (NoInputNoOutput)
+  return uart_puts("ble hadv: session over\n");
 }
 
 fn bth_shell_cmd(line_buf: mut ref i64, sub_start: i64, sub_end: i64, line_len: i64) -> i64 {
@@ -144,6 +288,21 @@ fn bth_shell_cmd(line_buf: mut ref i64, sub_start: i64, sub_end: i64, line_len: 
     let _ = uart_put_hex32(bth_smp_fail_reason(ci2));
     let _ = uart_puts(if bth_conn_used(ci2) && bth_conn_encrypted(ci2) { ", encrypted\n" } else { ", not encrypted\n" });
     return 0;
+  }
+  if shell_word_matches(line_buf, sub_start, sub_end, "hadv") == 1 {
+    if btc_need_init() { return 0; }
+    let secs: i64 = 120;
+    let display: bool = false;
+    let kbd: bool = false;
+    let w: i64 = a0;
+    while w < line_len {
+      let we: i64 = shell_find_space(line_buf, w, line_len);
+      if shell_word_matches(line_buf, w, we, "display") == 1 { display = true; }
+      else { if shell_word_matches(line_buf, w, we, "kbd") == 1 { kbd = true; }
+      else { let v: i64 = shell_parse_decimal(line_buf, w, we); if (v >= 10) && (v <= 900) { secs = v; } } }
+      w = we + 1;
+    }
+    return btc_hadv(secs, display, kbd);
   }
   if shell_word_matches(line_buf, sub_start, sub_end, "hdisconnect") == 1 {
     let ci3: i64 = bth_conn_by_role(0 as u32);
