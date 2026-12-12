@@ -1,0 +1,121 @@
+// ===================================================================
+// BLE bonds across reboots (2026-12-12). Each bond table entry (40
+// bytes, bth_smp.vani) lives under its own key in the critical config
+// store, AEAD-encrypted under the device key: "ble_pk0".."ble_pk3" (keys
+// peers gave us, used as central) and "ble_ok0".."ble_ok3" (keys we gave,
+// used to answer LTK requests as peripheral). An empty value = no bond.
+//
+// Off until switched on (`ble bonds persist on`): the loopback self-test
+// pairs dozens of times and must not write the card. Saving is deferred:
+// a bond change marks the tables dirty and bth_pump() saves them (SD I/O
+// never runs inside the receive path). Without a device key the store
+// refuses secrets; that is reported once, nothing is written.
+// ===================================================================
+
+static BBD_ST: [u8; 16];            // +0 persist on, +4 dirty, +8 last save status, +12 saves
+static BBD_KEY: [u8; 8];
+
+fn bbd_get(off: i64) -> u32 { return mmio_read_u32(BBD_ST + off); }
+fn bbd_set(off: i64, v: u32) -> i64 { return mmio_write_u32(BBD_ST + off, v); }
+
+fn bth_bonds_persist_on() -> bool { return bbd_get(0) == (1 as u32); }
+fn bth_bonds_set_persist(on: bool) -> i64 { return bbd_set(0, if on { 1 as u32 } else { 0 as u32 }); }
+fn bth_bonds_mark_dirty() -> i64 {
+  if bth_bonds_persist_on() { let _ = bbd_set(4, 1 as u32); }
+  return 0;
+}
+
+// "ble_pkN" / "ble_okN"
+fn bbd_key(ours: bool, i: i64) -> mut ref i64 {
+  let k: mut ref i64 = addr_ref(BBD_KEY);
+  let _ = buf_write_byte(k, 0 as u32, 98 as u32);                  // b
+  let _ = buf_write_byte(k, 1 as u32, 108 as u32);                 // l
+  let _ = buf_write_byte(k, 2 as u32, 101 as u32);                 // e
+  let _ = buf_write_byte(k, 3 as u32, 95 as u32);                  // _
+  let _ = buf_write_byte(k, 4 as u32, if ours { 111 as u32 } else { 112 as u32 });   // o / p
+  let _ = buf_write_byte(k, 5 as u32, 107 as u32);                 // k
+  let _ = buf_write_byte(k, 6 as u32, (48 + i) as u32);
+  return k;
+}
+
+static BBD_VAL: [u8; 256];
+
+// Writes both tables. Returns 0, or the first failing store status.
+fn bth_bonds_save() -> i64 {
+  let t: i64 = 0;
+  while t < 2 {
+    let tab: i64 = if t == 0 { BSM_PEER_KEYS } else { BSM_OUR_KEYS };
+    let i: i64 = 0;
+    while i < BSM_BOND_N {
+      let e: mut ref i64 = bsm_entry(tab, i);
+      let used: bool = buf_read_byte(e, 0 as u32) == (1 as u32);
+      let r: i64 = critical_config_write_raw(bbd_key(t == 1, i), 7, e, if used { BSM_BOND_SZ } else { 0 }, 1 as u32);
+      if r != 0 { let _ = bbd_set(8, r as u32); return r; }
+      i = i + 1;
+    }
+    t = t + 1;
+  }
+  let _ = bbd_set(8, 0 as u32);
+  let _ = bbd_set(12, bbd_get(12) + (1 as u32));
+  return 0;
+}
+
+// Reads both tables back. Returns the number of bonds loaded (peer table).
+fn bth_bonds_load() -> i64 {
+  let v: mut ref i64 = addr_ref(BBD_VAL);
+  let t: i64 = 0;
+  while t < 2 {
+    let tab: i64 = if t == 0 { BSM_PEER_KEYS } else { BSM_OUR_KEYS };
+    let i: i64 = 0;
+    while i < BSM_BOND_N {
+      let e: mut ref i64 = bsm_entry(tab, i);
+      let n: i64 = critical_config_read_raw(bbd_key(t == 1, i), 7, v);
+      if (n == BSM_BOND_SZ) && (buf_read_byte(v, 0 as u32) == (1 as u32)) {
+        let _ = bsm_copy(e, 0, v, 0, BSM_BOND_SZ);
+      } else {
+        let _ = buf_write_byte(e, 0 as u32, 0 as u32);
+      }
+      i = i + 1;
+    }
+    t = t + 1;
+  }
+  return bth_smp_bond_count();
+}
+
+// deferred save (bth_pump, no command waiting)
+fn bth_bonds_service() -> i64 {
+  if (bbd_get(4) == (1 as u32)) && bth_bonds_persist_on() {
+    let _ = bbd_set(4, 0 as u32);
+    let r: i64 = bth_bonds_save();
+    if r != 0 {
+      let _ = uart_puts("ble: bonds not saved (critical config status ");
+      let _ = uart_put_i64(r);
+      let _ = uart_puts("; a device key is needed for secrets)\n");
+    }
+  }
+  return 0;
+}
+
+fn bth_bonds_print() -> i64 {
+  let _ = uart_puts("ble bonds: ");
+  let _ = uart_put_i64(bth_smp_bond_count());
+  let _ = uart_puts(" peer key(s), persist ");
+  let _ = uart_puts(if bth_bonds_persist_on() { "on" } else { "off" });
+  let _ = uart_puts(", saves ");
+  let _ = uart_put_i64(bbd_get(12) as i64);
+  let _ = uart_puts(", last save status ");
+  let _ = uart_put_i64(bbd_get(8) as i64);
+  let _ = uart_puts("\n");
+  let i: i64 = 0;
+  while i < BSM_BOND_N {
+    let e: mut ref i64 = bsm_entry(BSM_PEER_KEYS, i);
+    if buf_read_byte(e, 0 as u32) == (1 as u32) {
+      let _ = uart_puts("  ");
+      let _ = bth_put_addr_at(e, 2);
+      let _ = uart_puts(if buf_read_byte(e, 8 as u32) == (1 as u32) { " authenticated" } else { " unauthenticated" });
+      let _ = uart_puts(if buf_read_u16_le(e, 26) == (0 as u32) { " (SC or EDIV 0)\n" } else { " (legacy)\n" });
+    }
+    i = i + 1;
+  }
+  return 0;
+}

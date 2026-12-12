@@ -1,0 +1,179 @@
+// ===================================================================
+// Shell commands for the new BLE host (2026-12-12). The `h` commands
+// drive kernel/bt/host/ over the transport chosen with `ble host`:
+//
+//   ble host                      state
+//   ble host usb | virt           (re)initialize on the USB dongle / the virtual controller
+//   ble hscan [seconds]           active scan, results table
+//   ble hconnect <addr> [public|random]
+//                                 connect as central, MTU exchange, discover, list
+//   ble hpair [sc|legacy]         pair the central link (Just Works)
+//   ble hdisconnect
+//   ble bonds [load|save|forget|persist on|off]
+//
+// The USB transport shares the USB host controller with WiFi: every
+// command holds the USB host mutex for its whole duration (WiFi traffic
+// waits meanwhile; a 5 s scan pauses it for 5 s).
+// ===================================================================
+
+static BTC_ADDR: [u8; 8];
+
+fn btc_lock() -> i64 {
+  if bth_tp() == BTH_TP_USB { let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID); }
+  return 0;
+}
+fn btc_unlock() -> i64 {
+  if bth_tp() == BTH_TP_USB { let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID); }
+  return 0;
+}
+fn btc_need_init() -> bool {
+  if bth_get(BS_INIT) == (1 as u32) { return false; }
+  let _ = uart_puts("ble: host not initialized (`ble host usb` or `ble host virt`)\n");
+  return true;
+}
+
+fn btc_list_gatt() -> i64 {
+  let i: i64 = 0;
+  while i < gcl_nsvc() {
+    let s: mut ref i64 = gcl_svc(i);
+    let _ = uart_puts("  service 0x");
+    let _ = uart_put_hex32(buf_read_u16_le(s, 0));
+    let _ = uart_puts("-0x");
+    let _ = uart_put_hex32(buf_read_u16_le(s, 2));
+    if buf_read_byte(s, 6 as u32) == (1 as u32) { let _ = uart_puts(" uuid128"); } else {
+      let _ = uart_puts(" uuid 0x");
+      let _ = uart_put_hex32(buf_read_u16_le(s, 4));
+    }
+    let _ = uart_puts("\n");
+    let k: i64 = 0;
+    while k < gcl_nchr() {
+      let c: mut ref i64 = gcl_chr(k);
+      if (buf_read_byte(c, 10 as u32) as i64) == i {
+        let _ = uart_puts("    char value 0x");
+        let _ = uart_put_hex32(buf_read_u16_le(c, 2));
+        let _ = uart_puts(" props 0x");
+        let _ = uart_put_hex32(buf_read_byte(c, 4 as u32));
+        if buf_read_byte(c, 5 as u32) == (1 as u32) { let _ = uart_puts(" uuid128"); } else {
+          let _ = uart_puts(" uuid 0x");
+          let _ = uart_put_hex32(buf_read_u16_le(c, 6));
+        }
+        if buf_read_u16_le(c, 8) != (0 as u32) { let _ = uart_puts(" cccd"); }
+        let _ = uart_puts("\n");
+      }
+      k = k + 1;
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn bth_shell_cmd(line_buf: mut ref i64, sub_start: i64, sub_end: i64, line_len: i64) -> i64 {
+  let a0: i64 = sub_end + 1;
+  let a0e: i64 = if a0 < line_len { shell_find_space(line_buf, a0, line_len) } else { a0 };
+  let has_arg: bool = a0 < line_len;
+  if shell_word_matches(line_buf, sub_start, sub_end, "host") == 1 {
+    if has_arg && (shell_word_matches(line_buf, a0, a0e, "usb") == 1) {
+      if ble_radio_init_generic_hci() == 0 { return uart_puts("ble host: no USB Bluetooth device enumerated\n"); }
+      let _ = bth_smp_init();
+      let _ = bth_set(BS_TP, BTH_TP_USB);
+      let _ = btc_lock();
+      let r: i64 = bth_init(BTH_TP_USB);
+      let _ = btc_unlock();
+      let _ = uart_puts(if r == 0 { "ble host: USB dongle initialized\n" } else { "ble host: USB init failed at step " });
+      if r != 0 { let _ = uart_put_i64(r); let _ = uart_puts("\n"); }
+      return bth_status_print();
+    }
+    if has_arg && (shell_word_matches(line_buf, a0, a0e, "virt") == 1) {
+      let _ = bth_smp_init();
+      let r2: i64 = bth_init(BTH_TP_VIRT);
+      let _ = uart_puts(if r2 == 0 { "ble host: virtual controller initialized\n" } else { "ble host: virtual init failed\n" });
+      return bth_status_print();
+    }
+    return bth_status_print();
+  }
+  if shell_word_matches(line_buf, sub_start, sub_end, "hscan") == 1 {
+    if btc_need_init() { return 0; }
+    let secs0: i64 = if has_arg { shell_parse_decimal(line_buf, a0, a0e) } else { 5 };
+    let secs: i64 = if (secs0 >= 1) && (secs0 <= 30) { secs0 } else { 5 };
+    let _ = btc_lock();
+    let n: i64 = bth_scan(secs * 1000);
+    let _ = btc_unlock();
+    let _ = uart_puts("ble hscan: ");
+    let _ = uart_put_i64(n);
+    let _ = uart_puts(" device(s)\n");
+    return bth_scan_print();
+  }
+  if shell_word_matches(line_buf, sub_start, sub_end, "hconnect") == 1 {
+    if btc_need_init() { return 0; }
+    if !has_arg { return uart_puts("usage: ble hconnect <AA:BB:CC:DD:EE:FF> [public|random]\n"); }
+    if ble_parse_addr(line_buf, a0, a0e, addr_ref(BTC_ADDR)) != 0 { return uart_puts("ble hconnect: bad address\n"); }
+    let t1: i64 = a0e + 1;
+    let random: bool = (t1 < line_len) && (shell_word_matches(line_buf, t1, shell_find_space(line_buf, t1, line_len), "random") == 1);
+    let _ = btc_lock();
+    let ci: i64 = bth_connect(addr_ref(BTC_ADDR), 0, if random { 1 as u32 } else { 0 as u32 });
+    if ci < 0 { let _ = btc_unlock(); let _ = uart_puts("ble hconnect: no connection, status "); let _ = uart_put_i64(ci); return uart_puts("\n"); }
+    let mtu: i64 = gcl_exchange_mtu(ci, 247);
+    let ns: i64 = gcl_discover_all(ci);
+    let _ = btc_unlock();
+    let _ = uart_puts("ble hconnect: connected, mtu ");
+    let _ = uart_put_i64(mtu);
+    let _ = uart_puts(", ");
+    let _ = uart_put_i64(ns);
+    let _ = uart_puts(" service(s)\n");
+    return btc_list_gatt();
+  }
+  if shell_word_matches(line_buf, sub_start, sub_end, "hpair") == 1 {
+    if btc_need_init() { return 0; }
+    let ci2: i64 = bth_conn_by_role(0 as u32);
+    if ci2 < 0 { return uart_puts("ble hpair: no central connection\n"); }
+    let legacy: bool = has_arg && (shell_word_matches(line_buf, a0, a0e, "legacy") == 1);
+    let _ = bsm_gs(BSM_SC_ON, if legacy { 0 as u32 } else { 1 as u32 });
+    let _ = btc_lock();
+    let _ = bth_smp_pair(ci2);
+    let t0: u32 = timer_now_us();
+    while wrapping_sub(timer_now_us(), t0) < (30000000 as u32) {
+      let stp: u32 = bth_smp_state(ci2);
+      if (stp == SMS_DONE) || (stp == SMS_FAILED) || !bth_conn_used(ci2) { t0 = wrapping_sub(timer_now_us(), 40000000 as u32); }
+      else { if bth_pump() == 0 { let _ = task_sleep_ms(2); } }
+    }
+    let _ = btc_unlock();
+    let _ = uart_puts("ble hpair: ");
+    let _ = uart_puts(if bth_conn_used(ci2) && (bth_smp_state(ci2) == SMS_DONE) { "paired" } else { "failed" });
+    let _ = uart_puts(if bth_conn_used(ci2) && bth_smp_sc_used(ci2) { " (LE Secure Connections)" } else { "" });
+    let _ = uart_puts(", reason 0x");
+    let _ = uart_put_hex32(bth_smp_fail_reason(ci2));
+    let _ = uart_puts(if bth_conn_used(ci2) && bth_conn_encrypted(ci2) { ", encrypted\n" } else { ", not encrypted\n" });
+    return 0;
+  }
+  if shell_word_matches(line_buf, sub_start, sub_end, "hdisconnect") == 1 {
+    let ci3: i64 = bth_conn_by_role(0 as u32);
+    if ci3 < 0 { return uart_puts("ble hdisconnect: no central connection\n"); }
+    let _ = btc_lock();
+    let r3: i64 = bth_disconnect(ci3, 0x13 as u32);
+    let _ = btc_unlock();
+    return uart_puts(if r3 == 0 { "ble hdisconnect: done\n" } else { "ble hdisconnect: no confirmation from the controller\n" });
+  }
+  if shell_word_matches(line_buf, sub_start, sub_end, "bonds") == 1 {
+    if has_arg && (shell_word_matches(line_buf, a0, a0e, "load") == 1) {
+      let n2: i64 = bth_bonds_load();
+      let _ = uart_puts("ble bonds: loaded ");
+      let _ = uart_put_i64(n2);
+      let _ = uart_puts("\n");
+    }
+    if has_arg && (shell_word_matches(line_buf, a0, a0e, "save") == 1) {
+      let r4: i64 = bth_bonds_save();
+      let _ = uart_puts(if r4 == 0 { "ble bonds: saved\n" } else { "ble bonds: save failed (a device key is needed)\n" });
+    }
+    if has_arg && (shell_word_matches(line_buf, a0, a0e, "forget") == 1) {
+      let _ = bth_smp_forget_bonds();
+      let _ = uart_puts("ble bonds: forgotten (in memory; `ble bonds save` to clear the card too)\n");
+    }
+    if has_arg && (shell_word_matches(line_buf, a0, a0e, "persist") == 1) {
+      let p1: i64 = a0e + 1;
+      let on: bool = (p1 < line_len) && (shell_word_matches(line_buf, p1, shell_find_space(line_buf, p1, line_len), "on") == 1);
+      let _ = bth_bonds_set_persist(on);
+    }
+    return bth_bonds_print();
+  }
+  return 0 - 99;                                                    // not one of ours
+}
