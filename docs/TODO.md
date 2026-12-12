@@ -28,10 +28,12 @@ not calendar time.
   and signed `kernelupload net` (2.29 MB in 4.9 s, resumable since
   a42be56). The 12-11 stall was the PC's range extender, not the board
   (docs/WIFI_RX_DIAGNOSIS_2026_12_11.md).
-- OPEN (status not re-checked since 11-27): run `fsrepair` on the real card
-  (/config/mode and /config/name unreadable since an unclean reset);
-  deploy stage0 CMD13 fix (7aeb631, needs SD card access); SD read
-  result-3 (CRC) retry; DharaFS log near full (7533/7600 blocks).
+- DONE 2026-12-12 (re-checked on the board): `fsrepair` dry run clean (0
+  marked blocks); /config/mode and /config/name read fine; stage0 CMD13 fix
+  (7aeb631) is in the installed stage0 (d2fa8a2); DharaFS log kept small by
+  compaction (~1,170 live records); SD read bus error (result 3) now gets
+  one plain re-read; join WiFi at boot (`wifi autojoin`, default on);
+  resume after a dropped connection verified on the board.
 - Notes: the bad-block bitmap doubles as the recovery scan's
   "no valid record" cache (empty blocks are marked); netif has a single
   consumer (foreground sessions set netif_fg_session).

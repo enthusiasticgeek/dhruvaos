@@ -44,6 +44,31 @@ so NetworkManager can drift back to `_EXT` (the stronger signal) after any
 reconnect; raising the main router profile's autoconnect priority prevents
 that (a PC-side setting).
 
+## Loss recovery measured on the board (2026-12-12), and why no SACK
+
+`kernelupload net` of the same 2,288,504-byte image, PC on the main router,
+loss injected on the board (`tlsd rxdrop N`: every Nth received frame
+dropped):
+
+| injected loss | end-to-end | in-order segments | buffered out of order |
+|---|---|---|---|
+| 0 | 459 KiB/s | -- | 5-10 |
+| 5% (`rxdrop 20`) | 366 KiB/s | 1,208 | 364 |
+| 10% (`rxdrop 10`) | 288 KiB/s | 1,016 | 554 |
+
+In-order + out-of-order segments add up to the image's ~1,570 segments in
+every run: with the out-of-order buffer and the fixed duplicate-ACK window
+the PC already resends only the missing segments. Selective ACK (RFC 2018)
+exists to avoid resending data the receiver already holds, so it would save
+almost nothing here; the remaining cost is about one round trip per loss.
+Not implemented (deliberately): its benefit does not justify a new TCP
+option path that QEMU's user-mode network cannot exercise.
+
+Resume after a dropped connection, real board (2026-12-12): connection cut
+at byte 1,000,000 (`kernel_upload_net.py --drop-after 1000000`); the board
+listened again, answered `AT 1000000`, the rest followed and the commit
+verified (`OK slot=a`).
+
 ## Tools added (all off or read-only by default)
 
 - `wifi rxdiag [reset]` -- per-frame accounting: USB transfers and bundles,

@@ -10,7 +10,8 @@ by any critconfig write. This checks:
   2. the WiFi password set at runtime is picked up without a reboot
      (`wificreds` hash changes after a password change);
   3. values persist across a reboot on the same card;
-  4. boot no longer decrypts the password (`wificreds` still reports it).
+  4. boot no longer decrypts the password (`wificreds` still reports it);
+  5. `wifi autojoin off` (join at boot) persists across a reboot.
 
 Usage: python3 test/qemu_critconfig_cache_test.py build/dhruva.elf
 """
@@ -78,6 +79,9 @@ def main() -> int:
         n2, h2 = pw_hash(cmd)
         check(n2 == 12 and h2 == hashlib.sha256(b"secondpass22").hexdigest(),
               f"password CHANGE is picked up without a reboot (len={n2})")
+        # 2026-12-12: `wifi autojoin` (join WiFi at boot) is stored here too
+        out = cmd("wifi autojoin off", b"automatic re-join", 30)
+        check("join at boot OFF" in out, "wifi autojoin off is stored")
         cmd("shutdown", b"SAFE TO POWER OFF", 60)
     finally:
         q.kill()
@@ -99,6 +103,10 @@ def main() -> int:
         check(dp.provision(qsend2, secret) == 0, "same stand-in device key after reboot")
         out = cmd("critconfig get cc_probe", b"bravo22", 20)
         check("bravo22" in out, "value persists across reboot")
+        out = cmd("wifi autojoin", b"automatic re-join", 30)
+        check("join at boot OFF" in out, "wifi autojoin off persists across reboot")
+        out = cmd("wifi autojoin on", b"automatic re-join", 30)
+        check("join at boot ON" in out, "wifi autojoin on is stored")
         n3, h3 = pw_hash(cmd)
         check(n3 == 12 and h3 == hashlib.sha256(b"secondpass22").hexdigest(),
               "password decrypted lazily after reboot (first use)")

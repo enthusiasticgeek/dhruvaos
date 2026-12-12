@@ -841,12 +841,70 @@ fn wifi_link_count_inc(link: mut ref i64, off: i64) -> i64 {
 
 // 802.11 Null Data frame to the AP (FC 0x48, ToDS): header only, never
 // encrypted. Caller holds the DWC2 mutex.
-// Runs a due automatic re-join (task_f, idle, same locks as `wifi join`).
+// 2026-12-12: join at boot. Until now the board joined only on a typed
+// `wifi join` (auto re-join armed itself after the first success), so
+// every reboot left a remotely managed board off the network until
+// someone reached its console. "wifi_autojoin" in the critical config
+// store (not DharaFS: readable before the recovery scan finishes) holds
+// "off" to disable; absent or anything else = on. Armed only when an
+// SSID is configured and a radio enumerated; the join itself then runs
+// through the existing re-join path (shell task, idle, USB host mutex,
+// exponential backoff 5 s .. 5 min on failure).
+static AJ_CFG: [u8; 256];
+fn wifi_autojoin_boot_enabled() -> bool {
+  let b: mut ref i64 = addr_ref(AJ_CFG);
+  let n: i64 = critical_config_read("wifi_autojoin", b);
+  let off: bool = (n >= 3) && (buf_read_byte(b, 0 as u32) == (111 as u32)) && (buf_read_byte(b, 1 as u32) == (102 as u32)) && (buf_read_byte(b, 2 as u32) == (102 as u32));
+  return !off;
+}
+
+// Called once by task_e after the background USB probe (radio enumerated
+// or not). Returns 1 when armed.
+fn wifi_autojoin_boot_arm() -> i64 {
+  if wifi_config_ssid_len_get() == (0 as u32) { return 0; }
+  if wifi_radio_bind() == 0 { return 0; }
+  if !wifi_autojoin_boot_enabled() {
+    let _ = uart_puts("wifi: join at boot is off (`wifi autojoin on` to enable)\n");
+    return 0;
+  }
+  let _ = wifi_aj_backoff_set(5000000 as u32);
+  let _ = wifi_aj_next_set(0 as u32);
+  let _ = wifi_aj_want_set(1 as u32);
+  let _ = uart_puts("wifi: joining automatically in 5 s (`wifi autojoin off` to disable at boot)\n");
+  return 1;
+}
+
+// `wifi autojoin [on|off]`: on/off is stored for the next boots and also
+// applies now (off also stops automatic re-joins until the next `wifi join`).
+fn wifi_autojoin_cmd(line_buf: mut ref i64, sub_end: i64, line_len: i64) -> i64 {
+  let a0: i64 = sub_end + 1;
+  if a0 < line_len {
+    let a1: i64 = shell_find_space(line_buf, a0, line_len);
+    let on: bool = shell_word_matches(line_buf, a0, a1, "on") == 1;
+    let off: bool = shell_word_matches(line_buf, a0, a1, "off") == 1;
+    if !(on || off) { return uart_puts("usage: wifi autojoin [on|off]\n"); }
+    let v: mut ref i64 = addr_ref(AJ_CFG);
+    let _ = buf_write_byte(v, 0 as u32, 111 as u32);                               // o
+    let _ = buf_write_byte(v, 1 as u32, if off { 102 as u32 } else { 110 as u32 });  // f / n
+    let _ = buf_write_byte(v, 2 as u32, 102 as u32);
+    let r: i64 = critical_config_write("wifi_autojoin", v, if off { 3 } else { 2 }, 0 as u32);
+    if r != 0 { return uart_puts("wifi autojoin: could not write the critical config store\n"); }
+    if off {
+      let _ = wifi_aj_want_set(0 as u32);
+      let _ = wifi_aj_due_set(0 as u32);
+      let _ = wifi_aj_next_set(0 as u32);
+    }
+  }
+  let _ = uart_puts(if wifi_autojoin_boot_enabled() { "wifi autojoin: join at boot ON" } else { "wifi autojoin: join at boot OFF" });
+  return uart_puts(if wifi_aj_want_get() == (1 as u32) { "; automatic re-join armed now\n" } else { "; automatic re-join not armed now\n" });
+}
+
+// Runs a due automatic join / re-join (task_f, idle, same locks as `wifi join`).
 fn wifi_autojoin_run() -> i64 {
   let _ = wifi_aj_due_set(0 as u32);
   if (wifi_aj_want_get() != (1 as u32)) || (wifi_link_is_up() == 1) { let _ = wifi_aj_next_set(0 as u32); return 0; }
   let _ = wifi_aj_count_bump();
-  let _ = uart_puts("wifi: link lost -- re-joining automatically (attempt ");
+  let _ = uart_puts("wifi: link down -- joining automatically (attempt ");
   let _ = uart_put_i64(wifi_aj_count_get() as i64);
   let _ = uart_puts(")\n");
   let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
