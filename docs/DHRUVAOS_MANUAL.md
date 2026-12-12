@@ -447,6 +447,27 @@ via `-serial stdio`/`-nographic`). Type a command and press Enter.
 | `pmem` | `pmem [test <pages> \| lockprobe]` | Pageable memory for best-effort tasks (step 6b): `test` writes a pattern into every page through the 32-page window, reads it back and verifies; `lockprobe` shows a lock holder is refused; no argument: write budget used this hour. |
 | `fault` | `fault alloc\|write\|irqburst\|netdrop <n>` | Fault injection (round 51 + round 62). `alloc <n>`: triggers a real, unrecoverable OOM-fatal halt after the Nth heap allocation — no confirmation, no undo, by design. `write <n>`: the Nth subsequent real SD write fails (a real I/O error, no hardware touched). `irqburst <n>`: the next timer tick jumps the clock forward by n extra ticks (a time-warp, not a real preemption-burst simulation — see `TODO.md`). `netdrop <n>`: the next n outgoing network frames are silently dropped while still reporting success, exercising TCP retransmission on demand. `contain [on\|off]` (2026-12-10): fault containment -- a dynamic user task (task_spawn_usr) whose own code takes a data/prefetch abort is stopped alone, the system continues; off = every abort halts. `xwrite`: such a task stores into another task's stack (stopped by containment). `conline <1-16>` (2026-12-10): that many tasks each print 10 lines built from 20 separate print calls with sleeps between them; every line must still arrive whole (`CL[<slot>] 0 1 2 3 4 5 6 7 end`). |
 
+Since 2026-12-11 `diagnose` also prints `uart rx budget exhausted Nx, FIFO
+overruns N` (times console input was masked by the RX interrupt budget, and
+bytes lost to a full 16-byte UART FIFO), and `tasks` prints `lock misuse:
+bad unlocks N` (mutex unlocks refused because the caller did not own the
+mutex; non-zero means a locking bug).
+
+### WiFi receive diagnostics and network upload (2026-12-11)
+
+All of these are off or read-only by default. Background and measurements:
+`WIFI_RX_DIAGNOSIS_2026_12_11.md`.
+
+| Command | Usage | Notes |
+|---|---|---|
+| `wifi rxdiag` | `wifi rxdiag [reset]` | Per-frame receive accounting since boot or the last `reset`: USB transfers and multi-frame bundles; 802.11 classification (mgmt, ctrl, not for us, unprotected...); frames addressed to us accepted vs dropped (and why); received-rate histograms for frames to us and for our AP's beacons; beacon TIM (whether the AP says it is holding frames for us); ToDS relay counters; the radio chip's own RX counters through the radio HAL (`wifi_radio_phystat`). `reset` also clears the chip counters. |
+| `wifi rxdiag crc` | `wifi rxdiag crc on\|off` | The radio also delivers frames that failed their FCS check; they are counted (how many claim to be for us, how many from our AP) and then dropped. Off by default. |
+| `wifi rxdiag promisc` | `wifi rxdiag promisc on\|off` | Accept-all receive filter (RCR AAP + ADF). With chip RX decryption on, other stations' data frames are still filtered by the chip. Off by default. |
+| `wifi maxrate` | `wifi maxrate [<1-54 Mb/s>\|off]` | Highest rate the board offers in its Association Request, applied from the next join (`wifi drop` then `wifi join`). The AP's basic rates are always kept. No argument prints the setting; `off` removes the limit. Not persisted across reboot. |
+| `wifi rxhw` | `wifi rxhw on\|off` | Chip RX decryption (prints the resulting SECCFG register). Off: every frame is decrypted in software (slower), so the chip cannot discard a frame unseen. Default on; a reboot restores it. |
+| `kernelupload net` | `kernelupload net [port]` | Default port 4433. Receive a signed kernel image over TLS into the inactive slot. Since 2026-12-11 a dropped connection keeps the bytes already written: the board listens again (up to 3 times, 90 s each) and a resume-capable uploader (header flag bit 1, the default in `test/kernel_upload_net.py`; `--no-resume` turns it off) is told `AT <offset>` and sends only the rest. The commit still re-reads the whole slot and checks the signed digest. Uploaders without the flag start from zero as before. |
+| `kernelupload netresume` | `kernelupload netresume [on\|off]` | Off-switch for the resume above (no argument prints the setting). Off: a dropped connection ends the upload as before. Default on. |
+
 Type anything unrecognized to see the full command list echoed back.
 
 ### Console output (2026-12-10)
