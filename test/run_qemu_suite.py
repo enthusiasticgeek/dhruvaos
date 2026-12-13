@@ -62,7 +62,8 @@ TESTS = [
     ("qemu_kernel_upload_resumable_test", [], 1.0),
     ("qemu_ble_loop_test", [], 1.5),
     ("qemu_ble_bonds_test", [], 1.5),
-    ("qemu_sbc_test", [], 2.0),       # Bluetooth SBC/mSBC codec: digest = host build, SNR, bench
+    ("qemu_sbc_test", [], 2.0),
+    ("qemu_dharafs_gc_test", [], 4.0),  # compaction only when worth it; bounded writes; ring log rotation; delete reserve       # Bluetooth SBC/mSBC codec: digest = host build, SNR, bench
 ]
 # tests that save the full guest console when asked (some only on failure):
 # set for every test, so a failure in a parallel run can be diagnosed

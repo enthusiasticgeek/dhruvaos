@@ -49,7 +49,7 @@ def main():
         cmd("", b"zz", 2)
         out = (cmd("pagetables", b"\npagetables: o", 10) + cmd("", b"zz", 1))
         check("pagetables: on" in out, "page tables on by default", out)
-        out = cmd("fault spawn 20", b"highest slot", 60)
+        out = cmd("fault spawn 20", b" of 64", 60)
         m = re.search(r"created (\d+), running (\d+), highest slot (\d+)", out)
         check(m and m.group(1) == "20" and m.group(2) == "20" and int(m.group(3)) >= 25,
               "20 spawned user tasks run, slots past 14", out)
@@ -86,7 +86,7 @@ def main():
               "the faulting user task is stopped, the system is not halted", out)
         out = cmd("fault contain", b"tasks stopped", 10) + cmd("", b"zz", 1)
         check("fault contain: on, tasks stopped 1" in out, "`fault contain` counts the stopped task", out)
-        out = cmd("fault spawn 2", b"highest slot", 30) + cmd("", b"zz", 1)
+        out = cmd("fault spawn 2", b" of 64", 30) + cmd("", b"zz", 1)
         m = re.search(r"created (\d+), running (\d+)", out)   # running counts every slot that ever ran
         check(m and m.group(1) == "2" and int(m.group(2)) >= 22, "tasks still start and run after the fault", out)
         out = cmd("fault xwrite", b"fault xwrite:", 30) + cmd("", b"zz", 2)
@@ -105,7 +105,7 @@ def main():
         cmd("", b"zz", 2)
         out = (cmd("pagetables", b"\npagetables: o", 10) + cmd("", b"zz", 1))
         check("pagetables: off" in out, "off-switch took effect at the next boot", out)
-        out = cmd("fault spawn 20", b"highest slot", 60)
+        out = cmd("fault spawn 20", b" of 64", 60)
         m = re.search(r"created (\d+), running (\d+)", out)
         check(m and m.group(1) == "20" and m.group(2) == "20", "spawned tasks run with page tables off (heap stacks)", out)
         out = cmd("pmem test 4", b"pmem: ", 30) + cmd("", b"zz", 1)
