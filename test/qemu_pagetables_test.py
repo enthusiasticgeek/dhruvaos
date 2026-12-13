@@ -49,7 +49,7 @@ def main():
         cmd("", b"zz", 2)
         out = (cmd("pagetables", b"\npagetables: o", 10) + cmd("", b"zz", 1))
         check("pagetables: on" in out, "page tables on by default", out)
-        out = cmd("fault spawn 20", b"of ", 60)
+        out = cmd("fault spawn 20", b"highest slot", 60)
         m = re.search(r"created (\d+), running (\d+), highest slot (\d+)", out)
         check(m and m.group(1) == "20" and m.group(2) == "20" and int(m.group(3)) >= 25,
               "20 spawned user tasks run, slots past 14", out)
@@ -105,7 +105,7 @@ def main():
         cmd("", b"zz", 2)
         out = (cmd("pagetables", b"\npagetables: o", 10) + cmd("", b"zz", 1))
         check("pagetables: off" in out, "off-switch took effect at the next boot", out)
-        out = cmd("fault spawn 20", b"of ", 60)
+        out = cmd("fault spawn 20", b"highest slot", 60)
         m = re.search(r"created (\d+), running (\d+)", out)
         check(m and m.group(1) == "20" and m.group(2) == "20", "spawned tasks run with page tables off (heap stacks)", out)
         out = cmd("pmem test 4", b"pmem: ", 30) + cmd("", b"zz", 1)

@@ -81,6 +81,32 @@ not usable on this bare-metal target).
 Classic Bluetooth (BR/EDR: SPP/RFCOMM, A2DP and so on) is not part of BLE
 and is not planned.
 
+## Peripheral service and the BLE keyboard (2026-12-12)
+
+`kernel/bt/host/bth_service.vani`: a task of its own (slot 14, best-effort
+priority, at most 30% CPU) that owns the host while `ble service on` (stored
+in the critical config store, default off for power). It brings the host up
+on the USB dongle, registers GAP, GATT, Device Information, Battery, NUS and
+HID, advertises as "DhruvaOS" (HID UUID + keyboard appearance) while nothing
+is connected, and serves connections: Just Works pairing, bonds and their
+CCCD values (persisted with `ble bonds persist on`), NUS echo. `ble type` /
+`ble typeln` queue text (512 bytes) that the task sends as HID input reports
+once the host is encrypted and subscribed: US English layout (letters,
+digits, all ASCII punctuation, space, Tab, Enter, Backspace, Escape); other
+bytes are counted and skipped. Timing: the USB host controller (shared with
+WiFi) is held for at most 20 ms per pass; passes every 20 ms idle, 4 ms
+connected, at most 4 keystrokes per pass. The interactive host commands are
+refused while the service runs.
+
+Verified with a Galaxy S24 Ultra (2026-12-12): advertising found, all
+services discovered, NUS echo, Just Works and authenticated passkey bonds
+(identity address resolved through the phone's IRK), keyboard typing into
+Samsung Notes, and a bonded reconnect after a board reboot (bond + CCCD from
+the card, no re-pairing). The phone pairs LEGACY with this dongle: Android
+appears to withhold Secure Connections from peers whose controller reports
+Bluetooth < 4.2 (the BCM20702 reports 4.0); LE Secure Connections is tested
+in loopback only.
+
 ## Security stance
 
 BLE link encryption is treated as transport hygiene, not as the protection

@@ -15,8 +15,7 @@
 //                                 "DhruvaOS", serve GATT (GAP, DIS, Battery, NUS
 //                                 echo), accept pairing; `display` = we show a
 //                                 passkey (authenticated pairing), `kbd` = also a
-//                                 HID keyboard that types a test line once the
-//                                 link is encrypted and the phone subscribed
+//                                 HID keyboard (test tool; production: `ble service`)
 //
 // The USB transport shares the USB host controller with WiFi: every
 // command holds the USB host mutex for its whole duration (WiFi traffic
@@ -77,37 +76,8 @@ fn btc_list_gatt() -> i64 {
 // ---- ble hadv: peripheral session ---------------------------------------
 static BTC_SH: [u8; 32];     // per connection: +0 seen used, +1 seen encrypted (bytes ci*2, ci*2+1)
 static BTC_PD: [u8; 8];      // per connection: 1 = pairing outcome reported
-static BTC_KT: [u8; 32];     // per connection: +0 next typing time (us), +4 lines typed (ci*8)
 static BTC_NUS: [u8; 72];
 
-// HID usage for an ASCII byte (letters, digits, space, '.', '!', Enter); bit 8 = shift
-fn btc_hid_usage(c: i64) -> i64 {
-  if (c >= 97) && (c <= 122) { return c - 97 + 4; }
-  if (c >= 65) && (c <= 90) { return (c - 65 + 4) | 256; }
-  if (c >= 49) && (c <= 57) { return c - 49 + 30; }
-  if c == 48 { return 39; }
-  if c == 32 { return 44; }
-  if c == 46 { return 55; }
-  if c == 33 { return 30 | 256; }
-  if c == 10 { return 40; }
-  return 0;
-}
-// types s on connection ci; 0 = typed, 1 = phone not subscribed yet, <0 error
-fn btc_type(ci: i64, s: Str) -> i64 {
-  let n: i64 = str_len_bytes(s);
-  let i: i64 = 0;
-  while i < n {
-    let u: i64 = btc_hid_usage(str_byte_at(s, i) as i64);
-    if u != 0 {
-      let mods: u32 = if (u & 256) != 0 { 0x02 as u32 } else { 0 as u32 };
-      let r: i64 = bth_hid_send_key(ci, mods, (u & 255) as u32);
-      if r != 0 { return if i == 0 { 1 } else { 0 - 1 }; }
-      let _ = bth_drain(8);
-    }
-    i = i + 1;
-  }
-  return 0;
-}
 
 // display mode: a fresh random PIN announced BEFORE the phone asks for it
 // (the board has no screen; relaying a PIN shown mid-pairing is too slow)
@@ -166,28 +136,6 @@ fn btc_hadv_events(kbd: bool) -> i64 {
           let _ = uart_put_i64(bth_smp_bond_count());
           let _ = uart_puts("\n");
         } else { let _ = uart_puts("ble hadv: pairing failed\n"); }
-      }
-    }
-    // keyboard: the line is typed 5 s after the link is up and then every
-    // 15 s (10 times): the first keys used to arrive while the phone was
-    // still in its Bluetooth settings, with no text field to receive them
-    let kt: i64 = BTC_KT + ci * 8;
-    if !used { let _ = mmio_write_u32(kt + 4, 0 as u32); }
-    if kbd && used && bth_conn_encrypted(ci) && (buf_read_byte(sh, (ci * 2 + 1) as u32) == (1 as u32)) {
-      let _ = buf_write_byte(sh, (ci * 2 + 1) as u32, 2 as u32);
-      let _ = mmio_write_u32(kt, timer_now_us() + (5000000 as u32));
-      let _ = mmio_write_u32(kt + 4, 0 as u32);
-    }
-    if kbd && used && bth_conn_encrypted(ci) && (buf_read_byte(sh, (ci * 2 + 1) as u32) == (2 as u32))
-       && (mmio_read_u32(kt + 4) < (10 as u32)) && ((wrapping_sub(timer_now_us(), mmio_read_u32(kt)) as i32) >= 0) {
-      let r: i64 = btc_type(ci, "Hello from DhruvaOS\n");
-      if r == 1 { let _ = mmio_write_u32(kt, timer_now_us() + (1000000 as u32)); }   // phone not subscribed yet
-      else {
-        let _ = mmio_write_u32(kt + 4, mmio_read_u32(kt + 4) + (1 as u32));
-        let _ = mmio_write_u32(kt, timer_now_us() + (15000000 as u32));
-        let _ = uart_puts(if r == 0 { "ble hadv: typed \"Hello from DhruvaOS\" (" } else { "ble hadv: keyboard notification failed (" });
-        let _ = uart_put_i64(mmio_read_u32(kt + 4) as i64);
-        let _ = uart_puts(" of 10, next in 15 s)\n");
       }
     }
     ci = ci + 1;
@@ -366,6 +314,16 @@ fn bth_shell_cmd(line_buf: mut ref i64, sub_start: i64, sub_end: i64, line_len: 
     let _ = uart_put_hex32(bth_smp_fail_reason(ci2));
     let _ = uart_puts(if bth_conn_used(ci2) && bth_conn_encrypted(ci2) { ", encrypted\n" } else { ", not encrypted\n" });
     return 0;
+  }
+  // 2026-12-12: the BLE peripheral service (bth_service.vani)
+  if shell_word_matches(line_buf, sub_start, sub_end, "service") == 1 { return bles_cmd(line_buf, a0, a0e, has_arg); }
+  if shell_word_matches(line_buf, sub_start, sub_end, "type") == 1 { return bles_type_cmd(line_buf, a0, line_len, false); }
+  if shell_word_matches(line_buf, sub_start, sub_end, "typeln") == 1 { return bles_type_cmd(line_buf, a0, line_len, true); }
+  // one owner of the host at a time: the interactive host commands wait for the service to be off
+  if bles_running() && ((shell_word_matches(line_buf, sub_start, sub_end, "hadv") == 1) || (shell_word_matches(line_buf, sub_start, sub_end, "hscan") == 1)
+      || (shell_word_matches(line_buf, sub_start, sub_end, "hconnect") == 1) || (shell_word_matches(line_buf, sub_start, sub_end, "hpair") == 1)
+      || (shell_word_matches(line_buf, sub_start, sub_end, "loop") == 1) || (shell_word_matches(line_buf, sub_start, sub_end, "host") == 1 && has_arg)) {
+    return uart_puts("ble: the BLE service owns the host -- `ble service off` first\n");
   }
   if shell_word_matches(line_buf, sub_start, sub_end, "trace") == 1 {
     if has_arg { let _ = bth_set(BS_TRACE, if shell_word_matches(line_buf, a0, a0e, "on") == 1 { 1 as u32 } else { 0 as u32 }); }

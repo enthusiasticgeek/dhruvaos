@@ -49,6 +49,7 @@ TASKS = [
     ("task_custom_demo", 4096),
     ("task_mutex_demo_low", 4096),
     ("task_mutex_demo_high", 4096),
+    ("task_bles", 262144),
 ]
 
 

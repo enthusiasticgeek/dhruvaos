@@ -1,0 +1,290 @@
+// ===================================================================
+// BLE peripheral service (2026-12-12): the board as a BLE keyboard (HID
+// over GATT) plus the Nordic UART Service, running in its own task
+// (task_bles, slot 14) instead of a shell command that blocks the console.
+//
+//   ble service on|off     start / stop now and at the next boots
+//                          (critical config "ble_service"; default off --
+//                          the dongle and the USB polling cost power)
+//   ble service            state, connection, queue
+//   ble type <text>        type text on the connected host (US English
+//                          layout); `ble typeln <text>` adds Enter
+//
+// While on: advertises as "DhruvaOS" (HID + keyboard appearance) when
+// nothing is connected, answers GATT, pairing (Just Works; bonds kept
+// when `ble bonds persist on`) and NUS writes (echoed), and sends queued
+// keystrokes once the host is encrypted and subscribed to the input report.
+// Timing: the USB host controller (shared with WiFi) is held for at most
+// 20 ms per pass; idle passes poll every 20 ms (advertising needs no
+// host work), connected passes every 4 ms; at most 4 keystrokes per pass.
+// The other host commands (hscan, hconnect, hadv, loop) are refused while
+// the service runs -- one owner of the host at a time.
+// ===================================================================
+
+const BLES_ON: i64 = 0;          // 1 = should run
+const BLES_UP: i64 = 4;          // 1 = host initialised and advertising/serving
+const BLES_FAILS: i64 = 8;       // consecutive init failures
+const BLES_TYPED: i64 = 12;      // keystrokes sent
+const BLES_DROPPED: i64 = 16;    // characters not typeable in the US layout
+const BLES_QH: i64 = 20;         // queue head (next write)
+const BLES_QT: i64 = 24;         // queue tail (next read)
+const BLES_ADV: i64 = 28;        // 1 = advertising started
+const BLES_LOGGED: i64 = 32;     // per connection: 1 = connect logged (4 bytes, ci 0..3)
+static BLES_ST: [u8; 64];
+const BLES_QSZ: i64 = 512;
+static BLES_Q: [u8; 512];
+static BLES_CFG: [u8; 8];
+
+fn bles_get(o: i64) -> u32 { return mmio_read_u32(BLES_ST + o); }
+fn bles_set(o: i64, v: u32) -> i64 { return mmio_write_u32(BLES_ST + o, v); }
+fn bles_running() -> bool { return bles_get(BLES_ON) == (1 as u32); }
+
+// ---- US English layout: ASCII -> HID usage (bit 8 = shift) -------------
+fn bles_usage(c: i64) -> i64 {
+  if (c >= 97) && (c <= 122) { return c - 97 + 4; }                // a-z
+  if (c >= 65) && (c <= 90) { return (c - 65 + 4) | 256; }          // A-Z
+  if (c >= 49) && (c <= 57) { return c - 49 + 30; }                 // 1-9
+  if c == 48 { return 39; }                                         // 0
+  if c == 10 { return 40; }                                         // Enter
+  if c == 27 { return 41; }                                         // Escape
+  if c == 8 { return 42; }                                          // Backspace
+  if c == 9 { return 43; }                                          // Tab
+  if c == 32 { return 44; }                                         // space
+  if c == 45 { return 45; }  if c == 95 { return 45 | 256; }        // - _
+  if c == 61 { return 46; }  if c == 43 { return 46 | 256; }        // = +
+  if c == 91 { return 47; }  if c == 123 { return 47 | 256; }       // [ {
+  if c == 93 { return 48; }  if c == 125 { return 48 | 256; }       // ] }
+  if c == 92 { return 49; }  if c == 124 { return 49 | 256; }       // \ |
+  if c == 59 { return 51; }  if c == 58 { return 51 | 256; }        // ; :
+  if c == 39 { return 52; }  if c == 34 { return 52 | 256; }        // ' "
+  if c == 96 { return 53; }  if c == 126 { return 53 | 256; }       // ` ~
+  if c == 44 { return 54; }  if c == 60 { return 54 | 256; }        // , <
+  if c == 46 { return 55; }  if c == 62 { return 55 | 256; }        // . >
+  if c == 47 { return 56; }  if c == 63 { return 56 | 256; }        // / ?
+  if c == 33 { return 30 | 256; }  if c == 64 { return 31 | 256; }  // ! @
+  if c == 35 { return 32 | 256; }  if c == 36 { return 33 | 256; }  // # $
+  if c == 37 { return 34 | 256; }  if c == 94 { return 35 | 256; }  // % ^
+  if c == 38 { return 36 | 256; }  if c == 42 { return 37 | 256; }  // & *
+  if c == 40 { return 38 | 256; }  if c == 41 { return 39 | 256; }  // ( )
+  return 0;
+}
+
+// ---- keystroke queue (shell -> service task) ----------------------------
+fn bles_q_count() -> i64 {
+  return ((bles_get(BLES_QH) as i64) - (bles_get(BLES_QT) as i64) + BLES_QSZ) % BLES_QSZ;
+}
+// queues n bytes of b from off; returns how many fit
+fn bles_q_put(b: mut ref i64, off: i64, n: i64) -> i64 {
+  let k: i64 = 0;
+  while k < n {
+    if bles_q_count() >= (BLES_QSZ - 1) { return k; }
+    let h: i64 = bles_get(BLES_QH) as i64;
+    let _ = buf_write_byte(addr_ref(BLES_Q), h as u32, buf_read_byte(b, (off + k) as u32));
+    let _ = bles_set(BLES_QH, ((h + 1) % BLES_QSZ) as u32);
+    k = k + 1;
+  }
+  return n;
+}
+
+// ---- the connection the keyboard serves --------------------------------
+// the first peripheral-role connection that is encrypted, or -1
+fn bles_host_conn() -> i64 {
+  let ci: i64 = 0;
+  while ci < BTH_MAX_CONN {
+    if bth_conn_used(ci) && (bth_cget(ci, BC_ROLE) == (1 as u32)) && bth_conn_encrypted(ci) { return ci; }
+    ci = ci + 1;
+  }
+  return 0 - 1;
+}
+fn bles_any_conn() -> bool {
+  let ci: i64 = 0;
+  while ci < BTH_MAX_CONN { if bth_conn_used(ci) { return true; } ci = ci + 1; }
+  return false;
+}
+
+// sends up to `max` queued keystrokes; stops (keeps the rest) when the host
+// is not subscribed yet
+fn bles_send_keys(ci: i64, max: i64) -> i64 {
+  let sent: i64 = 0;
+  while (sent < max) && (bles_q_count() > 0) {
+    let t: i64 = bles_get(BLES_QT) as i64;
+    let c: i64 = buf_read_byte(addr_ref(BLES_Q), t as u32) as i64;
+    let u: i64 = bles_usage(c);
+    if u == 0 {
+      let _ = bles_set(BLES_DROPPED, bles_get(BLES_DROPPED) + (1 as u32));
+    } else {
+      let r: i64 = bth_hid_send_key(ci, if (u & 256) != 0 { 0x02 as u32 } else { 0 as u32 }, (u & 255) as u32);
+      if r != 0 { return sent; }                                    // not subscribed (or no credit): try later
+      let _ = bles_set(BLES_TYPED, bles_get(BLES_TYPED) + (1 as u32));
+    }
+    let _ = bles_set(BLES_QT, ((t + 1) % BLES_QSZ) as u32);
+    sent = sent + 1;
+  }
+  return sent;
+}
+
+// connect / disconnect / pairing lines (one each)
+fn bles_log_events() -> i64 {
+  let ci: i64 = 0;
+  while ci < BTH_MAX_CONN {
+    let lg: i64 = BLES_LOGGED + ci;
+    let was: u32 = buf_read_byte(addr_ref(BLES_ST), lg as u32);
+    if bth_conn_used(ci) && (was == (0 as u32)) {
+      let _ = buf_write_byte(addr_ref(BLES_ST), lg as u32, 1 as u32);
+      let _ = uart_puts("ble service: connected ");
+      let _ = bth_put_addr_at(bth_conn_ref(ci), BC_PEER);
+      let _ = uart_puts("\n");
+    }
+    if (!bth_conn_used(ci)) && (was != (0 as u32)) {
+      let _ = buf_write_byte(addr_ref(BLES_ST), lg as u32, 0 as u32);
+      let _ = uart_puts("ble service: disconnected, reason 0x");
+      let _ = uart_put_hex32(bth_cget(ci, BC_DISC_REASON));
+      let _ = uart_puts("\n");
+    }
+    ci = ci + 1;
+  }
+  return 0;
+}
+
+// host bring-up on the USB dongle: init, bonds, GATT services, keyboard
+fn bles_bring_up() -> i64 {
+  if ble_radio_init_generic_hci() == 0 { return 0 - 1; }             // no dongle
+  let _ = bth_smp_init();
+  let _ = bth_set(BS_TP, BTH_TP_USB);
+  let _ = btc_lock();
+  let r: i64 = bth_init(BTH_TP_USB);
+  let _ = btc_unlock();
+  if r != 0 { return 0 - 2; }
+  let _ = bth_bonds_boot();
+  let _ = bsm_gs(BSM_IOCAP, 3 as u32);                               // Just Works
+  if bth_svc_register("DhruvaOS") != 0 { return 0 - 3; }
+  let _ = bh_set(BH_SRV_REPORT, 0 as u32);
+  if bth_hid_register() != 0 { return 0 - 4; }
+  let ap: mut ref i64 = addr_ref(BLES_CFG);
+  let _ = buf_write_u16_le(ap, 0, 0x03C1 as u32);                    // GAP Appearance: Keyboard
+  let _ = gdb_set_value(bsv_get(BSV_H_APPEAR), ap, 0, 2);
+  let _ = bsv_set(BSV_ECHO, 1 as u32);
+  let _ = mmio_write_u32(BG_ADV_KBD, 1 as u32);
+  return 0;
+}
+
+fn bles_shut_down() -> i64 {
+  let _ = btc_lock();
+  let _ = bth_adv_stop();
+  let ci: i64 = 0;
+  while ci < BTH_MAX_CONN { if bth_conn_used(ci) { let _ = bth_disconnect(ci, 0x13 as u32); } ci = ci + 1; }
+  let _ = btc_unlock();
+  let _ = bles_set(BLES_UP, 0 as u32);
+  let _ = bles_set(BLES_ADV, 0 as u32);
+  let _ = mmio_write_u32(BG_ADV_KBD, 0 as u32);
+  return uart_puts("ble service: stopped\n");
+}
+
+// one pass of the service loop; returns the sleep before the next (ms)
+fn bles_pass() -> i64 {
+  if !bles_running() {
+    if bles_get(BLES_UP) == (1 as u32) { let _ = bles_shut_down(); }
+    return 200;
+  }
+  if bles_get(BLES_UP) == (0 as u32) {
+    let r: i64 = bles_bring_up();
+    if r != 0 {
+      let f: u32 = bles_get(BLES_FAILS) + (1 as u32);
+      let _ = bles_set(BLES_FAILS, f);
+      if f == (1 as u32) {
+        let _ = uart_puts("ble service: not started (");
+        let _ = uart_puts(if r == (0 - 1) { "no USB Bluetooth dongle" } else { "host init failed" });
+        let _ = uart_puts("); retrying every 10 s\n");
+      }
+      return 10000;
+    }
+    let _ = bles_set(BLES_FAILS, 0 as u32);
+    let _ = bles_set(BLES_UP, 1 as u32);
+    let _ = uart_puts("ble service: running -- advertising as \"DhruvaOS\" (keyboard, NUS)\n");
+  }
+  let _ = btc_lock();
+  if !bles_any_conn() {
+    if bles_get(BLES_ADV) == (0 as u32) {
+      if bth_adv_start("DhruvaOS") == 0 { let _ = bles_set(BLES_ADV, 1 as u32); }
+    }
+  } else {
+    let _ = bles_set(BLES_ADV, 0 as u32);                            // a connection stops advertising
+  }
+  let t0: u32 = timer_now_us();
+  while (wrapping_sub(timer_now_us(), t0) < (20000 as u32)) && (bth_pump() == 1) { }
+  let ci: i64 = bles_host_conn();
+  let typed: i64 = if (ci >= 0) && (bles_q_count() > 0) { bles_send_keys(ci, 4) } else { 0 };
+  let _ = btc_unlock();
+  let _ = bles_log_events();
+  // NUS bytes the host wrote are echoed by the service layer; drain the ring
+  let nb: mut ref i64 = addr_ref(BLES_CFG);
+  while bsv_srv_read(nb, 8) > 0 { }
+  if bles_any_conn() { return if typed > 0 { 1 } else { 4 }; }
+  return 20;
+}
+
+fn task_bles() -> i64 {
+  while true {
+    let ms: i64 = bles_pass();
+    let _ = task_sleep_ms(ms);
+  }
+  return 0;
+}
+
+// ---- configuration and shell -------------------------------------------
+fn bles_stored_on() -> bool {
+  let b: mut ref i64 = addr_ref(BLES_CFG);
+  let n: i64 = critical_config_read("ble_service", b);
+  return (n == 2) && (buf_read_byte(b, 0 as u32) == (111 as u32)) && (buf_read_byte(b, 1 as u32) == (110 as u32));
+}
+fn bles_boot() -> i64 {
+  if bles_stored_on() { let _ = bles_set(BLES_ON, 1 as u32); }
+  return 0;
+}
+
+fn bles_print() -> i64 {
+  let _ = uart_puts("ble service: ");
+  let _ = uart_puts(if bles_running() { "on" } else { "off" });
+  let _ = uart_puts(if bles_get(BLES_UP) == (1 as u32) { ", host up" } else { ", host down" });
+  let ci: i64 = bles_host_conn();
+  if ci >= 0 { let _ = uart_puts(", keyboard host "); let _ = bth_put_addr_at(bth_conn_ref(ci), BC_PEER); }
+  else { let _ = uart_puts(if bles_any_conn() { ", connected (not encrypted yet)" } else { ", no host connected" }); }
+  let _ = uart_puts(", typed ");
+  let _ = uart_put_i64(bles_get(BLES_TYPED) as i64);
+  let _ = uart_puts(", queued ");
+  let _ = uart_put_i64(bles_q_count());
+  if bles_get(BLES_DROPPED) != (0 as u32) { let _ = uart_puts(", not in the US layout "); let _ = uart_put_i64(bles_get(BLES_DROPPED) as i64); }
+  return uart_puts("\n");
+}
+
+// `ble service [on|off]`
+fn bles_cmd(line_buf: mut ref i64, a0: i64, a0e: i64, has_arg: bool) -> i64 {
+  if has_arg {
+    let on: bool = shell_word_matches(line_buf, a0, a0e, "on") == 1;
+    let off: bool = shell_word_matches(line_buf, a0, a0e, "off") == 1;
+    if !(on || off) { return uart_puts("usage: ble service [on|off]\n"); }
+    if !cred_has_cap(CAP_SYS) { return uart_puts("ble service: needs CAP_SYS\n"); }
+    let v: mut ref i64 = addr_ref(BLES_CFG);
+    let _ = buf_write_byte(v, 0 as u32, 111 as u32);
+    let _ = buf_write_byte(v, 1 as u32, if on { 110 as u32 } else { 102 as u32 });
+    let _ = buf_write_byte(v, 2 as u32, 102 as u32);
+    if critical_config_write("ble_service", v, if on { 2 } else { 3 }, 0 as u32) != 0 { let _ = uart_puts("ble service: could not store the setting (applies until reboot)\n"); }
+    let _ = bles_set(BLES_ON, if on { 1 as u32 } else { 0 as u32 });
+  }
+  return bles_print();
+}
+
+// `ble type <text>` / `ble typeln <text>`
+fn bles_type_cmd(line_buf: mut ref i64, tstart: i64, line_len: i64, enter: bool) -> i64 {
+  if !bles_running() { return uart_puts("ble type: the BLE service is off (`ble service on`)\n"); }
+  if bles_host_conn() < 0 { return uart_puts("ble type: no paired keyboard host connected\n"); }
+  let n: i64 = if tstart < line_len { line_len - tstart } else { 0 };
+  let k: i64 = bles_q_put(line_buf, tstart, n);
+  let nl: mut ref i64 = addr_ref(BLES_CFG);
+  let _ = buf_write_byte(nl, 0 as u32, 10 as u32);
+  let e: i64 = if enter { bles_q_put(nl, 0, 1) } else { 0 };
+  if (k < n) || (enter && (e < 1)) { return uart_puts("ble type: queue full -- part of the text was not queued\n"); }
+  let _ = uart_puts("ble type: queued ");
+  let _ = uart_put_i64(n + e);
+  return uart_puts(" keystroke(s)\n");
+}
