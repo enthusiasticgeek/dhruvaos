@@ -3042,6 +3042,13 @@ fn sdhost_write_multi_once(block_num: i64, nblocks: i64) -> i64 {
         if wrapping_sub(sd_mmio_read_u32(TIMER_CLO), t0) > (500000 as u32) { ready = 3; }
         if (hardware_is_real_hw_get() == (1 as u32)) && ((it & 1023) == 0) { let _ = watchdog_kick(); }
         it = it + 1;
+        // 2026-12-12: the card is programming the previous block; once it
+        // has been busy > 1 ms, give the CPU away between polls (see
+        // sd_can_sleep). The controller just waits for FIFO data meanwhile.
+        if (ready == 0) && (wrapping_sub(sd_mmio_read_u32(TIMER_CLO), t0) > (1000 as u32)) && sd_can_sleep() {
+          let _ = mmio_write_u32(SD_SLEEPS, wrapping_add(mmio_read_u32(SD_SLEEPS), 1 as u32));
+          let _ = task_sleep_ms(1);
+        }
       }
     }
     let waited: u32 = wrapping_sub(sd_mmio_read_u32(TIMER_CLO), t0);
@@ -3227,6 +3234,18 @@ fn sdhost_read_batch(block_num: i64, nblocks: i64) -> i64 {
   return 0;
 }
 
+// 2026-12-12: while the card programs a written block (often several ms,
+// up to the 500 ms timeout) the driver used to spin on CMD13 -- at the
+// caller's raised priority (the shell / task_e / task_fsq hold the DharaFS
+// mutex and ceiling 2), so every best-effort task below waited: measured
+// 520 ms median (4 s worst) SSH connect during a 2 MB write. Between polls
+// it now sleeps 1 ms when that is safe: scheduler running, task mode,
+// interrupts enabled. Exclusion of the controller is the DharaFS mutex
+// (sd_lock_assert), which a sleeping holder keeps.
+fn sd_can_sleep() -> bool { return task_can_sleep(); }
+static SD_SLEEPS: [u8; 4];   // card-ready waits that slept (diagnostics)
+fn sd_wait_sleeps() -> u32 { return mmio_read_u32(SD_SLEEPS); }
+fn blockdev_wait_sleeps() -> u32 { return sd_wait_sleeps(); }   // HAL: storage waits that slept
 fn sdhost_wait_card_ready(timeout_us: u32) -> i64 {
   let t0: u32 = sd_mmio_read_u32(TIMER_CLO);
   let iter: i64 = 0;
@@ -3251,6 +3270,10 @@ fn sdhost_wait_card_ready(timeout_us: u32) -> i64 {
       }
     }
     iter = iter + 1;
+    if (last == 0) && sd_can_sleep() {
+      let _ = mmio_write_u32(SD_SLEEPS, wrapping_add(mmio_read_u32(SD_SLEEPS), 1 as u32));
+      let _ = task_sleep_ms(1);
+    }
   }
   let _ = uart_puts("SD DIAG: card never returned to TRAN/READY_FOR_DATA after write (CMD13 R1=0x");
   let _ = uart_put_hex32(sd_mmio_read_u32(SDRSP0));

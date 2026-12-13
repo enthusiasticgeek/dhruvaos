@@ -23,7 +23,35 @@ fn fs_lock() -> i64 {
     }
   }
   let _ = fs_held_set(current_task_get(), 1 as u32);
+  let _ = mmio_write_u32(FS_PP_LAST, timer_now_us());
   return 0;
+}
+
+// 2026-12-12: preemption point for long DharaFS work. A best-effort task
+// (base priority >= 3) doing file work holds the DharaFS mutex AND ceiling
+// 2 (shell commands, task_e maintenance), so the other best-effort tasks
+// -- sshd, networking -- waited for whole scans: `ls /` on a long log
+// starved the network listener 9.6 s, a 4-file delete 16.9 s. Every block
+// read (all scans go through it) checks: held the ceiling > 10 ms? Then
+// drop to the base priority, sleep one tick, retake the ceiling -- KEEPING
+// the mutex, so nobody else touches DharaFS meanwhile; the yield only lets
+// equal-priority tasks run. Not for priority-2 holders (task_fsq: its base
+// is the ceiling), nested ceilings, boot, or contexts that cannot sleep.
+static FS_PP_LAST: [u8; 4];    // last acquisition / yield (us)
+static FS_PP_COUNT: [u8; 4];   // yields taken (diagnostics, `tasks`)
+fn fs_preempt_yields() -> u32 { return mmio_read_u32(FS_PP_COUNT); }
+fn fs_preempt_point() -> i64 {
+  if !task_can_sleep() { return 0; }
+  let me: u32 = current_task_get();
+  if mutex_owner_get_at(FS_MUTEX_ID) != me { return 0; }
+  let base: u32 = base_prio_table_get_at(me);
+  if (base < (3 as u32)) || (ceiling_depth_table_get_at(me) != (1 as u32)) { return 0; }
+  if wrapping_sub(timer_now_us(), mmio_read_u32(FS_PP_LAST)) < (10000 as u32) { return 0; }
+  let _ = dhruva_prio_unlock(base as i64);
+  let _ = task_sleep_ms(1);
+  let _ = dhruva_prio_lock(2);
+  let _ = mmio_write_u32(FS_PP_COUNT, wrapping_add(mmio_read_u32(FS_PP_COUNT), 1 as u32));
+  return mmio_write_u32(FS_PP_LAST, timer_now_us());
 }
 
 // Releases only if this task holds it -- an early release (e.g. sshd,
@@ -1022,6 +1050,7 @@ fn nand_erase_unit_relocating_live_pages(erase_unit_num: i64, scratch_buf: mut r
 // this project: exactly one real device has ever been tested attached
 // to the one hub port this driver enumerates.
 fn dharafs_block_read_raw(block_num: i64, buf: mut ref i64) -> i64 {
+  let _ = fs_preempt_point();
   if dharafs_state_get_block_dev() == (2 as u32) {
     return host_virtual_disk_read(block_num, buf);
   }
