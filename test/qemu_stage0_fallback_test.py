@@ -58,7 +58,7 @@ def boot(stage0, img, secs):
             if not ch:
                 break
             buf += ch
-            if b"BOOT DIAG: kernel_main entry" in buf or b"FATAL, halting" in buf:
+            if b"boot: kernel_main entry" in buf or b"FATAL, halting" in buf:
                 time.sleep(1)
                 break
     q.kill()

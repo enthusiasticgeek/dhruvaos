@@ -1,7 +1,59 @@
 // kernel/core/console.vani -- console output API: putc/puts, hex/decimal/IP formatting, bounded (WCET-safe) variants, output capture -- built on the UART TX queue
 // (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
 
+// 2026-12-12: quiet production console. Lines whose first piece carries
+// a "DIAG" tag in its first 24 bytes ("BOOT DIAG:", "USB DIAG", "SD DIAG",
+// "wifi join DIAG", ...) are dropped unless `bootlog verbose` (critical
+// config "con_verbose") or boot debug is on. Early-boot output is written
+// synchronously (~0.1 ms a byte); the 12 KB of mostly-diagnostic boot log
+// cost ~1.3 s of a 2.8 s boot (a 100-line USB reset trace alone 650 ms).
+// Kernel-side output only (uart_puts / uart_putc and the helpers built on
+// them); task output through the SWI line buffers is not filtered.
+static CON_Q: [u8; 16];   // +0 verbose (1 = show DIAG lines), +4 mid-line (1 = last byte was not '\n'), +8 dropping
+fn con_verbose_set(on: bool) -> i64 { return mmio_write_u32(CON_Q, if on { 1 as u32 } else { 0 as u32 }); }
+fn con_verbose_get() -> bool { return mmio_read_u32(CON_Q) == (1 as u32); }
+// returns where to start printing s: 0 = all of it, n = none (a dropped
+// diagnostic line), k = only the text after the newline that ends one.
+// A leaf (no output of its own): small task stacks are budgeted tightly.
+fn con_quiet_start(s: Str, n: i64) -> i64 {
+  if con_verbose_get() {
+    if n > 0 { let _ = mmio_write_u32(CON_Q + 4, if str_byte_at(s, n - 1) == 10 { 0 as u32 } else { 1 as u32 }); }
+    return 0;
+  }
+  if mmio_read_u32(CON_Q + 8) == (0 as u32) {
+    if mmio_read_u32(CON_Q + 4) == (0 as u32) {
+      let m: i64 = if n > 24 { 24 } else { n };
+      let k: i64 = 0;
+      while (k + 3) < m {
+        if (str_byte_at(s, k) == 68) && (str_byte_at(s, k + 1) == 73) && (str_byte_at(s, k + 2) == 65) && (str_byte_at(s, k + 3) == 71) { let _ = mmio_write_u32(CON_Q + 8, 1 as u32); }
+        k = k + 1;
+      }
+    }
+    if mmio_read_u32(CON_Q + 8) == (0 as u32) {
+      if n > 0 { let _ = mmio_write_u32(CON_Q + 4, if str_byte_at(s, n - 1) == 10 { 0 as u32 } else { 1 as u32 }); }
+      return 0;
+    }
+  }
+  let i: i64 = 0;
+  while i < n {
+    if str_byte_at(s, i) == 10 {
+      let _ = mmio_write_u32(CON_Q + 8, 0 as u32);
+      let _ = mmio_write_u32(CON_Q + 4, if str_byte_at(s, n - 1) == 10 { 0 as u32 } else { 1 as u32 });
+      return i + 1;
+    }
+    i = i + 1;
+  }
+  return n;
+}
+
 fn uart_putc(c: i64) -> i64 {
+  if !con_verbose_get() {
+    if mmio_read_u32(CON_Q + 8) == (1 as u32) {
+      if c == 10 { let _ = mmio_write_u32(CON_Q + 8, 0 as u32); let _ = mmio_write_u32(CON_Q + 4, 0 as u32); }
+      return 0;
+    }
+  }
+  let _ = mmio_write_u32(CON_Q + 4, if c == 10 { 0 as u32 } else { 1 as u32 });
   // Task #317 follow-up (2026-10-02): checked FIRST, before any real
   // hardware access -- see boot/uart_capture_state.S's own header
   // comment for the full design. Captures the logical byte as-is,
@@ -356,6 +408,8 @@ const UART_DMA_MIN_LEN: i64 = 8;
 const UART_DMA_SCRATCH_CAP: i64 = 512;
 
 fn uart_puts(s: Str) -> i64 {
+  let q0: i64 = con_quiet_start(s, str_len_bytes(s));
+  if q0 >= str_len_bytes(s) { return 0; }
   // 2026-12-01: no dhruva_prio_lock(0) any more. The old version held the
   // highest ceiling while bytes went out on the wire (~87 us each at
   // 115200), blocking every task -- hard-RT included -- for milliseconds
@@ -371,7 +425,7 @@ fn uart_puts(s: Str) -> i64 {
   }
   let n: i64 = str_len_bytes(s);
   if uart_capture_mine() {
-    let ci: i64 = 0;
+    let ci: i64 = q0;
     while ci < n {
       let _ = uart_putc(str_byte_at(s, ci));
       ci = ci + 1;
@@ -379,14 +433,14 @@ fn uart_puts(s: Str) -> i64 {
     return 0;
   }
   if (ui_mode_get() != (0 as u32)) && (route != TTY_ROUTE_UART) {
-    let mi: i64 = 0;
+    let mi: i64 = q0;
     while mi < n {
       let _ = con_putc(str_byte_at(s, mi) as u32);
       mi = mi + 1;
     }
   }
   if route == TTY_ROUTE_HDMI { return 0; }
-  let off: u32 = 0 as u32;
+  let off: u32 = q0 as u32;
   let tries: i64 = 0;
   while ((off as i64) < n) && (tries < UART_TXQ_MAX_WAITS) {
     let next: u32 = con_txq_puts_from(s, off);

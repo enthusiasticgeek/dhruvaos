@@ -62,7 +62,7 @@ def boot(stage0, img, secs):
                 break
             buf += ch
         if stop_after is None:
-            for m in (b"BOOT DIAG: kernel_main entry", b"FATAL, halting"):
+            for m in (b"boot: kernel_main entry", b"FATAL, halting"):
                 i = buf.find(m)
                 if i >= 0:
                     stop_after = i
