@@ -820,12 +820,17 @@ fn dhcp_self_test() -> i64 {
 // arithmetic.
 fn dhcp_renewal_self_test() -> i64 {
   let ok: i64 = 1;
+  let fb: i64 = 0;   // which check failed (bit n = the n-th `ok = 0` here)
   let my_mac: mut ref i64 = dhruva_alloc_bytes(8);
   let _ = netif_get_mac(my_mac);
   let xid: u32 = 0x22334455 as u32;
   let leased_ip: u32 = 0xC0A80165 as u32; // 192.168.1.101
   let server_ip: u32 = 0xC0A80110 as u32; // 192.168.1.16 -- distinct from every other self-test's IPs, avoids any ARP-cache cross-talk
   let lease_time: u32 = 8 as u32; // seconds
+  // ticks per second the way dhcp_client_check_lease derives it (the tick
+  // is 1 kHz since 2026-11-30; this test used to assume 2 ticks/s)
+  let tps: u32 = (1000000 / (scheduler_tick_interval_us() as i64)) as u32;
+  let lease_ticks_all: u32 = lease_time * tps;
   let bcast_ip: u32 = 0xFFFFFFFF as u32;
 
   // Round 22: a known, fixed tick_count baseline -- rather than
@@ -861,48 +866,48 @@ fn dhcp_renewal_self_test() -> i64 {
 
   // A fresh lease (elapsed=0) must not renew early.
   let too_early: i64 = dhcp_client_check_lease(my_mac);
-  if too_early != 0 { ok = 0; }
-  if dhcp_state_get_client_state() != dhcp_state_bound() { ok = 0; }
+  if too_early != 0 { ok = 0; fb = fb | (1 << 0); }
+  if dhcp_state_get_client_state() != dhcp_state_bound() { ok = 0; fb = fb | (1 << 1); }
 
   // Simulate T1 (lease_time/2 seconds = lease_time ticks at this
   // project's 2-ticks/second rate) having elapsed.
-  let _ = scheduler_set_tick_count_test_only(baseline_tick + lease_time + (1 as u32));
+  let _ = scheduler_set_tick_count_test_only(baseline_tick + (lease_ticks_all / (2 as u32)) + (1 as u32));
   let renew_transition: i64 = dhcp_client_check_lease(my_mac);
-  if renew_transition != 1 { ok = 0; }
-  if dhcp_state_get_client_state() != dhcp_state_renewing() { ok = 0; }
+  if renew_transition != 1 { ok = 0; fb = fb | (1 << 2); }
+  if dhcp_state_get_client_state() != dhcp_state_renewing() { ok = 0; fb = fb | (1 << 3); }
 
   // The renewal REQUEST must go out UNICAST to the server's learned
   // MAC (not broadcast), with ciaddr set and options 50/54 both
   // absent, per RFC 2131 s4.3.2.
   let renew_frame: mut ref i64 = dhruva_alloc_bytes(512);
   let renew_len: i64 = netif_recv_frame(renew_frame, 512);
-  if renew_len < 240 { ok = 0; }
+  if renew_len < 240 { ok = 0; fb = fb | (1 << 4); }
   let rmi: i64 = 0;
   while rmi < 6 {
-    if buf_read_byte(renew_frame, rmi as u32) != (0xBB as u32) { ok = 0; }
+    if buf_read_byte(renew_frame, rmi as u32) != (0xBB as u32) { ok = 0; fb = fb | (1 << 5); }
     rmi = rmi + 1;
   }
-  if dhcp_find_option_byte(renew_frame, 42, renew_len - 42, 53 as u32) != (dhcp_msgtype_request() as i64) { ok = 0; }
-  if dhcp_find_option_u32(renew_frame, 42, renew_len - 42, 50 as u32) != (0 as u32) { ok = 0; }
-  if dhcp_get_ciaddr(renew_frame, 42) != leased_ip { ok = 0; }
+  if dhcp_find_option_byte(renew_frame, 42, renew_len - 42, 53 as u32) != (dhcp_msgtype_request() as i64) { ok = 0; fb = fb | (1 << 6); }
+  if dhcp_find_option_u32(renew_frame, 42, renew_len - 42, 50 as u32) != (0 as u32) { ok = 0; fb = fb | (1 << 7); }
+  if dhcp_get_ciaddr(renew_frame, 42) != leased_ip { ok = 0; fb = fb | (1 << 8); }
 
   // Simulate T2 (lease_time*7/8 seconds = lease_time*7/4 ticks) too --
   // measured from the SAME baseline_tick lease_start_tick was set to
   // above (never reset until a fresh ACK arrives, matching real
   // RFC 2131 semantics), so this advances tick_count further forward
   // from baseline_tick, not from wherever the T1 check left it.
-  let t2_ticks_test: u32 = ((lease_time as u32) * (7 as u32)) / (4 as u32);
+  let t2_ticks_test: u32 = (lease_ticks_all * (7 as u32)) / (8 as u32);
   let _ = scheduler_set_tick_count_test_only(baseline_tick + t2_ticks_test + (1 as u32));
   let rebind_transition: i64 = dhcp_client_check_lease(my_mac);
-  if rebind_transition != 1 { ok = 0; }
-  if dhcp_state_get_client_state() != dhcp_state_rebinding() { ok = 0; }
+  if rebind_transition != 1 { ok = 0; fb = fb | (1 << 9); }
+  if dhcp_state_get_client_state() != dhcp_state_rebinding() { ok = 0; fb = fb | (1 << 10); }
 
   let rebind_frame: mut ref i64 = dhruva_alloc_bytes(512);
   let rebind_len: i64 = netif_recv_frame(rebind_frame, 512);
-  if rebind_len < 240 { ok = 0; }
+  if rebind_len < 240 { ok = 0; fb = fb | (1 << 11); }
   let rbi: i64 = 0;
   while rbi < 6 {
-    if buf_read_byte(rebind_frame, rbi as u32) != (0xFF as u32) { ok = 0; } // dst: broadcast this time
+    if buf_read_byte(rebind_frame, rbi as u32) != (0xFF as u32) { ok = 0; fb = fb | (1 << 12); } // dst: broadcast this time
     rbi = rbi + 1;
   }
 
@@ -938,12 +943,12 @@ fn dhcp_renewal_self_test() -> i64 {
   let _ = ipv4_build_header(ack2_frame, 14, ack2_total_len, 17 as u32, server_ip, bcast_ip);
   let ack2_frame_len: i64 = 14 + ack2_total_len;
   let send_status3: i64 = netif_send_frame(ack2_frame, ack2_frame_len);
-  if send_status3 != 0 { ok = 0; }
+  if send_status3 != 0 { ok = 0; fb = fb | (1 << 13); }
 
   let poll3: i64 = dhcp_client_poll(my_mac);
-  if poll3 != 1 { ok = 0; }
-  if dhcp_state_get_client_state() != dhcp_state_bound() { ok = 0; }
-  if dhcp_state_get_lease_time() != lease_time { ok = 0; }
+  if poll3 != 1 { ok = 0; fb = fb | (1 << 14); }
+  if dhcp_state_get_client_state() != dhcp_state_bound() { ok = 0; fb = fb | (1 << 15); }
+  if dhcp_state_get_lease_time() != lease_time { ok = 0; fb = fb | (1 << 16); }
 
   // Finally: full expiry with no response at all while REBINDING must
   // give up the address, matching a NAK's own reset shape. The
@@ -953,19 +958,21 @@ fn dhcp_renewal_self_test() -> i64 {
   // (safe: addition, never subtraction) rather than assuming its
   // value.
   let _ = dhcp_state_set_client_state(dhcp_state_rebinding());
-  let lease_ticks_test: u32 = (lease_time as u32) * (2 as u32);
+  let lease_ticks_test: u32 = lease_ticks_all;
   let refreshed_start: u32 = dhcp_state_get_lease_start_tick();
   let _ = scheduler_set_tick_count_test_only(refreshed_start + lease_ticks_test + (1 as u32));
   let expiry_transition: i64 = dhcp_client_check_lease(my_mac);
-  if expiry_transition != 1 { ok = 0; }
-  if dhcp_state_get_client_state() != dhcp_state_init() { ok = 0; }
-  if dhcp_state_get_leased_ip() != (0 as u32) { ok = 0; }
+  if expiry_transition != 1 { ok = 0; fb = fb | (1 << 17); }
+  if dhcp_state_get_client_state() != dhcp_state_init() { ok = 0; fb = fb | (1 << 18); }
+  if dhcp_state_get_leased_ip() != (0 as u32) { ok = 0; fb = fb | (1 << 19); }
 
   let _ = uart_puts("DHCP: lease renewal (BOUND->RENEWING unicast->REBINDING broadcast->refresh/expiry)");
   if ok == 1 {
     let _ = uart_puts(" (PASS)\n");
   } else {
-    let _ = uart_puts(" (FAIL)\n");
+    let _ = uart_puts(" (FAIL) fail_bits=0x");
+    let _ = uart_put_hex32(fb as u32);
+    let _ = uart_puts("\n");
   }
   return 0;
 }

@@ -38,6 +38,7 @@ TESTS = [
     ("qemu_gpio_test", [], 3.9),
     ("qemu_time_test", [], 3.5),
     ("qemu_dharafs_index_eviction_test", [], 1.1),
+    ("qemu_bootdebug_test", [], 4.0),   # boot debug on + reboot: ~90 early-boot self-tests, none may FAIL
     ("qemu_media_crypto_test", [], 2.6),
     ("qemu_ui_hid_test", [], 1.8),
     ("qemu_console_login_test", [], 1.8),
