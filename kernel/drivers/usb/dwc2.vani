@@ -4833,7 +4833,7 @@ fn dwc2_bt_bulk_out(devaddr: u32, mps: u32, buf: mut ref i64, out_len: i64) -> i
   return 0;
 }
 
-fn dwc2_bt_bulk_in(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len: i64) -> i64 {
+fn dwc2_bt_bulk_in_budget(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len: i64, budget_us: i64) -> i64 {
   if mps == (0 as u32) {
     return 0 - 1;
   }
@@ -4843,7 +4843,7 @@ fn dwc2_bt_bulk_in(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len: i64) 
   let epaddr: u32 = usb_bt_get_bulk_in_epaddr();
   let epnum: u32 = epaddr & (0x0F as u32);
   if usb_sx_route_get(devaddr) != (0 as u32) {
-    let sr: i64 = usb_sx_xfer(devaddr, epnum, 1 as u32, mps, out_buf, want_len, usb_bt_get_bulk_in_toggle(), 50000);
+    let sr: i64 = usb_sx_xfer(devaddr, epnum, 1 as u32, mps, out_buf, want_len, usb_bt_get_bulk_in_toggle(), budget_us);
     let _ = usb_bt_set_bulk_in_toggle(usb_sx_xfer_toggle());
     return sr;
   }
@@ -4884,6 +4884,9 @@ fn dwc2_bt_bulk_in(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len: i64) 
   let _ = usb_bt_set_bulk_in_toggle(next_toggle);
   return actual_len;
 }
+
+// the original blocking form (50 ms of NAK retries) for the legacy bt/ stack
+fn dwc2_bt_bulk_in(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len: i64) -> i64 { return dwc2_bt_bulk_in_budget(devaddr, mps, out_buf, want_len, 50000); }
 
 // Round 66 follow-up: GATT discovery's own PDUs (§3.4.3 Find
 // Information, §3.4.4.3 Read By Type, §3.4.4.9 Read By Group Type) --
@@ -4966,7 +4969,7 @@ fn dwc2_bt_bulk_in(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len: i64) 
 // technique as dwc2_net_bulk_in/dwc2_bt_bulk_in for the returned
 // length -- an HCI event's own length is never known in advance by the
 // caller, same shape as network RX.
-fn dwc2_hci_interrupt_in(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len: i64) -> i64 {
+fn dwc2_hci_interrupt_in_budget(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len: i64, budget_us: i64) -> i64 {
   if mps == (0 as u32) {
     return 0 - 1;
   }
@@ -4978,7 +4981,7 @@ fn dwc2_hci_interrupt_in(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len:
   // 2026-12-01: split route (full-speed dongle behind the hub). Nothing
   // pending = NAK until the 50 ms budget ends -> -1, as the plain path.
   if usb_sx_route_get(devaddr) != (0 as u32) {
-    let sr: i64 = usb_sx_xfer(devaddr, epnum, 1 as u32, mps, out_buf, want_len, usb_bt_get_intr_in_toggle(), 50000);
+    let sr: i64 = usb_sx_xfer(devaddr, epnum, 1 as u32, mps, out_buf, want_len, usb_bt_get_intr_in_toggle(), budget_us);
     let _ = usb_bt_set_intr_in_toggle(usb_sx_xfer_toggle());
     if sr == (0 - 2) {
       // endpoint halted (seen on a BCM20702 after boot): CLEAR_FEATURE
@@ -5028,6 +5031,9 @@ fn dwc2_hci_interrupt_in(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len:
   let _ = usb_bt_set_intr_in_toggle(next_toggle);
   return actual_len;
 }
+
+// the original blocking form (50 ms of NAK retries) for the legacy bt/ stack
+fn dwc2_hci_interrupt_in(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len: i64) -> i64 { return dwc2_hci_interrupt_in_budget(devaddr, mps, out_buf, want_len, 50000); }
 
 // Round 71: USB HID's own interrupt-IN transfer -- identical shape to
 // dwc2_hci_interrupt_in above (same DWC2 channel-programming
@@ -7011,6 +7017,14 @@ fn usb_bt_event_in(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len: i64) 
 fn usb_bt_acl_out(devaddr: u32, mps: u32, buf: mut ref i64, out_len: i64) -> i64 { return dwc2_bt_bulk_out(devaddr, mps, buf, out_len); }
 #[inline]
 fn usb_bt_acl_in(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len: i64) -> i64 { return dwc2_bt_bulk_in(devaddr, mps, out_buf, want_len); }
+// 2026-12-12: non-blocking polls for the BLE host (kernel/bt/host): an IN
+// endpoint with nothing to send NAKs, and through the hub's split
+// transactions the blocking form retried for 50 ms per poll -- holding the
+// USB host controller WiFi shares (SSH median 12 -> 73 ms with only the
+// idle BLE service running). A poll gives up after ~2 ms; the dongle keeps
+// its data until the next poll.
+fn usb_bt_event_poll(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len: i64) -> i64 { return dwc2_hci_interrupt_in_budget(devaddr, mps, out_buf, want_len, 2000); }
+fn usb_bt_acl_poll(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len: i64) -> i64 { return dwc2_bt_bulk_in_budget(devaddr, mps, out_buf, want_len, 2000); }
 #[inline]
 fn usb_hub_port_status(hub_addr: u32, hub_mps: u32, port: u32, out_buf: mut ref i64) -> i64 { return dwc2_hub_get_port_status(hub_addr, hub_mps, port, out_buf); }
 #[inline]
