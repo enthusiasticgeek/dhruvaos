@@ -1,0 +1,136 @@
+// ===================================================================
+// `sbc test` / `sbc bench` (2026-12-13): the Bluetooth SBC codec (kosh
+// package sbc, vendor/sbc) on this board, before A2DP is built on it.
+//
+// test : encodes and decodes 40 frames of the package's integer test
+//        signal (joint stereo 44.1 kHz bitpool 53, then mSBC) and checks
+//        the frame digest against the host build's (same bytes on ARM as
+//        on x86) and the round-trip SNR (> 30 dB SBC, > 25 dB mSBC).
+//        Also a boot-debug self-test.
+// bench: time per frame of encode and decode, and the share of real time
+//        that is (a frame of 44.1 kHz 8x16 is 2902 us of audio, an mSBC
+//        frame 7500 us).
+// The codec state (8 KB per instance) and buffers are locals of the
+// calling task (the shell's stack is 256 KB).
+// ===================================================================
+
+const SBC_GOLDEN_SELF_SBC: i64 = 3826614571;
+const SBC_GOLDEN_SELF_MSBC: i64 = 355614804;
+
+fn sbc_kernel_check(label: Str, rc: i64, res: ref [i64; 4], golden: i64, min_ratio: i64) -> bool {
+  let ok: bool = rc == 0 && res[0] == golden && res[1] > res[2] * min_ratio;
+  let _ = uart_puts("sbc self-test ");
+  let _ = uart_puts(label);
+  let _ = uart_puts(": digest ");
+  let _ = uart_put_i64(res[0]);
+  let _ = uart_puts(if res[0] == golden { " (= host build)" } else { " (DIFFERS from host build)" });
+  let _ = uart_puts(", SNR ratio ");
+  let _ = uart_put_i64(if res[2] > 0 { res[1] / res[2] } else { 0 });
+  let _ = uart_puts(if ok { " (PASS)\n" } else { " (FAIL)\n" });
+  return ok;
+}
+
+fn sbc_kernel_self_test() -> i64 {
+  let enc: [i32; 2048] = [0 as i32; 2048];
+  let dec: [i32; 2048] = [0 as i32; 2048];
+  let pcm: [u8; 512] = [0 as u8; 512];
+  let out: [u8; 512] = [0 as u8; 512];
+  let frame: [u8; 1024] = [0 as u8; 1024];
+  let res: [i64; 4] = [0; 4];
+  let fails: i64 = 0;
+  let r1: i64 = sbc_init(mut ref enc, SBC_ROLE_ENC(), SBC_FREQ_44100(), 16, 8, SBC_MODE_JOINT(), SBC_ALLOC_LOUDNESS(), 53);
+  let r2: i64 = sbc_init(mut ref dec, SBC_ROLE_DEC(), SBC_FREQ_44100(), 16, 8, SBC_MODE_JOINT(), SBC_ALLOC_LOUDNESS(), 53);
+  let rc: i64 = if r1 != 0 { r1 } else { if r2 != 0 { r2 } else {
+    sbc_self_test(mut ref enc, mut ref dec, mut ref pcm, mut ref out, mut ref frame, 40, mut ref res) } };
+  if !sbc_kernel_check("SBC 44.1k joint bp53", rc, ref res, SBC_GOLDEN_SELF_SBC, 1000) { fails = fails + 1; }
+  let m1: i64 = sbc_init_msbc(mut ref enc, SBC_ROLE_ENC());
+  let m2: i64 = sbc_init_msbc(mut ref dec, SBC_ROLE_DEC());
+  res[0] = 0;
+  let rc2: i64 = if m1 != 0 { m1 } else { if m2 != 0 { m2 } else {
+    sbc_self_test(mut ref enc, mut ref dec, mut ref pcm, mut ref out, mut ref frame, 40, mut ref res) } };
+  if !sbc_kernel_check("mSBC", rc2, ref res, SBC_GOLDEN_SELF_MSBC, 300) { fails = fails + 1; }
+  return fails;
+}
+
+// Prints "<us> us/frame, <permille/10>.<x>% of real time".
+fn sbc_bench_report(label: Str, total_us: i64, frames: i64, frame_us: i64) -> i64 {
+  let per: i64 = total_us / frames;
+  let pm: i64 = (total_us * 1000) / (frames * frame_us);     // per mille
+  let _ = uart_puts("sbc bench ");
+  let _ = uart_puts(label);
+  let _ = uart_puts(": ");
+  let _ = uart_put_i64(per);
+  let _ = uart_puts(" us/frame, ");
+  let _ = uart_put_i64(pm / 10);
+  let _ = uart_puts(".");
+  let _ = uart_put_i64(pm % 10);
+  return uart_puts("% of real time\n");
+}
+
+fn sbc_kernel_bench() -> i64 {
+  let enc: [i32; 2048] = [0 as i32; 2048];
+  let dec: [i32; 2048] = [0 as i32; 2048];
+  let pcm: [u8; 512] = [0 as u8; 512];
+  let out: [u8; 512] = [0 as u8; 512];
+  let frame: [u8; 1024] = [0 as u8; 1024];
+  let lcg: [i64; 1] = [1; 1];
+  // 44.1 kHz joint stereo, bitpool 53 (A2DP "high quality"): 345 frames = 1 s
+  let _ = sbc_init(mut ref enc, SBC_ROLE_ENC(), SBC_FREQ_44100(), 16, 8, SBC_MODE_JOINT(), SBC_ALLOC_LOUDNESS(), 53);
+  let _ = sbc_init(mut ref dec, SBC_ROLE_DEC(), SBC_FREQ_44100(), 16, 8, SBC_MODE_JOINT(), SBC_ALLOC_LOUDNESS(), 53);
+  sbc_test_signal(mut ref pcm, 128, 2, 0, mut ref lcg);
+  let n: i64 = 345;
+  let fl: i64 = 0;
+  let t0: u32 = timer_now_us();
+  let i: i64 = 0;
+  while i < n {
+    fl = sbc_encode(mut ref enc, ref pcm, mut ref frame);
+    i = i + 1;
+  }
+  let t1: u32 = timer_now_us();
+  let _ = sbc_bench_report("encode 44.1k stereo bp53", wrapping_sub(t1, t0) as i64, n, 2902);
+  t0 = timer_now_us();
+  i = 0;
+  while i < n {
+    let _ = sbc_decode(mut ref dec, ref frame, fl, mut ref out);
+    i = i + 1;
+  }
+  t1 = timer_now_us();
+  let _ = sbc_bench_report("decode 44.1k stereo bp53", wrapping_sub(t1, t0) as i64, n, 2902);
+  // mSBC: 133 frames = 1 s
+  let _ = sbc_init_msbc(mut ref enc, SBC_ROLE_ENC());
+  let _ = sbc_init_msbc(mut ref dec, SBC_ROLE_DEC());
+  sbc_test_signal(mut ref pcm, 120, 1, 0, mut ref lcg);
+  n = 133;
+  t0 = timer_now_us();
+  i = 0;
+  while i < n {
+    fl = sbc_encode(mut ref enc, ref pcm, mut ref frame);
+    i = i + 1;
+  }
+  t1 = timer_now_us();
+  let _ = sbc_bench_report("encode mSBC 16k mono", wrapping_sub(t1, t0) as i64, n, 7500);
+  t0 = timer_now_us();
+  i = 0;
+  while i < n {
+    let _ = sbc_decode(mut ref dec, ref frame, fl, mut ref out);
+    i = i + 1;
+  }
+  t1 = timer_now_us();
+  let _ = sbc_bench_report("decode mSBC 16k mono", wrapping_sub(t1, t0) as i64, n, 7500);
+  return uart_puts("sbc bench: done\n");
+}
+
+fn sbc_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  let a0: i64 = cmd_end + 1;
+  if a0 < line_len {
+    let a1: i64 = shell_find_space(line_buf, a0, line_len);
+    if shell_word_matches(line_buf, a0, a1, "test") == 1 {
+      let f: i64 = sbc_kernel_self_test();
+      return uart_puts(if f == 0 { "sbc test: PASS\n" } else { "sbc test: FAIL\n" });
+    }
+    if shell_word_matches(line_buf, a0, a1, "bench") == 1 {
+      return sbc_kernel_bench();
+    }
+  }
+  return uart_puts("usage: sbc test|bench   (Bluetooth SBC/mSBC codec check and timing)\n");
+}
