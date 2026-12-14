@@ -50,8 +50,12 @@ def main() -> int:
     q, st = ev.boot(elf, sd)
     cmd = ev.make_cmd(q, st)
     try:
+        # without a device key no secret may reach the card. Since 2026-12-14
+        # empty bond slots are deleted rather than stored as 0-byte encrypted
+        # entries, so saving an empty table succeeds and stores nothing.
         out = cmd("ble bonds save", b"ble bonds:", 60) + cmd("", b"\x00never", 3)
-        check("save failed" in out, "saving bonds refused without a device key")
+        lst = cmd("critconfig list", b"\x00never", 5)
+        check("ble_" not in lst.replace("ble_persist", ""), "no bond secret stored without a device key")
         check(dp.provision(make_qsend(cmd), secret) == 0, "QEMU stand-in device key provisioned")
         cmd("ble bonds persist on", b"persist on", 20)
         out = cmd("ble loop", b" failed)", 300)
@@ -76,6 +80,8 @@ def main() -> int:
         out = cmd("ble bonds save", b"last save status", 60)
         out = cmd("ble bonds load", b"last save status", 60) + cmd("", b"\x00never", 2)
         check("ble bonds: loaded 0" in out, "forget + save clears the card")
+        lst = cmd("critconfig list", b"\x00never", 5)
+        check(not re.search(r"ble_(pk|ok|cc)\d", lst), "forget + save frees the bond slots (no empty entries left)")
     finally:
         q.kill()
         q.wait()
