@@ -20,6 +20,21 @@
 // Not modelled: radio timing, connection-parameter updates, channel
 // selection, packet loss (loss is exercised by the TCP/WiFi path, not
 // here). Events are queued in a fixed ring; overflow is counted.
+//
+// BR/EDR (2026-12-13, A2DP): the same loopback for classic links. An
+// Inquiry finds the controller itself (Extended Inquiry Result with the
+// EIR the host set); Create_Connection to its own address raises
+// Connection Request on the "remote" side, Accept_Connection_Request
+// completes both handles (0x0050 initiator, 0x0051 acceptor).
+// Authentication_Requested asks both hosts for a link key; with a key on
+// both sides and equal keys it succeeds, otherwise Secure Simple Pairing
+// runs as two controllers would run it: IO Capability Request/Response
+// both ways, User Confirmation Request on both sides, then Simple Pairing
+// Complete and the SAME fresh link key notified to both, Authentication
+// Complete to the initiator. A PIN Code Request (legacy) is used when a
+// host has turned SSP off. Set_Connection_Encryption raises Encryption
+// Change on both handles. ACL buffers: a separate BR/EDR pool
+// (Read_Buffer_Size).
 // ===================================================================
 
 const VCTL_QN: i64 = 24;            // ring slots
@@ -56,6 +71,41 @@ fn vctl_st() -> mut ref i64 { return addr_ref(VCTL_ST); }
 fn vctl_get(off: i64) -> u32 { return buf_read_u32_le(vctl_st(), off); }
 fn vctl_set(off: i64, v: u32) -> i64 { return buf_write_u32_le(vctl_st(), off, v); }
 
+// ---- BR/EDR state ---------------------------------------------------------
+const VB_SCAN: i64 = 0;             // Write_Scan_Enable value (bit0 inquiry, bit1 page)
+const VB_CONN: i64 = 4;             // 1 = classic pair exists, 2 = connection request outstanding
+const VB_H_I: i64 = 8;              // initiator handle
+const VB_H_A: i64 = 12;             // acceptor handle
+const VB_SSP: i64 = 16;             // Write_Simple_Pairing_Mode
+const VB_AUTH: i64 = 20;            // auth phase: 0 none, 1 key requests out, 2 SSP io-cap, 3 confirm, 4 PIN
+const VB_KEYS: i64 = 24;            // bit0 initiator replied, bit1 acceptor replied
+const VB_KEY_OK: i64 = 28;          // bit0/bit1: that side had a key
+const VB_CONF: i64 = 32;            // confirmations: bit0 initiator, bit1 acceptor; bit2/3 negative
+const VB_ENC: i64 = 36;             // 1 = classic link encrypted
+const VB_EIR_LEN: i64 = 40;
+const VB_KEY_I: i64 = 44;           // 16 bytes: initiator side's key reply
+const VB_KEY_A: i64 = 60;           // 16 bytes: acceptor side's key reply
+const VB_NEWKEY: i64 = 76;          // 16 bytes: key made by pairing
+const VB_COD: i64 = 92;             // 3 bytes class of device
+const VB_PIN: i64 = 96;             // 16 bytes PIN (initiator's), +112 length
+const VB_PIN_LEN: i64 = 112;
+const VB_PINS: i64 = 116;           // bit0/bit1: side replied with a PIN; bit2 mismatch
+const VB_EIR: i64 = 120;            // 240 bytes EIR set by the host
+static VCTL_BR: [u8; 368];
+static VCTL_DISCARD: [u8; 272];       // events built while the ring is full land here
+fn vb_get(o: i64) -> u32 { return mmio_read_u32(VCTL_BR + o); }
+fn vb_set(o: i64, v: u32) -> i64 { return mmio_write_u32(VCTL_BR + o, v); }
+fn vb_ref(o: i64) -> mut ref i64 { return addr_ref(VCTL_BR + o); }
+fn vctl_br_reset() -> i64 {
+  let i: i64 = 0;
+  while i < 368 { let _ = mmio_write_u8(VCTL_BR + i, 0 as u8); i = i + 1; }
+  let _ = vb_set(VB_H_I, 0x0050 as u32);
+  return vb_set(VB_H_A, 0x0051 as u32);
+}
+fn vctl_br_handle(h: u32) -> bool {
+  return (vb_get(VB_CONN) == (1 as u32)) && ((h == vb_get(VB_H_I)) || (h == vb_get(VB_H_A)));
+}
+
 fn vctl_reset_state() -> i64 {
   let st: mut ref i64 = vctl_st();
   let i: i64 = 0;
@@ -69,7 +119,7 @@ fn vctl_reset_state() -> i64 {
   let _ = buf_write_byte(st, (VC_ADDR + 5) as u32, 0xC4 as u32);
   let _ = vctl_set(VC_H_C, 0x0040 as u32);
   let _ = vctl_set(VC_H_P, 0x0041 as u32);
-  return 0;
+  return vctl_br_reset();
 }
 
 // ---- event/ACL ring ---------------------------------------------------
@@ -261,6 +311,10 @@ fn vctl_drop_pair(reason_c: u32, reason_p: u32) -> i64 {
 fn vctl_other(h: u32) -> u32 {
   if h == vctl_get(VC_H_C) { return vctl_get(VC_H_P); }
   if h == vctl_get(VC_H_P) { return vctl_get(VC_H_C); }
+  if vb_get(VB_CONN) == (1 as u32) {
+    if h == vb_get(VB_H_I) { return vb_get(VB_H_A); }
+    if h == vb_get(VB_H_A) { return vb_get(VB_H_I); }
+  }
   return 0xFFFF as u32;
 }
 
@@ -296,6 +350,8 @@ fn vctl_cmd(p: mut ref i64, n: i64) -> i64 {
     let _ = vctl_reset_state();
     return vctl_ev_cc0(op, 0 as u32);
   }
+  let br: i64 = vctl_br_cmd(op, p, n);
+  if br != (0 - 2) { return br; }
   if op == (0x2005 as u32) {                    // LE_Set_Random_Address
     let i5: i64 = 0;
     while i5 < 6 { let _ = buf_write_byte(st, (VC_RAND + i5) as u32, buf_read_byte(p, (3 + i5) as u32)); i5 = i5 + 1; }
@@ -399,6 +455,14 @@ fn vctl_cmd(p: mut ref i64, n: i64) -> i64 {
   if op == (0x0406 as u32) {                    // Disconnect
     let h: u32 = buf_read_u16_le(p, 3) & (0x0FFF as u32);
     let reason: u32 = buf_read_byte(p, 5 as u32);
+    if vctl_br_handle(h) {
+      let _ = vctl_ev_cs(op, 0 as u32);
+      let _ = vb_set(VB_CONN, 0 as u32);
+      let _ = vb_set(VB_ENC, 0 as u32);
+      let _ = vb_set(VB_AUTH, 0 as u32);
+      let _ = vctl_ev_disconn(h, 0x16 as u32);
+      return vctl_ev_disconn(vctl_other_br(h), reason);
+    }
     if (vctl_get(VC_CONNECTED) != (1 as u32)) || (vctl_other(h) == (0xFFFF as u32)) { return vctl_ev_cs(op, 0x02 as u32); }
     let _ = vctl_ev_cs(op, 0 as u32);
     // the initiator sees "local host terminated", the peer the given reason
@@ -454,7 +518,7 @@ fn vctl_acl(p: mut ref i64, n: i64) -> i64 {
   let pb: u32 = (hf >> (12 as u32)) & (3 as u32);
   let dl: i64 = buf_read_u16_le(p, 2) as i64;
   if (dl + 4) > n { return 0 - 1; }
-  if vctl_get(VC_CONNECTED) != (1 as u32) { return 0 - 1; }
+  if (vctl_get(VC_CONNECTED) != (1 as u32)) && !vctl_br_handle(h) { return 0 - 1; }
   let dst_h: u32 = vctl_other(h);
   if dst_h == (0xFFFF as u32) { return 0 - 1; }
   let d: i64 = vctl_q_begin(2 as u32, 4 + dl);
@@ -473,3 +537,337 @@ fn vctl_acl(p: mut ref i64, n: i64) -> i64 {
 
 fn vctl_drops() -> u32 { return vctl_get(VC_DROPS); }
 fn vctl_acl_forwarded() -> u32 { return vctl_get(VC_ACL_FWD); }
+
+// ===================================================================
+// BR/EDR model (see the header)
+// ===================================================================
+fn vctl_other_br(h: u32) -> u32 { return if h == vb_get(VB_H_I) { vb_get(VB_H_A) } else { vb_get(VB_H_I) }; }
+
+// event with a 6-byte address right after the header (+ extra bytes)
+fn vctl_ev_addr(code: u32, plen: i64) -> mut ref i64 {
+  let d: i64 = vctl_q_begin(1 as u32, 2 + plen);
+  if d == 0 { return addr_ref(VCTL_DISCARD); }               // queue full (counted): build into a sink
+  let b: mut ref i64 = addr_ref(d);
+  let _ = buf_write_byte(b, 0 as u32, code);
+  let _ = buf_write_byte(b, 1 as u32, plen as u32);
+  return b;
+}
+fn vctl_put_own(b: mut ref i64, off: i64) -> i64 {
+  let st: mut ref i64 = vctl_st();
+  let i: i64 = 0;
+  while i < 6 { let _ = buf_write_byte(b, (off + i) as u32, buf_read_byte(st, (VC_ADDR + i) as u32)); i = i + 1; }
+  return 0;
+}
+fn vctl_is_own(p: mut ref i64, off: i64) -> bool {
+  let st: mut ref i64 = vctl_st();
+  let i: i64 = 0;
+  while i < 6 {
+    if buf_read_byte(p, (off + i) as u32) != buf_read_byte(st, (VC_ADDR + i) as u32) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+// address-only events: Link Key Request (0x17), IO Capability Request
+// (0x31), PIN Code Request (0x16)
+fn vctl_ev_addr_only(code: u32) -> i64 {
+  let b: mut ref i64 = vctl_ev_addr(code, 6);
+  let _ = vctl_put_own(b, 2);
+  return vctl_q_commit();
+}
+fn vctl_ev_conn_complete_br(status: u32, handle: u32) -> i64 {
+  let b: mut ref i64 = vctl_ev_addr(0x03 as u32, 11);
+  let _ = buf_write_byte(b, 2 as u32, status);
+  let _ = buf_write_u16_le(b, 3, handle);
+  let _ = vctl_put_own(b, 5);
+  let _ = buf_write_byte(b, 11 as u32, 1 as u32);              // ACL link
+  let _ = buf_write_byte(b, 12 as u32, 0 as u32);              // encryption off
+  return vctl_q_commit();
+}
+fn vctl_ev_auth_complete(status: u32, handle: u32) -> i64 {
+  let b: mut ref i64 = vctl_ev_addr(0x06 as u32, 3);
+  let _ = buf_write_byte(b, 2 as u32, status);
+  let _ = buf_write_u16_le(b, 3, handle);
+  return vctl_q_commit();
+}
+// IO Capability Response (0x32): the other side's capabilities
+fn vctl_ev_io_rsp(io: u32, authreq: u32) -> i64 {
+  let b: mut ref i64 = vctl_ev_addr(0x32 as u32, 9);
+  let _ = vctl_put_own(b, 2);
+  let _ = buf_write_byte(b, 8 as u32, io);
+  let _ = buf_write_byte(b, 9 as u32, 0 as u32);
+  let _ = buf_write_byte(b, 10 as u32, authreq);
+  return vctl_q_commit();
+}
+fn vctl_ev_user_confirm(value: u32) -> i64 {
+  let b: mut ref i64 = vctl_ev_addr(0x33 as u32, 10);
+  let _ = vctl_put_own(b, 2);
+  let _ = buf_write_u32_le(b, 8, value);
+  return vctl_q_commit();
+}
+fn vctl_ev_sp_complete(status: u32) -> i64 {
+  let b: mut ref i64 = vctl_ev_addr(0x36 as u32, 7);
+  let _ = buf_write_byte(b, 2 as u32, status);
+  let _ = vctl_put_own(b, 3);
+  return vctl_q_commit();
+}
+fn vctl_ev_link_key_notify(key_off: i64, ktype: u32) -> i64 {
+  let b: mut ref i64 = vctl_ev_addr(0x18 as u32, 23);
+  let _ = vctl_put_own(b, 2);
+  let i: i64 = 0;
+  while i < 16 { let _ = buf_write_byte(b, (8 + i) as u32, mmio_read_u8(VCTL_BR + key_off + i) as u32); i = i + 1; }
+  let _ = buf_write_byte(b, 24 as u32, ktype);
+  return vctl_q_commit();
+}
+// Command Complete with status + BD_ADDR (the *_Reply commands)
+fn vctl_cc_addr(op: u32) -> i64 {
+  let r: mut ref i64 = addr_ref(VCTL_TMP);
+  let _ = vctl_put_own(r, 0);
+  return vctl_ev_cc(op, 0 as u32, r, 6);
+}
+// the two key replies are in: success with equal keys, else pair
+fn vctl_br_keys_done() -> i64 {
+  if vb_get(VB_KEYS) != (3 as u32) { return 0; }
+  let _ = vb_set(VB_KEYS, 0 as u32);
+  if vb_get(VB_KEY_OK) == (3 as u32) {
+    let same: bool = true;
+    let i: i64 = 0;
+    while i < 16 {
+      if mmio_read_u8(VCTL_BR + VB_KEY_I + i) != mmio_read_u8(VCTL_BR + VB_KEY_A + i) { same = false; }
+      i = i + 1;
+    }
+    let _ = vb_set(VB_AUTH, 0 as u32);
+    return vctl_ev_auth_complete(if same { 0 as u32 } else { 0x05 as u32 }, vb_get(VB_H_I));   // 0x05 Authentication Failure
+  }
+  if vb_get(VB_SSP) == (1 as u32) {
+    let _ = vb_set(VB_AUTH, 2 as u32);
+    return vctl_ev_addr_only(0x31 as u32);                       // IO Capability Request (initiator)
+  }
+  let _ = vb_set(VB_AUTH, 4 as u32);
+  let _ = vb_set(VB_PINS, 0 as u32);
+  let _ = vctl_ev_addr_only(0x16 as u32);                        // PIN Code Request, both sides
+  return vctl_ev_addr_only(0x16 as u32);
+}
+// pairing produced a key: both sides get it, the initiator Auth Complete
+fn vctl_br_paired(ktype: u32) -> i64 {
+  let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), vb_ref(VB_NEWKEY), 16);
+  let _ = vb_set(VB_AUTH, 0 as u32);
+  if ktype != (0 as u32) {
+    let _ = vctl_ev_sp_complete(0 as u32);
+    let _ = vctl_ev_sp_complete(0 as u32);
+  }
+  let _ = vctl_ev_link_key_notify(VB_NEWKEY, ktype);
+  let _ = vctl_ev_link_key_notify(VB_NEWKEY, ktype);
+  return vctl_ev_auth_complete(0 as u32, vb_get(VB_H_I));
+}
+
+// BR/EDR commands; -2 = not one of them
+fn vctl_br_cmd(op: u32, p: mut ref i64, n: i64) -> i64 {
+  let r: mut ref i64 = addr_ref(VCTL_TMP);
+  if (op == (0x0C24 as u32)) && (n >= 6) {                       // Write_Class_Of_Device
+    let _ = mmio_write_u8(VCTL_BR + VB_COD, buf_read_byte(p, 3 as u32) as u8);
+    let _ = mmio_write_u8(VCTL_BR + VB_COD + 1, buf_read_byte(p, 4 as u32) as u8);
+    let _ = mmio_write_u8(VCTL_BR + VB_COD + 2, buf_read_byte(p, 5 as u32) as u8);
+    return vctl_ev_cc0(op, 0 as u32);
+  }
+  if op == (0x0C1A as u32) {                                     // Write_Scan_Enable
+    let _ = vb_set(VB_SCAN, buf_read_byte(p, 3 as u32));
+    return vctl_ev_cc0(op, 0 as u32);
+  }
+  if op == (0x0C56 as u32) {                                     // Write_Simple_Pairing_Mode
+    let _ = vb_set(VB_SSP, buf_read_byte(p, 3 as u32));
+    return vctl_ev_cc0(op, 0 as u32);
+  }
+  if (op == (0x0C13 as u32)) || (op == (0x0C45 as u32)) || (op == (0x0C18 as u32)) || (op == (0x0C16 as u32)) || (op == (0x080F as u32)) || (op == (0x0C33 as u32)) {
+    return vctl_ev_cc0(op, 0 as u32);                            // local name, inquiry mode, page/conn-accept timeouts, link policy
+  }
+  if op == (0x0C52 as u32) {                                     // Write_Extended_Inquiry_Response
+    let m: i64 = if n - 4 > 240 { 240 } else { n - 4 };
+    let i: i64 = 0;
+    while i < m { let _ = mmio_write_u8(VCTL_BR + VB_EIR + i, buf_read_byte(p, (4 + i) as u32) as u8); i = i + 1; }
+    let _ = vb_set(VB_EIR_LEN, m as u32);
+    return vctl_ev_cc0(op, 0 as u32);
+  }
+  if op == (0x1005 as u32) {                                     // Read_Buffer_Size
+    let small: bool = mmio_read_u32(VCTL_SMALL) == (1 as u32);
+    let _ = buf_write_u16_le(r, 0, if small { 27 as u32 } else { 1021 as u32 });
+    let _ = buf_write_byte(r, 2 as u32, 64 as u32);
+    let _ = buf_write_u16_le(r, 3, if small { 2 as u32 } else { 8 as u32 });
+    let _ = buf_write_u16_le(r, 5, 0 as u32);
+    return vctl_ev_cc(op, 0 as u32, r, 7);
+  }
+  if op == (0x0401 as u32) {                                     // Inquiry
+    let _ = vctl_ev_cs(op, 0 as u32);
+    if (vb_get(VB_SCAN) & (1 as u32)) != (0 as u32) {
+      // Extended Inquiry Result: ourselves
+      let b: mut ref i64 = vctl_ev_addr(0x2F as u32, 255);
+      let _ = buf_write_byte(b, 2 as u32, 1 as u32);
+      let _ = vctl_put_own(b, 3);
+      let _ = buf_write_byte(b, 9 as u32, 1 as u32);             // page scan repetition mode R1
+      let _ = buf_write_byte(b, 10 as u32, 0 as u32);
+      let _ = buf_write_byte(b, 11 as u32, mmio_read_u8(VCTL_BR + VB_COD) as u32);
+      let _ = buf_write_byte(b, 12 as u32, mmio_read_u8(VCTL_BR + VB_COD + 1) as u32);
+      let _ = buf_write_byte(b, 13 as u32, mmio_read_u8(VCTL_BR + VB_COD + 2) as u32);
+      let _ = buf_write_u16_le(b, 14, 0 as u32);
+      let _ = buf_write_byte(b, 16 as u32, 0xD8 as u32);         // RSSI -40
+      let i: i64 = 0;
+      while i < 240 { let _ = buf_write_byte(b, (17 + i) as u32, mmio_read_u8(VCTL_BR + VB_EIR + i) as u32); i = i + 1; }
+      let _ = vctl_q_commit();
+    }
+    let c: mut ref i64 = vctl_ev_addr(0x01 as u32, 1);           // Inquiry Complete
+    let _ = buf_write_byte(c, 2 as u32, 0 as u32);
+    return vctl_q_commit();
+  }
+  if op == (0x0402 as u32) { return vctl_ev_cc0(op, 0 as u32); }   // Inquiry_Cancel
+  if op == (0x0419 as u32) {                                     // Remote_Name_Request
+    let _ = vctl_ev_cs(op, 0 as u32);
+    let b: mut ref i64 = vctl_ev_addr(0x07 as u32, 255);
+    let own: bool = vctl_is_own(p, 3);
+    let _ = buf_write_byte(b, 2 as u32, if own { 0 as u32 } else { 0x04 as u32 });   // Page Timeout
+    let i: i64 = 0;
+    while i < 6 { let _ = buf_write_byte(b, (3 + i) as u32, buf_read_byte(p, (3 + i) as u32)); i = i + 1; }
+    // the name is the EIR's Complete Local Name (type 0x09) if present
+    let k: i64 = 0;
+    while k < 248 { let _ = buf_write_byte(b, (9 + k) as u32, 0 as u32); k = k + 1; }
+    let off: i64 = 0;
+    let el: i64 = vb_get(VB_EIR_LEN) as i64;
+    while own && (off + 1 < el) {
+      let l: i64 = mmio_read_u8(VCTL_BR + VB_EIR + off) as i64;
+      if l == 0 { off = el; } else {
+        if (mmio_read_u8(VCTL_BR + VB_EIR + off + 1) as i64) == 9 {
+          let j: i64 = 0;
+          while (j < l - 1) && (j < 247) { let _ = buf_write_byte(b, (9 + j) as u32, mmio_read_u8(VCTL_BR + VB_EIR + off + 2 + j) as u32); j = j + 1; }
+        }
+        off = off + l + 1;
+      }
+    }
+    return vctl_q_commit();
+  }
+  if op == (0x0405 as u32) {                                     // Create_Connection
+    if vb_get(VB_CONN) != (0 as u32) { return vctl_ev_cs(op, 0x0C as u32); }
+    let _ = vctl_ev_cs(op, 0 as u32);
+    if !vctl_is_own(p, 3) || ((vb_get(VB_SCAN) & (2 as u32)) == (0 as u32)) {
+      return vctl_ev_conn_complete_br(0x04 as u32, 0 as u32);    // Page Timeout
+    }
+    let _ = vb_set(VB_CONN, 2 as u32);
+    let b: mut ref i64 = vctl_ev_addr(0x04 as u32, 10);          // Connection Request (acceptor side)
+    let _ = vctl_put_own(b, 2);
+    let _ = buf_write_byte(b, 8 as u32, mmio_read_u8(VCTL_BR + VB_COD) as u32);
+    let _ = buf_write_byte(b, 9 as u32, mmio_read_u8(VCTL_BR + VB_COD + 1) as u32);
+    let _ = buf_write_byte(b, 10 as u32, mmio_read_u8(VCTL_BR + VB_COD + 2) as u32);
+    let _ = buf_write_byte(b, 11 as u32, 1 as u32);
+    return vctl_q_commit();
+  }
+  if (op == (0x0409 as u32)) || (op == (0x040A as u32)) {        // Accept / Reject_Connection_Request
+    if vb_get(VB_CONN) != (2 as u32) { return vctl_ev_cs(op, 0x0C as u32); }
+    let _ = vctl_ev_cs(op, 0 as u32);
+    if op == (0x040A as u32) {
+      let _ = vb_set(VB_CONN, 0 as u32);
+      return vctl_ev_conn_complete_br(buf_read_byte(p, (3 + 6) as u32), 0 as u32);
+    }
+    let _ = vb_set(VB_CONN, 1 as u32);
+    let _ = vb_set(VB_ENC, 0 as u32);
+    let _ = vctl_ev_conn_complete_br(0 as u32, vb_get(VB_H_A));
+    return vctl_ev_conn_complete_br(0 as u32, vb_get(VB_H_I));
+  }
+  if op == (0x0411 as u32) {                                     // Authentication_Requested
+    let h: u32 = buf_read_u16_le(p, 3) & (0x0FFF as u32);
+    if !vctl_br_handle(h) || (h != vb_get(VB_H_I)) { return vctl_ev_cs(op, 0x0C as u32); }
+    let _ = vctl_ev_cs(op, 0 as u32);
+    let _ = vb_set(VB_AUTH, 1 as u32);
+    let _ = vb_set(VB_KEYS, 0 as u32);
+    let _ = vb_set(VB_KEY_OK, 0 as u32);
+    let _ = vctl_ev_addr_only(0x17 as u32);                       // Link Key Request: initiator side ...
+    return vctl_ev_addr_only(0x17 as u32);                        // ... and acceptor side
+  }
+  if (op == (0x040B as u32)) || (op == (0x040C as u32)) {        // Link_Key_Request (Negative) Reply
+    let _ = vctl_cc_addr(op);
+    if vb_get(VB_AUTH) != (1 as u32) { return 0; }
+    // replies come in order: the first is the initiator's, the second the acceptor's
+    let side: u32 = if (vb_get(VB_KEYS) & (1 as u32)) == (0 as u32) { 1 as u32 } else { 2 as u32 };
+    let _ = vb_set(VB_KEYS, vb_get(VB_KEYS) | side);
+    if op == (0x040B as u32) {
+      let _ = vb_set(VB_KEY_OK, vb_get(VB_KEY_OK) | side);
+      let ko: i64 = if side == (1 as u32) { VB_KEY_I } else { VB_KEY_A };
+      let i: i64 = 0;
+      while i < 16 { let _ = mmio_write_u8(VCTL_BR + ko + i, buf_read_byte(p, (3 + 6 + i) as u32) as u8); i = i + 1; }
+    }
+    return vctl_br_keys_done();
+  }
+  if (op == (0x042B as u32)) || (op == (0x0434 as u32)) {        // IO_Capability_Request (Negative) Reply
+    let _ = vctl_cc_addr(op);
+    if vb_get(VB_AUTH) != (2 as u32) { return 0; }
+    if op == (0x0434 as u32) {
+      let _ = vb_set(VB_AUTH, 0 as u32);
+      let _ = vctl_ev_sp_complete(0x05 as u32);
+      return vctl_ev_auth_complete(0x05 as u32, vb_get(VB_H_I));
+    }
+    let io: u32 = buf_read_byte(p, (3 + 6) as u32);
+    let ar: u32 = buf_read_byte(p, (3 + 8) as u32);
+    let _ = vctl_ev_io_rsp(io, ar);                                // the other side learns ours
+    let done: u32 = vb_get(VB_KEYS) + (1 as u32);                  // count the two io-cap replies here
+    let _ = vb_set(VB_KEYS, done);
+    if done == (1 as u32) { return vctl_ev_addr_only(0x31 as u32); }   // now the acceptor's request
+    let _ = vb_set(VB_KEYS, 0 as u32);
+    let _ = vb_set(VB_AUTH, 3 as u32);
+    let _ = vb_set(VB_CONF, 0 as u32);
+    let _ = vctl_ev_user_confirm(123456 as u32);
+    return vctl_ev_user_confirm(123456 as u32);
+  }
+  if (op == (0x042C as u32)) || (op == (0x042D as u32)) {        // User_Confirmation_Request (Negative) Reply
+    let _ = vctl_cc_addr(op);
+    if vb_get(VB_AUTH) != (3 as u32) { return 0; }
+    let c: u32 = vb_get(VB_CONF);
+    let side: u32 = if (c & (1 as u32)) == (0 as u32) { 1 as u32 } else { 2 as u32 };
+    let neg: u32 = if op == (0x042D as u32) { side << (2 as u32) } else { 0 as u32 };
+    let _ = vb_set(VB_CONF, c | side | neg);
+    if (vb_get(VB_CONF) & (3 as u32)) != (3 as u32) { return 0; }
+    if (vb_get(VB_CONF) & (12 as u32)) != (0 as u32) {
+      let _ = vb_set(VB_AUTH, 0 as u32);
+      let _ = vctl_ev_sp_complete(0x05 as u32);
+      let _ = vctl_ev_sp_complete(0x05 as u32);
+      return vctl_ev_auth_complete(0x05 as u32, vb_get(VB_H_I));
+    }
+    return vctl_br_paired(4 as u32);                               // unauthenticated P-192 combination key
+  }
+  if (op == (0x040D as u32)) || (op == (0x040E as u32)) {        // PIN_Code_Request (Negative) Reply
+    let _ = vctl_cc_addr(op);
+    if vb_get(VB_AUTH) != (4 as u32) { return 0; }
+    let pins: u32 = vb_get(VB_PINS);
+    let side: u32 = if (pins & (1 as u32)) == (0 as u32) { 1 as u32 } else { 2 as u32 };
+    if op == (0x040E as u32) {
+      let _ = vb_set(VB_AUTH, 0 as u32);
+      return vctl_ev_auth_complete(0x06 as u32, vb_get(VB_H_I));   // PIN or Key Missing
+    }
+    let pl: u32 = buf_read_byte(p, (3 + 6) as u32);
+    if side == (1 as u32) {
+      let _ = vb_set(VB_PIN_LEN, pl);
+      let i: i64 = 0;
+      while i < 16 { let _ = mmio_write_u8(VCTL_BR + VB_PIN + i, buf_read_byte(p, (3 + 7 + i) as u32) as u8); i = i + 1; }
+    } else {
+      let same: bool = pl == vb_get(VB_PIN_LEN);
+      let i: i64 = 0;
+      while i < (pl as i64) {
+        if (mmio_read_u8(VCTL_BR + VB_PIN + i) as u32) != buf_read_byte(p, (3 + 7 + i) as u32) { same = false; }
+        i = i + 1;
+      }
+      if !same { let _ = vb_set(VB_PINS, pins | (4 as u32)); }
+    }
+    let _ = vb_set(VB_PINS, vb_get(VB_PINS) | side);
+    if (vb_get(VB_PINS) & (3 as u32)) != (3 as u32) { return 0; }
+    if (vb_get(VB_PINS) & (4 as u32)) != (0 as u32) {
+      let _ = vb_set(VB_AUTH, 0 as u32);
+      return vctl_ev_auth_complete(0x05 as u32, vb_get(VB_H_I));
+    }
+    return vctl_br_paired(0 as u32);                               // combination key from the PIN
+  }
+  if op == (0x0413 as u32) {                                     // Set_Connection_Encryption
+    let h: u32 = buf_read_u16_le(p, 3) & (0x0FFF as u32);
+    if !vctl_br_handle(h) { return vctl_ev_cs(op, 0x02 as u32); }
+    let _ = vctl_ev_cs(op, 0 as u32);
+    let on: u32 = buf_read_byte(p, 5 as u32);
+    let _ = vb_set(VB_ENC, on);
+    let _ = vctl_ev_enc_change(0 as u32, h, on);
+    return vctl_ev_enc_change(0 as u32, vctl_other_br(h), on);
+  }
+  return 0 - 2;
+}

@@ -52,6 +52,10 @@ const BS_CONN_OWN_TYPE: i64 = 152;  // own address type we connect with
 const BS_RAND_ADDR: i64 = 156;      // 6 bytes, the random address set in the controller
 const BS_LE_HOST: i64 = 164;        // status of Write_LE_Host_Supported at init (0 = accepted)
 const BS_TRACE: i64 = 168;          // 1 = print every L2CAP frame in/out (`ble trace on|off`)
+const BS_BR_ACL_MAX: i64 = 172;     // BR/EDR ACL data length we send per packet (Read_Buffer_Size, capped)
+const BS_BR_MAXPKT: i64 = 176;
+const BS_BR_CREDITS: i64 = 180;
+const BS_LE_SHARED: i64 = 184;      // 1 = LE has no own buffers: it uses the BR/EDR pool
 static BTH_ST: [u8; 192];
 
 static BTH_CONN: [u8; 4608];        // BTH_MAX_CONN * BTH_CONN_SZ
@@ -80,7 +84,10 @@ const BC_CCCD: i64 = 240;           // 16 CCCD slots x u16 (server, per connecti
 const BC_RX_BUF: i64 = 272;         // reassembly buffer, 260 bytes
 const BC_RSP_BUF: i64 = 536;        // ATT client response, 232 bytes
 const BC_SC: i64 = 768;             // LE Secure Connections state, 256 bytes (bth_smp.vani)
-const BC_PRIV: i64 = 1024;          // privacy: +0 peer IRK (16), +16 peer identity type, +17 identity addr (6), +24 own addr type used, +25 own addr (6)
+const BC_PRIV: i64 = 1024;
+const BC_LINK: i64 = 1056;          // 0 LE, 1 BR/EDR (classic) -- 2026-12-13
+const BC_BR_AUTH: i64 = 1060;       // classic: 0 none, 1 authenticated, 2 failed
+const BC_BR_AUTH_STATUS: i64 = 1064;          // privacy: +0 peer IRK (16), +16 peer identity type, +17 identity addr (6), +24 own addr type used, +25 own addr (6)
 const BTH_L2_MAX: i64 = 260;        // largest L2CAP frame we reassemble (header + 256)
 const BTH_RSP_MAX: i64 = 232;
 
@@ -102,6 +109,7 @@ fn bth_conn_priv_ref(ci: i64) -> mut ref i64 { return addr_ref(bth_conn_base(ci)
 fn bth_conn_own_type(ci: i64) -> u32 { return buf_read_byte(bth_conn_priv_ref(ci), 24 as u32); }
 fn bth_conn_own_ref(ci: i64) -> mut ref i64 { return addr_ref(bth_conn_base(ci) + BC_PRIV + 25); }
 
+fn bth_conn_is_br(ci: i64) -> bool { return bth_cget(ci, BC_LINK) == (1 as u32); }
 fn bth_conn_used(ci: i64) -> bool { return (ci >= 0) && (ci < BTH_MAX_CONN) && (bth_cget(ci, BC_USED) == (1 as u32)); }
 fn bth_conn_handle(ci: i64) -> u32 { return bth_cget(ci, BC_HANDLE); }
 fn bth_conn_role(ci: i64) -> u32 { return bth_cget(ci, BC_ROLE); }
@@ -176,11 +184,65 @@ fn bth_tp_rx() -> i64 { return bth_tp_rx_into(addr_ref(BTH_RXPKT), addr_ref(BTH_
 fn bth_tp_rx_into(out: mut ref i64, kind: mut ref i64) -> i64 {
   if bth_tp() == BTH_TP_VIRT { return vctl_rx(out, 264, kind); }
   if bth_tp() == BTH_TP_USB {
-    let devaddr: u32 = ble_radio_get_devaddr();
-    let en: i64 = usb_bt_event_poll(devaddr, ble_radio_get_mps_intr_in(), out, 64);
+    let en: i64 = bth_usb_next(true, out);
     if en > 0 { let _ = buf_write_u32_le(kind, 0, 1 as u32); return en; }
-    let an: i64 = usb_bt_acl_poll(devaddr, ble_radio_get_mps_ctrl(), out, 64);
+    let an: i64 = bth_usb_next(false, out);
     if an > 0 { let _ = buf_write_u32_le(kind, 0, 2 as u32); return an; }
+  }
+  return 0;
+}
+
+// 2026-12-13: the USB endpoints as byte streams (what Linux btusb does).
+// A split transfer through the hub stops at a short packet, its byte
+// limit or its NAK budget, so one read could return part of an HCI packet
+// (and an exact multiple of the endpoint size ran on into the next one).
+// Classic events (up to 257 bytes) and A2DP media frames hit this; LE's
+// small packets never did. Each poll now moves ONE USB packet into a
+// per-endpoint buffer, and an HCI packet is handed out once the length in
+// its header is complete.
+static BTH_USB_EV: [u8; 336];      // +0 held bytes u32, +8 data (<= 2 + 255 + one packet)
+static BTH_USB_ACL: [u8; 344];     // +0 held, +8 data (<= 4 + 264 + one packet)
+static BTH_USB_PKT: [u8; 64];
+static BTH_USB_ERR: [u8; 4];        // desynchronised streams reset
+fn bth_usb_reset_streams() -> i64 {
+  let _ = mmio_write_u32(BTH_USB_EV, 0 as u32);
+  return mmio_write_u32(BTH_USB_ACL, 0 as u32);
+}
+fn bth_usb_next(ev: bool, out: mut ref i64) -> i64 {
+  let base: i64 = if ev { BTH_USB_EV } else { BTH_USB_ACL };
+  let cap: i64 = if ev { 328 } else { 336 };
+  let hdr: i64 = if ev { 2 } else { 4 };
+  let devaddr: u32 = ble_radio_get_devaddr();
+  let mps: u32 = if ev { ble_radio_get_mps_intr_in() } else { ble_radio_get_mps_ctrl() };
+  let m: i64 = if (mps as i64) > 64 { 64 } else { mps as i64 };
+  let tries: i64 = 0;
+  while tries < 24 {
+    let held: i64 = mmio_read_u32(base) as i64;
+    let d: mut ref i64 = addr_ref(base + 8);
+    if held >= hdr {
+      let need: i64 = hdr + (if ev { buf_read_byte(d, 1 as u32) as i64 } else { buf_read_u16_le(d, 2) as i64 });
+      if need > 264 + hdr {                                      // not a packet we accept: resynchronise
+        let _ = mmio_write_u32(BTH_USB_ERR, mmio_read_u32(BTH_USB_ERR) + (1 as u32));
+        let _ = mmio_write_u32(base, 0 as u32);
+        return 0;
+      }
+      if held >= need {
+        let i: i64 = 0;
+        while i < need { let _ = buf_write_byte(out, i as u32, buf_read_byte(d, i as u32)); i = i + 1; }
+        let j: i64 = 0;
+        while j < held - need { let _ = buf_write_byte(d, j as u32, buf_read_byte(d, (need + j) as u32)); j = j + 1; }
+        let _ = mmio_write_u32(base, (held - need) as u32);
+        return need;
+      }
+    }
+    let pk: mut ref i64 = addr_ref(BTH_USB_PKT);
+    let r: i64 = if ev { usb_bt_event_poll(devaddr, mps, pk, m) } else { usb_bt_acl_poll(devaddr, mps, pk, m) };
+    if r <= 0 { return 0; }
+    if held + r > cap { let _ = mmio_write_u32(BTH_USB_ERR, mmio_read_u32(BTH_USB_ERR) + (1 as u32)); let _ = mmio_write_u32(base, 0 as u32); return 0; }
+    let k: i64 = 0;
+    while k < r { let _ = buf_write_byte(d, (held + k) as u32, buf_read_byte(pk, k as u32)); k = k + 1; }
+    let _ = mmio_write_u32(base, (held + r) as u32);
+    tries = tries + 1;
   }
   return 0;
 }
@@ -218,6 +280,7 @@ fn bth_pump() -> i64 {
     let _ = bth_smp_service();
     let _ = bth_bonds_service();                 // deferred bond save (SD I/O)
     let _ = bth_coc_service();                   // deferred channel echo
+    let _ = bth_br_service();                    // BR/EDR: queued pairing/connection replies, key save
   }
   // long radio waits (scans, pairing) run in the shell task: keep the
   // hardware watchdog fed as the older BLE code does
@@ -272,25 +335,32 @@ fn bth_stash_pop() -> i64 {
 }
 fn bth_stash_drops() -> u32 { return mmio_read_u32(BTH_STASH_ST + 8); }
 
+// credit pool of a connection: BR/EDR links (and LE when it shares) use the BR/EDR pool
+fn bth_pool_br(ci: i64) -> bool { return (ci >= 0) && (bth_conn_is_br(ci) || (bth_get(BS_LE_SHARED) == (1 as u32))); }
 fn bth_apply_nocp(p: mut ref i64) -> i64 {
   let nh: i64 = buf_read_byte(p, 2 as u32) as i64;
   let i: i64 = 0;
   while i < nh {
+    let h: u32 = buf_read_u16_le(p, 3 + i * 4) & (0x0FFF as u32);
     let c: u32 = buf_read_u16_le(p, 3 + i * 4 + 2);
-    let _ = bth_set(BS_ACL_CREDITS, bth_get(BS_ACL_CREDITS) + c);
+    let ci: i64 = bth_conn_by_handle(h);
+    let off: i64 = if bth_pool_br(ci) { BS_BR_CREDITS } else { BS_ACL_CREDITS };
+    let _ = bth_set(off, bth_get(off) + c);
     i = i + 1;
   }
   let mx: u32 = bth_get(BS_ACL_MAXPKT);
   if bth_get(BS_ACL_CREDITS) > mx { let _ = bth_set(BS_ACL_CREDITS, mx); }
+  let bmx: u32 = bth_get(BS_BR_MAXPKT);
+  if bth_get(BS_BR_CREDITS) > bmx { let _ = bth_set(BS_BR_CREDITS, bmx); }
   return 0;
 }
 
 // waits for one controller ACL buffer without dispatching anything
-fn bth_credit_wait() -> i64 {
+fn bth_credit_wait(pool: i64) -> i64 {
   let t0: u32 = timer_now_us();
   let out: mut ref i64 = addr_ref(BTH_CWPKT);
   let kind: mut ref i64 = addr_ref(BTH_CWKIND);
-  while bth_get(BS_ACL_CREDITS) == (0 as u32) {
+  while bth_get(pool) == (0 as u32) {
     let n: i64 = bth_tp_rx_into(out, kind);
     if n > 0 {
       let k: u32 = buf_read_u32_le(kind, 0);
@@ -370,11 +440,13 @@ fn bth_on_event(p: mut ref i64, n: i64) -> i64 {
     return 0;
   }
   if code == (0x13 as u32) { return bth_apply_nocp(p); }       // Number Of Completed Packets
+  if bth_br_on_event(code, p, n) == 1 { return 0; }             // BR/EDR (bth_br.vani)
   if code == (0x05 as u32) {                                    // Disconnection Complete
     let h: u32 = buf_read_u16_le(p, 3) & (0x0FFF as u32);
     let ci: i64 = bth_conn_by_handle(h);
     if ci >= 0 {
       let _ = bth_cset(ci, BC_DISC_REASON, buf_read_byte(p, 5 as u32));
+      if bth_conn_is_br(ci) { let _ = bth_br_on_disconnect(ci); }
       let _ = bth_smp_on_disconnect(ci);
       let _ = bth_coc_on_disconnect(ci);
       let _ = bth_cset(ci, BC_USED, 0 as u32);
@@ -388,6 +460,7 @@ fn bth_on_event(p: mut ref i64, n: i64) -> i64 {
       let status: u32 = buf_read_byte(p, 2 as u32);
       let _ = bth_cset(ci, BC_ENC_STATUS, status);
       let _ = bth_cset(ci, BC_ENC, if (status == (0 as u32)) && (buf_read_byte(p, 5 as u32) != (0 as u32)) { 1 as u32 } else { 0 as u32 });
+      if bth_conn_is_br(ci) { return 0; }                         // classic: no SMP / GATT state
       let _ = bth_smp_on_encryption(ci, status);
       if bth_cget(ci, BC_ENC) == (1 as u32) { let _ = gdb_cccd_restore(ci); }   // bonded reconnect: its CCCDs
     }
@@ -442,6 +515,7 @@ fn bth_conn_alloc() -> i64 {
       let _ = bth_cset(i, BC_USED, 1 as u32);
       let _ = bth_cset(i, BC_MTU, 23 as u32);
       let _ = bth_cset(i, BC_ENC_STATUS, 0xFF as u32);
+      let _ = bth_cset(i, BC_LINK, 0 as u32);
       return i;
     }
     i = i + 1;
@@ -481,6 +555,7 @@ fn bth_on_acl(p: mut ref i64, n: i64) -> i64 {
   let cid: u32 = buf_read_u16_le(rx, 2);
   let pdu_len: i64 = exp2 - 4;
   if bth_get(BS_TRACE) == (1 as u32) { let _ = bth_trace(true, ci, cid, rx, 4, pdu_len); }
+  if bth_conn_is_br(ci) { return l2br_rx(ci, cid, rx, 4, pdu_len); }   // BR/EDR L2CAP (bth_l2br.vani)
   if cid == (0x0004 as u32) { return bth_att_rx(ci, rx, 4, pdu_len); }
   if cid == (0x0005 as u32) { return bth_sig_rx(ci, rx, 4, pdu_len); }
   if cid == (0x0006 as u32) { return bth_smp_rx(ci, rx, 4, pdu_len); }
@@ -519,13 +594,15 @@ fn bth_l2_send(ci: i64, cid: u32, pdu: mut ref i64, pdu_off: i64, pdu_len: i64) 
   if !bth_conn_used(ci) { return 0 - 1; }
   if (pdu_len + 4) > BTH_L2_MAX { return 0 - 1; }
   if bth_get(BS_TRACE) == (1 as u32) { let _ = bth_trace(false, ci, cid, pdu, pdu_off, pdu_len); }
-  let acl_max: i64 = bth_get(BS_ACL_MAX) as i64;
+  let br: bool = bth_pool_br(ci);
+  let pool: i64 = if br { BS_BR_CREDITS } else { BS_ACL_CREDITS };
+  let acl_max: i64 = (if bth_conn_is_br(ci) || br { bth_get(BS_BR_ACL_MAX) } else { bth_get(BS_ACL_MAX) }) as i64;
   let total: i64 = pdu_len + 4;
   let sent: i64 = 0;
   let pkt: mut ref i64 = addr_ref(BTH_L2TX);
   while sent < total {
     // controller buffer credit (no dispatch: this can run inside the receive path)
-    if bth_credit_wait() != 0 { return 0 - 1; }
+    if bth_credit_wait(pool) != 0 { return 0 - 1; }
     let chunk: i64 = if (total - sent) > acl_max { acl_max } else { total - sent };
     let pb: u32 = if sent == 0 { 0 as u32 } else { 1 as u32 };
     let _ = buf_write_u16_le(pkt, 0, bth_conn_handle(ci) | (pb << (12 as u32)));
@@ -538,7 +615,7 @@ fn bth_l2_send(ci: i64, cid: u32, pdu: mut ref i64, pdu_off: i64, pdu_len: i64) 
       let _ = buf_write_byte(pkt, (4 + i) as u32, b);
       i = i + 1;
     }
-    let _ = bth_set(BS_ACL_CREDITS, bth_get(BS_ACL_CREDITS) - (1 as u32));
+    let _ = bth_set(pool, bth_get(pool) - (1 as u32));
     if bth_tp_acl(pkt, 4 + chunk) != 0 { return 0 - 1; }
     sent = sent + chunk;
   }
@@ -576,6 +653,7 @@ fn bth_sig_rx(ci: i64, f: mut ref i64, off: i64, n: i64) -> i64 {
 fn bth_init(tp: u32) -> i64 {
   let _ = bth_set(BS_TP, tp);
   let _ = bth_set(BS_INIT, 0 as u32);
+  let _ = bth_usb_reset_streams();
   let _ = bth_set(BS_CMD_DEPTH, 0 as u32);
   let _ = mmio_write_u32(BTH_STASH_ST, 0 as u32);
   let _ = bth_coc_init();
@@ -611,6 +689,36 @@ fn bth_init(tp: u32) -> i64 {
   let _ = bth_set(BS_ACL_MAX, if acl == (0 as u32) { 27 as u32 } else { if acl > (251 as u32) { 251 as u32 } else { acl } });
   let _ = bth_set(BS_ACL_MAXPKT, if npk == (0 as u32) { 1 as u32 } else { npk });
   let _ = bth_set(BS_ACL_CREDITS, bth_get(BS_ACL_MAXPKT));
+  // BR/EDR buffers (Read_Buffer_Size); an LE-only controller may not know
+  // it. LE_Read_Buffer_Size == 0 means LE shares this pool (Core v5.3 Vol 4
+  // Part E 7.8.2).
+  let _ = bth_set(BS_LE_SHARED, 0 as u32);
+  let _ = bth_set(BS_BR_ACL_MAX, 0 as u32);
+  let _ = bth_set(BS_BR_MAXPKT, 0 as u32);
+  let _ = bth_set(BS_BR_CREDITS, 0 as u32);
+  if bth_cmd0(0x1005 as u32) == (0 as u32) {
+    let rb: mut ref i64 = bth_cmd_ret();
+    let bl: u32 = buf_read_u16_le(rb, 0);
+    let bn: u32 = buf_read_u16_le(rb, 3);
+    // our frames are <= BTH_L2_MAX: one ACL packet each when the controller allows
+    let _ = bth_set(BS_BR_ACL_MAX, if bl > (260 as u32) { 260 as u32 } else { bl });
+    let _ = bth_set(BS_BR_MAXPKT, if bn == (0 as u32) { 1 as u32 } else { bn });
+    let _ = bth_set(BS_BR_CREDITS, bth_get(BS_BR_MAXPKT));
+    if acl == (0 as u32) {
+      let _ = bth_set(BS_LE_SHARED, 1 as u32);
+      let _ = bth_set(BS_ACL_MAX, bth_get(BS_BR_ACL_MAX));
+    }
+  }
+  // Host_Buffer_Size: ACL packets to us carry at most 260 bytes (our
+  // receive stash holds 264 + header); the controller fragments larger
+  // peer data. Not fatal on a controller that refuses it.
+  let hb: mut ref i64 = addr_ref(BTH_TXPKT + 220);
+  let _ = buf_write_u16_le(hb, 0, 260 as u32);
+  let _ = buf_write_byte(hb, 2 as u32, 0 as u32);
+  let _ = buf_write_u16_le(hb, 3, 8 as u32);
+  let _ = buf_write_u16_le(hb, 5, 0 as u32);
+  let _ = bth_cmd(0x0C33 as u32, hb, 7);
+  let _ = bth_br_init();
   if bth_cmd0(0x1009 as u32) != (0 as u32) { return 0 - 5; }              // Read_BD_ADDR
   let st: mut ref i64 = bth_st();
   let a: i64 = 0;

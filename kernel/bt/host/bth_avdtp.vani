@@ -1,0 +1,422 @@
+// ===================================================================
+// AVDTP signalling (Audio/Video Distribution Transport Protocol 1.3) and
+// the A2DP stream endpoints (2026-12-13, A2DP phase 3).
+//
+// Local stream endpoints: SEID 1 = SBC sink (enabled in sink mode),
+// SEID 2 = SBC source. Acceptor: DISCOVER, GET_(ALL_)CAPABILITIES,
+// SET_CONFIGURATION (exactly one choice per SBC field, within our
+// capabilities, bitpool 2..250, min <= max), GET_CONFIGURATION, OPEN,
+// START, SUSPEND, CLOSE, ABORT, DELAYREPORT; RECONFIGURE and
+// SECURITY_CONTROL are rejected (not supported); unknown signals get a
+// General Reject. Initiator: one command at a time, matched by its
+// transaction label. Single-packet messages only (our MTU fits every
+// message we send or accept; a fragmented one is rejected as bad header).
+//
+// The media transport channel is the next PSM 25 channel on the link
+// after OPEN (spec 6.11); bth_l2br.vani asks avdtp_media_expected().
+// ===================================================================
+
+const AVD_NSEP: i64 = 2;
+const AVD_SEP_SZ: i64 = 48;
+static AVD_SEP: [u8; 96];
+const AS_ON: i64 = 0;             // endpoint enabled
+const AS_STATE: i64 = 4;          // 0 idle, 1 configured, 2 open pending (media channel), 3 open, 4 streaming
+const AS_CI: i64 = 8;
+const AS_SIG: i64 = 12;           // signalling channel
+const AS_MEDIA: i64 = 16;         // media channel (+1; 0 = none)
+const AS_RSEID: i64 = 20;         // the peer's endpoint
+const AS_CFG: i64 = 24;           // SBC codec information (4 bytes)
+const AS_STARTS: i64 = 28;        // START accepted (counter)
+const AV_IDLE: u32 = 0;
+const AV_CONFIGURED: u32 = 1;
+const AV_OPEN_PEND: u32 = 2;
+const AV_OPEN: u32 = 3;
+const AV_STREAMING: u32 = 4;
+static AVD_ST: [u8; 32];          // +0 label, +4 rsp ready, +8 rsp type, +12 rsp len, +16 pending label, +20 commands served, +24 rejects
+static AVD_RSP: [u8; 256];
+static AVD_TX: [u8; 96];
+
+// our SBC capabilities: 16/32/44.1/48 kHz, all channel modes; 4/8/12/16
+// blocks, 4/8 subbands, SNR+loudness; bitpool 2..53
+const AVD_CAP0: u32 = 0xFF;
+const AVD_CAP1: u32 = 0xFF;
+const AVD_MINBP: u32 = 2;
+const AVD_MAXBP: u32 = 53;
+
+fn as_base(i: i64) -> i64 { return AVD_SEP + i * AVD_SEP_SZ; }
+fn as_get(i: i64, o: i64) -> u32 { return mmio_read_u32(as_base(i) + o); }
+fn as_set(i: i64, o: i64, v: u32) -> i64 { return mmio_write_u32(as_base(i) + o, v); }
+fn avdtp_seid(i: i64) -> u32 { return (i + 1) as u32; }
+fn avdtp_sep_of_seid(seid: u32) -> i64 {
+  let i: i64 = (seid as i64) - 1;
+  if (i < 0) || (i >= AVD_NSEP) || (as_get(i, AS_ON) != (1 as u32)) { return 0 - 1; }
+  return i;
+}
+fn avdtp_sep_enable(i: i64, on: bool) -> i64 { return as_set(i, AS_ON, if on { 1 as u32 } else { 0 as u32 }); }
+fn avdtp_state(i: i64) -> u32 { return as_get(i, AS_STATE); }
+fn avdtp_media_ch(i: i64) -> i64 { return (as_get(i, AS_MEDIA) as i64) - 1; }
+fn avdtp_cfg(i: i64) -> u32 { return as_get(i, AS_CFG); }
+fn avdtp_reset_sep(i: i64) -> i64 {
+  let _ = as_set(i, AS_STATE, AV_IDLE);
+  let _ = as_set(i, AS_MEDIA, 0 as u32);
+  let _ = as_set(i, AS_RSEID, 0 as u32);
+  return as_set(i, AS_SIG, 0xFFFFFFFF as u32);
+}
+fn avdtp_reset() -> i64 {
+  let i: i64 = 0;
+  while i < AVD_NSEP { let _ = avdtp_reset_sep(i); i = i + 1; }
+  return 0;
+}
+
+// ---- media channel binding (bth_l2br.vani) ------------------------------
+fn avdtp_media_expected(ci: i64) -> bool {
+  let i: i64 = 0;
+  while i < AVD_NSEP {
+    if (as_get(i, AS_STATE) == AV_OPEN_PEND) && (as_get(i, AS_CI) == (ci as u32)) && (as_get(i, AS_MEDIA) == (0 as u32)) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+fn avdtp_media_bind(ci: i64, ch: i64) -> i64 {
+  let i: i64 = 0;
+  while i < AVD_NSEP {
+    if (as_get(i, AS_STATE) == AV_OPEN_PEND) && (as_get(i, AS_CI) == (ci as u32)) && (as_get(i, AS_MEDIA) == (0 as u32)) {
+      return as_set(i, AS_MEDIA, (ch + 1) as u32);
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+fn avdtp_media_opened(ch: i64) -> i64 {
+  let i: i64 = 0;
+  while i < AVD_NSEP {
+    if (as_get(i, AS_MEDIA) == ((ch + 1) as u32)) && (as_get(i, AS_STATE) == AV_OPEN_PEND) { let _ = as_set(i, AS_STATE, AV_OPEN); }
+    i = i + 1;
+  }
+  return 0;
+}
+fn avdtp_on_channel_closed(ch: i64) -> i64 {
+  let i: i64 = 0;
+  while i < AVD_NSEP {
+    if as_get(i, AS_MEDIA) == ((ch + 1) as u32) { let _ = avdtp_reset_sep(i); }
+    else if (as_get(i, AS_SIG) == (ch as u32)) && (as_get(i, AS_STATE) != AV_IDLE) {
+      let m: i64 = avdtp_media_ch(i);
+      let _ = avdtp_reset_sep(i);
+      if m >= 0 { let _ = l2br_disconnect(m); }
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+fn avdtp_on_link_down(ci: i64) -> i64 {
+  let i: i64 = 0;
+  while i < AVD_NSEP {
+    if (as_get(i, AS_STATE) != AV_IDLE) && (as_get(i, AS_CI) == (ci as u32)) { let _ = avdtp_reset_sep(i); }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// ---- messages --------------------------------------------------------------
+// header byte: label<<4 | packet type (0 single)<<2 | message type
+fn avdtp_reply(ch: i64, label: u32, mtype: u32, sig: u32, blen: i64) -> i64 {
+  let t: mut ref i64 = addr_ref(AVD_TX);
+  let _ = buf_write_byte(t, 0 as u32, (label << (4 as u32)) | mtype);
+  let _ = buf_write_byte(t, 1 as u32, sig);
+  return l2br_send(ch, t, 0, 2 + blen);
+}
+fn avdtp_reject1(ch: i64, label: u32, sig: u32, a: u32, b: u32, two: bool) -> i64 {
+  let t: mut ref i64 = addr_ref(AVD_TX);
+  let _ = mmio_write_u32(AVD_ST + 24, mmio_read_u32(AVD_ST + 24) + (1 as u32));
+  let _ = buf_write_byte(t, 2 as u32, a);
+  if two { let _ = buf_write_byte(t, 3 as u32, b); }
+  return avdtp_reply(ch, label, 3 as u32, sig, if two { 2 } else { 1 });
+}
+// capabilities (or configuration) body at AVD_TX+o: media transport + SBC codec
+fn avdtp_put_caps(o: i64, b0: u32, b1: u32, minbp: u32, maxbp: u32) -> i64 {
+  let t: mut ref i64 = addr_ref(AVD_TX);
+  let _ = buf_write_byte(t, o as u32, 0x01 as u32);               // media transport
+  let _ = buf_write_byte(t, (o + 1) as u32, 0 as u32);
+  let _ = buf_write_byte(t, (o + 2) as u32, 0x07 as u32);         // media codec
+  let _ = buf_write_byte(t, (o + 3) as u32, 6 as u32);
+  let _ = buf_write_byte(t, (o + 4) as u32, 0x00 as u32);         // audio
+  let _ = buf_write_byte(t, (o + 5) as u32, 0x00 as u32);         // SBC
+  let _ = buf_write_byte(t, (o + 6) as u32, b0);
+  let _ = buf_write_byte(t, (o + 7) as u32, b1);
+  let _ = buf_write_byte(t, (o + 8) as u32, minbp);
+  let _ = buf_write_byte(t, (o + 9) as u32, maxbp);
+  return o + 10;
+}
+fn avd_one_bit(v: u32) -> bool { return (v != (0 as u32)) && ((v & (v - (1 as u32))) == (0 as u32)); }
+// a SBC configuration (4 bytes): 0 = acceptable, else the A2DP error code
+fn avdtp_check_sbc(b0: u32, b1: u32, minbp: u32, maxbp: u32) -> u32 {
+  if !avd_one_bit(b0 & (0xF0 as u32)) { return 0xC3 as u32; }    // invalid sampling frequency
+  if !avd_one_bit(b0 & (0x0F as u32)) { return 0xC5 as u32; }    // invalid channel mode
+  if !avd_one_bit(b1 & (0xF0 as u32)) { return 0xDD as u32; }    // invalid block length
+  if !avd_one_bit(b1 & (0x0C as u32)) { return 0xC7 as u32; }    // invalid subbands
+  if !avd_one_bit(b1 & (0x03 as u32)) { return 0xC9 as u32; }    // invalid allocation method
+  if (minbp < (2 as u32)) || (minbp > (250 as u32)) { return 0xCB as u32; }
+  if (maxbp < minbp) || (maxbp > (250 as u32)) { return 0xCD as u32; }
+  return 0 as u32;
+}
+
+// A command from the peer (we are the acceptor)
+fn avdtp_command(ch: i64, f: mut ref i64, off: i64, n: i64, label: u32, sig: u32) -> i64 {
+  let t: mut ref i64 = addr_ref(AVD_TX);
+  let blen: i64 = n - 2;
+  let b: i64 = off + 2;
+  let _ = mmio_write_u32(AVD_ST + 20, mmio_read_u32(AVD_ST + 20) + (1 as u32));
+  if sig == (0x01 as u32) {                                        // DISCOVER
+    let o: i64 = 2;
+    let i: i64 = 0;
+    while i < AVD_NSEP {
+      if as_get(i, AS_ON) == (1 as u32) {
+        let inuse: u32 = if as_get(i, AS_STATE) != AV_IDLE { 2 as u32 } else { 0 as u32 };
+        let _ = buf_write_byte(t, o as u32, (avdtp_seid(i) << (2 as u32)) | inuse);
+        let _ = buf_write_byte(t, (o + 1) as u32, if i == 0 { 0x08 as u32 } else { 0x00 as u32 });   // audio; TSEP 1 sink / 0 source
+        o = o + 2;
+      }
+      i = i + 1;
+    }
+    return avdtp_reply(ch, label, 2 as u32, sig, o - 2);
+  }
+  if (sig == (0x02 as u32)) || (sig == (0x0C as u32)) {            // GET_(ALL_)CAPABILITIES
+    if blen < 1 { return avdtp_reject1(ch, label, sig, 0x11 as u32, 0 as u32, false); }
+    let i: i64 = avdtp_sep_of_seid(buf_read_byte(f, b as u32) >> (2 as u32));
+    if i < 0 { return avdtp_reject1(ch, label, sig, 0x12 as u32, 0 as u32, false); }
+    let e: i64 = avdtp_put_caps(2, AVD_CAP0, AVD_CAP1, AVD_MINBP, AVD_MAXBP);
+    return avdtp_reply(ch, label, 2 as u32, sig, e - 2);
+  }
+  if sig == (0x03 as u32) {                                        // SET_CONFIGURATION
+    if blen < 2 { return avdtp_reject1(ch, label, sig, 0x00 as u32, 0x11 as u32, true); }
+    let i: i64 = avdtp_sep_of_seid(buf_read_byte(f, b as u32) >> (2 as u32));
+    if i < 0 { return avdtp_reject1(ch, label, sig, 0x00 as u32, 0x12 as u32, true); }
+    if as_get(i, AS_STATE) != AV_IDLE { return avdtp_reject1(ch, label, sig, 0x00 as u32, 0x13 as u32, true); }
+    let rseid: u32 = buf_read_byte(f, (b + 1) as u32) >> (2 as u32);
+    let o: i64 = b + 2;
+    let end: i64 = off + n;
+    let have_mt: bool = false;
+    let have_codec: bool = false;
+    let cfg: u32 = 0 as u32;
+    while o + 2 <= end {
+      let cat: u32 = buf_read_byte(f, o as u32);
+      let l: i64 = buf_read_byte(f, (o + 1) as u32) as i64;
+      if o + 2 + l > end { return avdtp_reject1(ch, label, sig, cat, 0x11 as u32, true); }
+      if cat == (0x01 as u32) {
+        have_mt = true;
+      } else if cat == (0x07 as u32) {
+        if (l < 6) || (buf_read_byte(f, (o + 2) as u32) != (0 as u32)) { return avdtp_reject1(ch, label, sig, cat, 0xC1 as u32, true); }
+        if buf_read_byte(f, (o + 3) as u32) != (0 as u32) { return avdtp_reject1(ch, label, sig, cat, 0xC2 as u32, true); }   // not SBC
+        let b0: u32 = buf_read_byte(f, (o + 4) as u32);
+        let b1: u32 = buf_read_byte(f, (o + 5) as u32);
+        let mn: u32 = buf_read_byte(f, (o + 6) as u32);
+        let mx: u32 = buf_read_byte(f, (o + 7) as u32);
+        let err: u32 = avdtp_check_sbc(b0, b1, mn, mx);
+        if err != (0 as u32) { return avdtp_reject1(ch, label, sig, cat, err, true); }
+        cfg = b0 | (b1 << (8 as u32)) | (mn << (16 as u32)) | (mx << (24 as u32));
+        have_codec = true;
+      } else if cat != (0x08 as u32) {                             // delay reporting: tolerated
+        return avdtp_reject1(ch, label, sig, cat, 0x17 as u32, true);
+      }
+      o = o + 2 + l;
+    }
+    if !have_mt || !have_codec { return avdtp_reject1(ch, label, sig, if have_mt { 0x07 as u32 } else { 0x01 as u32 }, 0x1A as u32, true); }
+    let _ = as_set(i, AS_CFG, cfg);
+    let _ = as_set(i, AS_RSEID, rseid);
+    let _ = as_set(i, AS_CI, l2br_ch_ci(ch) as u32);
+    let _ = as_set(i, AS_SIG, ch as u32);
+    let _ = as_set(i, AS_MEDIA, 0 as u32);
+    let _ = as_set(i, AS_STATE, AV_CONFIGURED);
+    return avdtp_reply(ch, label, 2 as u32, sig, 0);
+  }
+  // stream commands: the first byte names our endpoint
+  if blen < 1 { return avdtp_reject1(ch, label, sig, 0x11 as u32, 0 as u32, false); }
+  let seid: u32 = buf_read_byte(f, b as u32) >> (2 as u32);
+  let i: i64 = avdtp_sep_of_seid(seid);
+  if sig == (0x04 as u32) {                                        // GET_CONFIGURATION
+    if (i < 0) || (as_get(i, AS_STATE) == AV_IDLE) { return avdtp_reject1(ch, label, sig, 0x12 as u32, 0 as u32, false); }
+    let c: u32 = as_get(i, AS_CFG);
+    let e: i64 = avdtp_put_caps(2, c & (0xFF as u32), (c >> (8 as u32)) & (0xFF as u32), (c >> (16 as u32)) & (0xFF as u32), c >> (24 as u32));
+    return avdtp_reply(ch, label, 2 as u32, sig, e - 2);
+  }
+  if (sig == (0x05 as u32)) || (sig == (0x0B as u32)) {            // RECONFIGURE, SECURITY_CONTROL: not supported
+    return avdtp_reject1(ch, label, sig, if sig == (0x05 as u32) { 0x07 as u32 } else { 0x19 as u32 }, 0x19 as u32, sig == (0x05 as u32));
+  }
+  if i < 0 {
+    if (sig == (0x07 as u32)) || (sig == (0x09 as u32)) { return avdtp_reject1(ch, label, sig, seid << (2 as u32), 0x12 as u32, true); }
+    return avdtp_reject1(ch, label, sig, 0x12 as u32, 0 as u32, false);
+  }
+  let st: u32 = as_get(i, AS_STATE);
+  if sig == (0x06 as u32) {                                        // OPEN
+    if st != AV_CONFIGURED { return avdtp_reject1(ch, label, sig, 0x31 as u32, 0 as u32, false); }
+    let _ = as_set(i, AS_STATE, AV_OPEN_PEND);                     // the next PSM 25 channel is its transport
+    return avdtp_reply(ch, label, 2 as u32, sig, 0);
+  }
+  if sig == (0x07 as u32) {                                        // START
+    if st != AV_OPEN { return avdtp_reject1(ch, label, sig, seid << (2 as u32), 0x31 as u32, true); }
+    let _ = as_set(i, AS_STATE, AV_STREAMING);
+    let _ = as_set(i, AS_STARTS, as_get(i, AS_STARTS) + (1 as u32));
+    return avdtp_reply(ch, label, 2 as u32, sig, 0);
+  }
+  if sig == (0x09 as u32) {                                        // SUSPEND
+    if st != AV_STREAMING { return avdtp_reject1(ch, label, sig, seid << (2 as u32), 0x31 as u32, true); }
+    let _ = as_set(i, AS_STATE, AV_OPEN);
+    return avdtp_reply(ch, label, 2 as u32, sig, 0);
+  }
+  if (sig == (0x08 as u32)) || (sig == (0x0A as u32)) {            // CLOSE, ABORT
+    if (sig == (0x08 as u32)) && (st < AV_OPEN) { return avdtp_reject1(ch, label, sig, 0x31 as u32, 0 as u32, false); }
+    let m: i64 = avdtp_media_ch(i);
+    let r: i64 = avdtp_reply(ch, label, 2 as u32, sig, 0);
+    let _ = avdtp_reset_sep(i);
+    if m >= 0 { let _ = l2br_disconnect(m); }
+    return r;
+  }
+  if sig == (0x0D as u32) { return avdtp_reply(ch, label, 2 as u32, sig, 0); }   // DELAYREPORT
+  return avdtp_reply(ch, label, 1 as u32, sig, 0);                 // General Reject: unknown signal
+}
+
+fn avdtp_sig_rx(ch: i64, f: mut ref i64, off: i64, n: i64) -> i64 {
+  if n < 2 { return 0; }
+  let h: u32 = buf_read_byte(f, off as u32);
+  let label: u32 = h >> (4 as u32);
+  let ptype: u32 = (h >> (2 as u32)) & (3 as u32);
+  let mtype: u32 = h & (3 as u32);
+  let sig: u32 = buf_read_byte(f, (off + 1) as u32) & (0x3F as u32);
+  if ptype != (0 as u32) {
+    // fragmented: not used by A2DP's messages; reject a command, drop the rest
+    if mtype == (0 as u32) { return avdtp_reject1(ch, label, sig, 0x01 as u32, 0 as u32, false); }
+    return 0;
+  }
+  if mtype == (0 as u32) { return avdtp_command(ch, f, off, n, label, sig); }
+  // a response to our command
+  if label != mmio_read_u32(AVD_ST + 16) { return 0; }
+  let r: mut ref i64 = addr_ref(AVD_RSP);
+  let m: i64 = if n - 2 > 256 { 256 } else { n - 2 };
+  let k: i64 = 0;
+  while k < m { let _ = buf_write_byte(r, k as u32, buf_read_byte(f, (off + 2 + k) as u32)); k = k + 1; }
+  let _ = mmio_write_u32(AVD_ST + 12, m as u32);
+  let _ = mmio_write_u32(AVD_ST + 8, mtype);
+  return mmio_write_u32(AVD_ST + 4, 1 as u32);
+}
+
+// ---- initiator ------------------------------------------------------------
+// Sends a command (body already at AVD_TX+2, blen bytes) and waits for its
+// response. Returns the message type (2 accept, 3 reject, 1 general
+// reject) or -1 (no answer within 4 s).
+fn avdtp_cmd(ch: i64, sig: u32, blen: i64) -> i64 {
+  let lab: u32 = (mmio_read_u32(AVD_ST) + (1 as u32)) & (15 as u32);
+  let _ = mmio_write_u32(AVD_ST, lab);
+  let _ = mmio_write_u32(AVD_ST + 16, lab);
+  let _ = mmio_write_u32(AVD_ST + 4, 0 as u32);
+  if avdtp_reply(ch, lab, 0 as u32, sig, blen) != 0 { return 0 - 1; }
+  let t0: u32 = timer_now_us();
+  while mmio_read_u32(AVD_ST + 4) == (0 as u32) {
+    if !l2br_open(ch) { return 0 - 1; }
+    if bth_pump() == 0 {
+      if wrapping_sub(timer_now_us(), t0) > (4000000 as u32) { return 0 - 1; }
+      let _ = task_sleep_ms(1);
+    }
+  }
+  return mmio_read_u32(AVD_ST + 8) as i64;
+}
+fn avdtp_rsp() -> mut ref i64 { return addr_ref(AVD_RSP); }
+fn avdtp_rsp_len() -> i64 { return mmio_read_u32(AVD_ST + 12) as i64; }
+
+// pick one bit: the first of `pref` (highest priority first) present in caps
+fn avd_pick(caps: u32, p1: u32, p2: u32, p3: u32, p4: u32) -> u32 {
+  if (caps & p1) != (0 as u32) { return p1; }
+  if (caps & p2) != (0 as u32) { return p2; }
+  if (caps & p3) != (0 as u32) { return p3; }
+  return caps & p4;
+}
+
+// Sets up a stream from our source endpoint (SEID 2) to a sink on the
+// peer: signalling channel, DISCOVER, GET_CAPABILITIES, SET_CONFIGURATION
+// (44.1 kHz preferred, joint stereo, 16 blocks, 8 subbands, loudness,
+// bitpool min(peer max, 53)), OPEN, media channel. Returns 0 (stream
+// open, not started) or < 0 with the step that failed.
+fn avdtp_source_setup(ci: i64) -> i64 {
+  let src: i64 = 1;
+  let _ = avdtp_sep_enable(src, true);
+  if as_get(src, AS_STATE) != AV_IDLE { return 0 - 1; }
+  let sig: i64 = l2br_connect(ci, 0x0019 as u32, L2P_AV_SIG);
+  if sig < 0 { return 0 - 2; }
+  let t: mut ref i64 = addr_ref(AVD_TX);
+  if avdtp_cmd(sig, 0x01 as u32, 0) != 2 { return 0 - 3; }         // DISCOVER
+  let r: mut ref i64 = avdtp_rsp();
+  let n: i64 = avdtp_rsp_len();
+  let rseid: u32 = 0 as u32;
+  let k: i64 = 0;
+  while (k + 1 < n) && (rseid == (0 as u32)) {
+    let a: u32 = buf_read_byte(r, k as u32);
+    let bb: u32 = buf_read_byte(r, (k + 1) as u32);
+    // audio, sink (TSEP 1), not in use
+    if ((a & (2 as u32)) == (0 as u32)) && ((bb >> (4 as u32)) == (0 as u32)) && ((bb & (0x08 as u32)) != (0 as u32)) { rseid = a >> (2 as u32); }
+    k = k + 2;
+  }
+  if rseid == (0 as u32) { return 0 - 4; }
+  let _ = buf_write_byte(t, 2 as u32, rseid << (2 as u32));
+  if avdtp_cmd(sig, 0x02 as u32, 1) != 2 { return 0 - 5; }         // GET_CAPABILITIES
+  // find the SBC codec capability
+  let c0: u32 = 0 as u32;
+  let c1: u32 = 0 as u32;
+  let cmax: u32 = 0 as u32;
+  let cmin: u32 = 0 as u32;
+  let o: i64 = 0;
+  let m: i64 = avdtp_rsp_len();
+  while o + 2 <= m {
+    let cat: u32 = buf_read_byte(r, o as u32);
+    let l: i64 = buf_read_byte(r, (o + 1) as u32) as i64;
+    if (cat == (0x07 as u32)) && (l >= 6) && (o + 2 + l <= m) && (buf_read_byte(r, (o + 3) as u32) == (0 as u32)) {
+      c0 = buf_read_byte(r, (o + 4) as u32);
+      c1 = buf_read_byte(r, (o + 5) as u32);
+      cmin = buf_read_byte(r, (o + 6) as u32);
+      cmax = buf_read_byte(r, (o + 7) as u32);
+    }
+    o = o + 2 + l;
+  }
+  if c0 == (0 as u32) { return 0 - 6; }
+  let fr: u32 = avd_pick(c0, 0x20 as u32, 0x10 as u32, 0x40 as u32, 0x80 as u32);
+  let cm: u32 = avd_pick(c0, 0x01 as u32, 0x02 as u32, 0x04 as u32, 0x08 as u32);
+  let bl: u32 = avd_pick(c1, 0x10 as u32, 0x20 as u32, 0x40 as u32, 0x80 as u32);
+  let sb: u32 = avd_pick(c1, 0x04 as u32, 0x08 as u32, 0x04 as u32, 0x08 as u32);
+  let al: u32 = avd_pick(c1, 0x01 as u32, 0x02 as u32, 0x01 as u32, 0x02 as u32);
+  let mx: u32 = if cmax > AVD_MAXBP { AVD_MAXBP } else { cmax };
+  let mn: u32 = if cmin < (2 as u32) { 2 as u32 } else { cmin };
+  if (fr == (0 as u32)) || (cm == (0 as u32)) || (bl == (0 as u32)) || (sb == (0 as u32)) || (al == (0 as u32)) || (mn > mx) { return 0 - 7; }
+  let _ = buf_write_byte(t, 2 as u32, rseid << (2 as u32));
+  let _ = buf_write_byte(t, 3 as u32, avdtp_seid(src) << (2 as u32));
+  let e: i64 = avdtp_put_caps(4, fr | cm, bl | sb | al, mn, mx);
+  if avdtp_cmd(sig, 0x03 as u32, e - 2) != 2 { return 0 - 8; }     // SET_CONFIGURATION
+  let _ = as_set(src, AS_CFG, (fr | cm) | ((bl | sb | al) << (8 as u32)) | (mn << (16 as u32)) | (mx << (24 as u32)));
+  let _ = as_set(src, AS_RSEID, rseid);
+  let _ = as_set(src, AS_CI, ci as u32);
+  let _ = as_set(src, AS_SIG, sig as u32);
+  let _ = as_set(src, AS_MEDIA, 0 as u32);
+  let _ = as_set(src, AS_STATE, AV_CONFIGURED);
+  let _ = buf_write_byte(t, 2 as u32, rseid << (2 as u32));
+  if avdtp_cmd(sig, 0x06 as u32, 1) != 2 { return 0 - 9; }         // OPEN
+  let _ = as_set(src, AS_STATE, AV_OPEN_PEND);
+  let mch: i64 = l2br_connect(ci, 0x0019 as u32, L2P_AV_MEDIA);
+  if (mch < 0) || (as_get(src, AS_STATE) != AV_OPEN) { return 0 - 10; }
+  return 0;
+}
+// START / SUSPEND / CLOSE on our source stream
+fn avdtp_source_signal(sigid: u32) -> i64 {
+  let src: i64 = 1;
+  let sig: i64 = as_get(src, AS_SIG) as i64;
+  if !l2br_open(sig) { return 0 - 1; }
+  let t: mut ref i64 = addr_ref(AVD_TX);
+  let _ = buf_write_byte(t, 2 as u32, as_get(src, AS_RSEID) << (2 as u32));
+  let r: i64 = avdtp_cmd(sig, sigid, 1);
+  if r != 2 { return 0 - 2; }
+  if sigid == (0x07 as u32) { let _ = as_set(src, AS_STATE, AV_STREAMING); }
+  if sigid == (0x09 as u32) { let _ = as_set(src, AS_STATE, AV_OPEN); }
+  if sigid == (0x08 as u32) {
+    let m: i64 = avdtp_media_ch(src);
+    let _ = avdtp_reset_sep(src);
+    if m >= 0 { let _ = l2br_disconnect(m); }
+    let _ = l2br_disconnect(sig);
+  }
+  return 0;
+}

@@ -1,0 +1,708 @@
+// ===================================================================
+// A2DP media and the `bt` command (2026-12-13, A2DP phase 4).
+//
+// Media packets (AVDTP media transport, A2DP 1.3 4.3.4): RTP header (12
+// bytes, payload type 96, timestamp in samples) + SBC media payload
+// header (1 byte: frame count; fragmented packets are dropped) + whole
+// SBC frames.
+//
+// Sink (`bt sink on`): the receive path copies media packets into a
+// 32-packet ring (a2dp_media_rx); while our sink endpoint streams, the
+// BLE/BT service task runs a2dp_session, which decodes them (kosh sbc)
+// and keeps statistics: packets, frames, lost packets (RTP sequence
+// gaps), decode errors, ring overflows, peak level, the left channel's
+// frequency (zero crossings), an FNV-1a digest of the frame bytes.
+// No audio output yet (PWM on the Pi 1 jack is a later step).
+//
+// Source (`bt play <addr> [secs] [hz]`): the service task connects,
+// pairs/encrypts, configures the peer's sink (bth_avdtp.vani), starts the
+// stream and sends a triangle tone at the stream's real-time rate (as
+// many whole frames per packet as the MTU allows, at most 15) with 46 ms
+// of lead, then suspends, closes and disconnects.
+//
+// `bt loop` (QEMU, virtual controller): classic inquiry, connect, Secure
+// Simple Pairing and encryption with ourselves, L2CAP refusal of an
+// unknown PSM, SDP, AVDTP setup from our source to our sink, 300 media
+// packets checked end to end (frames, digest, frequency), suspend, close.
+//
+// RTOS: everything runs in the best-effort service task (CPU budget 300
+// ms per second) or the shell; the USB host mutex is held only around
+// pumping and sending, never across a decode.
+// ===================================================================
+
+static A2D_ST: [u8; 160];
+const A2_WANT: i64 = 0;           // bit0 classic on, bit1 sink on
+const A2_APPLIED: i64 = 4;        // bit0 classic configured, bit1 sink configured
+const A2_RH: i64 = 8;             // ring head (next write)
+const A2_RT: i64 = 12;            // ring tail (next read)
+const A2_PKTS: i64 = 16;          // media packets received
+const A2_FRAMES: i64 = 20;        // frames decoded
+const A2_LOST: i64 = 24;          // RTP sequence gaps
+const A2_DERR: i64 = 28;          // decode errors / malformed packets
+const A2_OVF: i64 = 32;           // ring overflows
+const A2_LSEQ: i64 = 36;          // last RTP sequence
+const A2_PEAK: i64 = 40;
+const A2_ZC: i64 = 44;            // zero crossings (left)
+const A2_NS: i64 = 48;            // samples counted (left)
+const A2_DIG: i64 = 52;           // FNV-1a of received frame bytes
+const A2_SENT_F: i64 = 56;        // frames sent
+const A2_SENT_P: i64 = 60;        // packets sent
+const A2_SEND_ERR: i64 = 64;
+const A2_SDIG: i64 = 68;          // FNV-1a of sent frame bytes
+const A2_STOP: i64 = 72;          // 1 = stop the source
+const A2_REQ: i64 = 76;           // 1 = a `bt play` is waiting for the service task
+const A2_SECS: i64 = 80;
+const A2_HZ: i64 = 84;
+const A2_FS: i64 = 88;            // sampling rate of the last stream
+const A2_SRC_ST: i64 = 92;        // 0 idle, 1 connecting, 2 streaming
+const A2_ZSTATE: i64 = 96;        // zero-crossing hysteresis state
+const A2_FRAG: i64 = 100;         // fragmented packets dropped
+const A2_RUNS: i64 = 104;         // sink sessions
+static A2D_ADDR: [u8; 8];
+const A2_RING_N: i64 = 32;
+const A2_SLOT: i64 = 264;         // +0 length u32, +4 packet (<= 256)
+static A2D_RING: [u8; 8448];
+static A2D_TX: [u8; 272];
+static A2D_CFG: [u8; 8];
+
+fn a2_get(o: i64) -> u32 { return mmio_read_u32(A2D_ST + o); }
+fn a2_set(o: i64, v: u32) -> i64 { return mmio_write_u32(A2D_ST + o, v); }
+fn a2_inc(o: i64, v: u32) -> i64 { return a2_set(o, wrapping_add(a2_get(o), v)); }
+fn a2dp_want() -> bool { return (a2_get(A2_WANT) & (1 as u32)) != (0 as u32); }
+fn a2dp_want_sink() -> bool { return (a2_get(A2_WANT) & (2 as u32)) != (0 as u32); }
+fn a2_fnv(h: u32, b: u32) -> u32 { return wrapping_mul(h ^ b, 16777619 as u32); }
+
+fn a2dp_stats_reset() -> i64 {
+  let o: i64 = A2_PKTS;
+  while o < A2_SENT_F { let _ = a2_set(o, 0 as u32); o = o + 4; }
+  let _ = a2_set(A2_DIG, 2166136261 as u32);
+  let _ = a2_set(A2_FRAG, 0 as u32);
+  let _ = a2_set(A2_ZSTATE, 0 as u32);
+  let _ = a2_set(A2_RH, 0 as u32);
+  return a2_set(A2_RT, 0 as u32);
+}
+fn a2dp_send_stats_reset() -> i64 {
+  let _ = a2_set(A2_SENT_F, 0 as u32);
+  let _ = a2_set(A2_SENT_P, 0 as u32);
+  let _ = a2_set(A2_SEND_ERR, 0 as u32);
+  return a2_set(A2_SDIG, 2166136261 as u32);
+}
+
+// ---- receive path (bth_l2br.vani): media packet -> ring ----------------
+fn a2dp_media_rx(ch: i64, f: mut ref i64, off: i64, n: i64) -> i64 {
+  // only for our sink endpoint's transport, while it is open or streaming
+  if (avdtp_media_ch(0) != ch) || (avdtp_state(0) < AV_OPEN) { return 0; }
+  if (n < 13) || (n > 256) { let _ = a2_inc(A2_DERR, 1 as u32); return 0; }
+  let h: u32 = a2_get(A2_RH);
+  let t: u32 = a2_get(A2_RT);
+  if wrapping_sub(h, t) >= (A2_RING_N as u32) { return a2_inc(A2_OVF, 1 as u32); }
+  let s: i64 = A2D_RING + ((h % (A2_RING_N as u32)) as i64) * A2_SLOT;
+  let d: mut ref i64 = addr_ref(s + 4);
+  let k: i64 = 0;
+  while k < n { let _ = buf_write_byte(d, k as u32, buf_read_byte(f, (off + k) as u32)); k = k + 1; }
+  let _ = mmio_write_u32(s, n as u32);
+  return a2_set(A2_RH, wrapping_add(h, 1 as u32));
+}
+
+// ---- codec configuration (A2DP SBC codec information -> kosh sbc) -------
+fn a2_cfg_fidx(c: u32) -> i64 {
+  let b: u32 = c & (0xF0 as u32);
+  return if b == (0x80 as u32) { 0 } else { if b == (0x40 as u32) { 1 } else { if b == (0x20 as u32) { 2 } else { 3 } } };
+}
+fn a2_fs(fidx: i64) -> i64 { return if fidx == 0 { 16000 } else { if fidx == 1 { 32000 } else { if fidx == 2 { 44100 } else { 48000 } } }; }
+fn a2_cfg_mode(c: u32) -> i64 {
+  let b: u32 = c & (0x0F as u32);
+  return if b == (0x08 as u32) { 0 } else { if b == (0x04 as u32) { 1 } else { if b == (0x02 as u32) { 2 } else { 3 } } };
+}
+fn a2_cfg_blocks(c: u32) -> i64 {
+  let b: u32 = (c >> (8 as u32)) & (0xF0 as u32);
+  return if b == (0x80 as u32) { 4 } else { if b == (0x40 as u32) { 8 } else { if b == (0x20 as u32) { 12 } else { 16 } } };
+}
+fn a2_cfg_nsb(c: u32) -> i64 { return if ((c >> (8 as u32)) & (0x08 as u32)) != (0 as u32) { 4 } else { 8 }; }
+fn a2_cfg_alloc(c: u32) -> i64 { return if ((c >> (8 as u32)) & (0x02 as u32)) != (0 as u32) { 1 } else { 0 }; }
+fn a2_cfg_bitpool(c: u32) -> i64 { return (c >> (24 as u32)) as i64; }
+
+// statistics over one decoded block (interleaved 16-bit PCM)
+fn a2_pcm_stats(out: ref [u8; 512], bytes: i64, nch: i64) -> i64 {
+  let peak: i64 = a2_get(A2_PEAK) as i64;
+  let zs: u32 = a2_get(A2_ZSTATE);
+  let zc: u32 = a2_get(A2_ZC);
+  let i: i64 = 0;
+  let stride: i64 = nch * 2;
+  let ns: i64 = 0;
+  while i + 1 < bytes {
+    let v0: i64 = (out[i] as i64) | ((out[i + 1] as i64) << 8);
+    let v: i64 = if v0 >= 32768 { v0 - 65536 } else { v0 };
+    let a: i64 = if v < 0 { 0 - v } else { v };
+    if a > peak { peak = a; }
+    // hysteresis +-512: a crossing is low -> high
+    if (zs == (0 as u32)) && (v > 512) { zs = 1 as u32; zc = zc + (1 as u32); }
+    else if (zs == (1 as u32)) && (v < (0 - 512)) { zs = 0 as u32; }
+    ns = ns + 1;
+    i = i + stride;
+  }
+  let _ = a2_set(A2_PEAK, peak as u32);
+  let _ = a2_set(A2_ZSTATE, zs);
+  let _ = a2_set(A2_ZC, zc);
+  return a2_inc(A2_NS, ns as u32);
+}
+fn a2dp_freq_est() -> i64 {
+  let ns: i64 = a2_get(A2_NS) as i64;
+  if ns == 0 { return 0; }
+  return ((a2_get(A2_ZC) as i64) * (a2_get(A2_FS) as i64)) / ns;
+}
+
+// decodes every packet in the ring; returns packets handled
+fn a2_drain(dec: mut ref [i32; 2048], frame: mut ref [u8; 1024], out: mut ref [u8; 512]) -> i64 {
+  let done: i64 = 0;
+  while a2_get(A2_RT) != a2_get(A2_RH) {
+    let t: u32 = a2_get(A2_RT);
+    let s: i64 = A2D_RING + ((t % (A2_RING_N as u32)) as i64) * A2_SLOT;
+    let n: i64 = mmio_read_u32(s) as i64;
+    let p: mut ref i64 = addr_ref(s + 4);
+    let _ = a2_inc(A2_PKTS, 1 as u32);
+    done = done + 1;
+    // RTP: version 2, CSRCs, extension
+    let b0: u32 = buf_read_byte(p, 0 as u32);
+    let o: i64 = 12 + ((b0 & (0x0F as u32)) as i64) * 4;
+    if ((b0 >> (6 as u32)) != (2 as u32)) { let _ = a2_inc(A2_DERR, 1 as u32); o = n; }
+    if ((b0 & (0x10 as u32)) != (0 as u32)) && (o + 4 <= n) {
+      o = o + 4 + ((((buf_read_byte(p, (o + 2) as u32) << (8 as u32)) | buf_read_byte(p, (o + 3) as u32)) as i64) * 4);
+    }
+    let seq: u32 = (buf_read_byte(p, 2 as u32) << (8 as u32)) | buf_read_byte(p, 3 as u32);
+    if a2_get(A2_PKTS) > (1 as u32) {
+      let gap: u32 = wrapping_add(wrapping_sub(seq, a2_get(A2_LSEQ)), 0xFFFF as u32) & (0xFFFF as u32);    // seq - last - 1, mod 2^16
+      if gap < (0x8000 as u32) { let _ = a2_inc(A2_LOST, gap); }
+    }
+    let _ = a2_set(A2_LSEQ, seq);
+    if o < n {
+      let sh: u32 = buf_read_byte(p, o as u32);
+      if (sh & (0x80 as u32)) != (0 as u32) { let _ = a2_inc(A2_FRAG, 1 as u32); o = n; }
+      let nf: i64 = (sh & (0x0F as u32)) as i64;
+      o = o + 1;
+      let fi: i64 = 0;
+      while (fi < nf) && (o + 4 <= n) {
+        if buf_read_byte(p, o as u32) != (0x9C as u32) { let _ = a2_inc(A2_DERR, 1 as u32); fi = nf; } else {
+          let h1: i64 = buf_read_byte(p, (o + 1) as u32) as i64;
+          let mode: i64 = (h1 >> 2) & 3;
+          let nch: i64 = if mode == 0 { 1 } else { 2 };
+          let nsb: i64 = if (h1 & 1) == 1 { 8 } else { 4 };
+          let nblk: i64 = (((h1 >> 4) & 3) + 1) * 4;
+          let flen: i64 = sbc_frame_length_for(nch, nsb, nblk, mode, buf_read_byte(p, (o + 2) as u32) as i64);
+          if (o + flen > n) || (flen > 512) { let _ = a2_inc(A2_DERR, 1 as u32); fi = nf; } else {
+            let k: i64 = 0;
+            let dg: u32 = a2_get(A2_DIG);
+            while k < flen {
+              let c: u32 = buf_read_byte(p, (o + k) as u32);
+              frame[k] = c as u8;
+              dg = a2_fnv(dg, c);
+              k = k + 1;
+            }
+            let _ = a2_set(A2_DIG, dg);
+            let r: i64 = sbc_decode(dec, frame, flen, out);
+            if r < 0 { let _ = a2_inc(A2_DERR, 1 as u32); } else {
+              let _ = a2_inc(A2_FRAMES, 1 as u32);
+              let _ = a2_set(A2_FS, a2_fs((h1 >> 6) & 3) as u32);
+              let _ = a2_pcm_stats(out, r, nch);
+            }
+            o = o + flen;
+            fi = fi + 1;
+          }
+        }
+      }
+    }
+    let _ = a2_set(A2_RT, wrapping_add(t, 1 as u32));
+  }
+  return done;
+}
+
+// one media packet from the source: RTP + SBC header + nf encoded frames
+fn a2_send_packet(enc: mut ref [i32; 2048], pcm: mut ref [u8; 512], frame: mut ref [u8; 1024],
+                  ch: i64, nf: i64, seq: u32, ts: u32, hz: i64, n0: i64) -> i64 {
+  let t: mut ref i64 = addr_ref(A2D_TX);
+  let nch: i64 = sbc_cfg(enc, SBC_C_NCH());
+  let spf: i64 = sbc_cfg(enc, SBC_C_BLOCKS()) * sbc_cfg(enc, SBC_C_SUBBANDS());
+  let fs: i64 = a2_fs(sbc_cfg(enc, SBC_C_FREQ()));
+  let _ = buf_write_byte(t, 0 as u32, 0x80 as u32);
+  let _ = buf_write_byte(t, 1 as u32, 0x60 as u32);
+  let _ = buf_write_byte(t, 2 as u32, (seq >> (8 as u32)) & (0xFF as u32));
+  let _ = buf_write_byte(t, 3 as u32, seq & (0xFF as u32));
+  let _ = buf_write_byte(t, 4 as u32, ts >> (24 as u32));
+  let _ = buf_write_byte(t, 5 as u32, (ts >> (16 as u32)) & (0xFF as u32));
+  let _ = buf_write_byte(t, 6 as u32, (ts >> (8 as u32)) & (0xFF as u32));
+  let _ = buf_write_byte(t, 7 as u32, ts & (0xFF as u32));
+  let _ = buf_write_u32_le(t, 8, 0x01000000 as u32);               // SSRC 1 (big-endian)
+  let _ = buf_write_byte(t, 12 as u32, nf as u32);
+  let o: i64 = 13;
+  let dg: u32 = a2_get(A2_SDIG);
+  let fi: i64 = 0;
+  while fi < nf {
+    // a triangle tone on every channel, amplitude 12000
+    let i: i64 = 0;
+    while i < spf {
+      let n: i64 = n0 + fi * spf + i;
+      let ph: i64 = ((n * hz) % fs) * 65536 / fs;
+      let v: i64 = sbc_tri(ph, 12000) & 65535;
+      let c: i64 = 0;
+      while c < nch {
+        let po: i64 = (i * nch + c) * 2;
+        pcm[po] = (v & 255) as u8;
+        pcm[po + 1] = (v >> 8) as u8;
+        c = c + 1;
+      }
+      i = i + 1;
+    }
+    let fl: i64 = sbc_encode(enc, pcm, frame);
+    if fl <= 0 { return 0 - 1; }
+    let k: i64 = 0;
+    while k < fl { let _ = buf_write_byte(t, (o + k) as u32, frame[k] as u32); dg = a2_fnv(dg, frame[k] as u32); k = k + 1; }
+    o = o + fl;
+    fi = fi + 1;
+  }
+  let _ = a2_set(A2_SDIG, dg);
+  let _ = btc_lock();
+  let r: i64 = l2br_send(ch, t, 0, o);
+  let _ = bth_pump();
+  let _ = btc_unlock();
+  if r != 0 { let _ = a2_inc(A2_SEND_ERR, 1 as u32); return 0 - 2; }
+  let _ = a2_inc(A2_SENT_P, 1 as u32);
+  return a2_inc(A2_SENT_F, nf as u32);
+}
+
+fn a2_pump_ms(ms: i64) -> i64 {
+  let _ = btc_lock();
+  let t0: u32 = timer_now_us();
+  let n: i64 = 0;
+  while (wrapping_sub(timer_now_us(), t0) < ((ms * 1000) as u32)) && (bth_pump() == 1) { n = n + 1; }
+  let _ = btc_unlock();
+  return n;
+}
+
+// The streaming loop. mode 1 = sink (while our sink streams), 2 = source
+// (real time, `secs` seconds or until `bt stop`), 3 = loopback (source and
+// sink on this host, `pkts` packets, unpaced). Returns 0 or < 0.
+fn a2dp_session(mode: i64, secs: i64, pkts: i64, hz: i64) -> i64 {
+  let enc: [i32; 2048] = [0 as i32; 2048];
+  let dec: [i32; 2048] = [0 as i32; 2048];
+  let pcm: [u8; 512] = [0 as u8; 512];
+  let out: [u8; 512] = [0 as u8; 512];
+  let frame: [u8; 1024] = [0 as u8; 1024];
+  let _ = sbc_init(mut ref dec, SBC_ROLE_DEC(), SBC_FREQ_44100(), 16, 8, SBC_MODE_JOINT(), SBC_ALLOC_LOUDNESS(), 53);
+  let src_ch: i64 = 0 - 1;
+  let nf: i64 = 0;
+  let spf: i64 = 0;
+  let fs: i64 = 44100;
+  if mode >= 2 {
+    let c: u32 = avdtp_cfg(1);
+    let nsb: i64 = a2_cfg_nsb(c);
+    let nblk: i64 = a2_cfg_blocks(c);
+    let md: i64 = a2_cfg_mode(c);
+    let r: i64 = sbc_init(mut ref enc, SBC_ROLE_ENC(), a2_cfg_fidx(c), nblk, nsb, md, a2_cfg_alloc(c), a2_cfg_bitpool(c));
+    if r != 0 { return 0 - 1; }
+    src_ch = avdtp_media_ch(1);
+    let room0: i64 = l2br_ch_rmtu(src_ch);
+    let room: i64 = if room0 > 256 { 256 } else { room0 };
+    let fl: i64 = sbc_frame_len(ref enc);
+    nf = (room - 13) / fl;
+    if nf > 15 { nf = 15; }
+    if nf < 1 { return 0 - 2; }
+    spf = nblk * nsb;
+    fs = a2_fs(a2_cfg_fidx(c));
+    let _ = a2dp_send_stats_reset();
+    let _ = a2_set(A2_FS, fs as u32);
+  }
+  let seq: u32 = 1 as u32;
+  let sent_samples: i64 = 0;
+  let elapsed_us: i64 = 0;
+  let last: u32 = timer_now_us();
+  let end_us: i64 = secs * 1000000;
+  let running: bool = true;
+  while running {
+    let now: u32 = timer_now_us();
+    elapsed_us = elapsed_us + (wrapping_sub(now, last) as i64);
+    last = now;
+    if mode == 1 {
+      let _ = a2_pump_ms(10);
+      let got: i64 = a2_drain(mut ref dec, mut ref frame, mut ref out);
+      if avdtp_state(0) != AV_STREAMING { let _ = a2_drain(mut ref dec, mut ref frame, mut ref out); running = false; }
+      else if got == 0 { let _ = task_sleep_ms(2); }
+    } else if mode == 2 {
+      if (a2_get(A2_STOP) == (1 as u32)) || (elapsed_us >= end_us) || (avdtp_state(1) != AV_STREAMING) { running = false; } else {
+        // keep 46 ms of audio ahead of real time
+        let due: i64 = (elapsed_us * fs) / 1000000 + (fs * 46) / 1000;
+        let sent_now: i64 = 0;
+        while (sent_samples < due) && (sent_now < 8) {
+          if a2_send_packet(mut ref enc, mut ref pcm, mut ref frame, src_ch, nf, seq, sent_samples as u32, hz, sent_samples) != 0 {
+            let _ = task_sleep_ms(5);
+            sent_now = 8;
+          } else {
+            sent_samples = sent_samples + nf * spf;
+            seq = (seq + (1 as u32)) & (0xFFFF as u32);
+            sent_now = sent_now + 1;
+          }
+        }
+        let _ = a2_pump_ms(2);
+        let _ = task_sleep_ms(2);
+      }
+    } else {
+      if ((a2_get(A2_SENT_P) as i64) >= pkts) || (a2_get(A2_SEND_ERR) > (5 as u32)) { running = false; } else {
+        let _ = a2_send_packet(mut ref enc, mut ref pcm, mut ref frame, src_ch, nf, seq, sent_samples as u32, hz, sent_samples);
+        sent_samples = sent_samples + nf * spf;
+        seq = (seq + (1 as u32)) & (0xFFFF as u32);
+        let _ = a2_pump_ms(50);
+        let _ = a2_drain(mut ref dec, mut ref frame, mut ref out);
+      }
+    }
+  }
+  if mode == 3 { let _ = a2_pump_ms(50); let _ = a2_drain(mut ref dec, mut ref frame, mut ref out); }
+  return 0;
+}
+
+// ---- configuration ----------------------------------------------------
+fn a2dp_apply() -> i64 {
+  let ap: u32 = a2_get(A2_APPLIED);
+  if a2dp_want() && !bth_br_enabled() {
+    let _ = btc_lock();
+    let r: i64 = bth_br_enable("DhruvaOS", 0x240414 as u32, true, 0x110B as u32);   // audio/video loudspeaker, rendering + audio
+    let _ = btc_unlock();
+    if r != 0 {
+      if (ap & (4 as u32)) == (0 as u32) { let _ = uart_puts("bt: classic setup failed at step "); let _ = uart_put_i64(0 - r); let _ = uart_puts(" (retrying)\n"); }
+      return a2_set(A2_APPLIED, ap | (4 as u32));
+    }
+    let _ = bth_br_keys_load();
+    let _ = a2_set(A2_APPLIED, 1 as u32);
+    let _ = uart_puts("bt: classic on -- connectable and discoverable as \"DhruvaOS\"\n");
+  }
+  if !a2dp_want() && ((ap & (1 as u32)) != (0 as u32)) {
+    let t: mut ref i64 = addr_ref(A2D_CFG);
+    let _ = buf_write_byte(t, 0 as u32, 0 as u32);
+    let _ = btc_lock();
+    let ci: i64 = 0;
+    while ci < BTH_MAX_CONN { if bth_conn_used(ci) && bth_conn_is_br(ci) { let _ = bth_br_disconnect(ci); } ci = ci + 1; }
+    let _ = bth_cmd(0x0C1A as u32, t, 1);                            // scans off
+    let _ = btc_unlock();
+    let _ = bbr_set(BB_ON, 0 as u32);
+    let _ = a2_set(A2_APPLIED, 0 as u32);
+    let _ = uart_puts("bt: classic off\n");
+  }
+  let on: bool = a2dp_want() && a2dp_want_sink();
+  let _ = avdtp_sep_enable(0, on);
+  let _ = sdp_set_sink(on);
+  return 0;
+}
+
+// called by the service task once the host is up; returns the sleep (ms)
+fn a2dp_service_pass() -> i64 {
+  let _ = a2dp_apply();
+  if !a2dp_want() { return 200; }
+  if a2_get(A2_REQ) == (1 as u32) {
+    let _ = a2_set(A2_REQ, 0 as u32);
+    let _ = a2dp_play_job();
+  }
+  if (avdtp_state(0) == AV_STREAMING) && a2dp_want_sink() {
+    let _ = a2dp_stats_reset();
+    let _ = a2_inc(A2_RUNS, 1 as u32);
+    let _ = uart_puts("bt sink: stream started, SBC config 0x");
+    let _ = uart_put_hex32(avdtp_cfg(0));
+    let _ = uart_puts("\n");
+    let t0: u32 = timer_now_us();
+    let _ = a2dp_session(1, 0, 0, 0);
+    let ms: i64 = (wrapping_sub(timer_now_us(), t0) / (1000 as u32)) as i64;
+    let _ = uart_puts("bt sink: stream ended after ");
+    let _ = uart_put_i64(ms);
+    let _ = uart_puts(" ms: ");
+    let _ = a2dp_print_rx();
+  }
+  let ci: i64 = 0;
+  while ci < BTH_MAX_CONN { if bth_conn_used(ci) && bth_conn_is_br(ci) { return 20; } ci = ci + 1; }
+  return 100;
+}
+
+fn a2dp_print_rx() -> i64 {
+  let _ = uart_puts("packets ");
+  let _ = uart_put_i64(a2_get(A2_PKTS) as i64);
+  let _ = uart_puts(", frames ");
+  let _ = uart_put_i64(a2_get(A2_FRAMES) as i64);
+  let _ = uart_puts(", lost ");
+  let _ = uart_put_i64(a2_get(A2_LOST) as i64);
+  let _ = uart_puts(", errors ");
+  let _ = uart_put_i64(a2_get(A2_DERR) as i64);
+  let _ = uart_puts(", overflows ");
+  let _ = uart_put_i64(a2_get(A2_OVF) as i64);
+  let _ = uart_puts(", peak ");
+  let _ = uart_put_i64(a2_get(A2_PEAK) as i64);
+  let _ = uart_puts(", ~");
+  let _ = uart_put_i64(a2dp_freq_est());
+  return uart_puts(" Hz (left)\n");
+}
+
+// `bt play`: runs in the service task
+fn a2dp_play_job() -> i64 {
+  let _ = a2_set(A2_STOP, 0 as u32);
+  let _ = a2_set(A2_SRC_ST, 1 as u32);
+  let _ = uart_puts("bt play: connecting to ");
+  let _ = bth_put_addr_at(addr_ref(A2D_ADDR), 0);
+  let _ = uart_puts("\n");
+  let _ = btc_lock();
+  let ci: i64 = bth_br_connect(addr_ref(A2D_ADDR), 0);
+  if ci < 0 {
+    let _ = btc_unlock();
+    let _ = a2_set(A2_SRC_ST, 0 as u32);
+    let _ = uart_puts("bt play: no secure connection (");
+    let _ = uart_puts(if ci == (0 - 2) { "page timeout / refused" } else { if ci == (0 - 3) { "pairing failed" } else { if ci == (0 - 4) { "encryption failed" } else { "command refused" } } });
+    return uart_puts(")\n");
+  }
+  let sl: i64 = sdp_query(ci, 0x110B as u32);
+  let _ = uart_puts(if (sl > 0) && sdp_client_has_uuid(0x110B as u32) { "bt play: the peer lists an A2DP sink\n" } else { "bt play: no A2DP sink record (trying AVDTP anyway)\n" });
+  let r: i64 = avdtp_source_setup(ci);
+  if r != 0 {
+    let _ = bth_br_disconnect(ci);
+    let _ = btc_unlock();
+    let _ = a2_set(A2_SRC_ST, 0 as u32);
+    let _ = uart_puts("bt play: stream setup failed at step ");
+    let _ = uart_put_i64(0 - r);
+    return uart_puts(" (2 L2CAP, 3 discover, 4 no sink, 5 capabilities, 6 no SBC, 7 no common config, 8 set config, 9 open, 10 media channel)\n");
+  }
+  let sr: i64 = avdtp_source_signal(0x07 as u32);
+  let _ = btc_unlock();
+  if sr != 0 { let _ = uart_puts("bt play: START refused\n"); }
+  else {
+    let _ = a2_set(A2_SRC_ST, 2 as u32);
+    let _ = uart_puts("bt play: streaming SBC config 0x");
+    let _ = uart_put_hex32(avdtp_cfg(1));
+    let _ = uart_puts("\n");
+    let _ = a2dp_session(2, a2_get(A2_SECS) as i64, 0, a2_get(A2_HZ) as i64);
+    let _ = btc_lock();
+    if avdtp_state(1) == AV_STREAMING { let _ = avdtp_source_signal(0x09 as u32); }
+    let _ = btc_unlock();
+  }
+  let _ = btc_lock();
+  if avdtp_state(1) != AV_IDLE { let _ = avdtp_source_signal(0x08 as u32); }
+  let _ = bth_br_disconnect(ci);
+  let _ = btc_unlock();
+  let _ = a2_set(A2_SRC_ST, 0 as u32);
+  let _ = uart_puts("bt play: done -- packets ");
+  let _ = uart_put_i64(a2_get(A2_SENT_P) as i64);
+  let _ = uart_puts(", frames ");
+  let _ = uart_put_i64(a2_get(A2_SENT_F) as i64);
+  let _ = uart_puts(", send errors ");
+  let _ = uart_put_i64(a2_get(A2_SEND_ERR) as i64);
+  return uart_puts("\n");
+}
+
+// ---- persistence ------------------------------------------------------
+fn a2dp_boot() -> i64 {
+  let b: mut ref i64 = addr_ref(A2D_CFG);
+  if critical_config_read("bt_classic", b) == 1 { let _ = a2_set(A2_WANT, buf_read_byte(b, 0 as u32) & (3 as u32)); }
+  let _ = a2_set(A2_HZ, 1000 as u32);
+  return 0;
+}
+fn a2dp_store() -> i64 {
+  let b: mut ref i64 = addr_ref(A2D_CFG);
+  let _ = buf_write_byte(b, 0 as u32, a2_get(A2_WANT));
+  if critical_config_write("bt_classic", b, 1, 0 as u32) != 0 { return uart_puts("bt: could not store the setting (applies until reboot)\n"); }
+  return 0;
+}
+
+// ---- loopback self-test (QEMU, virtual controller) ----------------------
+static A2L_ST: [u8; 8];
+fn a2l_check(name: Str, ok: bool) -> bool {
+  let _ = uart_puts("bt loop: ");
+  let _ = uart_puts(name);
+  let _ = uart_puts(if ok { ": PASS\n" } else { ": FAIL\n" });
+  let o: i64 = if ok { 0 } else { 4 };
+  let _ = mmio_write_u32(A2L_ST + o, mmio_read_u32(A2L_ST + o) + (1 as u32));
+  return ok;
+}
+fn a2l_done() -> i64 {
+  let fail: u32 = mmio_read_u32(A2L_ST + 4);
+  let _ = uart_puts("bt loop: RESULT ");
+  let _ = uart_puts(if fail == (0 as u32) { "PASS (" } else { "FAIL (" });
+  let _ = uart_put_i64(mmio_read_u32(A2L_ST) as i64);
+  let _ = uart_puts(" passed, ");
+  let _ = uart_put_i64(fail as i64);
+  let _ = uart_puts(" failed)\n");
+  let _ = bth_br_forget();
+  return 0;
+}
+fn a2l_br_conns() -> i64 {
+  let n: i64 = 0;
+  let ci: i64 = 0;
+  while ci < BTH_MAX_CONN { if bth_conn_used(ci) && bth_conn_is_br(ci) { n = n + 1; } ci = ci + 1; }
+  return n;
+}
+fn a2dp_loop_test() -> i64 {
+  let _ = mmio_write_u32(A2L_ST, 0 as u32);
+  let _ = mmio_write_u32(A2L_ST + 4, 0 as u32);
+  let _ = bth_smp_init();
+  let ok0: bool = bth_init(BTH_TP_VIRT) == 0;
+  let _ = a2l_check("virtual controller: reset, BR/EDR buffers (260 bytes x 8)", ok0 && (bth_get(BS_BR_ACL_MAX) == (260 as u32)) && (bth_get(BS_BR_CREDITS) == (8 as u32)));
+  if !ok0 { return a2l_done(); }
+  let _ = bth_br_forget();
+  let _ = a2l_check("classic on: SSP, class of device, name, EIR, scans", bth_br_enable("DhruvaOS-loop", 0x240414 as u32, true, 0x110B as u32) == 0);
+  let _ = avdtp_sep_enable(0, true);
+  let _ = sdp_set_sink(true);
+  let nf: i64 = bth_br_inquiry(2);
+  let e: mut ref i64 = bbr_inq(0);
+  let _ = a2l_check("inquiry finds us with the EIR name", (nf >= 1) && (buf_read_byte(e, 10 as u32) == (13 as u32)) && (buf_read_byte(e, 11 as u32) == (68 as u32)));
+  let ci: i64 = bth_br_connect(bth_own_addr_ref(), 0);
+  let _ = a2l_check("connect + Secure Simple Pairing + encryption (both links)", (ci >= 0) && (a2l_br_conns() == 2) && bth_conn_encrypted(ci) && (bth_br_key_count() >= 1));
+  if ci < 0 { return a2l_done(); }
+  let _ = a2_pump_ms(50);                                          // the acceptor's Encryption Change follows the initiator's
+  let ca: i64 = 0 - 1;
+  let k: i64 = 0;
+  while k < BTH_MAX_CONN { if (k != ci) && bth_conn_used(k) && bth_conn_is_br(k) { ca = k; } k = k + 1; }
+  let _ = a2l_check("acceptor side encrypted", (ca >= 0) && bth_conn_encrypted(ca));
+  let _ = a2l_check("L2CAP: an unknown PSM is refused", l2br_connect(ci, 0x0003 as u32, L2P_SDP_CLI) == (0 - 2));
+  let sl: i64 = sdp_query(ci, 0x110B as u32);
+  let _ = a2l_check("SDP: the sink record (A2DP sink, AVDTP PSM 25), not the source", (sl > 20) && sdp_client_has_uuid(0x110B as u32) && sdp_client_has_uuid(0x0019 as u32) && sdp_client_has_uuid(0x110D as u32) && !sdp_client_has_uuid(0x110A as u32));
+  let sr: i64 = avdtp_source_setup(ci);
+  let _ = a2_pump_ms(50);
+  let _ = a2l_check("AVDTP: discover, capabilities, configure, open, media channel", (sr == 0) && (avdtp_state(0) == AV_OPEN) && (avdtp_state(1) == AV_OPEN));
+  if sr != 0 { let _ = uart_puts("bt loop: setup step "); let _ = uart_put_i64(0 - sr); let _ = uart_puts("\n"); return a2l_done(); }
+  let _ = a2l_check("configuration agreed: 44.1 kHz joint stereo, 16 blocks, 8 subbands, loudness, bitpool 2..53", (avdtp_cfg(0) == avdtp_cfg(1)) && (avdtp_cfg(1) == (0x35021521 as u32)));
+  let st: i64 = avdtp_source_signal(0x07 as u32);
+  let _ = a2l_check("AVDTP START: both endpoints streaming", (st == 0) && (avdtp_state(0) == AV_STREAMING) && (avdtp_state(1) == AV_STREAMING));
+  let _ = a2dp_stats_reset();
+  let _ = a2dp_session(3, 0, 300, 1000);
+  let sf: u32 = a2_get(A2_SENT_F);
+  let _ = a2l_check("media: 300 packets, every frame decoded, none lost", (a2_get(A2_SENT_P) == (300 as u32)) && (a2_get(A2_PKTS) == (300 as u32)) && (a2_get(A2_FRAMES) == sf) && (sf == (600 as u32)) && (a2_get(A2_LOST) == (0 as u32)) && (a2_get(A2_DERR) == (0 as u32)) && (a2_get(A2_OVF) == (0 as u32)));
+  let _ = a2l_check("media: received frame bytes = sent (FNV-1a)", a2_get(A2_DIG) == a2_get(A2_SDIG));
+  let fq: i64 = a2dp_freq_est();
+  let pk: i64 = a2_get(A2_PEAK) as i64;
+  let _ = uart_puts("bt loop: decoded tone ~");
+  let _ = uart_put_i64(fq);
+  let _ = uart_puts(" Hz, peak ");
+  let _ = uart_put_i64(pk);
+  let _ = uart_puts("\n");
+  let _ = a2l_check("decoded audio: 1000 Hz tone (+-1%), level 10000..14000", (fq >= 990) && (fq <= 1010) && (pk >= 10000) && (pk <= 14000));
+  let su: i64 = avdtp_source_signal(0x09 as u32);
+  let _ = a2l_check("AVDTP SUSPEND", (su == 0) && (avdtp_state(0) == AV_OPEN) && (avdtp_state(1) == AV_OPEN));
+  let cl: i64 = avdtp_source_signal(0x08 as u32);
+  let _ = a2_pump_ms(50);
+  let _ = a2l_check("AVDTP CLOSE: endpoints idle, channels closed", (cl == 0) && (avdtp_state(0) == AV_IDLE) && (avdtp_state(1) == AV_IDLE) && (avdtp_media_ch(0) < 0));
+  let _ = bth_br_disconnect(ci);
+  let _ = a2_pump_ms(50);
+  let _ = a2l_check("disconnect: no classic links left", a2l_br_conns() == 0);
+  return a2l_done();
+}
+
+// ---- shell: `bt ...` ----------------------------------------------------
+fn a2dp_status() -> i64 {
+  let _ = uart_puts("bt: classic ");
+  let _ = uart_puts(if a2dp_want() { "on" } else { "off" });
+  let _ = uart_puts(if bth_br_enabled() { " (configured)" } else { " (not configured -- host down?)" });
+  let _ = uart_puts(", sink ");
+  let _ = uart_puts(if a2dp_want_sink() { "on" } else { "off" });
+  let _ = uart_puts(", link keys ");
+  let _ = uart_put_i64(bth_br_key_count());
+  let _ = uart_puts(", links ");
+  let _ = uart_put_i64(a2l_br_conns());
+  let _ = uart_puts("\n  sink endpoint state ");
+  let _ = uart_put_i64(avdtp_state(0) as i64);
+  let _ = uart_puts(", source endpoint state ");
+  let _ = uart_put_i64(avdtp_state(1) as i64);
+  let _ = uart_puts(" (0 idle 1 configured 2 opening 3 open 4 streaming)\n  last sink stream: ");
+  let _ = a2dp_print_rx();
+  let _ = uart_puts("  last source stream: packets ");
+  let _ = uart_put_i64(a2_get(A2_SENT_P) as i64);
+  let _ = uart_puts(", frames ");
+  let _ = uart_put_i64(a2_get(A2_SENT_F) as i64);
+  let _ = uart_puts(", send errors ");
+  let _ = uart_put_i64(a2_get(A2_SEND_ERR) as i64);
+  return uart_puts("\n");
+}
+fn a2dp_set_want(bit: u32, on: bool) -> i64 {
+  let w: u32 = a2_get(A2_WANT);
+  let nw: u32 = if on { w | bit } else { w & ((3 as u32) ^ bit) };
+  // the sink needs classic; classic off takes the sink with it
+  let _ = a2_set(A2_WANT, if (nw & (2 as u32)) != (0 as u32) { nw | (1 as u32) } else { if (nw & (1 as u32)) == (0 as u32) { 0 as u32 } else { nw } });
+  return a2dp_store();
+}
+fn a2dp_host_ready() -> bool {
+  if (bles_get(BLES_UP) == (1 as u32)) && bth_br_enabled() { return true; }
+  let _ = uart_puts("bt: classic is not up yet -- `bt on` (the service task brings up the dongle within a few seconds)\n");
+  return false;
+}
+
+fn bt_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  let s0: i64 = cmd_end + 1;
+  if s0 >= line_len { return a2dp_status(); }
+  let s1: i64 = shell_find_space(line_buf, s0, line_len);
+  let a0: i64 = s1 + 1;
+  let has_arg: bool = a0 < line_len;
+  let a0e: i64 = if has_arg { shell_find_space(line_buf, a0, line_len) } else { a0 };
+  if shell_word_matches(line_buf, s0, s1, "status") == 1 { return a2dp_status(); }
+  if (shell_word_matches(line_buf, s0, s1, "on") == 1) || (shell_word_matches(line_buf, s0, s1, "off") == 1) {
+    if !cred_has_cap(CAP_SYS) { return uart_puts("bt: needs CAP_SYS\n"); }
+    let _ = a2dp_set_want(1 as u32, shell_word_matches(line_buf, s0, s1, "on") == 1);
+    return a2dp_status();
+  }
+  if shell_word_matches(line_buf, s0, s1, "sink") == 1 {
+    if has_arg {
+      let on: bool = shell_word_matches(line_buf, a0, a0e, "on") == 1;
+      if !on && (shell_word_matches(line_buf, a0, a0e, "off") != 1) { return uart_puts("usage: bt sink on|off\n"); }
+      if !cred_has_cap(CAP_SYS) { return uart_puts("bt: needs CAP_SYS\n"); }
+      let _ = a2dp_set_want(2 as u32, on);
+    }
+    return a2dp_status();
+  }
+  if shell_word_matches(line_buf, s0, s1, "loop") == 1 {
+    if bles_get(BLES_UP) == (1 as u32) { return uart_puts("bt loop: the BLE/BT service owns the host -- `ble service off` and `bt off` first\n"); }
+    return a2dp_loop_test();
+  }
+  if shell_word_matches(line_buf, s0, s1, "stop") == 1 { let _ = a2_set(A2_STOP, 1 as u32); return uart_puts("bt: stop requested\n"); }
+  if shell_word_matches(line_buf, s0, s1, "keys") == 1 {
+    if has_arg && (shell_word_matches(line_buf, a0, a0e, "forget") == 1) { let _ = bth_br_forget(); return uart_puts("bt keys: forgotten\n"); }
+    let _ = uart_puts("bt keys: ");
+    let _ = uart_put_i64(bth_br_key_count());
+    return uart_puts(" classic link key(s) (`bt keys forget` to drop them; stored when `ble bonds persist on`)\n");
+  }
+  if shell_word_matches(line_buf, s0, s1, "inquiry") == 1 {
+    if !a2dp_host_ready() { return 0; }
+    let secs0: i64 = if has_arg { shell_parse_decimal(line_buf, a0, a0e) } else { 6 };
+    let secs: i64 = if (secs0 >= 1) && (secs0 <= 30) { secs0 } else { 6 };
+    let _ = btc_lock();
+    let n: i64 = bth_br_inquiry(secs);
+    let _ = btc_unlock();
+    let _ = uart_puts("bt inquiry: ");
+    let _ = uart_put_i64(if n < 0 { 0 } else { n });
+    let _ = uart_puts(" device(s)\n");
+    let _ = bth_br_print_inquiry();
+    return 0;
+  }
+  if shell_word_matches(line_buf, s0, s1, "pair") == 1 {
+    if !a2dp_host_ready() { return 0; }
+    if !has_arg || (ble_parse_addr(line_buf, a0, a0e, addr_ref(A2D_ADDR)) != 0) { return uart_puts("usage: bt pair <AA:BB:CC:DD:EE:FF>\n"); }
+    let _ = btc_lock();
+    let ci: i64 = bth_br_connect(addr_ref(A2D_ADDR), 0);
+    if ci >= 0 { let _ = bth_br_disconnect(ci); }
+    let _ = btc_unlock();
+    let _ = uart_puts(if ci >= 0 { "bt pair: paired and encrypted (link key kept)\n" } else { "bt pair: failed, status " });
+    if ci < 0 { let _ = uart_put_i64(ci); let _ = uart_puts("\n"); }
+    return 0;
+  }
+  if shell_word_matches(line_buf, s0, s1, "play") == 1 {
+    if !a2dp_host_ready() { return 0; }
+    if !has_arg || (ble_parse_addr(line_buf, a0, a0e, addr_ref(A2D_ADDR)) != 0) { return uart_puts("usage: bt play <AA:BB:CC:DD:EE:FF> [seconds] [tone Hz]\n"); }
+    if a2_get(A2_SRC_ST) != (0 as u32) { return uart_puts("bt play: already playing (`bt stop`)\n"); }
+    let secs: i64 = 10;
+    let hz: i64 = 1000;
+    let a1: i64 = a0e + 1;
+    if a1 < line_len {
+      let a1e: i64 = shell_find_space(line_buf, a1, line_len);
+      let v: i64 = shell_parse_decimal(line_buf, a1, a1e);
+      if (v >= 1) && (v <= 3600) { secs = v; }
+      let a2: i64 = a1e + 1;
+      if a2 < line_len {
+        let h: i64 = shell_parse_decimal(line_buf, a2, shell_find_space(line_buf, a2, line_len));
+        if (h >= 50) && (h <= 8000) { hz = h; }
+      }
+    }
+    let _ = a2_set(A2_SECS, secs as u32);
+    let _ = a2_set(A2_HZ, hz as u32);
+    let _ = a2_set(A2_REQ, 1 as u32);
+    return uart_puts("bt play: queued for the service task (progress lines follow)\n");
+  }
+  return uart_puts("usage: bt [status] | bt on|off | bt sink on|off | bt inquiry [s] | bt pair <addr> | bt play <addr> [s] [Hz] | bt stop | bt keys [forget] | bt loop\n");
+}

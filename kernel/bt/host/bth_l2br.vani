@@ -1,0 +1,362 @@
+// ===================================================================
+// L2CAP on BR/EDR links (2026-12-13, A2DP phase 2): the signalling
+// channel (CID 0x0001: connect, configure, disconnect, echo,
+// information, command reject) and dynamic connection-oriented channels
+// in basic mode, Core v5.3 Vol 3 Part A.
+//
+// Channels carry a purpose: SDP server (PSM 1, incoming), SDP client
+// (outgoing), AVDTP signalling or AVDTP media (PSM 25: the first channel
+// of a link is signalling, the one opened after an AVDTP OPEN is the
+// media transport -- AVDTP spec 6.11). Our receive MTU is 256 (frames
+// are reassembled into a 260-byte buffer); we never send more than the
+// peer's MTU. Security: PSM 25 is accepted only on an encrypted link.
+//
+// Everything here can run inside the receive path: replies go out with
+// bth_l2_send (credits without dispatch), never bth_cmd.
+// ===================================================================
+
+const L2B_N: i64 = 8;
+const L2B_SZ: i64 = 48;
+static L2B_CH: [u8; 384];         // L2B_N x L2B_SZ
+const LC_STATE: i64 = 0;          // 0 free, 1 wait conn rsp, 2 configuring, 3 open, 4 wait disc rsp
+const LC_CI: i64 = 4;
+const LC_LCID: i64 = 8;
+const LC_RCID: i64 = 12;
+const LC_PSM: i64 = 16;
+const LC_CFG: i64 = 20;           // bit0 our request accepted, bit1 the peer's answered
+const LC_RMTU: i64 = 24;          // peer's MTU: our largest send
+const LC_PURPOSE: i64 = 28;
+const LC_RESULT: i64 = 32;        // connect result (outgoing)
+const LC_IDENT: i64 = 36;
+const LC_OUT: i64 = 40;           // 1 = we opened it
+const L2P_SDP_SRV: u32 = 1;
+const L2P_SDP_CLI: u32 = 2;
+const L2P_AV_SIG: u32 = 3;
+const L2P_AV_MEDIA: u32 = 4;
+const L2B_OUR_MTU: u32 = 256;
+static L2B_ST: [u8; 16];          // +0 next local cid, +4 ident, +8 signalling frames received, +12 rejects sent
+static L2B_TX: [u8; 64];
+
+fn lc_base(ch: i64) -> i64 { return L2B_CH + ch * L2B_SZ; }
+fn lc_get(ch: i64, o: i64) -> u32 { return mmio_read_u32(lc_base(ch) + o); }
+fn lc_set(ch: i64, o: i64, v: u32) -> i64 { return mmio_write_u32(lc_base(ch) + o, v); }
+fn l2br_ch_valid(ch: i64) -> bool { return (ch >= 0) && (ch < L2B_N) && (lc_get(ch, LC_STATE) != (0 as u32)); }
+fn l2br_open(ch: i64) -> bool { return (ch >= 0) && (ch < L2B_N) && (lc_get(ch, LC_STATE) == (3 as u32)); }
+fn l2br_ch_ci(ch: i64) -> i64 { return lc_get(ch, LC_CI) as i64; }
+fn l2br_ch_purpose(ch: i64) -> u32 { return lc_get(ch, LC_PURPOSE); }
+fn l2br_ch_rmtu(ch: i64) -> i64 { return lc_get(ch, LC_RMTU) as i64; }
+
+fn l2br_reset() -> i64 {
+  let i: i64 = 0;
+  while i < L2B_N * L2B_SZ { let _ = mmio_write_u8(L2B_CH + i, 0 as u8); i = i + 1; }
+  let _ = mmio_write_u32(L2B_ST, 0x40 as u32);
+  let _ = mmio_write_u32(L2B_ST + 4, 1 as u32);
+  return avdtp_reset();
+}
+fn l2br_alloc(ci: i64) -> i64 {
+  let i: i64 = 0;
+  while i < L2B_N {
+    if lc_get(i, LC_STATE) == (0 as u32) {
+      let k: i64 = 0;
+      while k < L2B_SZ { let _ = mmio_write_u8(lc_base(i) + k, 0 as u8); k = k + 1; }
+      let cid: u32 = mmio_read_u32(L2B_ST);
+      let _ = mmio_write_u32(L2B_ST, if cid >= (0xFFF0 as u32) { 0x40 as u32 } else { cid + (1 as u32) });
+      let _ = lc_set(i, LC_CI, ci as u32);
+      let _ = lc_set(i, LC_LCID, cid);
+      let _ = lc_set(i, LC_RMTU, 672 as u32);                      // L2CAP default until configured
+      return i;
+    }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+fn l2br_find_lcid(ci: i64, lcid: u32) -> i64 {
+  let i: i64 = 0;
+  while i < L2B_N {
+    if (lc_get(i, LC_STATE) != (0 as u32)) && (lc_get(i, LC_CI) == (ci as u32)) && (lc_get(i, LC_LCID) == lcid) { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+fn l2br_free(ch: i64) -> i64 {
+  let p: u32 = lc_get(ch, LC_PURPOSE);
+  let _ = lc_set(ch, LC_STATE, 0 as u32);
+  if (p == L2P_AV_SIG) || (p == L2P_AV_MEDIA) { let _ = avdtp_on_channel_closed(ch); }
+  return 0;
+}
+fn l2br_on_disconnect(ci: i64) -> i64 {
+  let i: i64 = 0;
+  while i < L2B_N {
+    if (lc_get(i, LC_STATE) != (0 as u32)) && (lc_get(i, LC_CI) == (ci as u32)) { let _ = l2br_free(i); }
+    i = i + 1;
+  }
+  return avdtp_on_link_down(ci);
+}
+
+fn l2br_ident() -> u32 {
+  let id: u32 = mmio_read_u32(L2B_ST + 4);
+  let _ = mmio_write_u32(L2B_ST + 4, if id >= (0xFE as u32) { 1 as u32 } else { id + (1 as u32) });
+  return id;
+}
+// one signalling command: code, ident, then the data already in L2B_TX+4
+fn l2br_sig_send(ci: i64, code: u32, ident: u32, dlen: i64) -> i64 {
+  let t: mut ref i64 = addr_ref(L2B_TX);
+  let _ = buf_write_byte(t, 0 as u32, code);
+  let _ = buf_write_byte(t, 1 as u32, ident);
+  let _ = buf_write_u16_le(t, 2, dlen as u32);
+  return bth_l2_send(ci, 0x0001 as u32, t, 0, 4 + dlen);
+}
+fn l2br_send_config_req(ch: i64) -> i64 {
+  let t: mut ref i64 = addr_ref(L2B_TX);
+  let _ = buf_write_u16_le(t, 4, lc_get(ch, LC_RCID));
+  let _ = buf_write_u16_le(t, 6, 0 as u32);                        // flags
+  let _ = buf_write_byte(t, 8 as u32, 0x01 as u32);                // option: MTU
+  let _ = buf_write_byte(t, 9 as u32, 2 as u32);
+  let _ = buf_write_u16_le(t, 10, L2B_OUR_MTU);
+  let id: u32 = l2br_ident();
+  let _ = lc_set(ch, LC_IDENT, id);
+  return l2br_sig_send(l2br_ch_ci(ch), 0x04 as u32, id, 8);
+}
+fn l2br_check_open(ch: i64) -> i64 {
+  if (lc_get(ch, LC_STATE) == (2 as u32)) && (lc_get(ch, LC_CFG) == (3 as u32)) {
+    let _ = lc_set(ch, LC_STATE, 3 as u32);
+    if lc_get(ch, LC_PURPOSE) == L2P_AV_MEDIA { let _ = avdtp_media_opened(ch); }
+  }
+  return 0;
+}
+
+// The purpose of an incoming PSM 25 channel: media when an AVDTP OPEN
+// on this link is waiting for its transport channel, else signalling.
+fn l2br_incoming(ci: i64, f: mut ref i64, off: i64, ident: u32, dlen: i64) -> i64 {
+  if dlen < 4 { return 0; }
+  let psm: u32 = buf_read_u16_le(f, off + 4);
+  let scid: u32 = buf_read_u16_le(f, off + 6);
+  let t: mut ref i64 = addr_ref(L2B_TX);
+  let result: u32 = 0 as u32;
+  let ch: i64 = 0 - 1;
+  if !bth_br_enabled() || ((psm != (0x0001 as u32)) && (psm != (0x0019 as u32))) {
+    result = 2 as u32;                                             // PSM not supported
+  } else if (psm == (0x0019 as u32)) && !bth_conn_encrypted(ci) {
+    result = 3 as u32;                                             // security block: AVDTP needs an encrypted link
+  } else if (scid < (0x40 as u32)) {
+    result = 6 as u32;                                             // invalid source CID
+  } else {
+    ch = l2br_alloc(ci);
+    if ch < 0 { result = 4 as u32; }                               // no resources
+  }
+  if result == (0 as u32) {
+    let _ = lc_set(ch, LC_STATE, 2 as u32);
+    let _ = lc_set(ch, LC_RCID, scid);
+    let _ = lc_set(ch, LC_PSM, psm);
+    let purpose: u32 = if psm == (0x0001 as u32) { L2P_SDP_SRV } else { if avdtp_media_expected(ci) { L2P_AV_MEDIA } else { L2P_AV_SIG } };
+    let _ = lc_set(ch, LC_PURPOSE, purpose);
+    if purpose == L2P_AV_MEDIA { let _ = avdtp_media_bind(ci, ch); }
+  }
+  let _ = buf_write_u16_le(t, 4, if ch >= 0 { lc_get(ch, LC_LCID) } else { 0 as u32 });
+  let _ = buf_write_u16_le(t, 6, scid);
+  let _ = buf_write_u16_le(t, 8, result);
+  let _ = buf_write_u16_le(t, 10, 0 as u32);
+  let _ = l2br_sig_send(ci, 0x03 as u32, ident, 8);
+  if ch >= 0 { let _ = l2br_send_config_req(ch); }
+  return 0;
+}
+
+// a peer's Configuration Request: options are TLVs; MTU is the one we use,
+// flush timeout / QoS / FCS / basic-mode RFC are accepted as they are,
+// other non-hint options are unknown (result 3)
+fn l2br_config_req(ci: i64, f: mut ref i64, off: i64, ident: u32, dlen: i64) -> i64 {
+  if dlen < 4 { return 0; }
+  let ch: i64 = l2br_find_lcid(ci, buf_read_u16_le(f, off + 4));
+  let t: mut ref i64 = addr_ref(L2B_TX);
+  if ch < 0 {
+    // Command Reject: invalid CID in request
+    let _ = buf_write_u16_le(t, 4, 0x0002 as u32);
+    let _ = buf_write_u16_le(t, 6, buf_read_u16_le(f, off + 4));
+    let _ = buf_write_u16_le(t, 8, 0 as u32);
+    return l2br_sig_send(ci, 0x01 as u32, ident, 6);
+  }
+  let result: u32 = 0 as u32;
+  let o: i64 = 4;
+  let unknown: u32 = 0 as u32;
+  while o + 2 <= dlen {
+    let typ: u32 = buf_read_byte(f, (off + 4 + o) as u32);
+    let ln: i64 = buf_read_byte(f, (off + 4 + o + 1) as u32) as i64;
+    if o + 2 + ln > dlen { o = dlen; } else {
+      let base: u32 = typ & (0x7F as u32);
+      if (base == (0x01 as u32)) && (ln >= 2) {
+        let mtu: u32 = buf_read_u16_le(f, off + 4 + o + 2);
+        let _ = lc_set(ch, LC_RMTU, if mtu < (48 as u32) { 48 as u32 } else { mtu });
+      } else if base == (0x04 as u32) {
+        if (ln >= 1) && (buf_read_byte(f, (off + 4 + o + 2) as u32) != (0 as u32)) { result = 1 as u32; }   // only basic mode
+      } else if (base != (0x02 as u32)) && (base != (0x03 as u32)) && (base != (0x05 as u32)) && ((typ & (0x80 as u32)) == (0 as u32)) {
+        unknown = typ;
+        result = 3 as u32;
+      }
+      o = o + 2 + ln;
+    }
+  }
+  let _ = buf_write_u16_le(t, 4, lc_get(ch, LC_RCID));
+  let _ = buf_write_u16_le(t, 6, 0 as u32);
+  let _ = buf_write_u16_le(t, 8, result);
+  let dl: i64 = 6;
+  if result == (1 as u32) {                                        // suggest basic mode
+    let _ = buf_write_byte(t, 10 as u32, 0x04 as u32);
+    let _ = buf_write_byte(t, 11 as u32, 9 as u32);
+    let k: i64 = 0;
+    while k < 9 { let _ = buf_write_byte(t, (12 + k) as u32, 0 as u32); k = k + 1; }
+    dl = 6 + 11;
+  } else if result == (3 as u32) {
+    let _ = buf_write_byte(t, 10 as u32, unknown);
+    dl = 7;
+  }
+  let _ = l2br_sig_send(ci, 0x05 as u32, ident, dl);
+  if result == (0 as u32) {
+    let _ = lc_set(ch, LC_CFG, lc_get(ch, LC_CFG) | (2 as u32));
+    let _ = l2br_check_open(ch);
+  }
+  return 0;
+}
+
+fn l2br_sig_one(ci: i64, f: mut ref i64, off: i64, code: u32, ident: u32, dlen: i64) -> i64 {
+  let t: mut ref i64 = addr_ref(L2B_TX);
+  if code == (0x02 as u32) { return l2br_incoming(ci, f, off, ident, dlen); }
+  if code == (0x04 as u32) { return l2br_config_req(ci, f, off, ident, dlen); }
+  if code == (0x03 as u32) {                                       // Connection Response
+    if dlen < 8 { return 0; }
+    let ch: i64 = l2br_find_lcid(ci, buf_read_u16_le(f, off + 6));
+    if (ch < 0) || (lc_get(ch, LC_STATE) != (1 as u32)) { return 0; }
+    let res: u32 = buf_read_u16_le(f, off + 8);
+    if res == (1 as u32) { return 0; }                             // pending
+    let _ = lc_set(ch, LC_RESULT, res);
+    if res != (0 as u32) { let _ = lc_set(ch, LC_STATE, 0 as u32); return 0; }
+    let _ = lc_set(ch, LC_RCID, buf_read_u16_le(f, off + 4));
+    let _ = lc_set(ch, LC_STATE, 2 as u32);
+    return l2br_send_config_req(ch);
+  }
+  if code == (0x05 as u32) {                                       // Configuration Response
+    if dlen < 6 { return 0; }
+    let ch: i64 = l2br_find_lcid(ci, buf_read_u16_le(f, off + 4));
+    if ch < 0 { return 0; }
+    if buf_read_u16_le(f, off + 8) == (0 as u32) {
+      let _ = lc_set(ch, LC_CFG, lc_get(ch, LC_CFG) | (1 as u32));
+      return l2br_check_open(ch);
+    }
+    // our MTU was refused: nothing smaller to offer that we could keep -- close
+    let _ = lc_set(ch, LC_RESULT, 0xFFFF as u32);
+    return l2br_disconnect(ch);
+  }
+  if code == (0x06 as u32) {                                       // Disconnection Request
+    if dlen < 4 { return 0; }
+    let dcid: u32 = buf_read_u16_le(f, off + 4);
+    let scid: u32 = buf_read_u16_le(f, off + 6);
+    let _ = buf_write_u16_le(t, 4, dcid);
+    let _ = buf_write_u16_le(t, 6, scid);
+    let _ = l2br_sig_send(ci, 0x07 as u32, ident, 4);
+    let ch: i64 = l2br_find_lcid(ci, dcid);
+    if ch >= 0 { let _ = l2br_free(ch); }
+    return 0;
+  }
+  if code == (0x07 as u32) {                                       // Disconnection Response
+    if dlen < 4 { return 0; }
+    let ch: i64 = l2br_find_lcid(ci, buf_read_u16_le(f, off + 6));
+    if ch >= 0 { let _ = l2br_free(ch); }
+    return 0;
+  }
+  if code == (0x08 as u32) {                                       // Echo Request
+    let m: i64 = if dlen > 48 { 48 } else { dlen };
+    let k: i64 = 0;
+    while k < m { let _ = buf_write_byte(t, (4 + k) as u32, buf_read_byte(f, (off + 4 + k) as u32)); k = k + 1; }
+    return l2br_sig_send(ci, 0x09 as u32, ident, m);
+  }
+  if code == (0x0A as u32) {                                       // Information Request
+    if dlen < 2 { return 0; }
+    let typ: u32 = buf_read_u16_le(f, off + 4);
+    let _ = buf_write_u16_le(t, 4, typ);
+    if typ == (2 as u32) {                                         // extended features: fixed channels
+      let _ = buf_write_u16_le(t, 6, 0 as u32);
+      let _ = buf_write_u32_le(t, 8, 0x00000080 as u32);
+      return l2br_sig_send(ci, 0x0B as u32, ident, 8);
+    }
+    if typ == (3 as u32) {                                         // fixed channels: signalling only
+      let _ = buf_write_u16_le(t, 6, 0 as u32);
+      let _ = buf_write_u32_le(t, 8, 0x00000002 as u32);
+      let _ = buf_write_u32_le(t, 12, 0 as u32);
+      return l2br_sig_send(ci, 0x0B as u32, ident, 12);
+    }
+    let _ = buf_write_u16_le(t, 6, 1 as u32);                      // not supported
+    return l2br_sig_send(ci, 0x0B as u32, ident, 4);
+  }
+  if (code == (0x01 as u32)) || (code == (0x09 as u32)) || (code == (0x0B as u32)) { return 0; }
+  // anything else: Command Reject, not understood
+  let _ = mmio_write_u32(L2B_ST + 12, mmio_read_u32(L2B_ST + 12) + (1 as u32));
+  let _ = buf_write_u16_le(t, 4, 0 as u32);
+  return l2br_sig_send(ci, 0x01 as u32, ident, 2);
+}
+
+// a received frame on a BR/EDR link (bth_on_acl)
+fn l2br_rx(ci: i64, cid: u32, f: mut ref i64, off: i64, n: i64) -> i64 {
+  if cid == (0x0001 as u32) {
+    let _ = mmio_write_u32(L2B_ST + 8, mmio_read_u32(L2B_ST + 8) + (1 as u32));
+    let o: i64 = 0;
+    while o + 4 <= n {
+      let code: u32 = buf_read_byte(f, (off + o) as u32);
+      let ident: u32 = buf_read_byte(f, (off + o + 1) as u32);
+      let dlen: i64 = buf_read_u16_le(f, off + o + 2) as i64;
+      if o + 4 + dlen > n { return 0; }                            // truncated command: drop the rest
+      let _ = l2br_sig_one(ci, f, off + o, code, ident, dlen);
+      o = o + 4 + dlen;
+    }
+    return 0;
+  }
+  if cid < (0x40 as u32) { return 0; }
+  let ch: i64 = l2br_find_lcid(ci, cid);
+  if (ch < 0) || (lc_get(ch, LC_STATE) != (3 as u32)) { return 0; }
+  let p: u32 = lc_get(ch, LC_PURPOSE);
+  if p == L2P_SDP_SRV { return sdp_server_rx(ch, f, off, n); }
+  if p == L2P_SDP_CLI { return sdp_client_rx(ch, f, off, n); }
+  if p == L2P_AV_SIG { return avdtp_sig_rx(ch, f, off, n); }
+  if p == L2P_AV_MEDIA { return a2dp_media_rx(ch, f, off, n); }
+  return 0;
+}
+
+// sends one SDU on an open channel (<= the peer's MTU and our frame size)
+fn l2br_send(ch: i64, buf: mut ref i64, off: i64, n: i64) -> i64 {
+  if !l2br_open(ch) { return 0 - 1; }
+  if (n > l2br_ch_rmtu(ch)) || (n + 4 > BTH_L2_MAX) { return 0 - 2; }
+  return bth_l2_send(l2br_ch_ci(ch), lc_get(ch, LC_RCID), buf, off, n);
+}
+
+// Opens a channel to psm (blocking, pumps the receive path). Returns the
+// channel, or < 0: -1 no channel slot, -2 refused (result), -3 timeout.
+fn l2br_connect(ci: i64, psm: u32, purpose: u32) -> i64 {
+  let ch: i64 = l2br_alloc(ci);
+  if ch < 0 { return 0 - 1; }
+  let _ = lc_set(ch, LC_STATE, 1 as u32);
+  let _ = lc_set(ch, LC_PSM, psm);
+  let _ = lc_set(ch, LC_PURPOSE, purpose);
+  let _ = lc_set(ch, LC_OUT, 1 as u32);
+  let _ = lc_set(ch, LC_RESULT, 0xFFFF0000 as u32);
+  if purpose == L2P_AV_MEDIA { let _ = avdtp_media_bind(ci, ch); }
+  let t: mut ref i64 = addr_ref(L2B_TX);
+  let _ = buf_write_u16_le(t, 4, psm);
+  let _ = buf_write_u16_le(t, 6, lc_get(ch, LC_LCID));
+  if l2br_sig_send(ci, 0x02 as u32, l2br_ident(), 4) != 0 { let _ = lc_set(ch, LC_STATE, 0 as u32); return 0 - 3; }
+  let t0: u32 = timer_now_us();
+  while (lc_get(ch, LC_STATE) == (1 as u32)) || (lc_get(ch, LC_STATE) == (2 as u32)) {
+    if bth_pump() == 0 {
+      if wrapping_sub(timer_now_us(), t0) > (8000000 as u32) { let _ = l2br_free(ch); return 0 - 3; }
+      let _ = task_sleep_ms(1);
+    }
+  }
+  if lc_get(ch, LC_STATE) != (3 as u32) { return 0 - 2; }
+  return ch;
+}
+
+fn l2br_disconnect(ch: i64) -> i64 {
+  if !l2br_ch_valid(ch) { return 0; }
+  let t: mut ref i64 = addr_ref(L2B_TX);
+  let _ = buf_write_u16_le(t, 4, lc_get(ch, LC_RCID));
+  let _ = buf_write_u16_le(t, 6, lc_get(ch, LC_LCID));
+  let _ = lc_set(ch, LC_STATE, 4 as u32);
+  return l2br_sig_send(l2br_ch_ci(ch), 0x06 as u32, l2br_ident(), 4);
+}

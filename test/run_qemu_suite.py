@@ -63,6 +63,7 @@ TESTS = [
     ("qemu_ble_loop_test", [], 1.5),
     ("qemu_ble_bonds_test", [], 1.5),
     ("qemu_sbc_test", [], 2.0),
+    ("qemu_bt_a2dp_test", [], 2.0),  # classic BT + A2DP loopback: SSP, L2CAP, SDP, AVDTP, 300 SBC media packets
     ("qemu_dharafs_gc_test", [], 4.0),
     ("qemu_dharafs_tombstone_test", [], 4.0),  # tombstones retired after a completed pass; crash cycles never resurrect  # compaction only when worth it; bounded writes; ring log rotation; delete reserve       # Bluetooth SBC/mSBC codec: digest = host build, SNR, bench
 ]

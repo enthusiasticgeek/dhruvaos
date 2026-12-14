@@ -25,3 +25,49 @@ RTOS rules: Bluetooth work runs in the BLE/BT service task (best effort,
 CPU-budgeted); the media path gets its own budgeted task; nothing in the
 hard-RT tasks; every receive path validates lengths before use (peer
 input is untrusted); all buffers fixed-size.
+
+## Status 2026-12-14: phases 1-4 built, QEMU-verified (`bt loop`)
+
+Files: `kernel/bt/host/bth_br.vani` (classic link, SSP, link keys),
+`bth_l2br.vani` (L2CAP on BR/EDR), `bth_sdp.vani` (SDP server + client),
+`bth_avdtp.vani` (AVDTP, SBC endpoints: SEID 1 sink, SEID 2 source),
+`bth_a2dp.vani` (media, `bt` command, loopback test); virtual controller
+BR/EDR model in `bth_vctl.vani`. USB events/ACL are now reassembled as byte
+streams (`bth_usb_next`), so 257-byte classic events and A2DP media frames
+split across USB packets arrive whole. Host_Buffer_Size caps ACL to us at
+260 bytes; our L2CAP MTU is 256.
+
+`bt loop` (test/qemu_bt_a2dp_test.py): inquiry + EIR name, connect + SSP +
+encryption, unknown PSM refused, SDP sink record, AVDTP setup (44.1 kHz joint
+stereo 16/8 loudness bitpool 2..53), 300 media packets (600 frames decoded,
+none lost, byte digest equal, decoded tone 999 Hz peak 12026), SUSPEND,
+CLOSE, disconnect.
+
+### Real-hardware test (board + BR/EDR 4.0 dongle)
+
+Everything runs in the BLE/BT service task; the shell stays free. The
+keyboard (`ble service`) and classic can be on together.
+
+1. `bt on` then `bt sink on` (both stored; survive reboots). Within a few
+   seconds: `ble service: host up ...` and `bt: classic on -- connectable and
+   discoverable as "DhruvaOS"`. `bt` shows the state.
+2. **Phone -> board (board is the sink):** on the phone, Bluetooth -> pair
+   new device -> "DhruvaOS" (shows as a speaker). Accept the pairing prompt
+   (Just Works). Play any audio with the board selected as output. The
+   board prints `bt sink: stream started, SBC config 0x...` and, when you
+   pause/stop, `bt sink: stream ended after N ms: packets, frames, lost,
+   errors, overflows, peak, ~Hz`. A tone app (e.g. 1 kHz) makes the Hz
+   figure meaningful. No sound comes out of the board (no audio output yet);
+   success = frames decoded, errors 0, lost/overflows small.
+   `ble bonds persist on` keeps the link key across reboots.
+3. **Board -> classic speaker (board is the source):** put the speaker in
+   pairing mode, `bt inquiry` to find its address, then
+   `bt play <AA:BB:CC:DD:EE:FF> 10 1000` (10 s of a 1 kHz tone). Progress
+   lines: connecting, SDP, streaming config, done with packet counts.
+   `bt stop` ends early.
+4. If something fails, useful output: `bt`, `ble trace on` (every L2CAP frame
+   in/out) before retrying, and the `bt play` step number.
+
+Known limits: one stream at a time; no AVRCP (phones play without it); no
+audio output (PWM on the Pi 1 jack is next); USB split-transfer throughput at
+~172 media packets/s is untested on the board -- watch `overflows` and `lost`.

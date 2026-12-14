@@ -1,0 +1,576 @@
+// ===================================================================
+// BR/EDR (classic) link layer for the host stack (2026-12-13, A2DP):
+// inquiry with names, Create/Accept_Connection, Secure Simple Pairing
+// (Just Works: our IO capability is NoInputNoOutput), legacy PIN pairing
+// (PIN "0000", for old speakers), link keys kept per peer (persisted
+// with the bonds), encryption. docs/A2DP_PLAN.md phase 1.
+//
+// Event handlers run inside the receive path and never send commands:
+// the replies the controller asks for (accept, link key, IO capability,
+// user confirmation, PIN) go into a small queue that bth_br_service()
+// sends from bth_pump() when no command is waiting.
+//
+// Security policy: incoming connections are accepted, and pairing is
+// allowed, only while classic is enabled with `pairable` (a speaker in
+// pairing mode); otherwise connection requests are rejected and pairing
+// requests answered negatively. Peer input is untrusted: every event
+// length is checked before its fields are read.
+// ===================================================================
+
+static BBR_ST: [u8; 96];
+const BB_ON: i64 = 0;             // 1 = classic configured (scan, CoD, name, SSP)
+const BB_PAIRABLE: i64 = 4;       // 1 = accept connections and pairing
+const BB_CONN_STATUS: i64 = 8;    // last outgoing Connection Complete status (0xFF pending)
+const BB_CONN_CI: i64 = 12;       // its connection
+const BB_CONN_WAIT: i64 = 16;     // 1 = an outgoing connection is pending
+const BB_ACCEPT_PEND: i64 = 20;   // accepted requests whose Connection Complete has not arrived
+const BB_INQ_RUN: i64 = 24;       // 1 = inquiry running
+const BB_INQ_N: i64 = 28;         // inquiry table entries
+const BB_PQ_HEAD: i64 = 32;
+const BB_PQ_TAIL: i64 = 36;
+const BB_LAST_CODE: i64 = 40;     // last numeric comparison value
+const BB_PAIRED: i64 = 44;        // pairings completed (counter)
+const BB_KEYS_DIRTY: i64 = 48;    // 1 = link keys changed, save pending
+const BB_NAME_DONE: i64 = 52;     // 1 = a Remote Name Request completed
+const BB_REJECTED: i64 = 56;      // connection requests rejected
+const BB_SP_STATUS: i64 = 60;     // last Simple Pairing Complete status
+const BB_COD: i64 = 64;           // class of device in use
+static BBR_INQ: [u8; 384];        // 8 x 48: +0 addr(6) +6 cod(3) +9 rssi +10 name len +11 name(32) +43 valid
+const BBR_INQ_MAX: i64 = 8;
+static BBR_PQ: [u8; 128];         // 8 x 16: +0 kind +1 addr(6)
+const BBR_PQ_N: i64 = 8;
+static BBR_KEYS: [u8; 96];        // 4 x 24: +0 valid +1 type +2 addr(6) +8 key(16)
+const BBR_KEYS_N: i64 = 4;
+static BBR_TMP: [u8; 256];
+static BBR_KNAME: [u8; 8];
+static BBR_KVAL: [u8; 32];
+
+const BBQ_ACCEPT: u32 = 1;
+const BBQ_REJECT: u32 = 2;
+const BBQ_KEY: u32 = 3;
+const BBQ_IOCAP: u32 = 4;
+const BBQ_CONFIRM: u32 = 5;
+const BBQ_PIN: u32 = 6;
+const BBQ_PASSKEY_NEG: u32 = 7;
+
+fn bbr_get(o: i64) -> u32 { return mmio_read_u32(BBR_ST + o); }
+fn bbr_set(o: i64, v: u32) -> i64 { return mmio_write_u32(BBR_ST + o, v); }
+fn bth_br_enabled() -> bool { return bbr_get(BB_ON) == (1 as u32); }
+fn bth_br_pairable() -> bool { return bth_br_enabled() && (bbr_get(BB_PAIRABLE) == (1 as u32)); }
+
+// controller reset (bth_init): link state goes, the key table stays
+fn bth_br_init() -> i64 {
+  let i: i64 = 0;
+  while i < 96 { let _ = mmio_write_u8(BBR_ST + i, 0 as u8); i = i + 1; }
+  let _ = bbr_set(BB_CONN_STATUS, 0xFF as u32);
+  let _ = bbr_set(BB_CONN_CI, 0xFFFFFFFF as u32);
+  return l2br_reset();
+}
+
+fn bbr_addr_eq(a: mut ref i64, aoff: i64, b: mut ref i64, boff: i64) -> bool {
+  let i: i64 = 0;
+  while i < 6 {
+    if buf_read_byte(a, (aoff + i) as u32) != buf_read_byte(b, (boff + i) as u32) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+fn bbr_copy(dst: mut ref i64, doff: i64, src: mut ref i64, soff: i64, n: i64) -> i64 {
+  let i: i64 = 0;
+  while i < n { let _ = buf_write_byte(dst, (doff + i) as u32, buf_read_byte(src, (soff + i) as u32)); i = i + 1; }
+  return 0;
+}
+
+// ---- reply queue -------------------------------------------------------
+fn bbr_q_put(kind: u32, p: mut ref i64, aoff: i64) -> i64 {
+  let head: u32 = bbr_get(BB_PQ_HEAD);
+  let tail: u32 = bbr_get(BB_PQ_TAIL);
+  if wrapping_sub(tail, head) >= (BBR_PQ_N as u32) { return 0 - 1; }
+  let e: i64 = BBR_PQ + ((tail as i64) % BBR_PQ_N) * 16;
+  let _ = mmio_write_u8(e, kind as u8);
+  let i: i64 = 0;
+  while i < 6 { let _ = mmio_write_u8(e + 1 + i, buf_read_byte(p, (aoff + i) as u32) as u8); i = i + 1; }
+  return bbr_set(BB_PQ_TAIL, wrapping_add(tail, 1 as u32));
+}
+
+// ---- link keys -----------------------------------------------------------
+fn bbr_key(i: i64) -> mut ref i64 { return addr_ref(BBR_KEYS + i * 24); }
+fn bbr_key_find(p: mut ref i64, aoff: i64) -> i64 {
+  let i: i64 = 0;
+  while i < BBR_KEYS_N {
+    let k: mut ref i64 = bbr_key(i);
+    if (buf_read_byte(k, 0 as u32) == (1 as u32)) && bbr_addr_eq(k, 2, p, aoff) { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+fn bbr_key_store(p: mut ref i64, aoff: i64, key_off: i64, ktype: u32) -> i64 {
+  let i: i64 = bbr_key_find(p, aoff);
+  if i < 0 {
+    let j: i64 = 0;
+    while (j < BBR_KEYS_N) && (i < 0) {
+      if buf_read_byte(bbr_key(j), 0 as u32) != (1 as u32) { i = j; }
+      j = j + 1;
+    }
+  }
+  if i < 0 { i = 0; }                                             // full: replace the oldest slot
+  let k: mut ref i64 = bbr_key(i);
+  let _ = buf_write_byte(k, 0 as u32, 1 as u32);
+  let _ = buf_write_byte(k, 1 as u32, ktype);
+  let _ = bbr_copy(k, 2, p, aoff, 6);
+  let _ = bbr_copy(k, 8, p, key_off, 16);
+  return bbr_set(BB_KEYS_DIRTY, 1 as u32);
+}
+// "br_lkN"
+fn bbr_kname(i: i64) -> mut ref i64 {
+  let k: mut ref i64 = addr_ref(BBR_KNAME);
+  let _ = buf_write_byte(k, 0 as u32, 98 as u32);
+  let _ = buf_write_byte(k, 1 as u32, 114 as u32);
+  let _ = buf_write_byte(k, 2 as u32, 95 as u32);
+  let _ = buf_write_byte(k, 3 as u32, 108 as u32);
+  let _ = buf_write_byte(k, 4 as u32, 107 as u32);
+  let _ = buf_write_byte(k, 5 as u32, (48 + i) as u32);
+  return k;
+}
+fn bth_br_keys_save() -> i64 {
+  let i: i64 = 0;
+  while i < BBR_KEYS_N {
+    let k: mut ref i64 = bbr_key(i);
+    let used: bool = buf_read_byte(k, 0 as u32) == (1 as u32);
+    let r: i64 = critical_config_write_raw(bbr_kname(i), 6, k, if used { 24 } else { 0 }, 1 as u32);
+    if r != 0 { return r; }
+    i = i + 1;
+  }
+  return 0;
+}
+fn bth_br_keys_load() -> i64 {
+  let v: mut ref i64 = addr_ref(BBR_KVAL);
+  let n: i64 = 0;
+  let i: i64 = 0;
+  while i < BBR_KEYS_N {
+    let k: mut ref i64 = bbr_key(i);
+    if (critical_config_read_raw(bbr_kname(i), 6, v) == 24) && (buf_read_byte(v, 0 as u32) == (1 as u32)) {
+      let _ = bbr_copy(k, 0, v, 0, 24);
+      n = n + 1;
+    } else {
+      let _ = buf_write_byte(k, 0 as u32, 0 as u32);
+    }
+    i = i + 1;
+  }
+  return n;
+}
+fn bth_br_forget() -> i64 {
+  let i: i64 = 0;
+  while i < 96 { let _ = mmio_write_u8(BBR_KEYS + i, 0 as u8); i = i + 1; }
+  return bbr_set(BB_KEYS_DIRTY, 1 as u32);
+}
+fn bth_br_key_count() -> i64 {
+  let n: i64 = 0;
+  let i: i64 = 0;
+  while i < BBR_KEYS_N { if buf_read_byte(bbr_key(i), 0 as u32) == (1 as u32) { n = n + 1; } i = i + 1; }
+  return n;
+}
+
+// ---- inquiry results ---------------------------------------------------
+fn bbr_inq(i: i64) -> mut ref i64 { return addr_ref(BBR_INQ + i * 48); }
+fn bbr_inq_slot(p: mut ref i64, aoff: i64) -> i64 {
+  let n: i64 = bbr_get(BB_INQ_N) as i64;
+  let i: i64 = 0;
+  while i < n {
+    if bbr_addr_eq(bbr_inq(i), 0, p, aoff) { return i; }
+    i = i + 1;
+  }
+  if n >= BBR_INQ_MAX { return 0 - 1; }
+  let e: mut ref i64 = bbr_inq(n);
+  let k: i64 = 0;
+  while k < 48 { let _ = buf_write_byte(e, k as u32, 0 as u32); k = k + 1; }
+  let _ = bbr_copy(e, 0, p, aoff, 6);
+  let _ = buf_write_byte(e, 43 as u32, 1 as u32);
+  let _ = bbr_set(BB_INQ_N, (n + 1) as u32);
+  return n;
+}
+fn bbr_inq_name(e: mut ref i64, src: mut ref i64, off: i64, len: i64) -> i64 {
+  let m: i64 = if len > 32 { 32 } else { len };
+  let i: i64 = 0;
+  let used: i64 = 0;
+  while i < m {
+    let c: u32 = buf_read_byte(src, (off + i) as u32);
+    if c == (0 as u32) { i = m; } else {
+      // printable ASCII only (peer data reaches the console)
+      let _ = buf_write_byte(e, (11 + used) as u32, if (c >= (32 as u32)) && (c < (127 as u32)) { c } else { 63 as u32 });
+      used = used + 1;
+      i = i + 1;
+    }
+  }
+  return buf_write_byte(e, 10 as u32, used as u32);
+}
+// EIR: [len][type][data]...; names are type 0x08 (shortened) / 0x09 (complete)
+fn bbr_eir_name(e: mut ref i64, p: mut ref i64, off: i64, len: i64) -> i64 {
+  let o: i64 = 0;
+  while o + 1 < len {
+    let l: i64 = buf_read_byte(p, (off + o) as u32) as i64;
+    if (l == 0) || (o + 1 + l > len) { return 0; }
+    let t: u32 = buf_read_byte(p, (off + o + 1) as u32);
+    if (t == (0x08 as u32)) || (t == (0x09 as u32)) { let _ = bbr_inq_name(e, p, off + o + 2, l - 1); }
+    o = o + l + 1;
+  }
+  return 0;
+}
+
+// ---- events --------------------------------------------------------------
+// 1 = handled (a BR/EDR event), 0 = not ours
+fn bth_br_on_event(code: u32, p: mut ref i64, n: i64) -> i64 {
+  let plen: i64 = n - 2;
+  if code == (0x04 as u32) {                                      // Connection Request
+    if plen < 10 { return 1; }
+    let acl: bool = buf_read_byte(p, 11 as u32) == (1 as u32);
+    if acl && bth_br_pairable() {
+      let _ = bbr_set(BB_ACCEPT_PEND, bbr_get(BB_ACCEPT_PEND) + (1 as u32));
+      let _ = bbr_q_put(BBQ_ACCEPT, p, 2);
+    } else {
+      let _ = bbr_set(BB_REJECTED, bbr_get(BB_REJECTED) + (1 as u32));
+      let _ = bbr_q_put(BBQ_REJECT, p, 2);
+    }
+    return 1;
+  }
+  if code == (0x03 as u32) {                                      // Connection Complete
+    if plen < 11 { return 1; }
+    let status: u32 = buf_read_byte(p, 2 as u32);
+    let acceptor: bool = bbr_get(BB_ACCEPT_PEND) > (0 as u32);
+    if acceptor { let _ = bbr_set(BB_ACCEPT_PEND, bbr_get(BB_ACCEPT_PEND) - (1 as u32)); }
+    if buf_read_byte(p, 11 as u32) != (1 as u32) { return 1; }   // not ACL
+    if status != (0 as u32) {
+      if !acceptor { let _ = bbr_set(BB_CONN_STATUS, status); }
+      return 1;
+    }
+    let ci: i64 = bth_conn_alloc();
+    if ci < 0 {
+      if !acceptor { let _ = bbr_set(BB_CONN_STATUS, 0x0D as u32); }   // limited resources
+      return 1;
+    }
+    let _ = bth_cset(ci, BC_HANDLE, buf_read_u16_le(p, 3) & (0x0FFF as u32));
+    let _ = bth_cset(ci, BC_LINK, 1 as u32);
+    let _ = bth_cset(ci, BC_ROLE, if acceptor { 1 as u32 } else { 0 as u32 });
+    let _ = bth_cset(ci, BC_PEER_TYPE, 0 as u32);
+    let _ = bbr_copy(bth_conn_ref(ci), BC_PEER, p, 5, 6);
+    let _ = bth_cset(ci, BC_ENC, buf_read_byte(p, 12 as u32));
+    let _ = bth_cset(ci, BC_BR_AUTH, 0 as u32);
+    if !acceptor {
+      let _ = bbr_set(BB_CONN_CI, ci as u32);
+      let _ = bbr_set(BB_CONN_STATUS, 0 as u32);
+    } else {
+      let _ = uart_puts("bt: connection from ");
+      let _ = bth_put_addr_at(p, 5);
+      let _ = uart_puts("\n");
+    }
+    return 1;
+  }
+  if code == (0x17 as u32) {                                      // Link Key Request
+    if plen >= 6 { let _ = bbr_q_put(BBQ_KEY, p, 2); }
+    return 1;
+  }
+  if code == (0x18 as u32) {                                      // Link Key Notification
+    if plen >= 23 { let _ = bbr_key_store(p, 2, 8, buf_read_byte(p, 24 as u32)); }
+    return 1;
+  }
+  if code == (0x31 as u32) {                                      // IO Capability Request
+    if plen >= 6 { let _ = bbr_q_put(BBQ_IOCAP, p, 2); }
+    return 1;
+  }
+  if code == (0x32 as u32) { return 1; }                          // IO Capability Response (peer's)
+  if code == (0x33 as u32) {                                      // User Confirmation Request
+    if plen >= 10 {
+      let _ = bbr_set(BB_LAST_CODE, buf_read_u32_le(p, 8));
+      let _ = bbr_q_put(BBQ_CONFIRM, p, 2);
+    }
+    return 1;
+  }
+  if code == (0x34 as u32) {                                      // User Passkey Request: no keyboard here
+    if plen >= 6 { let _ = bbr_q_put(BBQ_PASSKEY_NEG, p, 2); }
+    return 1;
+  }
+  if code == (0x16 as u32) {                                      // PIN Code Request (legacy pairing)
+    if plen >= 6 { let _ = bbr_q_put(BBQ_PIN, p, 2); }
+    return 1;
+  }
+  if code == (0x36 as u32) {                                      // Simple Pairing Complete
+    if plen >= 7 {
+      let st: u32 = buf_read_byte(p, 2 as u32);
+      let _ = bbr_set(BB_SP_STATUS, st);
+      if st == (0 as u32) { let _ = bbr_set(BB_PAIRED, bbr_get(BB_PAIRED) + (1 as u32)); }
+    }
+    return 1;
+  }
+  if code == (0x06 as u32) {                                      // Authentication Complete
+    if plen >= 3 {
+      let ci: i64 = bth_conn_by_handle(buf_read_u16_le(p, 3) & (0x0FFF as u32));
+      if ci >= 0 {
+        let st: u32 = buf_read_byte(p, 2 as u32);
+        let _ = bth_cset(ci, BC_BR_AUTH_STATUS, st);
+        let _ = bth_cset(ci, BC_BR_AUTH, if st == (0 as u32) { 1 as u32 } else { 2 as u32 });
+      }
+    }
+    return 1;
+  }
+  if code == (0x01 as u32) { let _ = bbr_set(BB_INQ_RUN, 0 as u32); return 1; }    // Inquiry Complete
+  if (code == (0x2F as u32)) || (code == (0x22 as u32)) || (code == (0x02 as u32)) { // inquiry results
+    if plen < 1 { return 1; }
+    let cnt: i64 = buf_read_byte(p, 2 as u32) as i64;
+    let stride: i64 = if code == (0x02 as u32) { 14 } else { if code == (0x22 as u32) { 14 } else { 254 } };
+    if code == (0x2F as u32) { cnt = 1; }
+    let r: i64 = 0;
+    while (r < cnt) && (3 + (r + 1) * stride <= n) {
+      let o: i64 = 3 + r * stride;
+      let i: i64 = bbr_inq_slot(p, o);
+      if i >= 0 {
+        let e: mut ref i64 = bbr_inq(i);
+        let cod_off: i64 = if code == (0x02 as u32) { o + 9 } else { o + 8 };
+        let _ = bbr_copy(e, 6, p, cod_off, 3);
+        if code != (0x02 as u32) { let _ = buf_write_byte(e, 9 as u32, buf_read_byte(p, (o + 13) as u32)); }
+        if (code == (0x2F as u32)) && (n >= 17 + 240) { let _ = bbr_eir_name(e, p, 17, 240); }
+      }
+      r = r + 1;
+    }
+    return 1;
+  }
+  if code == (0x07 as u32) {                                      // Remote Name Request Complete
+    if plen >= 7 {
+      let _ = bbr_set(BB_NAME_DONE, 1 as u32);
+      if (buf_read_byte(p, 2 as u32) == (0 as u32)) && (n >= 9 + 32) {
+        let i: i64 = bbr_inq_slot(p, 3);
+        if i >= 0 { let _ = bbr_inq_name(bbr_inq(i), p, 9, if n - 9 > 248 { 248 } else { n - 9 }); }
+      }
+    }
+    return 1;
+  }
+  return 0;
+}
+
+fn bth_br_on_disconnect(ci: i64) -> i64 { return l2br_on_disconnect(ci); }
+
+// ---- deferred replies (bth_pump, no command waiting) --------------------
+fn bth_br_service() -> i64 {
+  let k: i64 = 0;
+  while (k < 4) && (bbr_get(BB_PQ_HEAD) != bbr_get(BB_PQ_TAIL)) {
+    let head: u32 = bbr_get(BB_PQ_HEAD);
+    let e: i64 = BBR_PQ + ((head as i64) % BBR_PQ_N) * 16;
+    let kind: u32 = mmio_read_u8(e) as u32;
+    let a: mut ref i64 = addr_ref(e + 1);
+    let t: mut ref i64 = addr_ref(BBR_TMP);
+    let _ = bbr_copy(t, 0, a, 0, 6);
+    let _ = bbr_set(BB_PQ_HEAD, wrapping_add(head, 1 as u32));
+    if kind == BBQ_ACCEPT {
+      let _ = buf_write_byte(t, 6 as u32, 0x01 as u32);           // remain slave (the phone stays master)
+      let _ = bth_cmd(0x0409 as u32, t, 7);
+    } else if kind == BBQ_REJECT {
+      let _ = buf_write_byte(t, 6 as u32, 0x0F as u32);           // rejected: unacceptable BD_ADDR
+      let _ = bth_cmd(0x040A as u32, t, 7);
+    } else if kind == BBQ_KEY {
+      let i: i64 = bbr_key_find(t, 0);
+      if i >= 0 {
+        let _ = bbr_copy(t, 6, bbr_key(i), 8, 16);
+        let _ = bth_cmd(0x040B as u32, t, 22);
+      } else {
+        let _ = bth_cmd(0x040C as u32, t, 6);
+      }
+    } else if kind == BBQ_IOCAP {
+      if bth_br_pairable() {
+        let _ = buf_write_byte(t, 6 as u32, 0x03 as u32);         // NoInputNoOutput (Just Works)
+        let _ = buf_write_byte(t, 7 as u32, 0 as u32);            // no OOB data
+        let _ = buf_write_byte(t, 8 as u32, 0x04 as u32);         // general bonding, MITM not required
+        let _ = bth_cmd(0x042B as u32, t, 9);
+      } else {
+        let _ = buf_write_byte(t, 6 as u32, 0x18 as u32);         // Pairing Not Allowed
+        let _ = bth_cmd(0x0434 as u32, t, 7);
+      }
+    } else if kind == BBQ_CONFIRM {
+      let _ = uart_puts(if bth_br_pairable() { "bt: pairing with " } else { "bt: refused pairing with " });
+      let _ = bth_put_addr_at(t, 0);
+      let _ = uart_puts("\n");
+      let _ = bth_cmd(if bth_br_pairable() { 0x042C as u32 } else { 0x042D as u32 }, t, 6);
+    } else if kind == BBQ_PIN {
+      if bth_br_pairable() {
+        let _ = buf_write_byte(t, 6 as u32, 4 as u32);            // PIN "0000"
+        let j: i64 = 0;
+        while j < 16 { let _ = buf_write_byte(t, (7 + j) as u32, if j < 4 { 48 as u32 } else { 0 as u32 }); j = j + 1; }
+        let _ = bth_cmd(0x040D as u32, t, 23);
+      } else {
+        let _ = bth_cmd(0x040E as u32, t, 6);
+      }
+    } else if kind == BBQ_PASSKEY_NEG {
+      let _ = bth_cmd(0x042F as u32, t, 6);
+    }
+    k = k + 1;
+  }
+  if (bbr_get(BB_KEYS_DIRTY) == (1 as u32)) && bth_bonds_persist_on() {
+    let _ = bbr_set(BB_KEYS_DIRTY, 0 as u32);
+    let r: i64 = bth_br_keys_save();
+    if r != 0 { let _ = uart_puts("bt: link keys not saved (critical config)\n"); }
+  }
+  return 0;
+}
+
+// ---- configuration -------------------------------------------------------
+// name: local name; cod: class of device; pairable: accept connections and
+// pairing; uuid16: a service class to list in the EIR (0 = none).
+fn bth_br_enable(name: Str, cod: u32, pairable: bool, uuid16: u32) -> i64 {
+  let t: mut ref i64 = addr_ref(BBR_TMP);
+  let _ = buf_write_byte(t, 0 as u32, 1 as u32);
+  if bth_cmd(0x0C56 as u32, t, 1) != (0 as u32) { return 0 - 1; }   // Write_Simple_Pairing_Mode: on
+  let _ = buf_write_byte(t, 0 as u32, cod & (0xFF as u32));
+  let _ = buf_write_byte(t, 1 as u32, (cod >> (8 as u32)) & (0xFF as u32));
+  let _ = buf_write_byte(t, 2 as u32, (cod >> (16 as u32)) & (0xFF as u32));
+  if bth_cmd(0x0C24 as u32, t, 3) != (0 as u32) { return 0 - 2; }   // Write_Class_Of_Device
+  let nl: i64 = str_len_bytes(name);
+  let i: i64 = 0;
+  while i < 248 { let _ = buf_write_byte(t, i as u32, if i < nl { str_byte_at(name, i) as u32 } else { 0 as u32 }); i = i + 1; }
+  if bth_cmd(0x0C13 as u32, t, 248) != (0 as u32) { return 0 - 3; } // Write_Local_Name
+  let _ = buf_write_byte(t, 0 as u32, 2 as u32);
+  let _ = bth_cmd(0x0C45 as u32, t, 1);                              // Write_Inquiry_Mode: extended
+  // EIR: FEC required, then [len 0x09 name] [3 0x03 uuid16]
+  let o: i64 = 1;
+  let _ = buf_write_byte(t, 0 as u32, 1 as u32);
+  let m: i64 = if nl > 30 { 30 } else { nl };
+  let _ = buf_write_byte(t, o as u32, (m + 1) as u32);
+  let _ = buf_write_byte(t, (o + 1) as u32, 0x09 as u32);
+  let j: i64 = 0;
+  while j < m { let _ = buf_write_byte(t, (o + 2 + j) as u32, str_byte_at(name, j) as u32); j = j + 1; }
+  o = o + 2 + m;
+  if uuid16 != (0 as u32) {
+    let _ = buf_write_byte(t, o as u32, 3 as u32);
+    let _ = buf_write_byte(t, (o + 1) as u32, 0x03 as u32);
+    let _ = buf_write_u16_le(t, o + 2, uuid16);
+    o = o + 4;
+  }
+  while o < 241 { let _ = buf_write_byte(t, o as u32, 0 as u32); o = o + 1; }
+  let _ = bth_cmd(0x0C52 as u32, t, 241);                            // Write_Extended_Inquiry_Response
+  let _ = buf_write_byte(t, 0 as u32, if pairable { 3 as u32 } else { 2 as u32 });
+  if bth_cmd(0x0C1A as u32, t, 1) != (0 as u32) { return 0 - 4; }   // Write_Scan_Enable: page (+ inquiry when pairable)
+  let _ = bbr_set(BB_COD, cod);
+  let _ = bbr_set(BB_PAIRABLE, if pairable { 1 as u32 } else { 0 as u32 });
+  return bbr_set(BB_ON, 1 as u32);
+}
+fn bth_br_set_pairable(on: bool) -> i64 {
+  let t: mut ref i64 = addr_ref(BBR_TMP);
+  let _ = buf_write_byte(t, 0 as u32, if on { 3 as u32 } else { 2 as u32 });
+  let _ = bth_cmd(0x0C1A as u32, t, 1);
+  return bbr_set(BB_PAIRABLE, if on { 1 as u32 } else { 0 as u32 });
+}
+
+// pumps (with the deferred replies) until BBR_ST+off becomes != zero_val, or the budget runs out
+fn bbr_wait_ne(addr: i64, zero_val: u32, budget_ms: i64) -> bool {
+  let t0: u32 = timer_now_us();
+  while mmio_read_u32(addr) == zero_val {
+    if bth_pump() == 0 {
+      if wrapping_sub(timer_now_us(), t0) > ((budget_ms * 1000) as u32) { return false; }
+      let _ = task_sleep_ms(1);
+    }
+  }
+  return true;
+}
+
+// Inquiry for about secs seconds; returns the number of devices found.
+fn bth_br_inquiry(secs: i64) -> i64 {
+  let t: mut ref i64 = addr_ref(BBR_TMP);
+  let _ = bbr_set(BB_INQ_N, 0 as u32);
+  let units: i64 = (secs * 100) / 128;                              // inquiry length in 1.28 s units
+  let _ = buf_write_byte(t, 0 as u32, 0x33 as u32);                 // GIAC 0x9E8B33
+  let _ = buf_write_byte(t, 1 as u32, 0x8B as u32);
+  let _ = buf_write_byte(t, 2 as u32, 0x9E as u32);
+  let _ = buf_write_byte(t, 3 as u32, (if units < 1 { 1 } else { if units > 0x30 { 0x30 } else { units } }) as u32);
+  let _ = buf_write_byte(t, 4 as u32, 0 as u32);
+  let _ = bbr_set(BB_INQ_RUN, 1 as u32);
+  if bth_cmd(0x0401 as u32, t, 5) != (0 as u32) { let _ = bbr_set(BB_INQ_RUN, 0 as u32); return 0 - 1; }
+  let t0: u32 = timer_now_us();
+  while (bbr_get(BB_INQ_RUN) == (1 as u32)) && (wrapping_sub(timer_now_us(), t0) < (((secs + 3) * 1000000) as u32)) {
+    if bth_pump() == 0 { let _ = task_sleep_ms(5); }
+  }
+  // names for entries without one (Remote Name Request, one at a time)
+  let i: i64 = 0;
+  while i < (bbr_get(BB_INQ_N) as i64) {
+    let e: mut ref i64 = bbr_inq(i);
+    if buf_read_byte(e, 10 as u32) == (0 as u32) {
+      let _ = bbr_copy(t, 0, e, 0, 6);
+      let _ = buf_write_byte(t, 6 as u32, 1 as u32);
+      let _ = buf_write_byte(t, 7 as u32, 0 as u32);
+      let _ = buf_write_u16_le(t, 8, 0 as u32);
+      let _ = bbr_set(BB_NAME_DONE, 0 as u32);
+      if bth_cmd(0x0419 as u32, t, 10) == (0 as u32) { let _ = bbr_wait_ne(BBR_ST + BB_NAME_DONE, 0 as u32, 6000); }
+    }
+    i = i + 1;
+  }
+  return bbr_get(BB_INQ_N) as i64;
+}
+
+// Connects as initiator, authenticates (pairing if needed) and encrypts.
+// Returns the connection, or < 0: -1 command refused, -2 no connection
+// (page timeout / rejected), -3 authentication failed, -4 encryption failed.
+fn bth_br_connect(a: mut ref i64, aoff: i64) -> i64 {
+  let t: mut ref i64 = addr_ref(BBR_TMP);
+  let _ = bbr_copy(t, 0, a, aoff, 6);
+  let _ = buf_write_u16_le(t, 6, 0xCC18 as u32);                    // DM1/DH1/DM3/DH3/DM5/DH5
+  let _ = buf_write_byte(t, 8 as u32, 0x01 as u32);                 // page scan repetition mode R1
+  let _ = buf_write_byte(t, 9 as u32, 0 as u32);
+  let _ = buf_write_u16_le(t, 10, 0 as u32);
+  let _ = buf_write_byte(t, 12 as u32, 0x01 as u32);                // allow role switch
+  let _ = bbr_set(BB_CONN_STATUS, 0xFF as u32);
+  if bth_cmd(0x0405 as u32, t, 13) != (0 as u32) { return 0 - 1; }
+  if !bbr_wait_ne(BBR_ST + BB_CONN_STATUS, 0xFF as u32, 12000) { return 0 - 2; }
+  if bbr_get(BB_CONN_STATUS) != (0 as u32) { return 0 - 2; }
+  let ci: i64 = bbr_get(BB_CONN_CI) as i64;
+  if !bth_conn_used(ci) { return 0 - 2; }
+  let r: i64 = bth_br_secure(ci);
+  if r != 0 { return r; }
+  return ci;
+}
+
+// Authentication (pairing when no key) then encryption on a classic link.
+fn bth_br_secure(ci: i64) -> i64 {
+  let t: mut ref i64 = addr_ref(BBR_TMP);
+  let _ = bth_cset(ci, BC_BR_AUTH, 0 as u32);
+  let _ = buf_write_u16_le(t, 0, bth_conn_handle(ci));
+  if bth_cmd(0x0411 as u32, t, 2) != (0 as u32) { return 0 - 3; }   // Authentication_Requested
+  if !bbr_wait_ne(bth_conn_base(ci) + BC_BR_AUTH, 0 as u32, 30000) { return 0 - 3; }
+  if bth_cget(ci, BC_BR_AUTH) != (1 as u32) { return 0 - 3; }
+  let _ = buf_write_u16_le(t, 0, bth_conn_handle(ci));
+  let _ = buf_write_byte(t, 2 as u32, 1 as u32);
+  let _ = bth_cset(ci, BC_ENC_STATUS, 0xFF as u32);
+  if bth_cmd(0x0413 as u32, t, 3) != (0 as u32) { return 0 - 4; }   // Set_Connection_Encryption
+  if !bbr_wait_ne(bth_conn_base(ci) + BC_ENC, 0 as u32, 5000) { return 0 - 4; }
+  return 0;
+}
+
+fn bth_br_disconnect(ci: i64) -> i64 {
+  if !bth_conn_used(ci) { return 0; }
+  let t: mut ref i64 = addr_ref(BBR_TMP);
+  let _ = buf_write_u16_le(t, 0, bth_conn_handle(ci));
+  let _ = buf_write_byte(t, 2 as u32, 0x13 as u32);                 // remote user terminated
+  return bth_cmd(0x0406 as u32, t, 3) as i64;
+}
+
+fn bth_br_print_inquiry() -> i64 {
+  let n: i64 = bbr_get(BB_INQ_N) as i64;
+  let i: i64 = 0;
+  while i < n {
+    let e: mut ref i64 = bbr_inq(i);
+    let _ = uart_puts("  ");
+    let _ = bth_put_addr_at(e, 0);
+    let _ = uart_puts("  class 0x");
+    let _ = uart_put_hex32(buf_read_byte(e, 6 as u32) | (buf_read_byte(e, 7 as u32) << (8 as u32)) | (buf_read_byte(e, 8 as u32) << (16 as u32)));
+    let rssi: u32 = buf_read_byte(e, 9 as u32);
+    if rssi != (0 as u32) {
+      let _ = uart_puts("  rssi ");
+      let _ = uart_put_i64((rssi as i64) - 256);
+    }
+    let nl: i64 = buf_read_byte(e, 10 as u32) as i64;
+    if nl > 0 {
+      let _ = uart_puts("  \"");
+      let j: i64 = 0;
+      while j < nl { let _ = uart_putc(buf_read_byte(e, (11 + j) as u32) as i64); j = j + 1; }
+      let _ = uart_puts("\"");
+    }
+    let _ = uart_puts("\n");
+    i = i + 1;
+  }
+  return n;
+}
