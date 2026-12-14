@@ -45,7 +45,8 @@ const DS_E: i64 = 96;
 // +52 segment index +56 total bytes +60 set ('A'/'B') +64 segment count
 // (read) +68 old set (write/remove) +72 old-set segments left to delete
 // (cleanup) / bytes held in the buffer (read) +76 cleanup phase +80 probe
-// index. Segment paths are built per handle in DS_SEGPATH.
+// index +84 1 = after probing this set, probe the other one too (orphan
+// removal). Segment paths are built per handle in DS_SEGPATH.
 static DS_TAB: [u8; 384];
 static DS_SEGPATH: [u8; 160];          // per handle: P~Xnnn (32 bytes + pad)
 static DS_MAN: [u8; 32];               // manifest scratch (under the DharaFS mutex)
@@ -125,6 +126,7 @@ fn ds_alloc(path_buf: mut ref i64, path_len: i64, mode: u32) -> i64 {
   let _ = ds_w(u, 56, 0 as u32);
   let _ = ds_w(u, 64, 0 as u32);
   let _ = ds_w(u, 76, 0 as u32);
+  let _ = ds_w(u, 84, 0 as u32);
   return h;
 }
 
@@ -196,7 +198,7 @@ fn dstream_close(h: i64) -> i64 {
   let u: u32 = h as u32;
   if ds_r(u, 0) == (2 as u32) {
     let f: i64 = ds_flush_segment(u);
-    if f < 0 { let _ = ds_free(u); return f; }
+    if f < 0 { let _ = ds_abandon_new_set(u); return f; }
     let man: mut ref i64 = addr_ref(DS_MAN);
     let set: u32 = ds_r(u, 60);
     let total: u32 = ds_r(u, 56);
@@ -209,7 +211,7 @@ fn dstream_close(h: i64) -> i64 {
     let k: u32 = 20 as u32;
     while k < (32 as u32) { let _ = buf_write_byte(man, k, 0 as u32); k = k + (1 as u32); }
     let r: i64 = dharafs_write_raw_checked(ds_path_ref(u), ds_r(u, 8) as i64, man, 32, dharafs_user_get_uid(), dharafs_user_get_gid());
-    if r != 0 { let _ = ds_free(u); return if r == (0 - 2) { 0 - 2 } else { 0 - 5 }; }
+    if r != 0 { let _ = ds_abandon_new_set(u); return if r == (0 - 2) { 0 - 2 } else { 0 - 5 }; }
     let _ = ds_stat_inc(12);
     // cleanup: the old set (if any) downward from its count, then leftovers
     // of the new set above the new count (an earlier crash or abort)
@@ -249,7 +251,14 @@ fn ds_cleanup_step(u: u32) -> i64 {
         let _ = ds_w(u, 80, idx + (1 as u32));
       } else {
         // absent (or not ours): this set is clean from here up
-        let _ = ds_w(u, 76, 3 as u32);
+        if ds_r(u, 84) == (1 as u32) {
+          // orphan removal: set A done, now set B
+          let _ = ds_w(u, 84, 0 as u32);
+          let _ = ds_w(u, 60, if set == (65 as u32) { 66 as u32 } else { 65 as u32 });
+          let _ = ds_w(u, 80, 0 as u32);
+        } else {
+          let _ = ds_w(u, 76, 3 as u32);
+        }
       }
     }
     k = k + 1;
@@ -263,8 +272,24 @@ fn ds_cleanup_step(u: u32) -> i64 {
 
 // Drop an unfinished write: nothing is committed, the current version
 // stays. Segments it wrote are removed by the next close or remove of P.
+// 2026-12-13: an abandoned write deletes the segments it wrote. Before, a
+// stream whose first write failed (e.g. log full) left its segments with
+// no manifest: nothing could find them (`stream rm` said "not a stream")
+// and on the board ~80 of them held half the log for good.
+// Runs synchronously in bounded delete steps (a failure path).
+fn ds_abandon_new_set(u: u32) -> i64 {
+  let _ = ds_w(u, 0, 3 as u32);
+  let _ = ds_w(u, 76, 1 as u32);
+  let _ = ds_w(u, 80, 0 as u32);
+  let _ = ds_w(u, 84, 0 as u32);
+  let steps: i64 = 0;
+  while (ds_cleanup_step(u) == 1) && (steps < 4096) { steps = steps + 1; }
+  return 0;
+}
+
 fn dstream_abort(h: i64) -> i64 {
   if !(ds_mine(h, 1 as u32) || ds_mine(h, 2 as u32) || ds_mine(h, 3 as u32)) { return 0 - 7; }
+  if ds_r(h as u32, 0) == (2 as u32) { return ds_abandon_new_set(h as u32); }
   return ds_free(h as u32);
 }
 
@@ -338,6 +363,22 @@ fn dstream_open_remove(path_buf: mut ref i64, path_len: i64) -> i64 {
   let _ = ds_w(u, 60, if set == (65 as u32) { 66 as u32 } else { 65 as u32 });
   let _ = ds_w(u, 80, 0 as u32);
   let _ = ds_w(u, 76, 0 as u32);
+  return h;
+}
+
+// `stream rm` of a path without a manifest: removes leftover segments of
+// both sets (P~A000.., P~B000..), probing upward from 0. Returns a cleanup
+// handle (drive it with dstream_close like a remove), or < 0.
+fn dstream_open_remove_orphans(path_buf: mut ref i64, path_len: i64) -> i64 {
+  let h: i64 = ds_alloc(path_buf, path_len, 3 as u32);
+  if h < 0 { return h; }
+  let u: u32 = h as u32;
+  let _ = ds_w(u, 60, 65 as u32);
+  let _ = ds_w(u, 68, 0 as u32);
+  let _ = ds_w(u, 72, 0 as u32);
+  let _ = ds_w(u, 76, 1 as u32);
+  let _ = ds_w(u, 80, 0 as u32);
+  let _ = ds_w(u, 84, 1 as u32);
   return h;
 }
 

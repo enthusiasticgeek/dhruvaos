@@ -9,7 +9,8 @@
   3. a QEMU kill in the middle of a third write: after the reboot the
      previous version reads back intact (the manifest is the commit point)
   4. the next write removes the orphaned segments of the killed one
-  5. `stream rm` removes the stream and every segment
+  5. `stream rm` removes the stream and every segment; without a manifest
+     it removes leftover segments (a failed first write's)
   6. the stream buffers are back in their pool, nothing refused
 
 Usage: python3 test/qemu_dstream_test.py build/dhruva.elf
@@ -88,6 +89,14 @@ def main():
         out = cmd("stream read /big", b"not a stream", 30)
         check("not a stream" in out, "removed stream is gone", out)
         check(segments(cmd) == [], "no segments left")
+
+        # segments with no manifest (what a failed first write used to leave)
+        for seg in ("orph~A000", "orph~A001", "orph~B000"):
+            cmd(f"write /{seg} x", b"ok", 30)
+        out = cmd("stream rm /orph", b"ok\r\n", 60)
+        check("removed 3 leftover segment(s)" in out, "stream rm without a manifest removes leftover segments", out)
+        out = cmd("ls", b"zz", 6)
+        check("orph~" not in out, "no orph~ segments left")
 
         out = cmd("heap", b"gets on an empty pool", 20)
         pools = re.findall(r"pool (\d+) \((\w+)\): (\d+) of (\d+) x (\d+) bytes in use", out)

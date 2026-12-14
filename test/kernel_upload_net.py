@@ -56,6 +56,7 @@ def main() -> int:
     ap.add_argument("--pq", choices=["auto", "yes", "no"], default="auto", help="post-quantum SLH-DSA signature (DKU2)")
     ap.add_argument("--slh-key", default=kernel_sign.DEFAULT_SLH_KEY)
     ap.add_argument("--retries", type=int, default=5, help="reconnect and resume this many times after a dropped connection (0: never)")
+    ap.add_argument("--record", type=int, default=2048, help="bytes per TLS record (2026-12-13: a board stalled on 8-16 KB records)")
     ap.add_argument("--stall", type=float, default=45.0, help="seconds without progress before a connection counts as dropped")
     ap.add_argument("--no-resume", action="store_true", help="old protocol: no AT reply, no resume (pre-2026-12-11 boards)")
     ap.add_argument("--drop-after", type=int, default=0, help=argparse.SUPPRESS)   # test aid: cut the first connection after N image bytes
@@ -116,7 +117,10 @@ def finish(a, ctx, header, image, t1) -> int:
     raw = socket.create_connection((a.host, a.port), timeout=a.timeout)
     s = ctx.wrap_socket(raw)
     print(f"TLS up in {time.time() - t0:.1f}s: {s.version()} {s.cipher()[0]}")
-    s.sendall(header)
+    # 2026-12-13: the header (108 bytes + a 7856-byte SLH-DSA signature) in
+    # 1 KB TLS records -- one ~8 KB record stalled a board's header read
+    for i in range(0, len(header), 1024):
+        s.sendall(header[i:i + 1024])
     off = 0
     if not a.no_resume:
         # a board from before the resume protocol never answers: send all
@@ -146,7 +150,8 @@ def finish(a, ctx, header, image, t1) -> int:
             print(f"\n  (test) dropping the connection after {end} bytes", flush=True)
             s.close()
             raise ConnectionResetError("test drop")
-        s.sendall(image[off:end])
+        for i in range(off, end, a.record):           # one TLS record per a.record bytes
+            s.sendall(image[i:min(i + a.record, end)])
         off = end
         el = time.time() - t1
         print(f"\r  sent {off}/{len(image)} bytes  {off / el / 1024 if el > 0 else 0:.1f} KiB/s", end="", flush=True)

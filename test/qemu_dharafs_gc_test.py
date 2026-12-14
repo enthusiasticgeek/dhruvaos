@@ -160,6 +160,13 @@ def main() -> int:
         out, dt = timed(f"rm /g{N_DELETE + 1}", None, 60)
         out2 = cmd(f"cat /g{N_DELETE + 1}", b"\n", 30)
         check(dt < MAX_CMD_S and f"{N_DELETE + 1}x" not in out2, f"delete still works on a full log ({dt:.2f} s)")
+        # a stream write that runs out of space leaves no segments behind
+        out, dt = timed("stream write /sfail 200000", b"stream: ", 300)
+        out += cmd("", b"zz", 3)
+        lsout = cmd("ls", b"zz", 20)
+        print("   ", out.strip()[-80:])
+        check("write failed" in out and "sfail~" not in lsout, "failed stream write removed its segments")
+
         out, s = fsstat()
         print(out.strip())
 
