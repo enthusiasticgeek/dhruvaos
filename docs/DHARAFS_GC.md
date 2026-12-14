@@ -48,20 +48,32 @@ SD card took ~3700 block writes per pass.
 6. `fsstat` prints used / dead / free blocks and the pass counters; the
    `diagnose` line shows outcome 6 = "not worth it".
 
-## Known limits (next)
+7. **Tombstones are retired** (added later the same day). A tombstone may
+   go once a COMPLETED pass has carried it: that pass dropped every older
+   copy of the path and erased the rest of the log before writing its
+   checkpoint. Each pass has an id; a carried tombstone is stamped with it
+   (its unused owner fields + a "TOMB" marker); the checkpoint records the
+   last completed pass id in an extension (bytes 32..39: value + complement,
+   outside the DCK3 CRC so older kernels still read the record; they write
+   zeros, which only delays retirement). Only a completed pass advances it
+   -- a crash, or the recovery scan's checkpoint, keeps the old value. A
+   later pass drops a stamped tombstone whose stamp <= that id unless a
+   snapshot is live; carried tombstones count as dead so the gate schedules
+   that pass. Every pass re-stamps what it carries, so a stale or reused
+   stamp cannot outlive one pass. `catchup` forces a pass.
 
-- **Tombstones are kept forever.** A tombstone is the newest record of its
-  path, so compaction carries it like any live record. Dropping it is safe
-  only once no older copy of the path can exist on the card, which needs a
-  persistent proof that the pass that dropped those copies completed (the
-  checkpoint generation also advances on recovery, so it is not that
-  proof). Needs its own crash tests.
+## Measured and deferred
+
 - **Log appends rewrite the whole generation file** (up to 4 KB = 9 blocks
-  per line). Appending small records would cut log write traffic ~9x.
-- **Cleaning cost ~ live data.** Segmenting the log and cleaning the
-  segments with most dead space first would make the cost follow the dead
-  data.
-- **FS calls from real-time tasks.** Hard-RT tasks should hand FS work to a
-  service task through a bounded queue rather than take the FS lock.
+  per line). Measured on the board (idle, profile every 60 s): ~1.8 blocks
+  per minute, so with the gate a pass every ~3-4 h (~22k block writes per
+  day). Paged log files would cut that several-fold but change what
+  `cat /logs/...` shows; not worth it at this rate.
+- **Cleaning cost ~ live data.** With the gate a pass writes at most ~9x
+  what it frees. Segment cleaning would make the cost follow the dead data;
+  an on-disk format change with its own crash-test burden -- deferred.
+- **FS calls from real-time tasks**: verified none. The hard-RT tasks
+  (task_a..task_d, #[no_heap]) never take the FS lock; only best-effort
+  tasks (shell, GC, sshd, UI, the FS request queue, pageable memory) do.
 
-Test: `test/qemu_dharafs_gc_test.py`.
+Tests: `test/qemu_dharafs_gc_test.py`, `test/qemu_dharafs_tombstone_test.py`.

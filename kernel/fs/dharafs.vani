@@ -1878,6 +1878,13 @@ fn dharafs_checkpoint_build(rec: ref DharaFsCheckpoint, out: mut ref i64) -> i64
   let _ = buf_write_u32_le(out, 24, rec.cursor_generation);
   let crc: u32 = kernelslot_crc32(out, 28);
   let _ = buf_write_u32_le(out, 28, crc);
+  // 2026-12-13 extension (outside the CRC so older kernels still accept the
+  // record; they write zeros here): the last COMPLETED compaction pass and
+  // its complement. Carried by every checkpoint write, advanced only by a
+  // completed pass (see "tombstone retirement").
+  let done: u32 = dharafs_last_done_pass();
+  let _ = buf_write_u32_le(out, 32, done);
+  let _ = buf_write_u32_le(out, 36, done ^ (0xFFFFFFFF as u32));
   return 0;
 }
 
@@ -1941,6 +1948,7 @@ fn dharafs_checkpoint_next_slot(rec: ref DharaFsCheckpoint) -> i64 {
 // see dharafs_checkpoint_pool_size's own header comment) is resolved
 // to its real block number here.
 fn dharafs_checkpoint_write(generation: u32, log_start: u32, log_end: u32, slot: i64, clean_shutdown: u32, next_seq: u32, cursor_generation: u32) -> i64 {
+  let _ = dharafs_pass_ids_load();      // carry the last completed pass id (before the shared buffer is filled)
   let block_num: i64 = dharafs_checkpoint_block_at(slot);
   let rec: DharaFsCheckpoint = DharaFsCheckpoint {
     valid: 1, chosen_slot: slot, generation: generation,
@@ -3807,8 +3815,10 @@ fn dharafs_delete_raw_relocate(path_buf: mut ref i64, path_len: i64, target_bloc
   }
   let _ = buf_write_u32(buf, 44 as u32, 0xFFFFFFFF as u32);
   let _ = buf_write_u32(buf, 48 as u32, 0 as u32);
-  let _ = buf_write_u32(buf, 52 as u32, 0 as u32);
-  let _ = buf_write_u32(buf, 56 as u32, 0 as u32);
+  // stamp: the pass carrying it (0 outside a pass -- never retirable)
+  let pid: u32 = mmio_read_u32(DFS_PASS + 8);
+  let _ = buf_write_u32(buf, 52 as u32, pid);
+  let _ = buf_write_u32(buf, 56 as u32, if pid != (0 as u32) { DFS_TOMB_MARK } else { 0 as u32 });
   let _ = buf_write_u32(buf, 60 as u32, 0 as u32);
 
   let checksum: u32 = buf_checksum(buf, 4 as u32, 508 as u32);
@@ -5186,6 +5196,55 @@ fn gc_diag_note(outcome: u32) -> i64 { return mmio_write_u32(GC_DIAG + 4, outcom
 // space is below 1/8 of the log (then reclaim whatever there is). With the
 // dead count unknown: once after an ENOSPC (DA_FORCE), or after 1/8 of the
 // used blocks (at least 64) were written since the last pass or boot.
+// ---- tombstone retirement (2026-12-13) -----------------------------------
+// A delete appends a tombstone; compaction carries the newest record of each
+// path, so a tombstone used to live forever (one block per deleted path --
+// on the board ~1200 of ~1500 "live" records). It may go once no older copy
+// of its path can exist on the card: true after a pass that carried it has
+// COMPLETED (that pass dropped every older copy and erased the rest of the
+// log before writing its checkpoint). Each pass has an id; a carried
+// tombstone is stamped with it (owner fields, unused in a tombstone, plus a
+// marker); the checkpoint records the last completed pass id (extension at
+// +32, advanced only on completion -- a crash or the recovery scan keeps the
+// old value). A later pass drops a tombstone whose stamp <= that id, unless
+// a snapshot is live (it may still need the older versions' absence).
+const DFS_TOMB_MARK: u32 = 0x544F4D42;   // "TOMB"
+static DFS_PASS: [u8; 16];               // +0 last completed pass, +4 loaded, +8 running pass id
+fn dharafs_last_done_pass() -> u32 { return mmio_read_u32(DFS_PASS); }
+// Loads the last completed pass id from the newest checkpoint (once).
+fn dharafs_pass_ids_load() -> i64 {
+  if mmio_read_u32(DFS_PASS + 4) == (1 as u32) { return 0; }
+  let ck: DharaFsCheckpoint = dharafs_checkpoint_lookup();
+  let v: u32 = 0 as u32;
+  if ck.valid == 1 {
+    let buf: mut ref i64 = dharafs_checkpoint_buf_get();
+    if dharafs_block_read_once_with_ecc(dharafs_checkpoint_block_at(ck.chosen_slot), buf) == 0 {
+      let a: u32 = buf_read_u32_le(buf, 32);
+      let b: u32 = buf_read_u32_le(buf, 36);
+      if (a ^ b) == (0xFFFFFFFF as u32) { v = a; }
+    }
+  }
+  let _ = mmio_write_u32(DFS_PASS, v);
+  return mmio_write_u32(DFS_PASS + 4, 1 as u32);
+}
+fn dharafs_any_live_snapshot() -> bool {
+  let i: i64 = 0;
+  while i < snapshot_max_slots() {
+    if snapshot_valid_get_at(i as u32) == 1 { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+// buf holds a tombstone record: may compaction drop it?
+fn dharafs_tombstone_retirable(buf: mut ref i64) -> bool {
+  if buf_read_u32(buf, 56 as u32) != DFS_TOMB_MARK { return false; }
+  let stamp: u32 = buf_read_u32(buf, 52 as u32);
+  if (stamp == (0 as u32)) || (stamp > dharafs_last_done_pass()) { return false; }
+  return !dharafs_any_live_snapshot();
+}
+const DA_TOMB_CARRIED: i64 = 52;          // tombstones carried by the running pass
+const DA_TOMB_DROPPED: i64 = 56;          // tombstones dropped (total)
+
 const DFS_GC_MIN_DEAD: u32 = 32;
 fn dharafs_compact_worth_it(next_block: u32, log_start: u32) -> bool {
   // i64 throughout: this decides on counters, it must never trap on one
@@ -5209,6 +5268,7 @@ fn dharafs_compact_worth_it(next_block: u32, log_start: u32) -> bool {
 
 // `fsstat`: space and compaction accounting
 fn dharafs_space_print() -> i64 {
+  let _ = dharafs_pass_ids_load();
   let start: u32 = dharafs_state_get_log_start();
   let next: u32 = dharafs_state_get_next_block();
   let cap: u32 = (dharafs_log_max_blk() as u32) - start;
@@ -5240,6 +5300,11 @@ fn dharafs_space_print() -> i64 {
   let _ = uart_put_i64(dfs_acct(DA_DONE) as i64);
   let _ = uart_puts(", declined (not worth it) ");
   let _ = uart_put_i64(dfs_acct(DA_SKIPPED) as i64);
+  let _ = uart_puts("; tombstones retired ");
+  let _ = uart_put_i64(dfs_acct(DA_TOMB_DROPPED) as i64);
+  let _ = uart_puts(" (last completed pass ");
+  let _ = uart_put_i64(dharafs_last_done_pass() as i64);
+  let _ = uart_puts(")");
   let _ = uart_puts("; writes refused for space ");
   let _ = uart_put_i64(dfs_acct(DA_REFUSED) as i64);
   let _ = uart_puts(if dharafs_compact_get_resume_block() != (0 as u32) { "; a pass is running\n" } else { "\n" });
@@ -5361,6 +5426,12 @@ fn dharafs_compact(buf: mut ref i64, path_buf: mut ref i64, data_buf: mut ref i6
     let _ = dharafs_ecc_cache_flush();
     let _ = dharafs_wear_cache_flush();
     let current_log_start: u32 = dharafs_state_get_log_start();
+    // the erase above finished: this pass is complete -- its id goes into
+    // the checkpoint written next (tombstone retirement)
+    if mmio_read_u32(DFS_PASS + 8) != (0 as u32) {
+      let _ = mmio_write_u32(DFS_PASS, mmio_read_u32(DFS_PASS + 8));
+      let _ = mmio_write_u32(DFS_PASS + 8, 0 as u32);
+    }
     let old_checkpoint: DharaFsCheckpoint = dharafs_checkpoint_lookup();
     let checkpoint_target_slot: i64 = if old_checkpoint.valid == 1 { dharafs_checkpoint_next_slot(ref old_checkpoint) } else { 0 };
     let checkpoint_generation: u32 = if old_checkpoint.valid == 1 { old_checkpoint.generation + (1 as u32) } else { 1 as u32 };
@@ -5394,6 +5465,9 @@ fn dharafs_compact(buf: mut ref i64, path_buf: mut ref i64, data_buf: mut ref i6
     let _ = dfs_acct_set(DA_UNK_BASE, dfs_acct(DA_UNK_START));
     let _ = dfs_acct_set(DA_LAST_END, dharafs_state_get_next_block());
     let _ = dfs_acct_add(DA_DONE, 1 as u32);
+    // the tombstones it carried can go in the next pass: count them as dead
+    let _ = dfs_acct_add(DA_DEAD, dfs_acct(DA_TOMB_CARRIED));
+    let _ = dfs_acct_set(DA_TOMB_CARRIED, 0 as u32);
     return 0;
   }
 
@@ -5415,7 +5489,11 @@ fn dharafs_compact(buf: mut ref i64, path_buf: mut ref i64, data_buf: mut ref i6
     // compacted -> nothing can have been superseded; stay idle. (Was: a
     // full log scan + checkpoint write every task_e iteration, ~every 5 s
     // on real HW, reclaiming nothing -- needless SD wear.)
-    if (dharafs_compact_clean_valid_get() == (1 as u32)) && (dharafs_compact_clean_seq_get() == dharafs_state_get_next_seq()) {
+    // nothing written since the last completed pass: nothing to gain --
+    // unless something is still reclaimable (tombstones that pass carried
+    // count as dead) or a pass was explicitly requested
+    if (dharafs_compact_clean_valid_get() == (1 as u32)) && (dharafs_compact_clean_seq_get() == dharafs_state_get_next_seq())
+       && (dfs_acct(DA_FORCE) == (0 as u32)) && (dharafs_dead_blocks() == (0 as u32)) {
       let _ = gc_diag_note(3 as u32);
       return 0;
     }
@@ -5429,6 +5507,9 @@ fn dharafs_compact(buf: mut ref i64, path_buf: mut ref i64, data_buf: mut ref i6
     let _ = dfs_acct_set(DA_FORCE, 0 as u32);
     let _ = dfs_acct_set(DA_DEAD_START, dfs_acct(DA_DEAD));
     let _ = dfs_acct_set(DA_UNK_START, dfs_acct(DA_UNK));
+    let _ = dfs_acct_set(DA_TOMB_CARRIED, 0 as u32);
+    let _ = dharafs_pass_ids_load();
+    let _ = mmio_write_u32(DFS_PASS + 8, wrapping_add(dharafs_last_done_pass(), 1 as u32));
   }
 
   // Round 77: docs/RTOS_GAP_ANALYSIS.md's own "dharafs_compact() has
@@ -5585,12 +5666,20 @@ fn dharafs_compact(buf: mut ref i64, path_buf: mut ref i64, data_buf: mut ref i6
             // A tombstone -- relocate it AS a tombstone, not as a
             // 4-billion-byte "data" copy. See the pre-Round-B version
             // of this function for why that distinction matters.
-            let del_status: i64 = dharafs_delete_raw_relocate(path_buf, rec_path_len as i64, write_cursor, rec_seq, is_latest);
-            if del_status != 0 {
-              all_ok = 0;
-              let _ = dharafs_compact_note_fail(blk, 1);
+            if (is_latest == 1) && dharafs_tombstone_retirable(buf) {
+              // carried by a completed pass: no older copy of this path is
+              // left anywhere -- the tombstone itself can go
+              let _ = dharafs_dirindex_upsert_raw(path_buf, rec_path_len as i64, dharafs_dirindex_confirmed_absent_sentinel());
+              let _ = dfs_acct_add(DA_TOMB_DROPPED, 1 as u32);
             } else {
-              write_cursor = write_cursor + 1;
+              let del_status: i64 = dharafs_delete_raw_relocate(path_buf, rec_path_len as i64, write_cursor, rec_seq, is_latest);
+              if del_status != 0 {
+                all_ok = 0;
+                let _ = dharafs_compact_note_fail(blk, 1);
+              } else {
+                write_cursor = write_cursor + 1;
+                if is_latest == 1 { let _ = dfs_acct_add(DA_TOMB_CARRIED, 1 as u32); }
+              }
             }
           } else {
             // Round 39: this HEAD block may chain across several
