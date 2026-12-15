@@ -184,13 +184,28 @@ fn bth_tp_rx() -> i64 { return bth_tp_rx_into(addr_ref(BTH_RXPKT), addr_ref(BTH_
 fn bth_tp_rx_into(out: mut ref i64, kind: mut ref i64) -> i64 {
   if bth_tp() == BTH_TP_VIRT { return vctl_rx(out, 264, kind); }
   if bth_tp() == BTH_TP_USB {
+    // 2026-12-14 (board, A2DP sink): an idle endpoint NAKs out a ~2 ms
+    // poll budget, and the event endpoint was polled before every ACL
+    // read -- the receive path topped out near 215 ACL packets/s while a
+    // phone streams ~340/s (one SBC frame each); the dongle dropped the
+    // rest (37% lost). While ACL data keeps arriving ("hot"), read it back
+    // to back and look at events at most every 5 ms.
+    let hot: bool = mmio_read_u32(BTH_USB_HOT) == (1 as u32);
+    if hot && (wrapping_sub(timer_now_us(), mmio_read_u32(BTH_USB_HOT + 4)) < (5000 as u32)) {
+      let ah: i64 = bth_usb_next(false, out);
+      if ah > 0 { let _ = buf_write_u32_le(kind, 0, 2 as u32); return ah; }
+      let _ = mmio_write_u32(BTH_USB_HOT, 0 as u32);
+    }
+    let _ = mmio_write_u32(BTH_USB_HOT + 4, timer_now_us());
     let en: i64 = bth_usb_next(true, out);
     if en > 0 { let _ = buf_write_u32_le(kind, 0, 1 as u32); return en; }
     let an: i64 = bth_usb_next(false, out);
+    let _ = mmio_write_u32(BTH_USB_HOT, if an > 0 { 1 as u32 } else { 0 as u32 });
     if an > 0 { let _ = buf_write_u32_le(kind, 0, 2 as u32); return an; }
   }
   return 0;
 }
+static BTH_USB_HOT: [u8; 8];       // +0 1 = ACL data arriving, +4 last event-endpoint poll (us)
 
 // 2026-12-13: the USB endpoints as byte streams (what Linux btusb does).
 // A split transfer through the hub stops at a short packet, its byte
@@ -767,6 +782,8 @@ fn bth_status_print() -> i64 {
   let _ = uart_put_i64(bth_get(BS_ACL_TX) as i64);
   let _ = uart_puts(" stash_drops=");
   let _ = uart_put_i64(bth_stash_drops() as i64);
+  let _ = uart_puts(" usb_resync=");
+  let _ = uart_put_i64(mmio_read_u32(BTH_USB_ERR) as i64);
   if bth_tp() == BTH_TP_VIRT {
     let _ = uart_puts(" vctl_drops=");
     let _ = uart_put_i64(vctl_drops() as i64);

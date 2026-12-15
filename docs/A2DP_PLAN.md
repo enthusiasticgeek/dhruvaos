@@ -71,3 +71,20 @@ keyboard (`ble service`) and classic can be on together.
 Known limits: one stream at a time; no AVRCP (phones play without it); no
 audio output (PWM on the Pi 1 jack is next); USB split-transfer throughput at
 ~172 media packets/s is untested on the board -- watch `overflows` and `lost`.
+
+### Board results 2026-12-14
+
+- Source verified on real speakers: `bt play` to a Spark GO ("Spark GO
+  Audio") gave a continuous 1 kHz tone (1731 packets in 10 s, never behind
+  real time, USB send avg 735 us, max 23 ms). First attempt to a BT CORE SPK
+  was choppy (1280 packets/10 s): the sender pumped the receive path after
+  every packet and an idle pump spends two 2 ms USB NAK budgets; credits
+  come back through bth_credit_wait anyway, so the session now pumps every
+  20 ms.
+- Found on the board, not in QEMU: control-OUT transfers were capped at 128
+  bytes (Write_Local_Name is 251) -- the split path now takes 258; the
+  critical config table was full of empty bond entries -- they are deleted
+  now.
+- Speakers are often neither discoverable nor connectable (page timeout):
+  pairing mode + a 20 s `bt inquiry` found them.
+- Still to test on the board: the sink (phone -> board).

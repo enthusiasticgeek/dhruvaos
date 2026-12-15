@@ -58,6 +58,9 @@ const A2_SRC_ST: i64 = 92;        // 0 idle, 1 connecting, 2 streaming
 const A2_ZSTATE: i64 = 96;        // zero-crossing hysteresis state
 const A2_FRAG: i64 = 100;         // fragmented packets dropped
 const A2_RUNS: i64 = 104;         // sink sessions
+const A2_TX_US: i64 = 108;        // source: time in l2br_send (USB), total us
+const A2_TX_MAX: i64 = 112;       // source: longest single send, us
+const A2_LATE: i64 = 116;         // source: passes that found the stream behind real time by > 20 ms
 static A2D_ADDR: [u8; 8];
 const A2_RING_N: i64 = 32;
 const A2_SLOT: i64 = 264;         // +0 length u32, +4 packet (<= 256)
@@ -85,6 +88,9 @@ fn a2dp_send_stats_reset() -> i64 {
   let _ = a2_set(A2_SENT_F, 0 as u32);
   let _ = a2_set(A2_SENT_P, 0 as u32);
   let _ = a2_set(A2_SEND_ERR, 0 as u32);
+  let _ = a2_set(A2_TX_US, 0 as u32);
+  let _ = a2_set(A2_TX_MAX, 0 as u32);
+  let _ = a2_set(A2_LATE, 0 as u32);
   return a2_set(A2_SDIG, 2166136261 as u32);
 }
 
@@ -260,10 +266,18 @@ fn a2_send_packet(enc: mut ref [i32; 2048], pcm: mut ref [u8; 512], frame: mut r
     fi = fi + 1;
   }
   let _ = a2_set(A2_SDIG, dg);
+  // 2026-12-14 (board): no receive pump after each packet -- an idle pump
+  // NAKs out two 2 ms poll budgets, which capped the stream at ~128
+  // packets/s (172 needed for 44.1 kHz, 2 frames/packet: the tone came
+  // out in bursts). Credits return through bth_credit_wait inside the
+  // send; the session pumps every 20 ms for signalling.
   let _ = btc_lock();
+  let t0: u32 = timer_now_us();
   let r: i64 = l2br_send(ch, t, 0, o);
-  let _ = bth_pump();
+  let dt: u32 = wrapping_sub(timer_now_us(), t0);
   let _ = btc_unlock();
+  let _ = a2_inc(A2_TX_US, dt);
+  if dt > a2_get(A2_TX_MAX) { let _ = a2_set(A2_TX_MAX, dt); }
   if r != 0 { let _ = a2_inc(A2_SEND_ERR, 1 as u32); return 0 - 2; }
   let _ = a2_inc(A2_SENT_P, 1 as u32);
   return a2_inc(A2_SENT_F, nf as u32);
@@ -317,6 +331,7 @@ fn a2dp_session(mode: i64, secs: i64, pkts: i64, hz: i64) -> i64 {
   let last: u32 = timer_now_us();
   let end_us: i64 = secs * 1000000;
   let running: bool = true;
+  let last_pump: u32 = last;
   while running {
     let now: u32 = timer_now_us();
     elapsed_us = elapsed_us + (wrapping_sub(now, last) as i64);
@@ -330,6 +345,7 @@ fn a2dp_session(mode: i64, secs: i64, pkts: i64, hz: i64) -> i64 {
       if (a2_get(A2_STOP) == (1 as u32)) || (elapsed_us >= end_us) || (avdtp_state(1) != AV_STREAMING) { running = false; } else {
         // keep 46 ms of audio ahead of real time
         let due: i64 = (elapsed_us * fs) / 1000000 + (fs * 46) / 1000;
+        if due - sent_samples > (fs * 66) / 1000 { let _ = a2_inc(A2_LATE, 1 as u32); }
         let sent_now: i64 = 0;
         while (sent_samples < due) && (sent_now < 8) {
           if a2_send_packet(mut ref enc, mut ref pcm, mut ref frame, src_ch, nf, seq, sent_samples as u32, hz, sent_samples) != 0 {
@@ -341,8 +357,9 @@ fn a2dp_session(mode: i64, secs: i64, pkts: i64, hz: i64) -> i64 {
             sent_now = sent_now + 1;
           }
         }
-        let _ = a2_pump_ms(2);
-        let _ = task_sleep_ms(2);
+        // signalling (SUSPEND/CLOSE from the speaker, disconnects) every 20 ms
+        if wrapping_sub(timer_now_us(), last_pump) > (20000 as u32) { let _ = a2_pump_ms(1); last_pump = timer_now_us(); }
+        if sent_samples >= due { let _ = task_sleep_ms(1); }
       }
     } else {
       if ((a2_get(A2_SENT_P) as i64) >= pkts) || (a2_get(A2_SEND_ERR) > (5 as u32)) { running = false; } else {
@@ -487,7 +504,14 @@ fn a2dp_play_job() -> i64 {
   let _ = uart_put_i64(a2_get(A2_SENT_F) as i64);
   let _ = uart_puts(", send errors ");
   let _ = uart_put_i64(a2_get(A2_SEND_ERR) as i64);
-  return uart_puts("\n");
+  let np: i64 = a2_get(A2_SENT_P) as i64;
+  let _ = uart_puts(", USB send avg ");
+  let _ = uart_put_i64(if np > 0 { (a2_get(A2_TX_US) as i64) / np } else { 0 });
+  let _ = uart_puts(" us max ");
+  let _ = uart_put_i64(a2_get(A2_TX_MAX) as i64);
+  let _ = uart_puts(" us, behind real time ");
+  let _ = uart_put_i64(a2_get(A2_LATE) as i64);
+  return uart_puts(" time(s)\n");
 }
 
 // ---- persistence ------------------------------------------------------
@@ -665,8 +689,10 @@ fn bt_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
     let _ = btc_lock();
     let n: i64 = bth_br_inquiry(secs);
     let _ = btc_unlock();
+    if n < 0 { return uart_puts("bt inquiry: the controller refused the Inquiry command\n"); }
+    let _ = bth_br_print_inquiry_stats();
     let _ = uart_puts("bt inquiry: ");
-    let _ = uart_put_i64(if n < 0 { 0 } else { n });
+    let _ = uart_put_i64(n);
     let _ = uart_puts(" device(s)\n");
     let _ = bth_br_print_inquiry();
     return 0;
