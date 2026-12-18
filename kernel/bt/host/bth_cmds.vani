@@ -17,19 +17,47 @@
 //                                 passkey (authenticated pairing), `kbd` = also a
 //                                 HID keyboard (test tool; production: `ble service`)
 //
-// The USB transport shares the USB host controller with WiFi: every
-// command holds the USB host mutex for its whole duration (WiFi traffic
-// waits meanwhile; a 5 s scan pauses it for 5 s).
+// 2026-12-18 (docs/USB_NET_ARCHITECTURE.md stage 1): btc_lock is the
+// Bluetooth HOST lock -- one task at a time runs the host (the BLE/BT
+// service, or a shell command) -- and no longer the USB host mutex. That
+// one used to be held for whole operations, sleeps and receive pumps
+// included (a 5 s scan paused WiFi for 5 s; the BT task slept holding it
+// 148 times in one session, and WiFi/wired-LAN polls in turn stalled BT).
+// The USB mutex is now taken per transfer only (bth.vani bth_usb_hold).
 // ===================================================================
 
 static BTC_ADDR: [u8; 8];
+static BTC_LK: [u8; 8];          // +0 owner task + 1 (0 free), +4 depth (recursive)
 
 fn btc_lock() -> i64 {
-  if bth_tp() == BTH_TP_USB { let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID); }
+  let me: u32 = wrapping_add(current_task_get(), 1 as u32);
+  while true {
+    let c: u32 = dhruva_crit_enter();
+    let o: u32 = mmio_read_u32(BTC_LK);
+    if (o == (0 as u32)) || (o == me) {
+      let _ = mmio_write_u32(BTC_LK, me);
+      let _ = mmio_write_u32(BTC_LK + 4, mmio_read_u32(BTC_LK + 4) + (1 as u32));
+      let _ = dhruva_crit_exit(c);
+      return 0;
+    }
+    let _ = dhruva_crit_exit(c);
+    let _ = task_sleep_ms(1);
+  }
   return 0;
 }
 fn btc_unlock() -> i64 {
-  if bth_tp() == BTH_TP_USB { let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID); }
+  let me: u32 = wrapping_add(current_task_get(), 1 as u32);
+  let c: u32 = dhruva_crit_enter();
+  if mmio_read_u32(BTC_LK) == me {
+    let d: u32 = mmio_read_u32(BTC_LK + 4);
+    if d <= (1 as u32) {
+      let _ = mmio_write_u32(BTC_LK + 4, 0 as u32);
+      let _ = mmio_write_u32(BTC_LK, 0 as u32);
+    } else {
+      let _ = mmio_write_u32(BTC_LK + 4, d - (1 as u32));
+    }
+  }
+  let _ = dhruva_crit_exit(c);
   return 0;
 }
 fn btc_need_init() -> bool {
@@ -324,6 +352,17 @@ fn bth_shell_cmd(line_buf: mut ref i64, sub_start: i64, sub_end: i64, line_len: 
       || (shell_word_matches(line_buf, sub_start, sub_end, "hconnect") == 1) || (shell_word_matches(line_buf, sub_start, sub_end, "hpair") == 1)
       || (shell_word_matches(line_buf, sub_start, sub_end, "loop") == 1) || (shell_word_matches(line_buf, sub_start, sub_end, "host") == 1 && has_arg)) {
     return uart_puts("ble: the BLE service owns the host -- `ble service off` first\n");
+  }
+  // 2026-12-18: which engine reads the dongle's USB IN endpoints -- the
+  // interrupt-driven split poller or the synchronous polls (A/B on the
+  // board; switch while no link is up: unread bytes are dropped)
+  if shell_word_matches(line_buf, sub_start, sub_end, "engine") == 1 {
+    if has_arg && (bth_tp() == BTH_TP_USB) {
+      let _ = bth_usb_engine_stop();
+      let _ = bth_usb_reset_streams();
+      if shell_word_matches(line_buf, a0, a0e, "irq") == 1 { let _ = bth_usb_engine_start(); }
+    }
+    return uart_puts(if usb_bt_stream_on() { "ble engine: irq (interrupt-driven poller)\n" } else { "ble engine: sync (synchronous polls)\n" });
   }
   if shell_word_matches(line_buf, sub_start, sub_end, "trace") == 1 {
     if has_arg { let _ = bth_set(BS_TRACE, if shell_word_matches(line_buf, a0, a0e, "on") == 1 { 1 as u32 } else { 0 as u32 }); }

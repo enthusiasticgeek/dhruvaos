@@ -4789,7 +4789,35 @@ fn dwc2_wifi_bulk_in(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len: i64
 // endpoint/toggle state -- same small, deliberate duplication reasoning
 // as usb_net_state.S's own header comment (a separate module per USB
 // device kind, not a shared/parameterized one).
+// 2026-12-18 (docs/USB_NET_ARCHITECTURE.md): the USB host mutex for one
+// channel-0 transfer, unless the caller already holds it (true = taken here)
+fn usb_hc_hold() -> bool {
+  if mutex_owner_get_at(USB_HC_MUTEX_ID) == current_task_get() { return false; }
+  let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
+  return true;
+}
+fn usb_hc_release(took: bool) -> i64 {
+  if took { let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID); }
+  return 0;
+}
 fn dwc2_bt_bulk_out(devaddr: u32, mps: u32, buf: mut ref i64, out_len: i64) -> i64 {
+  let s3: i64 = dwc2_bt_bulk_out_ch3(devaddr, mps, buf, out_len);
+  if s3 != (0 - 2) { return s3; }
+  let took: bool = usb_hc_hold();
+  let r: i64 = dwc2_bt_bulk_out_ch0(devaddr, mps, buf, out_len);
+  let _ = usb_hc_release(took);
+  return r;
+}
+// the dongle's own channel 3 (split route only); -2 = not available
+fn dwc2_bt_bulk_out_ch3(devaddr: u32, mps: u32, buf: mut ref i64, out_len: i64) -> i64 {
+  if (mps == (0 as u32)) || (out_len < 0) || (out_len > (512 as i64)) || (usb_sx_route_get(devaddr) == (0 as u32)) { return 0 - 2; }
+  let epnum: u32 = usb_bt_get_bulk_out_epaddr() & (0x0F as u32);
+  let s3: i64 = usb_bt_split_bulk_out(devaddr, epnum, mps, buf, out_len, usb_bt_get_bulk_out_toggle());
+  if s3 == (0 - 2) { return 0 - 2; }
+  let _ = usb_bt_set_bulk_out_toggle(usb_bt_split_toggle());
+  return if s3 == out_len { 0 } else { 0 - 1 };
+}
+fn dwc2_bt_bulk_out_ch0(devaddr: u32, mps: u32, buf: mut ref i64, out_len: i64) -> i64 {
   if mps == (0 as u32) {
     return 0 - 1;
   }
@@ -5162,8 +5190,15 @@ fn dwc2_build_hci_command_setup(cmd_len: u32) -> i64 {
 }
 
 fn dwc2_hci_send_command(devaddr: u32, mps: u32, cmd_buf: mut ref i64, cmd_len: u32) -> i64 {
+  // 2026-12-18: a dongle behind the hub sends on its own channel 3 (hidq.vani
+  // usb_bt_split_command) -- no channel-0 state, no USB host mutex needed
+  let r3: i64 = usb_bt_split_command(devaddr, mps, cmd_buf, cmd_len);
+  if r3 != (0 - 2) { return r3; }
+  let took: bool = usb_hc_hold();                     // channel 0: shared setup buffer and channel
   let _ = dwc2_build_hci_command_setup(cmd_len);
-  return dwc2_control_out(devaddr, mps, cmd_buf, cmd_len);
+  let r0: i64 = dwc2_control_out(devaddr, mps, cmd_buf, cmd_len);
+  let _ = usb_hc_release(took);
+  return r0;
 }
 
 // Bulk-Only Transport command/status framing (USB Mass Storage Class
@@ -7166,7 +7201,8 @@ fn usb_rxq_start(dev: u32, ep: u32, mps: u32, toggle: u32) -> i64 {
 // 2026-12-14: 12900 -> 17000: usb_hq_service 9200 -> 13400 (Bluetooth
 // streams chain their next transaction from the interrupt; see hidq.vani)
 // 2026-12-17: 17000 -> 17100 (usb_hq_service 13400 -> 13500)
-#[wcet(cycles = 17100)]
+// 2026-12-18: 17100 -> 18400 (usb_hq_service 13500 -> 14800, ACL read chaining)
+#[wcet(cycles = 18400)]
 fn usb_rxq_irq() -> i64 {
   let _ = rxq_stat_inc(4);
   let haint: u32 = mmio_read_u32(0x20980414);

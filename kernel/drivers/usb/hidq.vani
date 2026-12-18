@@ -99,6 +99,7 @@ const HG_BT_ON: i64 = 52;     // 2026-12-14: Bluetooth streams registered (keeps
 const HG_HID_WANT: i64 = 56;  // the UI's last usb_hq_enable request
 const HG_BT_RR: i64 = 60;     // which Bluetooth stream the tick tries first
 const HG_TICKN: i64 = 64;     // tick counter (HID scan on one tick in four)
+const HG_CHAIN_RUN: i64 = 68; // 2026-12-18: ACL reads chained back to back since the tick last started one
 
 // endpoint record fields (byte offsets)
 const HE_USED: i64 = 0;
@@ -178,6 +179,16 @@ static HQ_DMA_BLOCK: [u8; 4];
 fn hq_dma_block() -> i64 { return mmio_read_u32(HQ_DMA_BLOCK) as i64; }
 #[inline]
 fn sx_setup_dma() -> i64 { return hq_dma_block(); }
+// 2026-12-18 (docs/USB_NET_ARCHITECTURE.md stage 1): channel 3 carries the
+// Bluetooth dongle's own split transfers (HCI commands, ACL OUT) with its
+// own setup/data DMA and data-toggle slot, so they never need channel 0 or
+// the USB host mutex (WiFi and wired LAN are high-speed: no splits).
+static SX3: [u8; 16];            // +0 DMA block (128 bytes: setup @0, data @64), +4 current PID
+const SX_BT_CH: i64 = 3;
+fn sx3_ready() -> bool { return mmio_read_u32(SX3) != (0 as u32); }
+fn sx_pid_addr(ch: i64) -> i64 { return if ch == SX_BT_CH { SX3 + 4 } else { SX_STAT + 44 }; }
+fn sx_setup_dma_ch(ch: i64) -> i64 { return if ch == SX_BT_CH { mmio_read_u32(SX3) as i64 } else { sx_setup_dma() }; }
+fn sx_data_dma_ch(ch: i64) -> i64 { return if ch == SX_BT_CH { (mmio_read_u32(SX3) as i64) + 64 } else { sx_data_dma() }; }
 #[inline]
 fn sx_data_dma() -> i64 { return hq_dma_block() + 64; }
 #[inline]
@@ -300,7 +311,7 @@ fn sx_packet(ch: i64, dev: i64, ep: i64, kind: i64, dir_in: i64, mps: i64, dma: 
   while us_since(t0) < budget_us {
     // START split
     let _ = ch_quiesce(ch);
-    let pid: i64 = m32(SX_STAT + 44);
+    let pid: i64 = m32(sx_pid_addr(ch));
     let _ = hc_w(ch, 0x04, sx_hcsplt(dev, 0));
     let _ = hc_w(ch, 0x10, (pid << 29) | (1 << 19) | (if dir_in == 1 { mps } else { n }));
     let _ = hc_w(ch, 0x14, bus_addr(dma));
@@ -344,7 +355,7 @@ fn sx_packet(ch: i64, dev: i64, ep: i64, kind: i64, dir_in: i64, mps: i64, dma: 
       }
       if (ci & HI_XFERCOMPL) != 0 {
         let left: i64 = hc(ch, 0x10) & 0x7FFFF;
-        let _ = w32(SX_STAT + 44, pid_toggle(pid));
+        let _ = w32(sx_pid_addr(ch), pid_toggle(pid));
         return if dir_in == 1 { mps - left } else { n };
       }
       if (ci & HI_NYET) != 0 {
@@ -357,7 +368,7 @@ fn sx_packet(ch: i64, dev: i64, ep: i64, kind: i64, dir_in: i64, mps: i64, dma: 
         let _ = sx_stat_inc(5);     // device NAK: whole transaction again
         restart = 1;
       } else if (ci & HI_DATATGL) != 0 {
-        let _ = w32(SX_STAT + 44, pid_toggle(pid));
+        let _ = w32(sx_pid_addr(ch), pid_toggle(pid));
         restart = 1;
       } else {
         let _ = sx_stat_inc(6);
@@ -379,6 +390,9 @@ fn sx_packet(ch: i64, dev: i64, ep: i64, kind: i64, dir_in: i64, mps: i64, dma: 
 // data stage direction; data / data_len: IN destination or OUT source
 // (<= 128 bytes). Returns 0 ok, -1 error, -2 STALL.
 fn usb_sx_control(dev: u32, mps: u32, setup: mut ref i64, dir_in: u32, data: mut ref i64, data_len: u32) -> i64 {
+  return usb_sx_control_ch(0, dev, mps, setup, dir_in, data, data_len);
+}
+fn usb_sx_control_ch(ch: i64, dev: u32, mps: u32, setup: mut ref i64, dir_in: u32, data: mut ref i64, data_len: u32) -> i64 {
   let d: i64 = dev as i64;
   let m: i64 = mps as i64;
   let total: i64 = data_len as i64;
@@ -393,15 +407,15 @@ fn usb_sx_control(dev: u32, mps: u32, setup: mut ref i64, dir_in: u32, data: mut
   }
   let i: i64 = 0;
   while i < 8 {
-    let _ = mmio_write_u8(sx_setup_dma() + i, buf_read_byte(setup, i as u32) as u8);
+    let _ = mmio_write_u8(sx_setup_dma_ch(ch) + i, buf_read_byte(setup, i as u32) as u8);
     i = i + 1;
   }
-  let _ = w32(SX_STAT + 44, PID_SETUP);
-  let r: i64 = sx_packet(0, d, 0, 0, 0, m, sx_setup_dma(), 8, 500000);
+  let _ = w32(sx_pid_addr(ch), PID_SETUP);
+  let r: i64 = sx_packet(ch, d, 0, 0, 0, m, sx_setup_dma_ch(ch), 8, 500000);
   let stage: i64 = 1;
   if r == 8 {
     stage = 2;
-    let _ = w32(SX_STAT + 44, PID_DATA1);
+    let _ = w32(sx_pid_addr(ch), PID_DATA1);
     let done: i64 = 0;
     let more: i64 = if total > 0 { 1 } else { 0 };
     while (more == 1) && (done < total) {
@@ -409,11 +423,11 @@ fn usb_sx_control(dev: u32, mps: u32, setup: mut ref i64, dir_in: u32, data: mut
       if din == 0 {
         let k: i64 = 0;
         while k < chunk {
-          let _ = mmio_write_u8(sx_data_dma() + k, buf_read_byte(data, (done + k) as u32) as u8);
+          let _ = mmio_write_u8(sx_data_dma_ch(ch) + k, buf_read_byte(data, (done + k) as u32) as u8);
           k = k + 1;
         }
       }
-      r = sx_packet(0, d, 0, 0, din, m, sx_data_dma(), chunk, 500000);
+      r = sx_packet(ch, d, 0, 0, din, m, sx_data_dma_ch(ch), chunk, 500000);
       if r < 0 {
         more = 0;
       } else if din == 1 {
@@ -421,7 +435,7 @@ fn usb_sx_control(dev: u32, mps: u32, setup: mut ref i64, dir_in: u32, data: mut
         let _ = mem_barrier_dmb();
         let k2: i64 = 0;
         while k2 < got {
-          let _ = buf_write_byte(data, (done + k2) as u32, mmio_read_u8(sx_data_dma() + k2) as u32);
+          let _ = buf_write_byte(data, (done + k2) as u32, mmio_read_u8(sx_data_dma_ch(ch) + k2) as u32);
           k2 = k2 + 1;
         }
         done = done + got;
@@ -435,12 +449,12 @@ fn usb_sx_control(dev: u32, mps: u32, setup: mut ref i64, dir_in: u32, data: mut
     if r >= 0 {
       // STATUS: zero-length, opposite direction (IN when no data stage), DATA1
       stage = 3;
-      let _ = w32(SX_STAT + 44, PID_DATA1);
+      let _ = w32(sx_pid_addr(ch), PID_DATA1);
       let sdir: i64 = if (total > 0) && (din == 1) { 0 } else { 1 };
-      r = sx_packet(0, d, 0, 0, sdir, m, sx_data_dma(), 0, 500000);
+      r = sx_packet(ch, d, 0, 0, sdir, m, sx_data_dma_ch(ch), 0, 500000);
     }
   }
-  let _ = hc_w(0, 0x04, 0);
+  let _ = hc_w(ch, 0x04, 0);
   if r >= 0 {
     let _ = sx_stat_inc(1);
     return 0;
@@ -466,6 +480,9 @@ fn usb_sx_control(dev: u32, mps: u32, setup: mut ref i64, dir_in: u32, data: mut
 // error / timeout (an IN endpoint with nothing to send NAKs until
 // budget_us runs out), -2 on STALL. Packets <= 64 bytes (sx_data_dma()).
 fn usb_sx_xfer(dev: u32, ep: u32, dir_in: u32, mps: u32, buf: mut ref i64, xfer_len: i64, toggle: u32, budget_us: i64) -> i64 {
+  return usb_sx_xfer_ch(0, dev, ep, dir_in, mps, buf, xfer_len, toggle, budget_us);
+}
+fn usb_sx_xfer_ch(ch: i64, dev: u32, ep: u32, dir_in: u32, mps: u32, buf: mut ref i64, xfer_len: i64, toggle: u32, budget_us: i64) -> i64 {
   let d: i64 = dev as i64;
   let m: i64 = mps as i64;
   let din: i64 = if dir_in != (0 as u32) { 1 } else { 0 };
@@ -473,7 +490,7 @@ fn usb_sx_xfer(dev: u32, ep: u32, dir_in: u32, mps: u32, buf: mut ref i64, xfer_
     let _ = w32(SX_STAT + 40, 0x100 | (if xfer_len > 512 { 1 } else { 0 }) | (if (m == 0) || (m > 64) { 2 } else { 0 }));
     return 0 - 1;
   }
-  let _ = w32(SX_STAT + 44, if toggle == (0 as u32) { PID_DATA0 } else { PID_DATA1 });
+  let _ = w32(sx_pid_addr(ch), if toggle == (0 as u32) { PID_DATA0 } else { PID_DATA1 });
   let t0: i64 = clo_now();
   let done: i64 = 0;
   let more: i64 = 1;
@@ -482,14 +499,14 @@ fn usb_sx_xfer(dev: u32, ep: u32, dir_in: u32, mps: u32, buf: mut ref i64, xfer_
     if din == 0 {
       let k: i64 = 0;
       while k < chunk {
-        let _ = mmio_write_u8(sx_data_dma() + k, buf_read_byte(buf, (done + k) as u32) as u8);
+        let _ = mmio_write_u8(sx_data_dma_ch(ch) + k, buf_read_byte(buf, (done + k) as u32) as u8);
         k = k + 1;
       }
     }
     let left: i64 = budget_us - us_since(t0);
-    let r: i64 = sx_packet(0, d, (ep & (0xF as u32)) as i64, 2, din, m, sx_data_dma(), chunk, if left > 1000 { left } else { 1000 });
+    let r: i64 = sx_packet(ch, d, (ep & (0xF as u32)) as i64, 2, din, m, sx_data_dma_ch(ch), chunk, if left > 1000 { left } else { 1000 });
     if r < 0 {
-      let _ = hc_w(0, 0x04, 0);
+      let _ = hc_w(ch, 0x04, 0);
       let _ = w32(SX_STAT + 40, 0x200 | (0 - r));
       return if done > 0 { done } else { r };
     }
@@ -498,7 +515,7 @@ fn usb_sx_xfer(dev: u32, ep: u32, dir_in: u32, mps: u32, buf: mut ref i64, xfer_
       let _ = mem_barrier_dmb();
       let k2: i64 = 0;
       while k2 < got {
-        let _ = buf_write_byte(buf, (done + k2) as u32, mmio_read_u8(sx_data_dma() + k2) as u32);
+        let _ = buf_write_byte(buf, (done + k2) as u32, mmio_read_u8(sx_data_dma_ch(ch) + k2) as u32);
         k2 = k2 + 1;
       }
       done = done + got;
@@ -508,11 +525,12 @@ fn usb_sx_xfer(dev: u32, ep: u32, dir_in: u32, mps: u32, buf: mut ref i64, xfer_
       if done >= xfer_len { more = 0; }
     }
   }
-  let _ = hc_w(0, 0x04, 0);
+  let _ = hc_w(ch, 0x04, 0);
   return done;
 }
-fn usb_sx_xfer_toggle() -> u32 {
-  return if m32(SX_STAT + 44) == PID_DATA1 { 1 as u32 } else { 0 as u32 };
+fn usb_sx_xfer_toggle() -> u32 { return usb_sx_xfer_toggle_ch(0); }
+fn usb_sx_xfer_toggle_ch(ch: i64) -> u32 {
+  return if m32(sx_pid_addr(ch)) == PID_DATA1 { 1 as u32 } else { 0 as u32 };
 }
 // 0 xfers 1 ok 2 fail 3 stall 4 nyet 5 nak-retry 6 xacterr 7 timeouts
 // 8 last failing HCINT 9 last failing stage
@@ -751,7 +769,9 @@ fn hq_deliver(i: i64, got: i64) -> i64 {
 // into ring slots). ~19 us at 700 MHz static, inside the ~25 us worst
 // handler measured in docs/HARD_REALTIME_PLAN.md step 2; check `latency show`.
 // 2026-12-17: 13400 -> 13500: non-periodic streams retry CSPLIT on NYET (no lost events)
-#[wcet(cycles = 13500)]
+// 2026-12-18: 13500 -> 14800: an ACL read is chained after any data and the
+// BT task woken per packet (A2DP sink lost 24% waiting for the tick); +~1.8 us
+#[wcet(cycles = 14800)]
 fn usb_hq_service() -> i64 {
   let hi: i64 = hc(HQ_CH, 0x08);
   if (hi & HI_CHHLTD) == 0 {
@@ -795,9 +815,21 @@ fn usb_hq_service() -> i64 {
     if sid != 0 {
       let _ = he_inc(i, HE_REPORTS);
       // a full packet: more of the same HCI packet follows -- chain it now
-      // (the task is woken at the packet's end, not per piece)
-      if (got == he(i, HE_MPS)) && (btq_room(sid) >= 2) {
+      // (the task is woken at the packet's end, not per piece).
+      // 2026-12-18 (board, A2DP sink): also after ANY ACL data -- more is
+      // likely queued in the dongle (a phone streams ~340 packets a second);
+      // waiting for the tick capped reads at ~375 a second shared with the
+      // event endpoint, and 24% of the media packets were lost in the
+      // dongle. At most HQ_ACL_CHAIN_MAX short reads in a row: a NAK (no
+      // more data) ends the run, and the tick then serves the events.
+      let full: bool = got == he(i, HE_MPS);
+      let more_acl: bool = (sid == 2) && (got > 0) && (hg(HG_CHAIN_RUN) < HQ_ACL_CHAIN_MAX);
+      if (full || more_acl) && (btq_room(sid) >= 2) {
         let _ = btq_commit(sid, got);
+        if !full {
+          let _ = btq_wake();
+          let _ = hg_w(HG_CHAIN_RUN, hg(HG_CHAIN_RUN) + 1);
+        }
         let _ = btq_inc(BQ_CHAINS);
         return hq_start(i);
       }
@@ -881,7 +913,9 @@ fn usb_hq_tick() -> i64 {
   return started;
 }
 // the two Bluetooth streams, alternating which is tried first
+const HQ_ACL_CHAIN_MAX: i64 = 8;
 fn hq_tick_bt(now: i64) -> i64 {
+  let _ = hg_w(HG_CHAIN_RUN, 0);
   let first: i64 = if (hg(HG_BT_RR) & 1) == 0 { HQ_BT_ACL } else { HQ_BT_EV };
   let second: i64 = if first == HQ_BT_ACL { HQ_BT_EV } else { HQ_BT_ACL };
   let _ = hg_w(HG_BT_RR, hg(HG_BT_RR) + 1);
@@ -953,9 +987,13 @@ fn usb_hq_entry_field(i: i64, off: i64) -> i64 { return he(i, off); }
 // length and advances the head (no copy with FIQ masked).
 // ------------------------------------------------------------------
 const BQ_EV_N: i64 = 16;          // event slots (an event is <= 257 bytes: 5 slots)
-const BQ_ACL_N: i64 = 64;         // ACL slots (4 KB)
+// 2026-12-18: 64 -> 256 ACL slots. A phone's A2DP packet takes ~3 slots, so
+// 64 held ~70 ms of audio; a BT task held off longer than that (file system,
+// other tasks) filled the ring, the poller stopped and the dongle dropped
+// packets. 256 = ~280 ms (16 KB of never-cached DMA memory).
+const BQ_ACL_N: i64 = 256;        // ACL slots (16 KB)
 static BTQ_DMA: [u8; 4];          // 80 x 64 bytes, dma_alloc_coherent at boot
-static BTQ_LEN: [u8; 320];        // 80 x u32: bytes in each slot
+static BTQ_LEN: [u8; 1088];       // 272 x u32: bytes in each slot
 static BTQ_ST: [u8; 64];
 const BQ_EV_HEAD: i64 = 0;        // slots produced (interrupt)
 const BQ_EV_TAIL: i64 = 4;        // slots consumed (task)
@@ -966,12 +1004,15 @@ const BQ_BYTES: i64 = 20;         // bytes delivered
 const BQ_WAKE: i64 = 24;          // task woken on new bytes (0 = none)
 const BQ_EV_OFF: i64 = 28;        // bytes of the tail slot already read
 const BQ_ACL_OFF: i64 = 32;
+const BQ_ACL_FULL: i64 = 36;      // 2026-12-18: reads that found the ACL ring full (the poller had stopped; the dongle held data)
+const BQ_ACL_HWM: i64 = 40;       // most ACL slots ever waiting for the task
 #[inline]
 fn bq(o: i64) -> i64 { return mmio_read_u32(BTQ_ST + o) as i64; }
 #[inline]
 fn bq_w(o: i64, v: i64) -> i64 { return mmio_write_u32(BTQ_ST + o, (v & 0xFFFFFFFF) as u32); }
 fn btq_inc(o: i64) -> i64 { return bq_w(o, bq(o) + 1); }
 fn btq_init() -> i64 {
+  if mmio_read_u32(SX3) == (0 as u32) { let _ = mmio_write_u32(SX3, ptr_to_u32(dma_alloc_coherent(128))); }
   if mmio_read_u32(BTQ_DMA) == (0 as u32) {
     let _ = mmio_write_u32(BTQ_DMA, ptr_to_u32(dma_alloc_coherent((BQ_EV_N + BQ_ACL_N) * 64)));
   }
@@ -1023,6 +1064,12 @@ fn btq_wake() -> i64 {
 // task side: up to max bytes of stream sid (1 events, 2 ACL) into dst
 fn usb_hq_bt_read(sid: i64, dst: mut ref i64, max: i64) -> i64 {
   let ho: i64 = btq_head_off(sid);
+  // 2026-12-18: occupancy seen by the reader (task side: no interrupt cost)
+  if sid == 2 {
+    let used: i64 = (bq(ho) - bq(ho + 4)) & 0xFFFFFFFF;
+    if used > bq(BQ_ACL_HWM) { let _ = bq_w(BQ_ACL_HWM, used); }
+    if used >= BQ_ACL_N - 1 { let _ = btq_inc(BQ_ACL_FULL); }
+  }
   let oo: i64 = if sid == 1 { BQ_EV_OFF } else { BQ_ACL_OFF };
   let base: i64 = mmio_read_u32(BTQ_DMA) as i64;
   let n: i64 = 0;
@@ -1070,7 +1117,7 @@ fn usb_hq_bt_start(dev: u32, ev_ep: u32, ev_mps: u32, ev_toggle: u32, acl_ep: u3
   if mmio_read_u32(BTQ_DMA) == (0 as u32) { return 0 - 1; }
   let c: u32 = dhruva_crit_enter();
   let o: i64 = 0;
-  while o < 36 { let _ = bq_w(o, 0); o = o + 4; }
+  while o < 44 { let _ = bq_w(o, 0); o = o + 4; }
   let _ = bq_w(BQ_WAKE, wake as i64);
   // the event (interrupt) endpoint goes through the TT's NON-periodic path,
   // as the polled path always did (the full-speed IN token is the same):
@@ -1129,6 +1176,8 @@ fn usb_hq_bt_stat(k: i64) -> i64 {
   if k == 4 { return he(HQ_BT_EV, HE_NAKS); }
   if k == 5 { return he(HQ_BT_ACL, HE_NAKS); }
   if k == 6 { return he(HQ_BT_EV, HE_ERRS) + he(HQ_BT_ACL, HE_ERRS); }
+  if k == 9 { return bq(BQ_ACL_FULL); }
+  if k == 10 { return bq(BQ_ACL_HWM); }
   return he(HQ_BT_EV, HE_STALLS) + he(HQ_BT_ACL, HE_STALLS);
 }
 fn usb_hq_bt_dev() -> u32 { return he(HQ_BT_EV, HE_DEV) as u32; }
@@ -1153,8 +1202,12 @@ fn usb_bt_stream_on() -> bool { return usb_hq_bt_on(); }
 fn usb_bt_stream_read(sid: i64, dst: mut ref i64, max: i64) -> i64 {
   if usb_hq_bt_stalled(sid) {
     let ep: u32 = if sid == 1 { usb_bt_get_intr_in_epaddr() } else { usb_bt_get_bulk_in_epaddr() };
+    // channel 0 transfer: the USB host mutex for just this (2026-12-18)
+    let took: bool = mutex_owner_get_at(USB_HC_MUTEX_ID) != current_task_get();
+    if took { let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID); }
     let _ = usb_build_clear_halt_setup(ep);
     let _ = usb_control_no_data(usb_bt_get_devaddr(), 64 as u32);
+    if took { let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID); }
     let _ = usb_hq_bt_resume(sid);
     let _ = mmio_write_u32(BTQ_STALLS, mmio_read_u32(BTQ_STALLS) + (1 as u32));
   }
@@ -1165,3 +1218,27 @@ fn usb_bt_stream_stat(k: i64) -> i64 {
   if k == 8 { return mmio_read_u32(BTQ_STALLS) as i64; }
   return usb_hq_bt_stat(k);
 }
+
+// 2026-12-18: the Bluetooth dongle's HCI command (class request on EP0,
+// bmRequestType 0x20) and ACL OUT on channel 3 -- own DMA, own setup
+// bytes, own toggle slot: no shared channel-0 state, no USB host mutex.
+// Returns -2 when channel 3 is not available (caller uses channel 0).
+static SX3_SETUP: [u8; 8];
+fn usb_bt_split_command(dev: u32, mps: u32, cmd: mut ref i64, n: u32) -> i64 {
+  if (!sx3_ready()) || (usb_sx_route_get(dev) == (0 as u32)) { return 0 - 2; }
+  let st: mut ref i64 = addr_ref(SX3_SETUP);
+  let _ = buf_write_byte(st, 0 as u32, 0x20 as u32);
+  let _ = buf_write_byte(st, 1 as u32, 0 as u32);
+  let _ = buf_write_byte(st, 2 as u32, 0 as u32);
+  let _ = buf_write_byte(st, 3 as u32, 0 as u32);
+  let _ = buf_write_byte(st, 4 as u32, 0 as u32);
+  let _ = buf_write_byte(st, 5 as u32, 0 as u32);
+  let _ = buf_write_byte(st, 6 as u32, n & (0xFF as u32));
+  let _ = buf_write_byte(st, 7 as u32, (n >> (8 as u32)) & (0xFF as u32));
+  return usb_sx_control_ch(SX_BT_CH, dev, mps, st, 0 as u32, cmd, n);
+}
+fn usb_bt_split_bulk_out(dev: u32, ep: u32, mps: u32, buf: mut ref i64, n: i64, toggle: u32) -> i64 {
+  if (!sx3_ready()) || (usb_sx_route_get(dev) == (0 as u32)) { return 0 - 2; }
+  return usb_sx_xfer_ch(SX_BT_CH, dev, ep, 0 as u32, mps, buf, n, toggle, 500000);
+}
+fn usb_bt_split_toggle() -> u32 { return usb_sx_xfer_toggle_ch(SX_BT_CH); }

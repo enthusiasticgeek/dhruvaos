@@ -34,7 +34,7 @@ def main() -> int:
     q, st = ev.boot(elf, sd)
     cmd = ev.make_cmd(q, st)
     try:
-        out = cmd("bt loop", b" failed)\n", 900)
+        out = cmd("bt loop", b" failed)", 900)   # console lines end in \r\n
         print(out.strip())
         m = re.search(r"bt loop: RESULT (PASS|FAIL) \((\d+) passed, (\d+) failed\)", out)
         check(m is not None and m.group(1) == "PASS" and int(m.group(2)) >= 14, "bt loop: RESULT PASS with every check")

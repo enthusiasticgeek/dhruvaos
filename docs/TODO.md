@@ -36,6 +36,17 @@ not calendar time.
   compaction (~1,170 live records); SD read bus error (result 3) now gets
   one plain re-read; join WiFi at boot (`wifi autojoin`, default on);
   resume after a dropped connection verified on the board.
+- OPEN 2026-12-18: rare early-boot SENTINEL halt under QEMU (1 in ~40 boots,
+  qemu_boot_count_test boot 3 while 3 suite tests ran in parallel): task_a's
+  first task_sleep_ticks (ctxsw=0, irqs=7, right after "kernel memory
+  protection") found resume_pc=8; the saved 17-word frame reads one word
+  shifted (pad word 0, not a builder tag 0x51/0x4D/0x1A; sentinel "r0" =
+  the SPSR). The sentinel's ring dump then itself faulted (write to unmapped
+  0x03D6B300 at resume_pc_sentinel_ring_dump_loop). Log + ELF kept in
+  build/crashlogs/sentinel_2026-12-18*. Not reproduced in 9 reruns. Halts
+  safely; the 11-28 FIQ/spsr_svc fix is in this build, so this is a
+  different window. Investigate: who writes task 0's frame before its
+  first switch, and the dump loop's pointer after page protection.
 - Notes: the bad-block bitmap doubles as the recovery scan's
   "no valid record" cache (empty blocks are marked); netif has a single
   consumer (foreground sessions set netif_fg_session).

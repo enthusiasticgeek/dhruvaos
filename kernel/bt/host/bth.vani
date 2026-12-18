@@ -81,14 +81,21 @@ const BC_CONF_SEEN: i64 = 68;       // ATT client side: confirmations sent
 const BC_NOTIF_N: i64 = 72;         // notifications/indications received (client)
 const BC_SMP: i64 = 76;             // SMP state, 160 bytes (bth_smp.vani)
 const BC_CCCD: i64 = 240;           // 16 CCCD slots x u16 (server, per connection)
-const BC_RX_BUF: i64 = 272;         // reassembly buffer, 260 bytes
+const BC_RX_BUF: i64 = 272;         // spare 264 bytes (reassembly moved to BTH_RXB, 2026-12-18)
 const BC_RSP_BUF: i64 = 536;        // ATT client response, 232 bytes
 const BC_SC: i64 = 768;             // LE Secure Connections state, 256 bytes (bth_smp.vani)
 const BC_PRIV: i64 = 1024;
 const BC_LINK: i64 = 1056;          // 0 LE, 1 BR/EDR (classic) -- 2026-12-13
 const BC_BR_AUTH: i64 = 1060;       // classic: 0 none, 1 authenticated, 2 failed
 const BC_BR_AUTH_STATUS: i64 = 1064;          // privacy: +0 peer IRK (16), +16 peer identity type, +17 identity addr (6), +24 own addr type used, +25 own addr (6)
-const BTH_L2_MAX: i64 = 260;        // largest L2CAP frame we reassemble (header + 256)
+const BTH_L2_MAX: i64 = 260;        // largest L2CAP frame we send (header + 256)
+// Receive side (2026-12-18): frames up to header + 672 (the L2CAP default
+// MTU, advertised on BR/EDR channels). With a 256-byte MTU a phone put
+// one SBC frame in each A2DP packet: 344 radio packets/s, 13.5% of them
+// lost before the controller. 672 fits ~5 frames per packet.
+const BTH_L2_RX_MAX: i64 = 676;
+const BTH_RXB_SZ: i64 = 680;
+static BTH_RXB: [u8; 2720];         // BTH_MAX_CONN x BTH_RXB_SZ
 const BTH_RSP_MAX: i64 = 232;
 
 fn bth_st() -> mut ref i64 { return addr_ref(BTH_ST); }
@@ -100,7 +107,7 @@ fn bth_conn_base(ci: i64) -> i64 { return BTH_CONN + ci * BTH_CONN_SZ; }
 fn bth_conn_ref(ci: i64) -> mut ref i64 { return addr_ref(bth_conn_base(ci)); }
 fn bth_cget(ci: i64, off: i64) -> u32 { return mmio_read_u32(bth_conn_base(ci) + off); }
 fn bth_cset(ci: i64, off: i64, v: u32) -> i64 { return mmio_write_u32(bth_conn_base(ci) + off, v); }
-fn bth_conn_rx_ref(ci: i64) -> mut ref i64 { return addr_ref(bth_conn_base(ci) + BC_RX_BUF); }
+fn bth_conn_rx_ref(ci: i64) -> mut ref i64 { return addr_ref(BTH_RXB + ci * BTH_RXB_SZ); }
 fn bth_conn_rsp_ref(ci: i64) -> mut ref i64 { return addr_ref(bth_conn_base(ci) + BC_RSP_BUF); }
 fn bth_conn_smp_ref(ci: i64) -> mut ref i64 { return addr_ref(bth_conn_base(ci) + BC_SMP); }
 fn bth_conn_sc_ref(ci: i64) -> mut ref i64 { return addr_ref(bth_conn_base(ci) + BC_SC); }
@@ -163,9 +170,23 @@ static BTH_TXPKT: [u8; 272];
 
 fn bth_tp() -> u32 { return bth_get(BS_TP); }
 
+// 2026-12-18 (docs/USB_NET_ARCHITECTURE.md stage 1): the USB host mutex
+// around ONE transfer on the shared channel, never around a wait. A caller
+// that already holds it (an older path) keeps it.
+fn bth_usb_hold() -> bool {
+  if mutex_owner_get_at(USB_HC_MUTEX_ID) == current_task_get() { return false; }
+  let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
+  return true;
+}
+fn bth_usb_release(took: bool) -> i64 {
+  if took { let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID); }
+  return 0;
+}
+
 fn bth_tp_cmd(pkt: mut ref i64, n: i64) -> i64 {
   if bth_tp() == BTH_TP_VIRT { return vctl_cmd(pkt, n); }
   if bth_tp() == BTH_TP_USB {
+    // no USB host mutex: the dongle's sends have their own channel (hidq.vani usb_bt_split_command)
     let st: i64 = usb_bt_hci_command(ble_radio_get_devaddr(), ble_radio_get_mps_ctrl(), pkt, n as u32);
     return if st == 0 { 0 } else { 0 - 1 };
   }
@@ -175,7 +196,7 @@ fn bth_tp_acl(pkt: mut ref i64, n: i64) -> i64 {
   let _ = bth_bump(BS_ACL_TX);
   if bth_tp() == BTH_TP_VIRT { return vctl_acl(pkt, n); }
   // (same endpoint size the proven central code passes; the dongle's LE ACL packets are 27 + 4 bytes)
-  if bth_tp() == BTH_TP_USB { return usb_bt_acl_out(ble_radio_get_devaddr(), ble_radio_get_mps_ctrl(), pkt, n); }
+  if bth_tp() == BTH_TP_USB { return usb_bt_acl_out(ble_radio_get_devaddr(), ble_radio_get_mps_ctrl(), pkt, n); }   // own channel, no USB host mutex
   return 0 - 1;
 }
 // next packet from the controller into BTH_RXPKT; returns its length
@@ -232,13 +253,20 @@ fn bth_wake_task_set(id: u32) -> i64 { return mmio_write_u32(BTH_WAKE, id); }   
 static BTH_USB_EV: [u8; 336];      // +0 held bytes u32, +8 data (<= 2 + 255 + one packet)
 static BTH_USB_ACL: [u8; 344];     // +0 held, +8 data (<= 4 + 264 + one packet)
 static BTH_USB_PKT: [u8; 64];
-static BTH_USB_ERR: [u8; 4];        // desynchronised streams reset
+static BTH_USB_ERR: [u8; 8];        // +0 desynchronised streams reset, +4 last "dongle stuck" hint (us)
 static BTH_USB_SKIP: [u8; 8];       // bytes still to discard: +0 events, +4 ACL
 fn bth_usb_reset_streams() -> i64 {
   let _ = mmio_write_u32(BTH_USB_SKIP, 0 as u32);
   let _ = mmio_write_u32(BTH_USB_SKIP + 4, 0 as u32);
   let _ = mmio_write_u32(BTH_USB_EV, 0 as u32);
   return mmio_write_u32(BTH_USB_ACL, 0 as u32);
+}
+// the synchronous fallback reader (`ble engine sync`): one poll, mutex held for it
+fn bth_usb_sync_read(ev: bool, devaddr: u32, mps: u32, pk: mut ref i64, m: i64) -> i64 {
+  let h: bool = bth_usb_hold();
+  let r: i64 = if ev { usb_bt_event_poll(devaddr, mps, pk, m) } else { usb_bt_acl_poll(devaddr, mps, pk, m) };
+  let _ = bth_usb_release(h);
+  return r;
 }
 fn bth_usb_next(ev: bool, out: mut ref i64) -> i64 {
   let base: i64 = if ev { BTH_USB_EV } else { BTH_USB_ACL };
@@ -267,12 +295,27 @@ fn bth_usb_next(ev: bool, out: mut ref i64) -> i64 {
     }
     if (held >= hdr) && (mmio_read_u32(skip_at) == (0 as u32)) {
       let need: i64 = hdr + (if ev { buf_read_byte(d, 1 as u32) as i64 } else { buf_read_u16_le(d, 2) as i64 });
-      if need > 264 + hdr {                                      // larger than we take: skip exactly this packet
+      // a header that cannot be real (ACL longer than any controller's 1021
+      // bytes) means the stream is out of step: wipe and resynchronise; a
+      // plausible but long packet is skipped exactly. (Not the handle: an
+      // ACL packet can be read before its Connection Complete event.)
+      let bogus: bool = (!ev) && (need > 1021 + 4);
+      if bogus || (need > 264 + hdr) {
         let _ = mmio_write_u32(BTH_USB_ERR, mmio_read_u32(BTH_USB_ERR) + (1 as u32));
-        let _ = uart_puts(if ev { "bth: skipped an oversized HCI event, " } else { "bth: skipped an oversized ACL packet (handle 0x" });
+        let _ = uart_puts(if ev { "bth: oversized HCI event, " } else { if bogus { "bth: ACL stream out of step, resynchronising (handle 0x" } else { "bth: skipped an oversized ACL packet (handle 0x" } });
         if !ev { let _ = uart_put_hex32(buf_read_u16_le(d, 0) & (0x0FFF as u32)); let _ = uart_puts("), "); }
         let _ = uart_put_i64(need);
         let _ = uart_puts(" bytes\n");
+        // 2026-12-18 (board): a BCM20702 dongle can get stuck delivering each
+        // ACL packet with the PREVIOUS packet's USB length (data cut short or
+        // padded with stale bytes) -- pairing then crawls as L2CAP requests
+        // arrive mangled. A USB port reset (every boot does one) does not
+        // clear it; removing power does. Say so, at most once a minute.
+        if bogus && (wrapping_sub(timer_now_us(), mmio_read_u32(BTH_USB_ERR + 4)) > (60000000 as u32)) {
+          let _ = mmio_write_u32(BTH_USB_ERR + 4, timer_now_us());
+          let _ = uart_puts("bth: if Bluetooth pairing keeps failing or crawling, the dongle is stuck -- unplug and replug it (or power-cycle the board)\n");
+        }
+        if bogus { let _ = mmio_write_u32(base, 0 as u32); return 0; }
         let _ = mmio_write_u32(skip_at, need as u32);
       } else if held >= need {
         let i: i64 = 0;
@@ -284,7 +327,7 @@ fn bth_usb_next(ev: bool, out: mut ref i64) -> i64 {
       }
     }
     let pk: mut ref i64 = addr_ref(BTH_USB_PKT);
-    let r: i64 = if usb_bt_stream_on() { bth_usb_stream_read(ev, pk, m) } else { if ev { usb_bt_event_poll(devaddr, mps, pk, m) } else { usb_bt_acl_poll(devaddr, mps, pk, m) } };
+    let r: i64 = if usb_bt_stream_on() { bth_usb_stream_read(ev, pk, m) } else { bth_usb_sync_read(ev, devaddr, mps, pk, m) };
     if r <= 0 { return 0; }
     if held + r > cap {                                            // cannot happen with the skip above; never overrun
       let _ = mmio_write_u32(BTH_USB_ERR, mmio_read_u32(BTH_USB_ERR) + (1 as u32));
@@ -593,7 +636,7 @@ fn bth_on_acl(p: mut ref i64, n: i64) -> i64 {
     // start of a frame
     if dl < 4 { let _ = bth_bump(BS_RX_BAD); return 0 - 1; }
     let exp: i64 = (buf_read_u16_le(p, 4) as i64) + 4;
-    if exp > BTH_L2_MAX { let _ = bth_bump(BS_ACL_RX_DROP); let _ = bth_cset(ci, BC_RX_LEN, 0 as u32); return 0 - 1; }
+    if exp > BTH_L2_RX_MAX { let _ = bth_bump(BS_ACL_RX_DROP); let _ = bth_cset(ci, BC_RX_LEN, 0 as u32); return 0 - 1; }
     let _ = bth_cset(ci, BC_RX_EXP, exp as u32);
     have = 0;
   } else {
@@ -845,6 +888,10 @@ fn bth_status_print() -> i64 {
     let _ = uart_put_i64(usb_bt_stream_stat(7));
     let _ = uart_puts(" cleared=");
     let _ = uart_put_i64(usb_bt_stream_stat(8));
+    let _ = uart_puts(" ring-full=");
+    let _ = uart_put_i64(usb_bt_stream_stat(9));
+    let _ = uart_puts(" ring-peak=");
+    let _ = uart_put_i64(usb_bt_stream_stat(10));
   }
   if bth_tp() == BTH_TP_VIRT {
     let _ = uart_puts(" vctl_drops=");
