@@ -10,6 +10,8 @@ not calendar time.
 ## Current status — 2026-11-27 (read this first; supersedes older notes below where they conflict)
 
 **Pi 1B (real hardware available — priority):**
+(2026-12-18: the open work is now tracked in the checkbox list under "Isolation + memory
+ expansion" below, docs/HARD_REALTIME_PLAN.md (steps 1-6 done) and docs/A2DP_PLAN.md.)
 - DONE, real-HW verified: WPA2 join (Message 2 now carries the STA RSNE;
   eae666b) and DHCP over WiFi via software CCMP (4a70259); SD fixes —
   post-write CMD13 busy wait, write-through ECC parity, no reset on ECC
@@ -47,15 +49,22 @@ checksum check; 4 boot self-tests already failing before 2026-11-26
 
 - [x] Network demultiplexing step 1 (2026-12-06, kernel/net/endpoint.vani): per-task endpoints with bounded queues; sshd, NTP, DNS and ping bound; ping/nslookup/NTP no longer take the owner token (sessions survive them, both work inside SSH); ARP replies cached centrally for pending requests only. See ISOLATION_AND_MEMORY_PLAN.md section 2.
 - [x] Scheduler: priority-bitmap picker (O(1) in the slot count) -- done 2026-12-06 (core/sched_rq.vani, docs/HARD_REALTIME_PLAN.md step 1). The vani picker sweeps every slot each tick (one pass since 2026-12-06, within its 76000-cycle WCET at 64 slots); more slots, or a faster tick, need per-priority ready queues. 2026-12-06 bug that motivated it: the round-robin pass still covered only 16 slots after the move to 64, so a lone ready task picked last lost the CPU to idle for 5-8 s (network stalls).
-- [ ] Network demultiplexing step 2: wake-ups instead of polling; RST / rate-limited ICMP port-unreachable for unclaimed frames; send-side ownership checks; move DHCP, TLS and tcpsink receive loops onto endpoints and retire the owner token
+- [ ] Network demultiplexing step 2 -- partly done: wake-ups instead of polling (endpoint owners woken on enqueue, netep_wait_ms; 2026-12-07, HARD_REALTIME_PLAN step 3) and RST for unmatched TCP segments (tcp_send_rst_for_unmatched). Still open: rate-limited ICMP port-unreachable for unclaimed UDP; send-side ownership checks; move DHCP, TLS (tlsd) and tcpsink receive loops onto endpoints and retire the owner token (netif_owner_*)
 - [ ] TCP connection slots: tcpsink and the loopback demos (tcpecho/tlsecho/httpecho/mqttecho/tcprtx/sshtest) reuse fixed slots 0/1, slot 1 being the SSH session's -- they now take the network first (2026-12-06), but slots should be allocated per user
 - [x] Heap out of .bss into its own 32 MB board-map region (2026-12-06: `CONFIG_HEAP_MB`, guard sections, on-demand section split for guard pages, boot self-test)
 - [ ] Guard pages for stacks of tasks created at RUN time (slot 15+): the page tables are kernel-only and tasks run in user mode, so this needs a supervisor call (today only boot-time stacks get guards; `fault spawn` stacks have none)
 - [ ] BLE event waits (bt/central.vani, bt/gatt.vani): sample the deadline before each poll (same false-timeout shape fixed in the SD driver 2026-12-06); do with the BLE stack rewrite
-- [ ] Per-subsystem arenas (core/net/ble/usb) with budgets + per-arena profiling
-- [ ] DMA pool v2 allocator
-- [ ] Per-task page tables + ASIDs; device-group domains (protection stage 2); per-subsystem DharaFS views
-- [ ] Then: SCP (streams 32 KB windows), USB mass storage (host, BOT/SCSI via hal/block), full BLE stack (L2CAP/ATT/GATT/SMP)
+- [x] Per-subsystem arenas with budgets (2026-12-07: core/arena.vani -- NET/USB/BLE/FS/APP arenas reserved at boot, O(1) kpool pools with checked frees; `heap` reports them; qemu_heap_soak_test; HARD_REALTIME_PLAN step 4)
+- [x] DMA pool v2 allocator (2026-12-04: dma_alloc_coherent, never-cached pool)
+- [x] Per-task page tables + ASIDs (2026-12-07: arch/armv6/pagetables.vani, tasks 15-63 isolated, task_spawn_usr; `pagetables on|off`; qemu_pagetables_test; HARD_REALTIME_PLAN step 6)
+- [ ] Device-group domains (protection stage 2); per-subsystem DharaFS views
+- [ ] SCP over the SSH session channel (streams 32 KB windows into DharaFS; no code yet)
+- [ ] SSH server step 3 of the security program: TCP listener demux, message-driven server, strict key exchange (Terrapin)
+- [ ] ICMP: destination-unreachable is ignored on receive (kernel/net/ipv4.vani "not handled yet")
+- [ ] WiFi AP mode (hotspot), then concurrent STA+AP
+- [ ] Scheduler: delete the asm reference scheduler paths after the soak
+- [x] USB mass storage host (BOT/SCSI, kernel/drivers/usb/state/usb_msd_state.vani; QEMU-verified, see the rounds below)
+- [x] Full BLE stack (L2CAP/ATT/GATT/SMP, kernel/bt/host/; real phone 2026-12-12) + classic BR/EDR and A2DP (2026-12-14; docs/A2DP_PLAN.md -- phone->board sink still open)
 - [-] OUT OF SCOPE on Pi 1B 2026-12-18: MIPI CSI-2 camera (and its 32 MB frame pool). Why: the ISP is in
   the closed VideoCore firmware (raw Bayer only, all processing on the 700 MHz ARM), sensor/receiver
   power and pins are firmware-owned bring-up with no QEMU model. Back in scope with a HW upgrade
