@@ -15,6 +15,7 @@ two authorized Ed25519 keys (root and uid 1000), starts sshd and checks:
     the session keeps answering (they used to take the whole network and
     end it); a console command that does take the network exclusively
     (`tcpsink`) still ends the session gracefully, not by the 15 s takeover
+  - 2026-12-18: `scp -O` up and down (50 KB, byte-exact), `scp -r` refused
   - `sshd stop` stops it
 Needs ssh/ssh-keygen (OpenSSH >= 9.9 for mlkem768x25519-sha256).
 
@@ -181,6 +182,35 @@ def main():
         check(rc == 0 and "uid=0" in so and "dhruva#" in so, f"interactive pty session, clean exit (rc={rc})")
         check("ssh0" in so and "root from" in so, "`who` lists the SSH session")
 
+        # 2026-12-18: scp -O (net/scp.vani): a 50 KB file up into a DharaFS
+        # stream and back, byte-exact; a directory copy is refused
+        def scp(*args):
+            env = dict(os.environ, SSH_ASKPASS=askpass, SSH_ASKPASS_REQUIRE="force", DISPLAY=":0")
+            with open(askpass, "w") as f:
+                f.write("#!/bin/sh\necho 'Rootpw12345'\n")
+            os.chmod(askpass, 0o700)
+            c = ["scp", "-O", "-P", str(PORT), "-i", keys["root"][0], "-o", "StrictHostKeyChecking=no",
+                 "-o", "UserKnownHostsFile=/dev/null", "-o", "IdentitiesOnly=yes", "-o", "NumberOfPasswordPrompts=1", *args]
+            r = subprocess.run(c, capture_output=True, text=True, timeout=600, env=env, stdin=subprocess.DEVNULL)
+            return r.returncode, r.stdout + r.stderr
+        up = os.path.join(tmp, "up.bin")
+        down = os.path.join(tmp, "down.bin")
+        blob = os.urandom(50000)
+        with open(up, "wb") as f:
+            f.write(blob)
+        t0 = time.time()
+        rc, so = scp(up, "root@127.0.0.1:/scp1")
+        check(rc == 0, f"scp -O upload, 50 KB (rc={rc}, {time.time() - t0:.1f} s)")
+        if rc != 0:
+            print("---- scp up ----\n" + so[-800:])
+        rc, so = scp("root@127.0.0.1:/scp1", down)
+        same = os.path.exists(down) and open(down, "rb").read() == blob
+        check(rc == 0 and same, f"scp -O download returns the same 50000 bytes (rc={rc})")
+        if not same:
+            print("---- scp down ----\n" + so[-800:])
+        os.makedirs(os.path.join(tmp, "d"), exist_ok=True)
+        rc, so = scp("-r", os.path.join(tmp, "d"), "root@127.0.0.1:/")
+        check(rc != 0 and "not supported" in so, "scp -r (directories) is refused with a message")
         rc, so, se = ssh("root", keys["root"][0], "ping 10.0.2.2", password="Rootpw12345")
         check("reply from" in so, "ping works inside a session (its own ICMP endpoint)")
         rc, so, se = ssh("root", keys["root"][0], "tcpsink 5000", password="Rootpw12345")

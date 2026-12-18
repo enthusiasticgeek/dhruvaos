@@ -19,6 +19,8 @@
 //   channels    one "session": pty-req, shell (line editor with echo when a
 //               pty was requested), exec, env/window-change ignored;
 //               port forwarding, X11, agent and subsystems refused
+//   scp         `scp -O` uploads and downloads over an exec channel
+//               (net/scp.vani, 2026-12-18), streamed through DharaFS
 //   commands    run through the shell (shell_exec_line) as the logged-in
 //               user's credentials, output captured per task; commands
 //               that take over the network are refused inside a session
@@ -638,6 +640,10 @@ fn sshd_prompt(my_mac: mut ref i64) -> i64 {
 // would release the network the session is using). 2026-12-06: ping and
 // nslookup are allowed -- they bind their own endpoints (net/endpoint.vani)
 // and the session's segments wait in its queue meanwhile.
+// the exec command at SM_PAY+off (n bytes) is "scp ..."
+fn scp_is_cmd_at(off: i64, n: i64) -> bool {
+  return (n > 4) && (pin_u8(off) == (115 as u32)) && (pin_u8(off + 1) == (99 as u32)) && (pin_u8(off + 2) == (112 as u32)) && (pin_u8(off + 3) == (32 as u32));
+}
 fn sshd_is(line: mut ref i64, ce: i64, name: Str) -> bool { return shell_word_matches(line, 0, ce, name) == 1; }
 fn sshd_cmd_refused(line: mut ref i64, len: i64) -> bool {
   let ce: i64 = shell_find_space(line, 0, len);
@@ -768,6 +774,11 @@ fn sshd_chan_request(my_mac: mut ref i64) -> i64 {
     let _ = sshd_say(my_mac, "DhruvaOS -- `id` shows your identity, `logout` or Ctrl-D ends the session\r\n");
     let _ = sshd_prompt(my_mac);
   }
+  if (exec_off >= 0) && scp_is_cmd_at(exec_off, exec_len) {
+    // 2026-12-18: `scp -t|-f <path>` (net/scp.vani) keeps the channel open
+    let _ = ssh_copy(smp(SM_LINE), 0, smp(SM_PAY), exec_off, exec_len);
+    return scp_start(my_mac, smp(SM_LINE), exec_len);
+  }
   if exec_off >= 0 {
     let _ = sv_set(SV_SHELL, 2);
     let _ = ssh_copy(smp(SM_LINE), 0, smp(SM_PAY), exec_off, exec_len);
@@ -831,6 +842,7 @@ fn sshd_connection_packet(my_mac: mut ref i64) -> i64 {
     if (dl < 0) || (dl > SSHD_MAX_DATA) || (dl > sv(SV_LWIN)) { return sshd_disconnect(my_mac, 2 as u32, "channel data exceeds the window"); }
     let _ = sv_set(SV_LWIN, sv(SV_LWIN) - dl);
     if sv(SV_SHELL) == 1 { let _ = sshd_shell_input(my_mac, 9, dl); }
+    if (sv(SV_SHELL) == 3) && scp_active() { let _ = scp_input(my_mac, 9, dl); }
     if sv(SV_LWIN) < (SSHD_WIN / 2) {
       let o: i64 = po_u8(0, 93 as u32);
       o = po_u32(o, sv(SV_PEER_CHAN) as u32);
@@ -840,6 +852,7 @@ fn sshd_connection_packet(my_mac: mut ref i64) -> i64 {
     }
     return 0;
   }
+  if (t == (96 as u32)) && (sv(SV_SHELL) == 3) && scp_active() { return scp_eof(my_mac); }   // scp: the client is done sending
   if (t == (96 as u32)) || (t == (97 as u32)) {                                         // EOF / CLOSE
     if t == (97 as u32) { let _ = sshd_chan_simple(my_mac, 97 as u32); }
     let _ = sv_set(SV_DONE, 1);

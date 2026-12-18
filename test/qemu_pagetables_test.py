@@ -91,8 +91,12 @@ def main():
         check(m and m.group(1) == "2" and int(m.group(2)) >= 22, "tasks still start and run after the fault", out)
         out = cmd("fault xwrite", b"fault xwrite:", 30) + cmd("", b"zz", 2)
         check("task stopped, system continues" in re.sub(r"\s+", " ", out), "a second faulting task is stopped too", out)
+        # 2026-12-18: a task started at run time runs into its own stack guard page
+        out = cmd("fault stackguard", b"fault stackguard:", 30) + cmd("", b"zz", 2)
+        check("faulted, task stopped, system continues -- OK" in re.sub(r"\s+", " ", out) and "FATAL" not in out,
+              "a run-time task's stack overrun hits its guard page and is stopped", out)
         out = cmd("fault contain off", b"tasks stopped", 10) + cmd("", b"zz", 1)
-        check("fault contain: off, tasks stopped 2" in out, "containment off-switch", out)
+        check("fault contain: off, tasks stopped 3" in out, "containment off-switch", out)
         out = cmd("fault xwrite", b"cause:", 30) + cmd("", b"zz", 2)
         check("FATAL: Data Abort" in out, "with containment off the same fault halts, as before", out)
     finally:

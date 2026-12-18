@@ -53,6 +53,7 @@ TESTS = [
     ("qemu_sshd_test", [], 1.0),
     ("qemu_shell_input_queue_test", [], 0.9),
     ("qemu_tcpsink_test", [], 0.6),
+    ("qemu_net_icmp_test", [], 1.0),   # ICMP port unreachable out (rate-limited), unreachable in ends a DNS wait
     ("qemu_stage0_fallback_test", [], 0.3),
     ("qemu_sched_test", [], 1.5),
     ("qemu_dharafs_sustained_write_test", [], 1.5),

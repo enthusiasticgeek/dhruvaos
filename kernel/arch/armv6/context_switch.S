@@ -714,8 +714,7 @@ usr_sp_lr_restore_scratch:
  * history before this date for it. */
 
 /* scheduler_pick_next() -- the decision is vani (sched_pick_next,
- * core/sched_pick.vani) once sched_pick_selftest has proven it identical to
- * the reference above; until then (or if it failed) the reference decides.
+ * core/sched_pick.vani), the only implementation since 2026-12-05.
  * Contract unchanged for the asm callers: r0 = sp_table[best], r1 = the new
  * DACR value, r8-r11 preserved (r4-r7 too now), current_task updated. The
  * DACR write stays the very LAST instruction before bx lr: once it runs,
@@ -1723,9 +1722,8 @@ dhruva_mutex_lock_impl:
     mrs r1, cpsr
     cpsid if
     /* 2026-12-03 (scheduler port phase 5): vani decides
-     * (sched_mutex_try_lock / sched_mutex_block, core/sched_mutex.vani)
-     * once sched_mutex_selftest has proven it identical to the asm
-     * reference; otherwise the original asm below runs unchanged. */
+     * (sched_mutex_try_lock / sched_mutex_block, core/sched_mutex.vani);
+     * the asm keeps only the register frame and the switch. */
     push {r0, r1, r4, lr}
     bl sched_mutex_try_lock          /* 0 acquired, 1 contended, 2 bad id */
     mov r2, r0

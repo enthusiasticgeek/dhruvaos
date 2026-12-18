@@ -3242,6 +3242,21 @@ fn shell_dispatch_fault(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i
     if r != (7 as u32) && r != (0xFFFFFFFF as u32) { let _ = uart_puts("  bits (1 own accepted, 2 other refused, 4 sshd refused): "); let _ = uart_put_i64(r as i64); let _ = uart_puts("\n"); }
     return 0;
   }
+  // 2026-12-18: a task started at run time (task_spawn_usr) overruns its
+  // user stack into the guard page below it: the MMU stops it (contained),
+  // the system continues. QEMU only, like xwrite.
+  if shell_word_matches(line_buf, sub_start, sub_end, "stackguard") == 1 {
+    let _ = dhruva_prio_unlock(3);
+    let _ = mmio_write_u32(FAULT_SG, 0 as u32);
+    let tid: u32 = task_spawn_usr(fault_stackguard_body, 4096 as u32, 4096 as u32, 3 as u32);
+    let w: i64 = 0;
+    while (w < 100) && (eff_prio_table_get_at(tid) != (255 as u32)) && (mmio_read_u32(FAULT_SG) != (2 as u32)) { let _ = task_sleep_ms(20); w = w + 1; }
+    let _ = uart_puts("fault stackguard: task ");
+    let _ = uart_put_i64(tid as i64);
+    if mem_task_region_base(tid) == (0 as u32) { return uart_puts(": no task region (page tables off) -- not checked\n"); }
+    let hit: bool = (mmio_read_u32(FAULT_SG) == (1 as u32)) && (eff_prio_table_get_at(tid) == (255 as u32));
+    return uart_puts(if hit { ": wrote into its stack guard page, faulted, task stopped, system continues -- OK\n" } else { if mmio_read_u32(FAULT_SG) == (2 as u32) { ": the guard page took the write -- NO GUARD\n" } else { ": no answer\n" } });
+  }
   // 2026-12-05: a task that is not the shell or sshd tries to become root
   if shell_word_matches(line_buf, sub_start, sub_end, "credraise") == 1 {
     let _ = dhruva_prio_unlock(3);   // the probe task (lower priority) must be able to run while we wait
@@ -4212,11 +4227,11 @@ fn shell_lowest_cap(caps: u32) -> u32 { return caps & wrapping_sub(0 as u32, cap
 // owner token pushed sshd off the link for their duration). Each binds an
 // endpoint instead -- ping its ICMP echo id here, DNS and NTP their UDP
 // client ports (dns_resolve, ntp_exchange) -- and sshd keeps serving.
-// The loopback TCP demos use connection slots 0 and 1 -- slot 1 is
-// TLSD_CONN, an open SSH session's connection. They take the network
-// exclusively, so a session hands over (gracefully) before its connection
-// state is reused; they used to overwrite it (2026-12-06, found with
-// tcpsink, which had the same order bug).
+// The loopback TCP demos use connection slots 0 and 1 (an SSH session's
+// is slot 6 since 2026-12-18, tcpsink's 7; until then the session shared
+// slot 1 with them). They take the network exclusively (they poll every
+// frame), so an open session hands over gracefully first; inside a session
+// sshd refuses them (net/sshd.vani sshd_cmd_refused).
 const SHELL_PING_ECHO_ID: u32 = 0x0042;
 fn shell_uses_tcp_slots(line_buf: mut ref i64, ce: i64) -> bool {
   return (shell_word_matches(line_buf, 0, ce, "tcpecho") == 1) || (shell_word_matches(line_buf, 0, ce, "tlsecho") == 1)
@@ -6526,8 +6541,10 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
 
     let _ = uart_puts("TCP connections:\n");
     let conn_id: u32 = 0 as u32;
-    while conn_id < (2 as u32) {
+    while conn_id < TCP_MAX_CONN {
       let state: u32 = tcp_conn_get_state(conn_id);
+      // 2026-12-18: 8 slots (0/1 loopback demos, 6 sessions, 7 tcpsink); never-used ones skipped
+      if (state != tcp_state_closed()) || (tcp_conn_get_local_port(conn_id) != (0 as u32)) {
       let _ = uart_puts("  conn ");
       let _ = uart_put_i64(conn_id as i64);
       let _ = uart_puts(" state=");
@@ -6549,6 +6566,7 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
       let _ = uart_puts(":");
       let _ = uart_put_i64(tcp_conn_get_remote_port(conn_id) as i64);
       let _ = uart_puts("\n");
+      }
       conn_id = conn_id + (1 as u32);
     }
     return 0;
@@ -8387,6 +8405,17 @@ fn fault_credraise_body() -> i64 {
 // `fault xregion` / `fault xwrite` probe task (2026-12-07): FAULT_XR +0
 // result bits, +4 the other task's slot, +8 1 = also store into its stack
 static FAULT_XR: [u8; 12];
+// 2026-12-18 `fault stackguard`: 1 = about to write the guard page, 2 = the write went through
+static FAULT_SG: [u8; 4];
+fn fault_stackguard_body() -> i64 {
+  let me: u32 = current_task_get() & TASK_IDX_MASK;
+  let guard: u32 = mem_task_region_base(me) + (0x80000 as u32) + (0x800 as u32);   // the guard page under its user stack (as fault_xregion_body)
+  let _ = mmio_write_u32(FAULT_SG, 1 as u32);
+  let _ = mmio_write_u32(guard as i64, 0xDEADBEEF as u32);   // must take a translation fault
+  let _ = mmio_write_u32(FAULT_SG, 2 as u32);                // only reached if it did NOT
+  while true { let _ = task_sleep_ms(60000); }
+  return 0;
+}
 fn fault_xregion_body() -> i64 {
   let me: u32 = current_task_get() & TASK_IDX_MASK;
   let own: u32 = mem_task_region_base(me) + (0x80000 as u32) + (0x800 as u32) + (0x1000 as u32);   // inside its own user stack

@@ -1,0 +1,343 @@
+// kernel/net/scp.vani -- SCP over the SSH session channel (2026-12-18).
+//
+// The classic scp protocol (rcp over an `exec` channel), which OpenSSH's
+// client speaks with `scp -O` (its default since 9.0 is the SFTP subsystem,
+// which sshd refuses):
+//
+//   upload    the client runs `scp -t <target>` here. We answer 0x00, then
+//             per file: "C<mode> <size> <name>\n" -> 0x00, <size> bytes,
+//             0x00 -> 0x00. "T..." (times, -p) is acknowledged and ignored;
+//             directories ("D"/"E", -r) are refused.
+//   download  the client runs `scp -f <path>` and sends 0x00; we send
+//             "C0644 <size> <name>\n", wait for 0x00, send the bytes and a
+//             0x00, and wait for its 0x00.
+//
+// Storage (docs/ISOLATION_AND_MEMORY_PLAN.md 4.3): an upload streams into a
+// DharaFS stream (fs/dstream.vani) one 4 KB segment at a time -- no
+// whole-file buffer, memory flat whatever the size (streams hold up to
+// 16 MB). The new version replaces the old one atomically when the last
+// byte is in. A download reads a stream, or an ordinary DharaFS file
+// (<= 20 KB). Every file operation runs with the session user's
+// credentials, so DharaFS permissions apply exactly as in the shell.
+//
+// Flow control is the SSH channel's: sshd advertises a 32 KB window and
+// tops it up as packets are consumed, and each packet (<= 4 KB) is written
+// before the next is read.
+
+const SCP_LINE_MAX: i64 = 200;
+const SCP_FBUF_MAX: i64 = 20480;      // an ordinary file (dharafs_file_max_len)
+// state: +0 mode (0 off, 1 sink, 2 source) +4 phase +8 bytes left +12 stream
+// handle (-1 none) +16 line length +20 target length +24 target is a
+// directory +28 error +32 files done +36 source: 1 stream / 2 file
+// +40 source size +44 target (32) +76 file path (32) +108 line (200)
+static SCP_ST: [u8; 320];
+static SCP_FBUF: [u8; 20480];
+fn scp_r(o: i64) -> i64 { return (mmio_read_u32(SCP_ST + o) as i32) as i64; }
+fn scp_w(o: i64, v: i64) -> i64 { return mmio_write_u32(SCP_ST + o, (v & 0xFFFFFFFF) as u32); }
+fn scp_b(o: i64) -> mut ref i64 { return addr_ref(SCP_ST + o); }
+
+fn scp_active() -> bool { return scp_r(0) != 0; }
+
+fn scp_lock() -> i64 { let _ = fs_lock(); return dhruva_prio_lock(2); }
+fn scp_unlock() -> i64 { let _ = dhruva_prio_unlock(3); return fs_unlock(); }
+
+fn scp_send_byte(my_mac: mut ref i64, b: u32) -> i64 {
+  let _ = buf_write_byte(scp_b(108), 0 as u32, b);
+  return sshd_chan_send_data(my_mac, scp_b(108), 0, 1);
+}
+// a protocol error line (0x01 "scp: ...\n"): the client prints it
+fn scp_send_err(my_mac: mut ref i64, msg: Str) -> i64 {
+  let _ = buf_write_byte(scp_b(108), 0 as u32, 1 as u32);
+  let n: i64 = str_len_bytes(msg);
+  let i: i64 = 0;
+  while (i < n) && (i < 150) { let _ = buf_write_byte(scp_b(108), (1 + i) as u32, str_byte_at(msg, i) as u32); i = i + 1; }
+  let _ = buf_write_byte(scp_b(108), (1 + i) as u32, 10 as u32);
+  let _ = scp_w(28, 1);
+  return sshd_chan_send_data(my_mac, scp_b(108), 0, i + 2);
+}
+
+// exit-status, EOF, CLOSE: the session ends (sshd SV_DONE)
+fn scp_finish(my_mac: mut ref i64) -> i64 {
+  if scp_r(12) >= 0 {
+    let _ = scp_lock();
+    if scp_r(0) == 1 { let _ = dstream_abort(scp_r(12)); } else { let _ = dstream_close_read(scp_r(12)); }
+    let _ = scp_unlock();
+    let _ = scp_w(12, 0 - 1);
+  }
+  let o: i64 = po_u8(0, 98 as u32);
+  o = po_u32(o, sv(SV_PEER_CHAN) as u32);
+  o = po_str(o, "exit-status");
+  o = po_u8(o, 0 as u32);
+  o = po_u32(o, if scp_r(28) != 0 { 1 as u32 } else { 0 as u32 });
+  let _ = sshd_send(my_mac, o);
+  let _ = sshd_chan_simple(my_mac, 96 as u32);
+  let _ = sshd_chan_simple(my_mac, 97 as u32);
+  let _ = uart_puts("scp: ");
+  let _ = uart_puts(if scp_r(0) == 1 { "upload" } else { "download" });
+  let _ = uart_puts(if scp_r(28) != 0 { " failed" } else { " done" });
+  let _ = uart_puts(", files ");
+  let _ = uart_put_i64(scp_r(32));
+  let _ = uart_puts("\n");
+  let _ = scp_w(0, 0);
+  return sv_set(SV_DONE, 1);
+}
+
+// exec "scp ...": parse and take the channel. Returns 0 if handled.
+fn scp_start(my_mac: mut ref i64, line: mut ref i64, n: i64) -> i64 {
+  let _ = scp_w(0, 0);
+  let _ = scp_w(12, 0 - 1);
+  let _ = scp_w(16, 0);
+  let _ = scp_w(28, 0);
+  let _ = scp_w(32, 0);
+  let mode: i64 = 0;
+  let recursive: bool = false;
+  let p: i64 = shell_find_space(line, 0, n) + 1;
+  let tstart: i64 = 0 - 1;
+  let tend: i64 = 0;
+  while p < n {
+    while (p < n) && (buf_read_byte(line, p as u32) == (32 as u32)) { p = p + 1; }
+    if p >= n { break; }
+    let e: i64 = shell_find_space(line, p, n);
+    if buf_read_byte(line, p as u32) == (45 as u32) {                       // '-' flags
+      let k: i64 = p + 1;
+      while k < e {
+        let c: u32 = buf_read_byte(line, k as u32);
+        if c == (116 as u32) { mode = 1; }                                  // t
+        if c == (102 as u32) { mode = 2; }                                  // f
+        if c == (114 as u32) { recursive = true; }                          // r
+        k = k + 1;
+      }
+    } else {
+      tstart = p;
+      tend = e;
+    }
+    p = e + 1;
+  }
+  let _ = sv_set(SV_SHELL, 3);
+  let _ = scp_w(0, if mode == 0 { 1 } else { mode });
+  if (mode == 0) || (tstart < 0) || recursive {
+    let _ = scp_send_err(my_mac, if recursive { "scp: directories (-r) are not supported" } else { "scp: usage: scp -t|-f <path> (use the client's -O option)" });
+    return scp_finish(my_mac);
+  }
+  let tl: i64 = tend - tstart;
+  if tl > 31 {
+    let _ = scp_send_err(my_mac, "scp: path too long");
+    return scp_finish(my_mac);
+  }
+  let i: i64 = 0;
+  while i < tl { let _ = buf_write_byte(scp_b(44), i as u32, buf_read_byte(line, (tstart + i) as u32)); i = i + 1; }
+  let _ = scp_w(20, tl);
+  // a directory target: ".", "~", or ending in '/'
+  let last: u32 = buf_read_byte(line, (tend - 1) as u32);
+  let dot: bool = (tl == 1) && ((last == (46 as u32)) || (last == (126 as u32)));
+  let _ = scp_w(24, if dot || (last == (47 as u32)) { 1 } else { 0 });
+  if dot { let _ = buf_write_byte(scp_b(44), 0 as u32, 47 as u32); }        // "/" + name
+  let _ = scp_w(4, 0);
+  if mode == 1 { return scp_send_byte(my_mac, 0 as u32); }                  // ready for the first file
+  return 0;                                                                  // source: wait for the client's 0x00
+}
+
+// the file path for name (the target itself, or directory target + name)
+fn scp_path(name_off: i64, name_len: i64) -> i64 {
+  let tl: i64 = scp_r(20);
+  let dir: bool = scp_r(24) == 1;
+  let n: i64 = 0;
+  let i: i64 = 0;
+  if dir {
+    let keep: i64 = if (tl == 1) && ((buf_read_byte(scp_b(44), 0 as u32) == (47 as u32))) { 1 } else { tl };
+    while i < keep { let _ = buf_write_byte(scp_b(76), n as u32, buf_read_byte(scp_b(44), i as u32)); n = n + 1; i = i + 1; }
+    i = 0;
+    while (i < name_len) && (n < 31) { let _ = buf_write_byte(scp_b(76), n as u32, buf_read_byte(scp_b(108), (name_off + i) as u32)); n = n + 1; i = i + 1; }
+    if i < name_len { return 0 - 1; }
+  } else {
+    while i < tl { let _ = buf_write_byte(scp_b(76), n as u32, buf_read_byte(scp_b(44), i as u32)); n = n + 1; i = i + 1; }
+  }
+  return n;
+}
+
+// a parsed "C<mode> <size> <name>" line (sink)
+fn scp_sink_cfile(my_mac: mut ref i64, ll: i64) -> i64 {
+  let ln: mut ref i64 = scp_b(108);
+  let p: i64 = 1;
+  while (p < ll) && (buf_read_byte(ln, p as u32) != (32 as u32)) { p = p + 1; }
+  p = p + 1;
+  let size: i64 = 0;
+  let digits: i64 = 0;
+  while (p < ll) && (buf_read_byte(ln, p as u32) >= (48 as u32)) && (buf_read_byte(ln, p as u32) <= (57 as u32)) && (digits < 10) {
+    size = size * 10 + ((buf_read_byte(ln, p as u32) - (48 as u32)) as i64);
+    p = p + 1;
+    digits = digits + 1;
+  }
+  if (digits == 0) || (p >= ll) || (buf_read_byte(ln, p as u32) != (32 as u32)) { return scp_send_err(my_mac, "scp: bad file line"); }
+  let no: i64 = p + 1;
+  let nl: i64 = ll - no;
+  let k: i64 = 0;
+  let bad: bool = nl <= 0;
+  while k < nl { let c: u32 = buf_read_byte(ln, (no + k) as u32); if (c == (47 as u32)) || (c < (33 as u32)) || (c > (126 as u32)) { bad = true; } k = k + 1; }
+  if bad { return scp_send_err(my_mac, "scp: bad file name"); }
+  if size > (16 * 1024 * 1024) { return scp_send_err(my_mac, "scp: file too large (16 MB max)"); }
+  let pl: i64 = scp_path(no, nl);
+  if (pl <= 0) || (pl > 26) { return scp_send_err(my_mac, "scp: path too long (26 characters max)"); }
+  let _ = scp_lock();
+  let h: i64 = dstream_open_write(scp_b(76), pl);
+  let _ = scp_unlock();
+  if h < 0 { return scp_send_err(my_mac, if h == (0 - 2) { "scp: permission denied" } else { "scp: cannot open the file" }); }
+  let _ = scp_w(12, h);
+  let _ = scp_w(8, size);
+  let _ = scp_w(4, if size == 0 { 2 } else { 1 });
+  return scp_send_byte(my_mac, 0 as u32);
+}
+
+// the last byte of a file is in and its 0x00 came: commit, acknowledge
+fn scp_sink_commit(my_mac: mut ref i64) -> i64 {
+  let _ = scp_lock();
+  let r: i64 = dstream_close(scp_r(12));
+  while r == 1 { r = dstream_close(scp_r(12)); }
+  let _ = scp_unlock();
+  let _ = scp_w(12, 0 - 1);
+  let _ = scp_w(4, 0);
+  if r < 0 { return scp_send_err(my_mac, "scp: write failed (file system full?)"); }
+  let _ = scp_w(32, scp_r(32) + 1);
+  return scp_send_byte(my_mac, 0 as u32);
+}
+
+fn scp_sink_input(my_mac: mut ref i64, buf: mut ref i64, n: i64) -> i64 {
+  let i: i64 = 0;
+  while (i < n) && (scp_r(28) == 0) && (scp_r(0) == 1) {
+    let ph: i64 = scp_r(4);
+    if ph == 1 {                                                             // file bytes
+      let take: i64 = if (n - i) < scp_r(8) { n - i } else { scp_r(8) };
+      let done: i64 = 0;
+      let _ = scp_lock();
+      while done < take {
+        let w: i64 = dstream_write(scp_r(12), buf, i + done, take - done);
+        if w <= 0 { done = take + 1; } else { done = done + w; }
+      }
+      let _ = scp_unlock();
+      if done > take { let _ = scp_send_err(my_mac, "scp: write failed (file system full?)"); return scp_finish(my_mac); }
+      let _ = scp_w(8, scp_r(8) - take);
+      i = i + take;
+      if scp_r(8) == 0 { let _ = scp_w(4, 2); }
+    } else if ph == 2 {                                                      // the 0x00 after the bytes
+      let c: u32 = buf_read_byte(buf, i as u32);
+      i = i + 1;
+      if c != (0 as u32) { let _ = scp_w(28, 1); return scp_finish(my_mac); }
+      let _ = scp_sink_commit(my_mac);
+    } else {                                                                 // a control line
+      let c: u32 = buf_read_byte(buf, i as u32);
+      i = i + 1;
+      let ll: i64 = scp_r(16);
+      if c == (10 as u32) {
+        let _ = scp_w(16, 0);
+        let t: u32 = if ll > 0 { buf_read_byte(scp_b(108), 0 as u32) } else { 0 as u32 };
+        if t == (67 as u32) { let _ = scp_sink_cfile(my_mac, ll); }                       // C
+        else if t == (84 as u32) { let _ = scp_send_byte(my_mac, 0 as u32); }             // T: times ignored
+        else if (t == (68 as u32)) || (t == (69 as u32)) { let _ = scp_send_err(my_mac, "scp: directories are not supported"); }
+        else { let _ = scp_w(28, 1); }                                                     // 0x01/0x02 from the client, or junk
+        if scp_r(28) != 0 { return scp_finish(my_mac); }
+      } else if ll < SCP_LINE_MAX {
+        let _ = buf_write_byte(scp_b(108), ll as u32, c);
+        let _ = scp_w(16, ll + 1);
+      } else {
+        let _ = scp_send_err(my_mac, "scp: control line too long");
+        return scp_finish(my_mac);
+      }
+    }
+  }
+  return 0;
+}
+
+// source: open the file and announce it
+fn scp_source_header(my_mac: mut ref i64) -> i64 {
+  let tl: i64 = scp_r(20);
+  let i: i64 = 0;
+  while i < tl { let _ = buf_write_byte(scp_b(76), i as u32, buf_read_byte(scp_b(44), i as u32)); i = i + 1; }
+  let _ = scp_lock();
+  let h: i64 = dstream_open_read(scp_b(76), tl);
+  let size: i64 = 0;
+  if h >= 0 {
+    let _ = scp_w(12, h);
+    let _ = scp_w(36, 1);
+    size = dstream_size(h);
+  } else {
+    let r: i64 = dharafs_read_raw_checked(scp_b(76), tl, addr_ref(SCP_FBUF), dharafs_user_get_uid(), dharafs_user_get_gid());
+    if (r >= 0) && (r <= SCP_FBUF_MAX) { let _ = scp_w(36, 2); size = r; } else { size = 0 - 1; }
+  }
+  let _ = scp_unlock();
+  if size < 0 { let _ = scp_send_err(my_mac, "scp: no such file or permission denied"); return scp_finish(my_mac); }
+  let _ = scp_w(40, size);
+  // "C0644 <size> <basename>\n"
+  let ln: mut ref i64 = scp_b(108);
+  let o: i64 = 0;
+  let pre: [u8; 6] = [67 as u8, 48 as u8, 54 as u8, 52 as u8, 52 as u8, 32 as u8];
+  while o < 6 { let _ = buf_write_byte(ln, o as u32, pre[o] as u32); o = o + 1; }
+  let dg: [u8; 12] = [0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8];
+  let nd: i64 = 0;
+  let v: i64 = size;
+  if v == 0 { dg[0] = 48 as u8; nd = 1; }
+  while (v > 0) && (nd < 12) { dg[nd] = (48 + (v % 10)) as u8; v = v / 10; nd = nd + 1; }
+  while nd > 0 { nd = nd - 1; let _ = buf_write_byte(ln, o as u32, dg[nd] as u32); o = o + 1; }
+  let _ = buf_write_byte(ln, o as u32, 32 as u32);
+  o = o + 1;
+  let b0: i64 = tl;
+  while (b0 > 0) && (buf_read_byte(scp_b(44), (b0 - 1) as u32) != (47 as u32)) { b0 = b0 - 1; }
+  let k: i64 = b0;
+  while k < tl { let _ = buf_write_byte(ln, o as u32, buf_read_byte(scp_b(44), k as u32)); o = o + 1; k = k + 1; }
+  let _ = buf_write_byte(ln, o as u32, 10 as u32);
+  let _ = scp_w(4, 1);
+  return sshd_chan_send_data(my_mac, ln, 0, o + 1);
+}
+
+// source: the file's bytes, then 0x00
+fn scp_source_body(my_mac: mut ref i64) -> i64 {
+  let size: i64 = scp_r(40);
+  if scp_r(36) == 2 {
+    if sshd_chan_send_data(my_mac, addr_ref(SCP_FBUF), 0, size) != 0 { let _ = scp_w(28, 1); return scp_finish(my_mac); }
+  } else {
+    let sent: i64 = 0;
+    while sent < size {
+      let _ = scp_lock();
+      let r: i64 = dstream_read(scp_r(12), addr_ref(SCP_FBUF), 0, 4096);
+      let _ = scp_unlock();
+      if r <= 0 { let _ = scp_w(28, 1); return scp_finish(my_mac); }    // damaged stream: the client sees a short file
+      if sshd_chan_send_data(my_mac, addr_ref(SCP_FBUF), 0, r) != 0 { let _ = scp_w(28, 1); return scp_finish(my_mac); }
+      sent = sent + r;
+    }
+    let _ = scp_lock();
+    let _ = dstream_close_read(scp_r(12));
+    let _ = scp_unlock();
+    let _ = scp_w(12, 0 - 1);
+  }
+  let _ = scp_w(4, 2);
+  let _ = scp_w(32, 1);
+  return scp_send_byte(my_mac, 0 as u32);
+}
+
+fn scp_source_input(my_mac: mut ref i64, buf: mut ref i64, n: i64) -> i64 {
+  let i: i64 = 0;
+  while (i < n) && (scp_r(0) == 2) {
+    let c: u32 = buf_read_byte(buf, i as u32);
+    i = i + 1;
+    if c != (0 as u32) { let _ = scp_w(28, 1); return scp_finish(my_mac); }  // the client refused (its error line follows)
+    let ph: i64 = scp_r(4);
+    if ph == 0 { let _ = scp_source_header(my_mac); }
+    else if ph == 1 { let _ = scp_source_body(my_mac); }
+    else { return scp_finish(my_mac); }
+  }
+  return 0;
+}
+
+// CHANNEL_DATA while scp runs: n bytes at SM_PAY+off. A private copy first:
+// sending can receive packets (window waits), which reuses SM_PAY.
+fn scp_input(my_mac: mut ref i64, off: i64, n: i64) -> i64 {
+  let _ = ssh_copy(smp(SM_IC), 0, smp(SM_PAY), off, n);
+  if scp_r(0) == 1 { return scp_sink_input(my_mac, smp(SM_IC), n); }
+  if scp_r(0) == 2 { return scp_source_input(my_mac, smp(SM_IC), n); }
+  return 0;
+}
+
+// the client's EOF: a sink between files has finished cleanly
+fn scp_eof(my_mac: mut ref i64) -> i64 {
+  if (scp_r(0) == 1) && ((scp_r(4) != 0) || (scp_r(16) != 0)) { let _ = scp_w(28, 1); }
+  return scp_finish(my_mac);
+}
