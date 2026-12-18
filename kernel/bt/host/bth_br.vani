@@ -246,7 +246,13 @@ fn bth_br_on_event(code: u32, p: mut ref i64, n: i64) -> i64 {
     if buf_read_byte(p, 11 as u32) != (1 as u32) { return 1; }   // not ACL
     if status != (0 as u32) {
       if !acceptor { let _ = bbr_set(BB_CONN_STATUS, status); }
+      else { let _ = uart_puts("bt: incoming connection failed, status 0x"); let _ = uart_put_hex32(status); let _ = uart_puts("\n"); }
       return 1;
+    }
+    let stale: i64 = bth_conn_by_handle(buf_read_u16_le(p, 3) & (0x0FFF as u32));
+    if stale >= 0 {
+      let _ = uart_puts("bt: handle reused -- dropping a stale connection\n");
+      let _ = bth_conn_drop(stale, 0x08 as u32);                    // connection timeout (it is gone)
     }
     let ci: i64 = bth_conn_alloc();
     if ci < 0 {
@@ -275,14 +281,34 @@ fn bth_br_on_event(code: u32, p: mut ref i64, n: i64) -> i64 {
     return 1;
   }
   if code == (0x18 as u32) {                                      // Link Key Notification
-    if plen >= 23 { let _ = bbr_key_store(p, 2, 8, buf_read_byte(p, 24 as u32)); }
+    if plen >= 23 {
+      let _ = uart_puts("bt: new link key from ");
+      let _ = bth_put_addr_at(p, 2);
+      let _ = uart_puts(", type ");
+      let _ = uart_put_i64(buf_read_byte(p, 24 as u32) as i64);
+      let _ = uart_puts("\n");
+      let _ = bbr_key_store(p, 2, 8, buf_read_byte(p, 24 as u32));
+    }
     return 1;
   }
   if code == (0x31 as u32) {                                      // IO Capability Request
     if plen >= 6 { let _ = bbr_q_put(BBQ_IOCAP, p, 2); }
     return 1;
   }
-  if code == (0x32 as u32) { return 1; }                          // IO Capability Response (peer's)
+  if code == (0x32 as u32) {                                      // IO Capability Response (peer's)
+    if plen >= 9 {
+      let _ = uart_puts("bt: peer ");
+      let _ = bth_put_addr_at(p, 2);
+      let _ = uart_puts(" io capability ");
+      let _ = uart_put_i64(buf_read_byte(p, 8 as u32) as i64);
+      let _ = uart_puts(", oob ");
+      let _ = uart_put_i64(buf_read_byte(p, 9 as u32) as i64);
+      let _ = uart_puts(", auth req 0x");
+      let _ = uart_put_hex32(buf_read_byte(p, 10 as u32));
+      let _ = uart_puts("\n");
+    }
+    return 1;
+  }
   if code == (0x33 as u32) {                                      // User Confirmation Request
     if plen >= 10 {
       let _ = bbr_set(BB_LAST_CODE, buf_read_u32_le(p, 8));
@@ -301,6 +327,10 @@ fn bth_br_on_event(code: u32, p: mut ref i64, n: i64) -> i64 {
   if code == (0x36 as u32) {                                      // Simple Pairing Complete
     if plen >= 7 {
       let st: u32 = buf_read_byte(p, 2 as u32);
+      let _ = uart_puts("bt: simple pairing with ");
+      let _ = bth_put_addr_at(p, 3);
+      let _ = uart_puts(if st == (0 as u32) { ": ok\n" } else { ": FAILED, status 0x" });
+      if st != (0 as u32) { let _ = uart_put_hex32(st); let _ = uart_puts("\n"); }
       let _ = bbr_set(BB_SP_STATUS, st);
       if st == (0 as u32) { let _ = bbr_set(BB_PAIRED, bbr_get(BB_PAIRED) + (1 as u32)); }
     }
@@ -367,7 +397,14 @@ fn bth_br_on_event(code: u32, p: mut ref i64, n: i64) -> i64 {
   return 0;
 }
 
-fn bth_br_on_disconnect(ci: i64) -> i64 { return l2br_on_disconnect(ci); }
+fn bth_br_on_disconnect(ci: i64) -> i64 {
+  let _ = uart_puts("bt: disconnected ");
+  let _ = bth_put_addr_at(bth_conn_ref(ci), BC_PEER);
+  let _ = uart_puts(", reason 0x");
+  let _ = uart_put_hex32(bth_cget(ci, BC_DISC_REASON));
+  let _ = uart_puts("\n");
+  return l2br_on_disconnect(ci);
+}
 
 // ---- deferred replies (bth_pump, no command waiting) --------------------
 fn bth_br_service() -> i64 {
@@ -388,10 +425,17 @@ fn bth_br_service() -> i64 {
       let _ = bth_cmd(0x040A as u32, t, 7);
     } else if kind == BBQ_KEY {
       let i: i64 = bbr_key_find(t, 0);
+      // 2026-12-17: classic-link diagnostics (a phone update changed its pairing behaviour)
+      let _ = uart_puts("bt: link key for ");
+      let _ = bth_put_addr_at(t, 0);
       if i >= 0 {
+        let _ = uart_puts(": stored (type ");
+        let _ = uart_put_i64(buf_read_byte(bbr_key(i), 1 as u32) as i64);
+        let _ = uart_puts(")\n");
         let _ = bbr_copy(t, 6, bbr_key(i), 8, 16);
         let _ = bth_cmd(0x040B as u32, t, 22);
       } else {
+        let _ = uart_puts(": none\n");
         let _ = bth_cmd(0x040C as u32, t, 6);
       }
     } else if kind == BBQ_IOCAP {

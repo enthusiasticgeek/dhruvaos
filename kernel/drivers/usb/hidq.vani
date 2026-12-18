@@ -25,7 +25,19 @@
 //     branch.
 //
 // Channel map: 0 control / bulk-OUT (polled), 1 WiFi bulk-IN queue,
-// 2 HID interrupt-IN (here).
+// 2 HID interrupt-IN + Bluetooth event / ACL IN (here).
+//
+// 2026-12-14: Bluetooth streams. The Bluetooth host used to poll the
+// dongle's event (interrupt) and ACL (bulk) IN endpoints synchronously on
+// channel 0, busy-waiting through every split transaction -- including
+// the NAKs of an idle endpoint. Receiving A2DP (~320 ACL packets/s from a
+// phone) used the BT task's whole CPU budget; the scheduler demoted it and
+// the dongle dropped ~30% of the audio. Now both endpoints are records of
+// this poller: the channel-2 interrupt sequences the splits, the bytes go
+// into two byte rings (usb_hq_bt_read), a full packet chains the next one
+// at once, and an endpoint is only polled while its ring has room for a
+// whole packet -- nothing is dropped on the host side (the dongle holds
+// the data meanwhile).
 //
 // State lives in a fixed, otherwise unused RAM block (docs/RAM_MAP.md).
 // 2026-12-04: that block is data-cached now; the three buffers the USB
@@ -63,7 +75,10 @@ const PID_DATA1: i64 = 2;
 const PID_SETUP: i64 = 3;
 
 const HQ_CH: i64 = 2;
-const HQ_MAX_EP: i64 = 4;
+const HQ_MAX_EP: i64 = 6;            // 2026-12-14: records 0-3 HID, 4 Bluetooth events, 5 Bluetooth ACL
+const HQ_HID_EP: i64 = 4;
+const HQ_BT_EV: i64 = 4;
+const HQ_BT_ACL: i64 = 5;
 const HQ_RING_SLOTS: i64 = 32;
 
 // poller globals (byte offsets in HQ_G)
@@ -80,6 +95,10 @@ const HG_WAKE: i64 = 36;
 const HG_HEAD: i64 = 40;
 const HG_TAIL: i64 = 44;
 const HG_POP_SLOT: i64 = 48;
+const HG_BT_ON: i64 = 52;     // 2026-12-14: Bluetooth streams registered (keeps the poller on)
+const HG_HID_WANT: i64 = 56;  // the UI's last usb_hq_enable request
+const HG_BT_RR: i64 = 60;     // which Bluetooth stream the tick tries first
+const HG_TICKN: i64 = 64;     // tick counter (HID scan on one tick in four)
 
 // endpoint record fields (byte offsets)
 const HE_USED: i64 = 0;
@@ -101,6 +120,8 @@ const HE_NAKS: i64 = 60;
 const HE_NYETS: i64 = 64;
 const HE_ERRS: i64 = 68;
 const HE_STALLS: i64 = 72;
+const HE_TYPE: i64 = 76;      // 2026-12-14: USB transfer type, 3 interrupt (0 = HID default) / 2 bulk
+const HE_STREAM: i64 = 80;    // 0 HID report ring, 1 Bluetooth event bytes, 2 Bluetooth ACL bytes
 
 // ---- memory / register helpers ----
 fn m32(a: i64) -> i64 {
@@ -128,15 +149,19 @@ fn clo_now() -> i64 {
 fn us_since(t0: i64) -> i64 {
   return (clo_now() - t0) & 0xFFFFFFFF;
 }
+#[inline]
 fn hg(off: i64) -> i64 {
   return m32(HQ_G + off);
 }
+#[inline]
 fn hg_w(off: i64, v: i64) -> i64 {
   return w32(HQ_G + off, v);
 }
+#[inline]
 fn he(i: i64, off: i64) -> i64 {
   return m32(HQ_EP + i * 128 + off);
 }
+#[inline]
 fn he_w(i: i64, off: i64, v: i64) -> i64 {
   return w32(HQ_EP + i * 128 + off, v);
 }
@@ -175,7 +200,7 @@ fn usb_hidq_init() -> i64 {
   if mmio_read_u32(HQ_DMA_BLOCK) == (0 as u32) {
     let _ = mmio_write_u32(HQ_DMA_BLOCK, ptr_to_u32(dma_alloc_coherent(192)));
   }
-  return 0;
+  return btq_init();
 }
 
 // ------------------------------------------------------------------
@@ -537,14 +562,14 @@ fn usb_hq_reset() -> i64 {
 fn usb_hq_add(dev: u32, iface: u32, epaddr: u32, mps: u32, interval: u32, kind: u32) -> i64 {
   let epn: i64 = (epaddr as i64) & 0xF;
   let i: i64 = 0;
-  while i < HQ_MAX_EP {
+  while i < HQ_HID_EP {
     if (he(i, HE_USED) == 1) && (he(i, HE_DEV) == (dev as i64)) && (he(i, HE_EP) == epn) {
       return i;
     }
     i = i + 1;
   }
   i = 0;
-  while i < HQ_MAX_EP {
+  while i < HQ_HID_EP {
     if he(i, HE_USED) == 0 {
       let iv: i64 = interval as i64;
       // 250 Hz is plenty for HID; low-speed devices ask for >= 10 ms anyway
@@ -571,7 +596,7 @@ fn usb_hq_add(dev: u32, iface: u32, epaddr: u32, mps: u32, interval: u32, kind: 
 }
 fn usb_hq_activate_dev(dev: u32) -> i64 {
   let i: i64 = 0;
-  while i < HQ_MAX_EP {
+  while i < HQ_HID_EP {
     if (he(i, HE_USED) == 1) && (he(i, HE_DEV) == (dev as i64)) {
       let _ = he_w(i, HE_DUE, clo_now());
       let _ = he_w(i, HE_ACTIVE, 1);
@@ -583,7 +608,7 @@ fn usb_hq_activate_dev(dev: u32) -> i64 {
 fn usb_hq_remove_dev(dev: u32) -> i64 {
   let c: u32 = dhruva_crit_enter();
   let i: i64 = 0;
-  while i < HQ_MAX_EP {
+  while i < HQ_HID_EP {
     if (he(i, HE_USED) == 1) && (he(i, HE_DEV) == (dev as i64)) {
       if (hg(HG_STATE) != 0) && (hg(HG_CUR) == i) {
         let _ = hc_w(HQ_CH, 0x00, hc(HQ_CH, 0x00) | 0x80000000 | 0x40000000);
@@ -600,7 +625,7 @@ fn usb_hq_remove_dev(dev: u32) -> i64 {
 fn usb_hq_count() -> u32 {
   let n: i64 = 0;
   let i: i64 = 0;
-  while i < HQ_MAX_EP {
+  while i < HQ_HID_EP {
     n = n + he(i, HE_USED);
     i = i + 1;
   }
@@ -609,7 +634,7 @@ fn usb_hq_count() -> u32 {
 // field: 0 used 1 dev 2 ep 3 mps 4 kind 5 iface 6 interval 7 active
 // 8 polls 9 reports 10 naks 11 nyets 12 errs 13 stalls
 fn usb_hq_get(i: u32, field: u32) -> u32 {
-  if (i >= (4 as u32)) || (field > (13 as u32)) {
+  if (i >= (HQ_MAX_EP as u32)) || (field > (13 as u32)) {
     return 0 as u32;
   }
   let f: i64 = field as i64;
@@ -644,13 +669,14 @@ fn hq_start(i: i64) -> i64 {
   let _ = hc_w(HQ_CH, 0x08, 0xFFFFFFFF);
   let _ = hc_w(HQ_CH, 0x04, if split == 1 { sx_hcsplt(dev, 0) } else { 0 });
   let _ = hc_w(HQ_CH, 0x10, (he(i, HE_PID) << 29) | (1 << 19) | mps);
-  let _ = hc_w(HQ_CH, 0x14, bus_addr(hq_dma()));
+  let _ = hc_w(HQ_CH, 0x14, bus_addr(hq_dma_for(i)));
   let _ = mem_barrier_dmb();
   let _ = hg_w(HG_STATE, if split == 1 { 1 } else { 3 });
   let _ = hg_w(HG_T_START, clo_now());
   let _ = hg_w(HG_FRAME_START, dwc(0x408) & 0x3FFF);
-  let chr: i64 = if split == 1 { sx_hcchar(dev, he(i, HE_EP), 3, 1, mps) } else { (dev << 22) | (1 << 20) | (3 << 18) | (1 << 15) | (he(i, HE_EP) << 11) | mps };
-  return hc_w(HQ_CH, 0x00, 0x80000000 | next_oddfrm() | chr);
+  let ty: i64 = hq_type(i);
+  let chr: i64 = if split == 1 { sx_hcchar(dev, he(i, HE_EP), ty, 1, mps) } else { (dev << 22) | (1 << 20) | (ty << 18) | (1 << 15) | (he(i, HE_EP) << 11) | mps };
+  return hc_w(HQ_CH, 0x00, 0x80000000 | hq_oddfrm(ty) | chr);
 }
 fn hq_csplit() -> i64 {
   let i: i64 = hg(HG_CUR);
@@ -659,11 +685,18 @@ fn hq_csplit() -> i64 {
   let _ = hc_w(HQ_CH, 0x08, 0xFFFFFFFF);
   let _ = hc_w(HQ_CH, 0x04, sx_hcsplt(dev, 1));
   let _ = hc_w(HQ_CH, 0x10, (he(i, HE_PID) << 29) | (1 << 19) | mps);
-  let _ = hc_w(HQ_CH, 0x14, bus_addr(hq_dma()));
+  let _ = hc_w(HQ_CH, 0x14, bus_addr(hq_dma_for(i)));
   let _ = mem_barrier_dmb();
   let _ = hg_w(HG_STATE, 2);
-  return hc_w(HQ_CH, 0x00, 0x80000000 | next_oddfrm() | sx_hcchar(dev, he(i, HE_EP), 3, 1, mps));
+  let ty: i64 = hq_type(i);
+  return hc_w(HQ_CH, 0x00, 0x80000000 | hq_oddfrm(ty) | sx_hcchar(dev, he(i, HE_EP), ty, 1, mps));
 }
+// transfer type of record i: bulk only when registered as bulk
+#[inline]
+fn hq_type(i: i64) -> i64 { return if he(i, HE_TYPE) == 2 { 2 } else { 3 }; }
+// ODDFRM matters for periodic (interrupt) channels only
+#[inline]
+fn hq_oddfrm(ty: i64) -> i64 { return if ty == 3 { next_oddfrm() } else { 0 }; }
 fn hq_finish(i: i64, next_us: i64) -> i64 {
   let _ = he_w(i, HE_DUE, clo_now() + next_us);
   return hg_w(HG_STATE, 0);
@@ -712,7 +745,13 @@ fn hq_deliver(i: i64, got: i64) -> i64 {
 // 2026-12-01: 8100 -> 8109: the UART TX queue is vani now (was an asm extern at a flat 10 cycles), so these prints are counted for real
 // 2026-12-01: 8109 -> 8211: honest estimate: scheduler state accessors are vani now (core/state/sched_state.vani, inline, bounds-checked) instead of flat-10-cycle asm stubs (scheduler port phase 1)
 // 2026-12-06: waking a task now enqueues it in O(1) (core/sched_rq.vani rq_wake) instead of writing one word -- the price of a pick that no longer scans every slot
-#[wcet(cycles = 9200)]
+// 2026-12-14: 9200 -> 13400: Bluetooth streams -- a full packet chains the
+// next transaction from here (hq_start, the price of reading ~320 A2DP
+// packets/s without a busy-waiting task); the copy is gone (zero-copy DMA
+// into ring slots). ~19 us at 700 MHz static, inside the ~25 us worst
+// handler measured in docs/HARD_REALTIME_PLAN.md step 2; check `latency show`.
+// 2026-12-17: 13400 -> 13500: non-periodic streams retry CSPLIT on NYET (no lost events)
+#[wcet(cycles = 13500)]
 fn usb_hq_service() -> i64 {
   let hi: i64 = hc(HQ_CH, 0x08);
   if (hi & HI_CHHLTD) == 0 {
@@ -751,17 +790,36 @@ fn usb_hq_service() -> i64 {
     // dwc2_hcd_save_data_toggle reads it back the same way)
     let _ = he_w(i, HE_PID, if (npid == PID_DATA0) || (npid == PID_DATA1) { npid } else { pid_toggle(he(i, HE_PID)) });
     let _ = he_w(i, HE_XACT, 0);
-    let _ = hq_deliver(i, he(i, HE_MPS) - (tsz & 0x7FFFF));
+    let got: i64 = he(i, HE_MPS) - (tsz & 0x7FFFF);
+    let sid: i64 = he(i, HE_STREAM);
+    if sid != 0 {
+      let _ = he_inc(i, HE_REPORTS);
+      // a full packet: more of the same HCI packet follows -- chain it now
+      // (the task is woken at the packet's end, not per piece)
+      if (got == he(i, HE_MPS)) && (btq_room(sid) >= 2) {
+        let _ = btq_commit(sid, got);
+        let _ = btq_inc(BQ_CHAINS);
+        return hq_start(i);
+      }
+      let _ = btq_commit(sid, got);
+      let _ = btq_wake();
+      return hq_finish(i, if got == he(i, HE_MPS) { 0 } else { iv_us });
+    }
+    let _ = hq_deliver(i, got);
     return hq_finish(i, iv_us);
   }
   if (st == 2) && ((hi & HI_NYET) != 0) {
     let _ = he_inc(i, HE_NYETS);
+    // non-periodic (Bluetooth streams): the TT keeps the result until it
+    // is collected -- keep asking (Linux dwc2 likewise); only the tick's
+    // 20 ms stuck guard ends it. Periodic: the frame-window rule below.
     // retry CSPLIT while still inside the SSPLIT's 1 ms frame window
     // (Linux dwc2_hc_nyet_intr "past_end" rule)
     let f: i64 = dwc(0x408) & 0x3FFF;
     let tries: i64 = he(i, HE_NYET) + 1;
     let _ = he_w(i, HE_NYET, tries);
-    if (((f - hg(HG_FRAME_START)) & 0x3FFF) < 8) && (tries < 8) {
+    let in_window: bool = (((f - hg(HG_FRAME_START)) & 0x3FFF) < 8) && (tries < 8);
+    if in_window || (he(i, HE_TYPE) == 2) {
       return hq_csplit();
     }
     let _ = he_inc(i, HE_ERRS);
@@ -785,7 +843,10 @@ fn usb_hq_service() -> i64 {
 // 2026-12-01: vani-compiler now costs calls inside if/match/block
 // expressions (they used to count a flat 5 cycles); this is the honest estimate.
 // 2026-12-01: 8900 -> 8983: the UART TX queue is vani now (was an asm extern at a flat 10 cycles), so these prints are counted for real
-#[wcet(cycles=8983)]
+// 2026-12-14: 8983 -> 14400: on three ticks in four the Bluetooth path
+// (two due checks + a transaction start) replaces the HID scan; the worst
+// case is that path, not the sum (~20 us static at 700 MHz).
+#[wcet(cycles=14400)]
 fn usb_hq_tick() -> i64 {
   if hg(HG_ON) == 0 {
     return 0;
@@ -801,6 +862,12 @@ fn usb_hq_tick() -> i64 {
     }
     return 0;
   }
+  // 2026-12-14: one tick in four scans the HID records (they poll every
+  // >= 4 ms), the other three the Bluetooth streams -- the worst case is
+  // the longer of the two paths, not their sum
+  let tn: i64 = hg(HG_TICKN) + 1;
+  let _ = hg_w(HG_TICKN, tn);
+  if (hg(HG_BT_ON) == 1) && ((tn & 3) != 0) { return hq_tick_bt(now); }
   let rr: i64 = hg(HG_RR);
   let started: i64 = 0;
   for k from 0 to 4 {
@@ -813,8 +880,23 @@ fn usb_hq_tick() -> i64 {
   }
   return started;
 }
+// the two Bluetooth streams, alternating which is tried first
+fn hq_tick_bt(now: i64) -> i64 {
+  let first: i64 = if (hg(HG_BT_RR) & 1) == 0 { HQ_BT_ACL } else { HQ_BT_EV };
+  let second: i64 = if first == HQ_BT_ACL { HQ_BT_EV } else { HQ_BT_ACL };
+  let _ = hg_w(HG_BT_RR, hg(HG_BT_RR) + 1);
+  if btq_due(first, now) { let _ = hq_start(first); return 1; }
+  if btq_due(second, now) { let _ = hq_start(second); return 1; }
+  return 0;
+}
 
 fn usb_hq_enable(on: u32) -> i64 {
+  let _ = hg_w(HG_HID_WANT, if on != (0 as u32) { 1 } else { 0 });
+  return hq_enable_apply();
+}
+// on while the UI wants HID reports or Bluetooth streams are registered
+fn hq_enable_apply() -> i64 {
+  let on: u32 = if (hg(HG_HID_WANT) == 1) || (hg(HG_BT_ON) == 1) { 1 as u32 } else { 0 as u32 };
   let c: u32 = dhruva_crit_enter();
   if on != (0 as u32) {
     let _ = hc_w(HQ_CH, 0x0C, HI_CHHLTD);            // HCINTMSK2: halt only
@@ -863,3 +945,223 @@ fn usb_hq_last_slot() -> i64 {
 // hal/usb contract: one field of HID endpoint entry i (offsets HE_*)
 #[inline]
 fn usb_hq_entry_field(i: i64, off: i64) -> i64 { return he(i, off); }
+
+// ------------------------------------------------------------------
+// 2026-12-14: Bluetooth event / ACL streams (see the header). Zero copy:
+// the channel DMAs each packet straight into the head slot of a ring of
+// 64-byte slots in never-cached memory; the interrupt only records the
+// length and advances the head (no copy with FIQ masked).
+// ------------------------------------------------------------------
+const BQ_EV_N: i64 = 16;          // event slots (an event is <= 257 bytes: 5 slots)
+const BQ_ACL_N: i64 = 64;         // ACL slots (4 KB)
+static BTQ_DMA: [u8; 4];          // 80 x 64 bytes, dma_alloc_coherent at boot
+static BTQ_LEN: [u8; 320];        // 80 x u32: bytes in each slot
+static BTQ_ST: [u8; 64];
+const BQ_EV_HEAD: i64 = 0;        // slots produced (interrupt)
+const BQ_EV_TAIL: i64 = 4;        // slots consumed (task)
+const BQ_ACL_HEAD: i64 = 8;
+const BQ_ACL_TAIL: i64 = 12;
+const BQ_CHAINS: i64 = 16;        // packets chained straight from the interrupt
+const BQ_BYTES: i64 = 20;         // bytes delivered
+const BQ_WAKE: i64 = 24;          // task woken on new bytes (0 = none)
+const BQ_EV_OFF: i64 = 28;        // bytes of the tail slot already read
+const BQ_ACL_OFF: i64 = 32;
+#[inline]
+fn bq(o: i64) -> i64 { return mmio_read_u32(BTQ_ST + o) as i64; }
+#[inline]
+fn bq_w(o: i64, v: i64) -> i64 { return mmio_write_u32(BTQ_ST + o, (v & 0xFFFFFFFF) as u32); }
+fn btq_inc(o: i64) -> i64 { return bq_w(o, bq(o) + 1); }
+fn btq_init() -> i64 {
+  if mmio_read_u32(BTQ_DMA) == (0 as u32) {
+    let _ = mmio_write_u32(BTQ_DMA, ptr_to_u32(dma_alloc_coherent((BQ_EV_N + BQ_ACL_N) * 64)));
+  }
+  return 0;
+}
+#[inline]
+fn btq_n(sid: i64) -> i64 { return if sid == 1 { BQ_EV_N } else { BQ_ACL_N }; }
+#[inline]
+fn btq_first(sid: i64) -> i64 { return if sid == 1 { 0 } else { BQ_EV_N }; }
+#[inline]
+fn btq_head_off(sid: i64) -> i64 { return if sid == 1 { BQ_EV_HEAD } else { BQ_ACL_HEAD }; }
+// global slot number of ring position pos
+#[inline]
+fn btq_slot_of(sid: i64, pos: i64) -> i64 { return btq_first(sid) + (pos & (btq_n(sid) - 1)); }
+#[inline]
+fn btq_room(sid: i64) -> i64 {
+  let ho: i64 = btq_head_off(sid);
+  return btq_n(sid) - ((bq(ho) - bq(ho + 4)) & 0xFFFFFFFF);
+}
+// DMA target of record i: its head slot for a stream, else the HID buffer
+#[inline]
+fn hq_dma_for(i: i64) -> i64 {
+  let sid: i64 = he(i, HE_STREAM);
+  if sid == 0 { return hq_dma(); }
+  return (mmio_read_u32(BTQ_DMA) as i64) + btq_slot_of(sid, bq(btq_head_off(sid))) * 64;
+}
+// the tick may start stream record i: registered, active, due, a free slot
+#[inline]
+fn btq_due(i: i64, now: i64) -> bool {
+  if (he(i, HE_ACTIVE) != 1) || (he(i, HE_STALLED) != 0) { return false; }
+  if ((now - he(i, HE_DUE)) & 0xFFFFFFFF) >= 0x80000000 { return false; }
+  return btq_room(he(i, HE_STREAM)) >= 1;
+}
+// interrupt side: the head slot now holds got bytes
+#[inline]
+fn btq_commit(sid: i64, got: i64) -> i64 {
+  if (got <= 0) || (got > 64) { return 0; }
+  let ho: i64 = btq_head_off(sid);
+  let head: i64 = bq(ho);
+  let _ = mmio_write_u32(BTQ_LEN + btq_slot_of(sid, head) * 4, got as u32);
+  let _ = mem_barrier_dmb();
+  let _ = bq_w(ho, head + 1);
+  return bq_w(BQ_BYTES, bq(BQ_BYTES) + got);
+}
+fn btq_wake() -> i64 {
+  if bq(BQ_WAKE) != 0 { let _ = dhruva_wake_task(bq(BQ_WAKE) as u32); }
+  return 0;
+}
+// task side: up to max bytes of stream sid (1 events, 2 ACL) into dst
+fn usb_hq_bt_read(sid: i64, dst: mut ref i64, max: i64) -> i64 {
+  let ho: i64 = btq_head_off(sid);
+  let oo: i64 = if sid == 1 { BQ_EV_OFF } else { BQ_ACL_OFF };
+  let base: i64 = mmio_read_u32(BTQ_DMA) as i64;
+  let n: i64 = 0;
+  let _ = mem_barrier_dmb();
+  while (n < max) && (bq(ho + 4) != bq(ho)) {
+    let tail: i64 = bq(ho + 4);
+    let slot: i64 = btq_slot_of(sid, tail);
+    let len: i64 = mmio_read_u32(BTQ_LEN + slot * 4) as i64;
+    let off: i64 = bq(oo);
+    let take: i64 = if (len - off) > (max - n) { max - n } else { len - off };
+    let k: i64 = 0;
+    while k < take {
+      let _ = buf_write_byte(dst, (n + k) as u32, mmio_read_u8(base + slot * 64 + off + k) as u32);
+      k = k + 1;
+    }
+    n = n + take;
+    if off + take >= len {
+      let _ = bq_w(oo, 0);
+      let _ = mem_barrier_dmb();
+      let _ = bq_w(ho + 4, tail + 1);
+    } else {
+      let _ = bq_w(oo, off + take);
+    }
+  }
+  return n;
+}
+fn hq_add_stream(i: i64, dev: u32, epaddr: u32, mps: u32, ty: i64, sid: i64, toggle: u32) -> i64 {
+  let a: i64 = HQ_EP + i * 128;
+  while a < HQ_EP + i * 128 + 128 { let _ = w32(a, 0); a = a + 4; }
+  let _ = he_w(i, HE_DEV, dev as i64);
+  let _ = he_w(i, HE_EP, (epaddr as i64) & 0xF);
+  let _ = he_w(i, HE_MPS, if (mps as i64) > 64 { 64 } else { mps as i64 });
+  let _ = he_w(i, HE_INTERVAL, 1);
+  let _ = he_w(i, HE_TYPE, ty);
+  let _ = he_w(i, HE_STREAM, sid);
+  let _ = he_w(i, HE_PID, if toggle == (0 as u32) { PID_DATA0 } else { PID_DATA1 });
+  let _ = he_w(i, HE_DUE, clo_now());
+  let _ = he_w(i, HE_USED, 1);
+  return he_w(i, HE_ACTIVE, 1);
+}
+// Hands the dongle's event (interrupt) and ACL (bulk) IN endpoints to the
+// poller (records 4 and 5), starting from the polled path's data toggles.
+fn usb_hq_bt_start(dev: u32, ev_ep: u32, ev_mps: u32, ev_toggle: u32, acl_ep: u32, acl_mps: u32, acl_toggle: u32, wake: u32) -> i64 {
+  let _ = usb_hq_bt_stop();
+  if mmio_read_u32(BTQ_DMA) == (0 as u32) { return 0 - 1; }
+  let c: u32 = dhruva_crit_enter();
+  let o: i64 = 0;
+  while o < 36 { let _ = bq_w(o, 0); o = o + 4; }
+  let _ = bq_w(BQ_WAKE, wake as i64);
+  // the event (interrupt) endpoint goes through the TT's NON-periodic path,
+  // as the polled path always did (the full-speed IN token is the same):
+  // a periodic CSPLIT has a deadline, and giving up after the device has
+  // sent loses the event (2026-12-17 board: a Disconnection Complete lost)
+  let _ = hq_add_stream(HQ_BT_EV, dev, ev_ep, ev_mps, 2, 1, ev_toggle);
+  let _ = he_w(HQ_BT_EV, HE_INTERVAL, 4);                  // events: every 4 ms is plenty
+  let _ = hq_add_stream(HQ_BT_ACL, dev, acl_ep, acl_mps, 2, 2, acl_toggle);
+  let _ = hg_w(HG_BT_ON, 1);
+  let _ = dhruva_crit_exit(c);
+  return hq_enable_apply();
+}
+fn usb_hq_bt_on() -> bool { return hg(HG_BT_ON) == 1; }
+// Takes the endpoints back (aborting a transaction in flight). Read the
+// data toggles (usb_hq_bt_toggle) before this call.
+fn usb_hq_bt_stop() -> i64 {
+  if hg(HG_BT_ON) != 1 { return 0; }
+  let c: u32 = dhruva_crit_enter();
+  let _ = hg_w(HG_BT_ON, 0);
+  if (hg(HG_STATE) != 0) && ((hg(HG_CUR) == HQ_BT_EV) || (hg(HG_CUR) == HQ_BT_ACL)) {
+    let _ = hc_w(HQ_CH, 0x00, hc(HQ_CH, 0x00) | 0x80000000 | 0x40000000);
+    let _ = hg_w(HG_STATE, 0);
+  }
+  let _ = he_w(HQ_BT_EV, HE_ACTIVE, 0);
+  let _ = he_w(HQ_BT_ACL, HE_ACTIVE, 0);
+  let _ = he_w(HQ_BT_EV, HE_USED, 0);
+  let _ = he_w(HQ_BT_ACL, HE_USED, 0);
+  let _ = dhruva_crit_exit(c);
+  return hq_enable_apply();
+}
+fn btq_rec(sid: i64) -> i64 { return if sid == 1 { HQ_BT_EV } else { HQ_BT_ACL }; }
+fn usb_hq_bt_toggle(sid: i64) -> u32 {
+  return if he(btq_rec(sid), HE_PID) == PID_DATA1 { 1 as u32 } else { 0 as u32 };
+}
+// 1 = the endpoint STALLed (the poller stopped it): the caller clears the
+// halt (CLEAR_FEATURE) and resumes it with usb_hq_bt_resume (toggle DATA0)
+fn usb_hq_bt_stalled(sid: i64) -> bool {
+  return usb_hq_bt_on() && (he(btq_rec(sid), HE_STALLED) == 1);
+}
+fn usb_hq_bt_resume(sid: i64) -> i64 {
+  let i: i64 = btq_rec(sid);
+  let c: u32 = dhruva_crit_enter();
+  let _ = he_w(i, HE_PID, PID_DATA0);
+  let _ = he_w(i, HE_STALLED, 0);
+  let _ = he_w(i, HE_DUE, clo_now());
+  let _ = he_w(i, HE_ACTIVE, 1);
+  let _ = dhruva_crit_exit(c);
+  return 0;
+}
+// 0 bytes 1 chains 2 event polls 3 ACL polls 4 event NAKs 5 ACL NAKs 6 errors 7 stalls
+fn usb_hq_bt_stat(k: i64) -> i64 {
+  if k == 0 { return bq(BQ_BYTES); }
+  if k == 1 { return bq(BQ_CHAINS); }
+  if k == 2 { return he(HQ_BT_EV, HE_POLLS); }
+  if k == 3 { return he(HQ_BT_ACL, HE_POLLS); }
+  if k == 4 { return he(HQ_BT_EV, HE_NAKS); }
+  if k == 5 { return he(HQ_BT_ACL, HE_NAKS); }
+  if k == 6 { return he(HQ_BT_EV, HE_ERRS) + he(HQ_BT_ACL, HE_ERRS); }
+  return he(HQ_BT_EV, HE_STALLS) + he(HQ_BT_ACL, HE_STALLS);
+}
+fn usb_hq_bt_dev() -> u32 { return he(HQ_BT_EV, HE_DEV) as u32; }
+
+// ---- HAL glue (hal/usb.vani usb_bt_stream_*): the dongle's IN endpoints
+// on the poller, toggles handed over both ways, STALL recovery ----------
+static BTQ_STALLS: [u8; 4];
+fn usb_bt_stream_start(wake: u32) -> i64 {
+  let mb: u32 = usb_bt_get_bulk_in_mps();
+  return usb_hq_bt_start(usb_bt_get_devaddr(), usb_bt_get_intr_in_epaddr(), usb_bt_get_intr_in_mps(), usb_bt_get_intr_in_toggle(),
+                         usb_bt_get_bulk_in_epaddr(), if (mb == (0 as u32)) || (mb > (64 as u32)) { 64 as u32 } else { mb }, usb_bt_get_bulk_in_toggle(), wake);
+}
+fn usb_bt_stream_stop() -> i64 {
+  if !usb_hq_bt_on() { return 0; }
+  let _ = usb_bt_set_intr_in_toggle(usb_hq_bt_toggle(1));
+  let _ = usb_bt_set_bulk_in_toggle(usb_hq_bt_toggle(2));
+  return usb_hq_bt_stop();
+}
+fn usb_bt_stream_on() -> bool { return usb_hq_bt_on(); }
+// up to max bytes of stream sid (1 HCI events, 2 ACL); a STALLed endpoint
+// is cleared (CLEAR_FEATURE ENDPOINT_HALT, USB 2.0 9.4.5) and resumed
+fn usb_bt_stream_read(sid: i64, dst: mut ref i64, max: i64) -> i64 {
+  if usb_hq_bt_stalled(sid) {
+    let ep: u32 = if sid == 1 { usb_bt_get_intr_in_epaddr() } else { usb_bt_get_bulk_in_epaddr() };
+    let _ = usb_build_clear_halt_setup(ep);
+    let _ = usb_control_no_data(usb_bt_get_devaddr(), 64 as u32);
+    let _ = usb_hq_bt_resume(sid);
+    let _ = mmio_write_u32(BTQ_STALLS, mmio_read_u32(BTQ_STALLS) + (1 as u32));
+  }
+  return usb_hq_bt_read(sid, dst, max);
+}
+// 0-7 as usb_hq_bt_stat, 8 STALLs cleared
+fn usb_bt_stream_stat(k: i64) -> i64 {
+  if k == 8 { return mmio_read_u32(BTQ_STALLS) as i64; }
+  return usb_hq_bt_stat(k);
+}

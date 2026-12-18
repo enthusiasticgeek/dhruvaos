@@ -205,7 +205,21 @@ fn bth_tp_rx_into(out: mut ref i64, kind: mut ref i64) -> i64 {
   }
   return 0;
 }
-static BTH_USB_HOT: [u8; 8];       // +0 1 = ACL data arriving, +4 last event-endpoint poll (us)
+static BTH_USB_HOT: [u8; 8];
+
+// 2026-12-14: the dongle's IN endpoints are read by the interrupt-driven
+// split poller (kernel/drivers/usb/hidq.vani, Bluetooth streams) while
+// the USB host runs; the synchronous polls remain the fallback.
+fn bth_usb_engine_start() -> i64 {
+  let r: i64 = usb_bt_stream_start(bth_wake_task());
+  let _ = uart_puts(if r == 0 { "bth: USB IN endpoints on the interrupt-driven poller\n" } else { "bth: polling the USB IN endpoints\n" });
+  return r;
+}
+fn bth_usb_engine_stop() -> i64 { return usb_bt_stream_stop(); }
+fn bth_usb_stream_read(ev: bool, pk: mut ref i64, m: i64) -> i64 { return usb_bt_stream_read(if ev { 1 } else { 2 }, pk, m); }
+static BTH_WAKE: [u8; 4];
+fn bth_wake_task() -> u32 { return mmio_read_u32(BTH_WAKE); }
+fn bth_wake_task_set(id: u32) -> i64 { return mmio_write_u32(BTH_WAKE, id); }       // +0 1 = ACL data arriving, +4 last event-endpoint poll (us)
 
 // 2026-12-13: the USB endpoints as byte streams (what Linux btusb does).
 // A split transfer through the hub stops at a short packet, its byte
@@ -219,7 +233,10 @@ static BTH_USB_EV: [u8; 336];      // +0 held bytes u32, +8 data (<= 2 + 255 + o
 static BTH_USB_ACL: [u8; 344];     // +0 held, +8 data (<= 4 + 264 + one packet)
 static BTH_USB_PKT: [u8; 64];
 static BTH_USB_ERR: [u8; 4];        // desynchronised streams reset
+static BTH_USB_SKIP: [u8; 8];       // bytes still to discard: +0 events, +4 ACL
 fn bth_usb_reset_streams() -> i64 {
+  let _ = mmio_write_u32(BTH_USB_SKIP, 0 as u32);
+  let _ = mmio_write_u32(BTH_USB_SKIP + 4, 0 as u32);
   let _ = mmio_write_u32(BTH_USB_EV, 0 as u32);
   return mmio_write_u32(BTH_USB_ACL, 0 as u32);
 }
@@ -230,18 +247,34 @@ fn bth_usb_next(ev: bool, out: mut ref i64) -> i64 {
   let devaddr: u32 = ble_radio_get_devaddr();
   let mps: u32 = if ev { ble_radio_get_mps_intr_in() } else { ble_radio_get_mps_ctrl() };
   let m: i64 = if (mps as i64) > 64 { 64 } else { mps as i64 };
+  let skip_at: i64 = BTH_USB_SKIP + (if ev { 0 } else { 4 });
   let tries: i64 = 0;
   while tries < 24 {
     let held: i64 = mmio_read_u32(base) as i64;
     let d: mut ref i64 = addr_ref(base + 8);
-    if held >= hdr {
+    // 2026-12-17: an oversized packet is skipped byte-exactly (its length
+    // is in its header), so the stream stays in step; it used to wipe the
+    // buffer, losing the start of the NEXT packet too (a phone's SDP
+    // request was cut that way and pairing never completed)
+    let sk: i64 = mmio_read_u32(skip_at) as i64;
+    if (sk > 0) && (held > 0) {
+      let dn: i64 = if sk < held { sk } else { held };
+      let j0: i64 = 0;
+      while j0 < held - dn { let _ = buf_write_byte(d, j0 as u32, buf_read_byte(d, (dn + j0) as u32)); j0 = j0 + 1; }
+      let _ = mmio_write_u32(base, (held - dn) as u32);
+      let _ = mmio_write_u32(skip_at, (sk - dn) as u32);
+      held = held - dn;
+    }
+    if (held >= hdr) && (mmio_read_u32(skip_at) == (0 as u32)) {
       let need: i64 = hdr + (if ev { buf_read_byte(d, 1 as u32) as i64 } else { buf_read_u16_le(d, 2) as i64 });
-      if need > 264 + hdr {                                      // not a packet we accept: resynchronise
+      if need > 264 + hdr {                                      // larger than we take: skip exactly this packet
         let _ = mmio_write_u32(BTH_USB_ERR, mmio_read_u32(BTH_USB_ERR) + (1 as u32));
-        let _ = mmio_write_u32(base, 0 as u32);
-        return 0;
-      }
-      if held >= need {
+        let _ = uart_puts(if ev { "bth: skipped an oversized HCI event, " } else { "bth: skipped an oversized ACL packet (handle 0x" });
+        if !ev { let _ = uart_put_hex32(buf_read_u16_le(d, 0) & (0x0FFF as u32)); let _ = uart_puts("), "); }
+        let _ = uart_put_i64(need);
+        let _ = uart_puts(" bytes\n");
+        let _ = mmio_write_u32(skip_at, need as u32);
+      } else if held >= need {
         let i: i64 = 0;
         while i < need { let _ = buf_write_byte(out, i as u32, buf_read_byte(d, i as u32)); i = i + 1; }
         let j: i64 = 0;
@@ -251,9 +284,14 @@ fn bth_usb_next(ev: bool, out: mut ref i64) -> i64 {
       }
     }
     let pk: mut ref i64 = addr_ref(BTH_USB_PKT);
-    let r: i64 = if ev { usb_bt_event_poll(devaddr, mps, pk, m) } else { usb_bt_acl_poll(devaddr, mps, pk, m) };
+    let r: i64 = if usb_bt_stream_on() { bth_usb_stream_read(ev, pk, m) } else { if ev { usb_bt_event_poll(devaddr, mps, pk, m) } else { usb_bt_acl_poll(devaddr, mps, pk, m) } };
     if r <= 0 { return 0; }
-    if held + r > cap { let _ = mmio_write_u32(BTH_USB_ERR, mmio_read_u32(BTH_USB_ERR) + (1 as u32)); let _ = mmio_write_u32(base, 0 as u32); return 0; }
+    if held + r > cap {                                            // cannot happen with the skip above; never overrun
+      let _ = mmio_write_u32(BTH_USB_ERR, mmio_read_u32(BTH_USB_ERR) + (1 as u32));
+      let _ = uart_puts("bth: USB stream buffer full -- resynchronising\n");
+      let _ = mmio_write_u32(base, 0 as u32);
+      return 0;
+    }
     let k: i64 = 0;
     while k < r { let _ = buf_write_byte(d, (held + k) as u32, buf_read_byte(pk, k as u32)); k = k + 1; }
     let _ = mmio_write_u32(base, (held + r) as u32);
@@ -459,13 +497,7 @@ fn bth_on_event(p: mut ref i64, n: i64) -> i64 {
   if code == (0x05 as u32) {                                    // Disconnection Complete
     let h: u32 = buf_read_u16_le(p, 3) & (0x0FFF as u32);
     let ci: i64 = bth_conn_by_handle(h);
-    if ci >= 0 {
-      let _ = bth_cset(ci, BC_DISC_REASON, buf_read_byte(p, 5 as u32));
-      if bth_conn_is_br(ci) { let _ = bth_br_on_disconnect(ci); }
-      let _ = bth_smp_on_disconnect(ci);
-      let _ = bth_coc_on_disconnect(ci);
-      let _ = bth_cset(ci, BC_USED, 0 as u32);
-    }
+    if ci >= 0 { let _ = bth_conn_drop(ci, buf_read_byte(p, 5 as u32)); }
     return 0;
   }
   if code == (0x08 as u32) {                                    // Encryption Change
@@ -475,7 +507,14 @@ fn bth_on_event(p: mut ref i64, n: i64) -> i64 {
       let status: u32 = buf_read_byte(p, 2 as u32);
       let _ = bth_cset(ci, BC_ENC_STATUS, status);
       let _ = bth_cset(ci, BC_ENC, if (status == (0 as u32)) && (buf_read_byte(p, 5 as u32) != (0 as u32)) { 1 as u32 } else { 0 as u32 });
-      if bth_conn_is_br(ci) { return 0; }                         // classic: no SMP / GATT state
+      if bth_conn_is_br(ci) {                                     // classic: no SMP / GATT state
+        let _ = uart_puts("bt: encryption ");
+        let _ = uart_puts(if bth_cget(ci, BC_ENC) == (1 as u32) { "on" } else { "OFF" });
+        let _ = uart_puts(", status 0x");
+        let _ = uart_put_hex32(status);
+        let _ = uart_puts("\n");
+        return 0;
+      }
       let _ = bth_smp_on_encryption(ci, status);
       if bth_cget(ci, BC_ENC) == (1 as u32) { let _ = gdb_cccd_restore(ci); }   // bonded reconnect: its CCCDs
     }
@@ -668,7 +707,9 @@ fn bth_sig_rx(ci: i64, f: mut ref i64, off: i64, n: i64) -> i64 {
 fn bth_init(tp: u32) -> i64 {
   let _ = bth_set(BS_TP, tp);
   let _ = bth_set(BS_INIT, 0 as u32);
+  let _ = bth_usb_engine_stop();
   let _ = bth_usb_reset_streams();
+  if tp == BTH_TP_USB { let _ = bth_usb_engine_start(); }
   let _ = bth_set(BS_CMD_DEPTH, 0 as u32);
   let _ = mmio_write_u32(BTH_STASH_ST, 0 as u32);
   let _ = bth_coc_init();
@@ -732,7 +773,8 @@ fn bth_init(tp: u32) -> i64 {
   let _ = buf_write_byte(hb, 2 as u32, 0 as u32);
   let _ = buf_write_u16_le(hb, 3, 8 as u32);
   let _ = buf_write_u16_le(hb, 5, 0 as u32);
-  let _ = bth_cmd(0x0C33 as u32, hb, 7);
+  let hbs: u32 = bth_cmd(0x0C33 as u32, hb, 7);
+  if hbs != (0 as u32) { let _ = uart_puts("bth: Host_Buffer_Size refused, status 0x"); let _ = uart_put_hex32(hbs); let _ = uart_puts(" -- the controller may send ACL packets larger than 260 bytes\n"); }
   let _ = bth_br_init();
   if bth_cmd0(0x1009 as u32) != (0 as u32) { return 0 - 5; }              // Read_BD_ADDR
   let st: mut ref i64 = bth_st();
@@ -784,6 +826,26 @@ fn bth_status_print() -> i64 {
   let _ = uart_put_i64(bth_stash_drops() as i64);
   let _ = uart_puts(" usb_resync=");
   let _ = uart_put_i64(mmio_read_u32(BTH_USB_ERR) as i64);
+  if usb_bt_stream_on() {
+    let _ = uart_puts("\nbth: usb poller bytes=");
+    let _ = uart_put_i64(usb_bt_stream_stat(0));
+    let _ = uart_puts(" chained=");
+    let _ = uart_put_i64(usb_bt_stream_stat(1));
+    let _ = uart_puts(" polls ev/acl=");
+    let _ = uart_put_i64(usb_bt_stream_stat(2));
+    let _ = uart_puts("/");
+    let _ = uart_put_i64(usb_bt_stream_stat(3));
+    let _ = uart_puts(" naks ev/acl=");
+    let _ = uart_put_i64(usb_bt_stream_stat(4));
+    let _ = uart_puts("/");
+    let _ = uart_put_i64(usb_bt_stream_stat(5));
+    let _ = uart_puts(" errs=");
+    let _ = uart_put_i64(usb_bt_stream_stat(6));
+    let _ = uart_puts(" stalls=");
+    let _ = uart_put_i64(usb_bt_stream_stat(7));
+    let _ = uart_puts(" cleared=");
+    let _ = uart_put_i64(usb_bt_stream_stat(8));
+  }
   if bth_tp() == BTH_TP_VIRT {
     let _ = uart_puts(" vctl_drops=");
     let _ = uart_put_i64(vctl_drops() as i64);
@@ -807,4 +869,17 @@ fn bth_status_print() -> i64 {
     i = i + 1;
   }
   return 0;
+}
+
+// A connection's end: profile state torn down, the slot freed. Called for
+// Disconnection Complete, and (2026-12-17) when the controller reports a
+// NEW connection on a handle still in the table -- the old link is gone
+// and its Disconnection Complete was never seen (a phone's SDP then went
+// into the dead entry and pairing never finished).
+fn bth_conn_drop(ci: i64, reason: u32) -> i64 {
+  let _ = bth_cset(ci, BC_DISC_REASON, reason);
+  if bth_conn_is_br(ci) { let _ = bth_br_on_disconnect(ci); }
+  let _ = bth_smp_on_disconnect(ci);
+  let _ = bth_coc_on_disconnect(ci);
+  return bth_cset(ci, BC_USED, 0 as u32);
 }
