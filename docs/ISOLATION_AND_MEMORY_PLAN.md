@@ -5,7 +5,8 @@ other's memory, network traffic, storage or devices -- while staying fast
 (no copies or context switches on hot paths that do not need them), safe
 (bounded, WCET-checked, fail-closed) and reliable for years of uptime. And
 leave room in heap, stacks and DMA memory for the next large subsystems:
-the full BLE stack, MIPI CSI-2 camera, SCP, and USB mass storage.
+the full BLE stack, SCP, and USB mass storage. (The MIPI CSI-2 camera is
+out of scope on Pi 1B since 2026-12-18; see 4.2.)
 
 Related: PORTABILITY_AUDIT.md (step 3 = the isolation contract),
 RAM_MAP.md (the current map), BLE.md, TIME_AND_PROFILING.md.
@@ -137,7 +138,7 @@ with a configured budget:
 | net (TCP/IP, TLS, SSH, SCP) | `CONFIG_ARENA_NET_KB` | |
 | ble | `CONFIG_ARENA_BLE_KB` | |
 | usb (incl. mass storage) | `CONFIG_ARENA_USB_KB` | |
-| camera | `CONFIG_ARENA_CAM_KB` | |
+| camera (not on Pi 1B; see 4.2) | `CONFIG_ARENA_CAM_KB` | |
 
 - An allocation is charged to its arena. Running past the budget fails
   that subsystem (it reports, then retries or degrades). It never takes
@@ -167,8 +168,8 @@ with a configured budget:
 
 - The DMA pool grows from 1 MB to a configured size and becomes a small
   allocator with alignment, instead of fixed carve-outs.
-- Large camera frame buffers come from a separate, physically contiguous,
-  never-cached region (see 4.2).
+- Large camera frame buffers would come from a separate, physically
+  contiguous, never-cached region (see 4.2; not on Pi 1B).
 
 ## 4. Budgets for the planned subsystems
 
@@ -185,16 +186,27 @@ when the subsystem is built.
 - Its own task(s), and HCI event and ACL queues following the endpoint
   model in section 2.
 
-### 4.2 MIPI CSI-2 camera
+### 4.2 MIPI CSI-2 camera -- OUT OF SCOPE on Pi 1B (2026-12-18)
 
-- On Pi 1B the camera port goes through the VideoCore, using the unicam
-  receiver. Bring-up starts with a raw capture path.
-- One 5 MP RAW10 frame is about 6.3 MB; 1080p YUV420 is about 3 MB.
-- Reserve a 32 MB contiguous, never-cached region (`MEM_CAM_POOL_*`), at
-  least 3 frame buffers. The camera arena holds only control state
-  (about 64 KB).
-- CSI-2 DMA writes only into that region. Nothing else is mapped writable
-  for it.
+Removed from the initial Pi 1B implementation; it comes back into scope
+only with a hardware upgrade (Pi 4/5 class). Why:
+
+- The image signal processor (debayer, white balance, denoise) sits in
+  the closed VideoCore firmware. We would get raw Bayer frames and do all
+  the processing on the 700 MHz ARM1176 (seconds per 5 MP frame).
+- Sensor power, clock and LED pins and the receiver's power domain are
+  normally the GPU firmware's job on Pi 1B -- bring-up we would have to
+  reverse-engineer, with no QEMU model of the receiver to test against.
+- The 32 MB never-cached frame pool it needed is better left free.
+
+The design notes stay for the upgrade: the receiver (unicam) DMAs only
+into its own contiguous, never-cached frame pool (`MEM_CAM_POOL_*`, at
+least 3 frame buffers; one 5 MP RAW10 frame is about 6.3 MB, 1080p YUV420
+about 3 MB), and nothing else is mapped writable for it; the camera arena
+holds only control state (about 64 KB).
+
+(The 640x480 MJPEG-over-WiFi stream via a USB camera is dropped outright:
+see docs/TODO.md, 2026-12-18.)
 
 ### 4.3 SCP
 
@@ -226,8 +238,7 @@ when the subsystem is built.
 | 0x00000000-0x019FFFFF | unchanged (code, .data/.bss, fs index, task domains, DMA pool) |
 | 0x01A00000-0x039FFFFF | kernel heap, 32 MB, split into per-subsystem arenas |
 | 0x03A00000-0x03BFFFFF | DMA pool v2 (2 MB) |
-| 0x04000000-0x05FFFFFF | camera frame pool, 32 MB, contiguous, never cached |
-| 0x06000000-0x1BFFFFFF | free (~352 MB), reserved for per-task user memory (stage 3) |
+| 0x04000000-0x1BFFFFFF | free (~384 MB), reserved for per-task user memory (stage 3); the 32 MB camera frame pool once planned at 0x04000000 is not reserved on Pi 1B (4.2) |
 
 All of it lives in `kernel/board/rpi1/memory_map.vani` (board facts in one
 place, per the hardware-agnostic policy). Portable code only sees the
@@ -253,8 +264,8 @@ place, per the hardware-agnostic policy). Portable code only sees the
 4. **PORTABILITY_AUDIT step 3:** per-task page tables and ASIDs, with
    domains reused for device groups (stage 2).
 5. **Then the subsystems**, each into its own arena: SCP (smallest), USB
-   mass storage (needs hal/block), the BLE full stack, then the CSI-2
-   camera.
+   mass storage (needs hal/block), then the BLE full stack. (CSI-2 camera:
+   not on Pi 1B, 4.2.)
 
 Each step: QEMU suite green, stack and WCET gates green, then deploy to
 the inactive slot with a console off-switch where it changes behaviour.

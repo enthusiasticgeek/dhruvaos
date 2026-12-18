@@ -52,10 +52,21 @@ checksum check; 4 boot self-tests already failing before 2026-11-26
 - [x] Heap out of .bss into its own 32 MB board-map region (2026-12-06: `CONFIG_HEAP_MB`, guard sections, on-demand section split for guard pages, boot self-test)
 - [ ] Guard pages for stacks of tasks created at RUN time (slot 15+): the page tables are kernel-only and tasks run in user mode, so this needs a supervisor call (today only boot-time stacks get guards; `fault spawn` stacks have none)
 - [ ] BLE event waits (bt/central.vani, bt/gatt.vani): sample the deadline before each poll (same false-timeout shape fixed in the SD driver 2026-12-06); do with the BLE stack rewrite
-- [ ] Per-subsystem arenas (core/net/ble/usb/cam) with budgets + per-arena profiling
-- [ ] DMA pool v2 allocator; camera frame pool (32 MB contiguous, never cached)
+- [ ] Per-subsystem arenas (core/net/ble/usb) with budgets + per-arena profiling
+- [ ] DMA pool v2 allocator
 - [ ] Per-task page tables + ASIDs; device-group domains (protection stage 2); per-subsystem DharaFS views
-- [ ] Then: SCP (streams 32 KB windows), USB mass storage (host, BOT/SCSI via hal/block), full BLE stack (L2CAP/ATT/GATT/SMP), MIPI CSI-2 camera
+- [ ] Then: SCP (streams 32 KB windows), USB mass storage (host, BOT/SCSI via hal/block), full BLE stack (L2CAP/ATT/GATT/SMP)
+- [-] OUT OF SCOPE on Pi 1B 2026-12-18: MIPI CSI-2 camera (and its 32 MB frame pool). Why: the ISP is in
+  the closed VideoCore firmware (raw Bayer only, all processing on the 700 MHz ARM), sensor/receiver
+  power and pins are firmware-owned bring-up with no QEMU model. Back in scope with a HW upgrade
+  (Pi 4/5 class); design notes kept in ISOLATION_AND_MEMORY_PLAN.md 4.2.
+- [-] DROPPED 2026-12-18: 640x480 MJPEG video stream over WiFi (USB/UVC camera). Why: the board's
+  WiFi tops out near 267 KB/s end to end and a 640x480 MJPEG frame is 30-60 KB, so even 5-8 fps
+  would fill the whole link; a UVC camera streams isochronous USB without pause, through the one
+  DWC2 controller and LAN9512 hub that WiFi, Ethernet, the Bluetooth dongle (A2DP) and HID already
+  share (Linux needed its FIQ driver on this core just to survive cameras); the steady interrupt
+  load eats the latency budget the hard real-time work protects. Not worth the hardware stress on
+  a Pi 1B. Revisit only on Pi 4/5-class hardware.
 
 ## Languages and locales (2026-12-05 -- planned, not started)
 
