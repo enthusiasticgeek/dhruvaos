@@ -276,6 +276,7 @@ def main():
         check("reply from" in hs, "ping inside the held session")
         out = cmd("netstat", "ARP cache", 20)
         check(re.search(r"tcp\s+22\s+task 13", out) is not None, "`netstat` lists sshd's endpoint (tcp 22, task 13)")
+        check("sends refused (another task's port): 0" in out, "no send was refused for using another task's port")
         with lock:
             log = state["buf"].decode(errors="replace")
         check("taking it over" not in log and "console needs the network" not in hs, "nothing took the network from the session")

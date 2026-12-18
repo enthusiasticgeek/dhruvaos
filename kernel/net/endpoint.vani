@@ -45,7 +45,7 @@ const NETEP_PROTO_UDP: u32 = 17;
 static NETEP_TAB: [u8; 256];
 static NETEP_CUR: [u8; TASK_TABLE_BYTES];      // per task: current endpoint id + 1 (0 none)
 static NETEP_SCR: [u8; TASK_TABLE_BYTES];      // per task: full-size pull buffer (lazy)
-static NETEP_STAT: [u8; 16];                   // +0 unmatched oversize drops, +4 binds refused, +8 waits
+static NETEP_STAT: [u8; 16];                   // +0 unmatched oversize drops, +4 binds refused, +8 waits, +12 sends refused
 
 fn netep_r(ep: u32, off: i64) -> u32 { return mmio_read_u32(NETEP_TAB + (ep as i64) * NETEP_E + off); }
 fn netep_w(ep: u32, off: i64, v: u32) -> i64 { return mmio_write_u32(NETEP_TAB + (ep as i64) * NETEP_E + off, v); }
@@ -363,6 +363,20 @@ fn netep_recv(out_buf: mut ref i64, max_len: i64) -> i64 {
   return 0 - 1;
 }
 
+// 2026-12-18 (network isolation step 2): send-side ownership. A segment
+// or datagram from a local port another task has bound is refused -- a
+// task cannot speak as sshd (tcp 22) or answer for another's DNS query.
+// Ports nobody bound are open to anyone, as before (DHCP, the loopback
+// demos). Refusals are counted (`netstat`).
+fn netep_send_allowed(proto: u32, port: u32) -> bool {
+  if port == (0 as u32) { return true; }
+  let ep: i64 = netep_find((proto << (16 as u32)) | (port & (0xFFFF as u32)));
+  if ep < 0 { return true; }
+  if netep_r(ep as u32, 4) == current_task_get() { return true; }
+  let _ = mmio_write_u32(NETEP_STAT + 12, wrapping_add(mmio_read_u32(NETEP_STAT + 12), 1 as u32));
+  return false;
+}
+
 // 2026-12-18: a unicast UDP datagram to our leased address, not the first
 // fragment's absence, not to the DHCP client port (DHCP reads its replies
 // without an endpoint) -- one no endpoint claimed. Never for broadcast or
@@ -416,6 +430,8 @@ fn netep_print() -> i64 {
   let _ = uart_put_i64(mmio_read_u32(NETEP_STAT) as i64);
   let _ = uart_puts("; binds refused: ");
   let _ = uart_put_i64(mmio_read_u32(NETEP_STAT + 4) as i64);
+  let _ = uart_puts("; sends refused (another task's port): ");
+  let _ = uart_put_i64(mmio_read_u32(NETEP_STAT + 12) as i64);
   let _ = uart_puts("\nICMP port unreachable sent: ");
   let _ = uart_put_i64(icmp_unreach_sent() as i64);
   let _ = uart_puts(" (rate-limited away: ");
