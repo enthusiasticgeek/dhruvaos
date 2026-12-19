@@ -66,6 +66,85 @@ const A2_SK_DEC: i64 = 124;       // sink: us decoding (SBC + statistics)
 const A2_SK_PASS: i64 = 128;      // sink: loop passes
 const A2_SK_SLEEP: i64 = 132;     // sink: passes that slept
 static A2D_ADDR: [u8; 8];
+
+// ---- 2026-12-19: gap log -- where do RTP sequence gaps come from? ----
+// Header: +0 gaps logged, +4 last packet (us), +8 window start (us),
+// +12 longest packet interval this second (us), +16 the second before,
+// +20 longest interval this stream (us), +24 draining task. Then 32 entries of 16 bytes:
+// +0 tick, +4 packets lost | (longest interval nearby, ms) << 16,
+// +8 ACL ring-full count so far, +12 USB lock owner | (this task's
+// budget demotions & 0xFF) << 8 | (WiFi join running) << 16.
+static A2D_GAPS: [u8; 544];
+const A2G_HDR: i64 = 32;
+const A2G_N: i64 = 32;
+fn a2g_get(o: i64) -> u32 { return mmio_read_u32(A2D_GAPS + o); }
+fn a2g_set(o: i64, v: u32) -> i64 { return mmio_write_u32(A2D_GAPS + o, v); }
+fn a2g_reset() -> i64 {
+  let o: i64 = 0;
+  while o < A2G_HDR { let _ = a2g_set(o, 0 as u32); o = o + 4; }
+  return 0;
+}
+fn a2g_on_packet(now: u32) -> i64 {
+  let last: u32 = a2g_get(4);
+  if last != (0 as u32) {
+    let dt: u32 = wrapping_sub(now, last);
+    if dt > a2g_get(12) { let _ = a2g_set(12, dt); }
+    if dt > a2g_get(20) { let _ = a2g_set(20, dt); }
+  }
+  let _ = a2g_set(4, now);
+  let _ = a2g_set(24, current_task_get());                       // the task draining the stream
+  if wrapping_sub(now, a2g_get(8)) >= (1000000 as u32) {
+    let _ = a2g_set(16, a2g_get(12));
+    let _ = a2g_set(12, 0 as u32);
+    let _ = a2g_set(8, now);
+  }
+  return 0;
+}
+fn a2g_note(gap: u32) -> i64 {
+  let c: u32 = a2g_get(0);
+  let e: i64 = A2D_GAPS + A2G_HDR + ((c % (A2G_N as u32)) as i64) * 16;
+  let w: u32 = if a2g_get(12) > a2g_get(16) { a2g_get(12) } else { a2g_get(16) };
+  let wms: u32 = w / (1000 as u32);
+  let me: u32 = current_task_get();
+  let _ = mmio_write_u32(e, scheduler_get_tick_count());
+  let _ = mmio_write_u32(e + 4, (if gap > (0xFFFF as u32) { 0xFFFF as u32 } else { gap }) | ((if wms > (0xFFFF as u32) { 0xFFFF as u32 } else { wms }) << (16 as u32)));
+  let _ = mmio_write_u32(e + 8, usb_bt_stream_stat(9) as u32);
+  let _ = mmio_write_u32(e + 12, (mutex_owner_get_at(USB_HC_MUTEX_ID) & (0xFF as u32)) | ((sched_budget_get(me, 4 as u32) & (0xFF as u32)) << (8 as u32)) | ((if wifi_join_busy() { 1 as u32 } else { 0 as u32 }) << (16 as u32)));
+  return a2g_set(0, wrapping_add(c, 1 as u32));
+}
+fn a2g_print() -> i64 {
+  let c: u32 = a2g_get(0);
+  let _ = uart_puts("bt gaps: ");
+  let _ = uart_put_i64(c as i64);
+  let _ = uart_puts(" sequence gaps this stream; longest packet interval ");
+  let _ = uart_put_i64((a2g_get(20) / (1000 as u32)) as i64);
+  let _ = uart_puts(" ms; BT task budget demotions now ");
+  let _ = uart_put_i64(sched_budget_get(a2g_get(24), 4 as u32) as i64);
+  let _ = uart_puts("\n");
+  let n: u32 = if c > (A2G_N as u32) { A2G_N as u32 } else { c };
+  let k: u32 = 0 as u32;
+  while k < n {
+    let idx: u32 = wrapping_sub(c, n) + k;
+    let e: i64 = A2D_GAPS + A2G_HDR + ((idx % (A2G_N as u32)) as i64) * 16;
+    let f: u32 = mmio_read_u32(e + 12);
+    let _ = uart_puts("  tick ");
+    let _ = uart_put_i64(mmio_read_u32(e) as i64);
+    let _ = uart_puts(": lost ");
+    let _ = uart_put_i64((mmio_read_u32(e + 4) & (0xFFFF as u32)) as i64);
+    let _ = uart_puts(", longest interval nearby ");
+    let _ = uart_put_i64((mmio_read_u32(e + 4) >> (16 as u32)) as i64);
+    let _ = uart_puts(" ms, ACL ring-full so far ");
+    let _ = uart_put_i64(mmio_read_u32(e + 8) as i64);
+    let _ = uart_puts(", USB lock owner ");
+    let o: u32 = f & (0xFF as u32);
+    if o == (255 as u32) { let _ = uart_puts("none"); } else { let _ = uart_put_i64(o as i64); }
+    let _ = uart_puts(", demotions ");
+    let _ = uart_put_i64(((f >> (8 as u32)) & (0xFF as u32)) as i64);
+    let _ = uart_puts(if ((f >> (16 as u32)) & (1 as u32)) != (0 as u32) { ", WiFi join running\n" } else { "\n" });
+    k = k + 1;
+  }
+  return 0;
+}
 const A2_RING_N: i64 = 32;
 const A2_SLOT: i64 = 680;         // +0 length u32, +4 packet (<= 672, our L2CAP MTU)
 static A2D_RING: [u8; 21760];
@@ -175,6 +254,7 @@ fn a2_drain(dec: mut ref [i32; 2048], frame: mut ref [u8; 1024], out: mut ref [u
     let n: i64 = mmio_read_u32(s) as i64;
     let p: mut ref i64 = addr_ref(s + 4);
     let _ = a2_inc(A2_PKTS, 1 as u32);
+    let _ = a2g_on_packet(timer_now_us());
     done = done + 1;
     // RTP: version 2, CSRCs, extension
     let b0: u32 = buf_read_byte(p, 0 as u32);
@@ -186,7 +266,7 @@ fn a2_drain(dec: mut ref [i32; 2048], frame: mut ref [u8; 1024], out: mut ref [u
     let seq: u32 = (buf_read_byte(p, 2 as u32) << (8 as u32)) | buf_read_byte(p, 3 as u32);
     if a2_get(A2_PKTS) > (1 as u32) {
       let gap: u32 = wrapping_add(wrapping_sub(seq, a2_get(A2_LSEQ)), 0xFFFF as u32) & (0xFFFF as u32);    // seq - last - 1, mod 2^16
-      if gap < (0x8000 as u32) { let _ = a2_inc(A2_LOST, gap); }
+      if gap < (0x8000 as u32) { let _ = a2_inc(A2_LOST, gap); if gap != (0 as u32) { let _ = a2g_note(gap); } }
     }
     let _ = a2_set(A2_LSEQ, seq);
     if o < n {
@@ -432,6 +512,7 @@ fn a2dp_service_pass() -> i64 {
   }
   if (avdtp_state(0) == AV_STREAMING) && a2dp_want_sink() {
     let _ = a2dp_stats_reset();
+    let _ = a2g_reset();
     let _ = a2_inc(A2_RUNS, 1 as u32);
     let _ = uart_puts("bt sink: stream started, SBC config 0x");
     let _ = uart_put_hex32(avdtp_cfg(0));
@@ -679,6 +760,7 @@ fn bt_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   let has_arg: bool = a0 < line_len;
   let a0e: i64 = if has_arg { shell_find_space(line_buf, a0, line_len) } else { a0 };
   if shell_word_matches(line_buf, s0, s1, "status") == 1 { return a2dp_status(); }
+  if shell_word_matches(line_buf, s0, s1, "gaps") == 1 { return a2g_print(); }
   if (shell_word_matches(line_buf, s0, s1, "on") == 1) || (shell_word_matches(line_buf, s0, s1, "off") == 1) {
     if !cred_has_cap(CAP_SYS) { return uart_puts("bt: needs CAP_SYS\n"); }
     let _ = a2dp_set_want(1 as u32, shell_word_matches(line_buf, s0, s1, "on") == 1);

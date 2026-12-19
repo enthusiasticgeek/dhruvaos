@@ -57,6 +57,7 @@ const BBQ_IOCAP: u32 = 4;
 const BBQ_CONFIRM: u32 = 5;
 const BBQ_PIN: u32 = 6;
 const BBQ_PASSKEY_NEG: u32 = 7;
+const BBQ_KEYSZ: u32 = 8;          // 2026-12-19: read the encryption key size (KNOB)
 
 fn bbr_get(o: i64) -> u32 { return mmio_read_u32(BBR_ST + o); }
 fn bbr_set(o: i64, v: u32) -> i64 { return mmio_write_u32(BBR_ST + o, v); }
@@ -97,6 +98,9 @@ fn bbr_q_put(kind: u32, p: mut ref i64, aoff: i64) -> i64 {
   while i < 6 { let _ = mmio_write_u8(e + 1 + i, buf_read_byte(p, (aoff + i) as u32) as u8); i = i + 1; }
   return bbr_set(BB_PQ_TAIL, wrapping_add(tail, 1 as u32));
 }
+
+// Encryption Change event p (handle at +3): queue the key size check
+fn bth_br_keysize_check_queue(p: mut ref i64) -> i64 { return bbr_q_put(BBQ_KEYSZ, p, 3); }
 
 // ---- link keys -----------------------------------------------------------
 fn bbr_key(i: i64) -> mut ref i64 { return addr_ref(BBR_KEYS + i * 24); }
@@ -464,6 +468,29 @@ fn bth_br_service() -> i64 {
       }
     } else if kind == BBQ_PASSKEY_NEG {
       let _ = bth_cmd(0x042F as u32, t, 6);
+    } else if kind == BBQ_KEYSZ {
+      // Read_Encryption_Key_Size: returns handle (2) + key size (1)
+      let h: u32 = buf_read_u16_le(t, 0) & (0x0FFF as u32);
+      let ci: i64 = bth_conn_by_handle(h);
+      if ci >= 0 {
+        let st: u32 = bth_cmd(0x1408 as u32, t, 2);
+        let ks: u32 = if (st == (0 as u32)) && (bth_get(BS_CMD_RLEN) >= (3 as u32)) { buf_read_byte(bth_cmd_ret(), 2 as u32) } else { 0 as u32 };
+        let _ = bth_cset(ci, BC_KEY_SIZE, ks);
+        if st == (0x01 as u32) {
+          // Unknown HCI Command: this controller cannot report it (as Linux,
+          // keep the link rather than lose classic audio on old dongles)
+          let _ = uart_puts("bt: WARNING: the controller cannot report the encryption key size (KNOB unchecked)\n");
+        } else if ks < (16 as u32) {
+          let _ = uart_puts("bt: encryption key of ");
+          let _ = uart_put_i64(ks as i64);
+          let _ = uart_puts(" bytes (status 0x");
+          let _ = uart_put_hex32(st);
+          let _ = uart_puts(") -- below 16, dropping the link (KNOB)\n");
+          let _ = buf_write_u16_le(t, 0, h);
+          let _ = buf_write_byte(t, 2 as u32, 0x05 as u32);       // authentication failure
+          let _ = bth_cmd(0x0406 as u32, t, 3);
+        }
+      }
     }
     k = k + 1;
   }

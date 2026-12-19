@@ -32,6 +32,27 @@ fn dhruva_prio_lock_impl(ceiling: u32) -> i64 {
   return 0;
 }
 
+// 2026-12-19: change a live task's base priority (0 highest .. 3; 4 is
+// the idle task's band). The effective priority follows unless the task
+// is inside a ceiling section, or is boosted by priority inheritance
+// above both the old and the new base. Returns 0, or -1.
+fn sched_set_base_prio(t: u32, p: u32) -> i64 {
+  if (t >= TASK_SLOTS_U) || (p > (3 as u32)) { return 0 - 1; }
+  let tok: u32 = cpu_mask_if();
+  let slot: i64 = (t as i64) << 2;
+  let eff: u32 = mmio_read_u32(wrapping_add(eff_prio_table, slot));
+  let old: u32 = mmio_read_u32(wrapping_add(base_prio_table, slot));
+  if (eff == (255 as u32)) || (old > (3 as u32)) { let _ = cpu_restore_if(tok); return 0 - 1; }   // free slot / the idle task
+  let _ = mmio_write_u32(wrapping_add(base_prio_table, slot), p);
+  let depth: u32 = mmio_read_u32(wrapping_add(ceiling_depth_table, slot));
+  if ((depth == (0 as u32)) && (eff == old)) || (p < eff) {
+    let _ = mmio_write_u32(wrapping_add(eff_prio_table, slot), p);
+  }
+  let _ = rq_relevel(t);
+  let _ = cpu_restore_if(tok);
+  return 0;
+}
+
 #[no_mangle]
 #[no_heap]
 // 2026-12-06: + the ready-queue update (core/sched_rq.vani); the per-task gate (task_stack_depth_check.py) still checks the real stacks
@@ -43,8 +64,13 @@ fn dhruva_prio_unlock_impl(base: u32) -> i64 {
   let depth: i32 = wrapping_sub(mmio_read_u32(d) as i32, 1 as i32);
   let nd: u32 = if depth < (0 as i32) { 0 as u32 } else { depth as u32 };   // `subs; movmi #0`
   let _ = mmio_write_u32(d, nd);
+  // 2026-12-19: back to the task's OWN base priority (base_prio_table),
+  // not the caller's literal: 30 call sites passed a constant (mostly 3),
+  // which silently demoted any task whose base had been raised. `base`
+  // stays in the contract (the asm SWI path passes it) but is not trusted.
+  let _ = base;
   if nd == (0 as u32) {
-    let _ = mmio_write_u32(wrapping_add(eff_prio_table, slot), base);
+    let _ = mmio_write_u32(wrapping_add(eff_prio_table, slot), mmio_read_u32(wrapping_add(base_prio_table, slot)));
   }
   let _ = rq_relevel(mmio_read_u32(current_task) & TASK_IDX_MASK);
   let _ = cpu_restore_if(tok);

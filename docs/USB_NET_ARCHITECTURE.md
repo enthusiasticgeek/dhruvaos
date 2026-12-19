@@ -112,3 +112,55 @@ user is at the board -- the remote-update path must keep working throughout)
 
 Stages 1-3 remove the coupling the user saw; stage 4 makes networking
 seamless; 5 removes the last global locks; 6 adds Bluetooth networking.
+
+## 5. Findings while doing stage 2a (2026-12-18/19)
+
+Stage 2a (WiFi join without holding the USB host mutex across the whole
+join) landed in 8e76739. The A2DP sink lost 3.1% of packets during a
+mid-stream `wifi join` (9.7% before); on 12-19, 0.4% (22 of 5182). Four
+couplings turned up on the way, each fixed in the same commit:
+
+- **The shell runs commands under the FS lock plus a priority ceiling**
+  (`dhruva_prio_lock(2)`), except the commands in `shell_cmd_fs_free`. A
+  long `wifi join` therefore held DharaFS and outranked best-effort tasks
+  for its whole duration. Network commands that wait must be FS-free.
+- **The automatic re-join ran in the shell task's idle branch** and froze
+  the console for the join. It runs in task_wrx now (`wifi_aj_due_get`),
+  and therefore the join must never wait for DHCP: the replies are drained
+  by task_wrx itself. Only the shell's `wifi join` waits, to report.
+- **A stale `leased_ip` after a re-join let sshd take the network**
+  (`netif_fg_session` while the link is up and the address is nonzero),
+  pausing the DHCP client, which then stayed in SELECTING.
+  `dhcp_client_start` clears the lease; sshd requires a nonzero lease.
+- **task_e deadlocked on its own USB mutex** (`task_wrx_drain` re-locked it
+  inside task_e's locked section) and `reboot` then hung in the radio
+  power-off on the same mutex. Owner-checked `usb_hc_hold` /
+  `usb_hc_release`, and a bounded wait in the power-off.
+
+The deadlock also showed that the watchdog was fed by the timer interrupt
+unconditionally. It is now fed only while the priority-0 supervisor
+(core/health.vani) runs and finds no deadlock cycle, no task runnable
+without progress for 120 s, no lock wait over 10 min. Verified on the
+board 12-19: `fault deadlock` -> hardware reset -> the reason printed at
+the next boot.
+
+### What the remaining 0.4% loss is (measurement in progress)
+
+The audio ring never overflowed (overflows 0), so packets were gone before
+reaching the board: the dongle's buffer filled while the host was not
+reading it (the phone then flushes stale audio), or the radio lost them.
+`ring-full=4` shows the host's Bluetooth ring filled four times. Candidate:
+the BLE/audio task (slot 14) runs at the same priority as task_wrx and the
+shell with a 30%-per-second CPU cap; past the cap it drops to the idle
+band. `bt gaps` (12-19) logs, per gap, the longest packet interval nearby,
+the ring-full count, the USB lock owner, the task's budget demotions and
+whether a join was running; `prio <task> <0-3>` allows an A/B run at a
+higher priority. The fix follows the data: a real-time class for the audio
+path (reserved CPU while streaming), the join receive moved onto the rxq
+(stage 2b), or -- if gaps line up with scan bursts and nothing else -- radio
+coexistence.
+
+Prerequisite fixed on the way: `dhruva_prio_unlock(base)` took the base
+priority from its caller, and 30 call sites passed a constant (mostly 3);
+raising a task's priority was silently undone by its first ceiling unlock.
+Unlock now restores the task's own `base_prio_table` entry.

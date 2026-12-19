@@ -1718,6 +1718,8 @@ fn wifi_link_recv_eth(out_buf: mut ref i64, max_len: i64) -> i64 {
   return eth_len;
 }
 
+fn wifi_join_busy() -> bool { return mmio_read_u32(WIFI_JOIN_LK) != (0 as u32); }
+
 fn wifi_group_rekey_handle(link: mut ref i64, eth: mut ref i64, eth_len: i64) -> i64 {
   let eap: mut ref i64 = dhruva_scratch_slot(35, 512);
   let n: i64 = if (eth_len - 14) > 512 { 512 } else { eth_len - 14 };
@@ -1731,14 +1733,29 @@ fn wifi_group_rekey_handle(link: mut ref i64, eth: mut ref i64, eth_len: i64) ->
     let _ = uart_puts(") -- not answered\n");
     return 0 - 1;
   }
+  // 2026-12-19: KRACK, group key reinstallation (CVE-2017-13080). An AP
+  // retransmits message 1/2 when our 2/2 is lost -- or an attacker blocks
+  // it on purpose -- and the copy carries the GTK already installed.
+  // Reinstalling it restarted group replay tracking, so captured broadcast
+  // frames could be replayed. The same key (id and bytes) is answered but
+  // never reinstalled, as wpa_supplicant does since the KRACK fixes.
+  let same: bool = buf_read_byte(link, WIFI_LINK_GTK_LEN_OFF as u32) == (gl as u32);
   let i: i64 = 0;
-  while i < gl { let _ = buf_write_byte(link, (WIFI_LINK_GTK_OFF + i) as u32, buf_read_byte(gtk, i as u32)); i = i + 1; }
-  let _ = buf_write_byte(link, WIFI_LINK_GTK_LEN_OFF as u32, gl as u32);
-  let _ = buf_write_byte(link, WIFI_LINK_RX_GRP_VALID_OFF as u32, 0 as u32);   // new key: group replay tracking restarts
+  while same && (i < gl) {
+    if buf_read_byte(link, (WIFI_LINK_GTK_OFF + i) as u32) != buf_read_byte(gtk, i as u32) { same = false; }
+    i = i + 1;
+  }
+  if same { let _ = wifi_link_count_inc(link, WIFI_LINK_CNT_REPLAY_OFF); }
+  i = 0;
+  while (!same) && (i < gl) { let _ = buf_write_byte(link, (WIFI_LINK_GTK_OFF + i) as u32, buf_read_byte(gtk, i as u32)); i = i + 1; }
+  if !same {
+    let _ = buf_write_byte(link, WIFI_LINK_GTK_LEN_OFF as u32, gl as u32);
+    let _ = buf_write_byte(link, WIFI_LINK_RX_GRP_VALID_OFF as u32, 0 as u32);   // new key: group replay tracking restarts
+  }
   let bss: mut ref i64 = dhruva_scratch_slot(38, 8);
   i = 0;
   while i < 6 { let _ = buf_write_byte(bss, i as u32, buf_read_byte(link, (WIFI_LINK_BSSID_OFF + i) as u32)); i = i + 1; }
-  if wifi_hwcrypt_on_get() == (1 as u32) {
+  if (!same) && (wifi_hwcrypt_on_get() == (1 as u32)) {
     let kid: u32 = wifi_gtk_keyid_get();
     let _ = wifi_radio_hw_group_key_set(wifi_radio_get_devaddr(), kid, bss, gtk);
   }
