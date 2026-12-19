@@ -62,8 +62,8 @@ def main():
               "incident: all sections present", out)
         check("UACCESS_DENIED" in out and "CAP_DENIED" in out, "refusals are in the security log", out)
         # 2026-12-05: CONFIG_MAX_TASKS (64 on rpi1): far more than 16 tasks
-        out = c("fault spawn 48", b"of 64", 60)
-        check("created 48, running 48" in out, "48 extra tasks created and all running (task slots beyond 16)", out)
+        out = c("fault spawn 47", b"of 64", 60)   # 2026-12-18: 47 -- task_health (the watchdog supervisor) took a slot
+        check("created 47, running 47" in out and "highest slot 63" in out, "47 extra tasks created and all running, up to the last slot (task slots beyond 16)", out)
         out = c("id", b"task=")
         check("uid=0" in out, "  ... and the shell still answers", out)
         # 2026-12-05: the heap has its own region; the boot self-test put a guard page inside it

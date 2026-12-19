@@ -241,8 +241,14 @@ def main():
               f"shell task stack high-water mark measured ({m.group(1) + ' of ' + m.group(2) if m else '?'})", out)
         check(re.search(r"net: tx \d+ frames / \d+ B, rx \d+", out) is not None and "net: tx 0 " not in out, "network counters", out)
         check(re.search(r"time: \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", out) is not None, "profile stamped with wall time (UTC) once synced", out)
-        cmd("", "zz", 3)
-        out = cmd("ls /logs", "\n", 20) + cmd("", "zz", 2)
+        # task_e persists the line on its next pass: up to 10 s apart while
+        # WiFi is down (QEMU) -- poll, don't assume it already ran
+        out = ""
+        for _ in range(6):
+            cmd("", "zz", 2)
+            out = cmd("ls /logs", "\n", 20) + cmd("", "zz", 1)
+            if "profile" in out:
+                break
         check("profile" in out, "profile log persisted under /logs", out)
         # 2026-12-05: settings survive a reboot (read after DharaFS recovery)
         cmd("timezone Asia/Kolkata", "\n")

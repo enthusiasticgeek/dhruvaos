@@ -3206,6 +3206,17 @@ fn shell_dispatch_fault(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i
   // a permission Data Abort (the board then halts; watchdog resets it)
   // 2026-12-05: supervisor-call buffer checks -- ask the SD read call to
   // write into sshd's stack region and into kernel code; both refused
+  // 2026-12-18: `fault deadlock` -- a spawned task deadlocks on itself; the
+  // watchdog's health gate must report DEADLOCK within one sweep (~8 s) and
+  // stop feeding the hardware (real HW: reset 15 s later)
+  if shell_word_matches(line_buf, sub_start, sub_end, "deadlock") == 1 {
+    let _ = dhruva_prio_unlock(3);
+    let tid: u32 = task_spawn_usr(fault_deadlock_body, 2048 as u32, 2048 as u32, 3 as u32);
+    let _ = uart_puts("fault deadlock: task ");
+    let _ = uart_put_i64(tid as i64);
+    let _ = uart_puts(" locks mutex 1 twice -- expect \"WATCHDOG: DEADLOCK\" within ~8 s\n");
+    return 0;
+  }
   if shell_word_matches(line_buf, sub_start, sub_end, "uaccess") == 1 {
     let _ = uart_puts(if uaccess_probe() == 2 { "fault uaccess: both refused (another task's stack, kernel code) -- OK\n" } else { "fault uaccess: NOT refused -- buffer checks are OFF\n" });
     return 0;
@@ -4267,6 +4278,14 @@ fn shell_cmd_fs_free(line_buf: mut ref i64, ce: i64, line_len: i64) -> bool {
     let f1e: i64 = shell_find_space(line_buf, f1, line_len);
     return (shell_word_matches(line_buf, f1, f1e, "spawn") == 1) || (shell_word_matches(line_buf, f1, f1e, "conline") == 1);
   }
+  // 2026-12-18: `wifi join` reads its one config value under the DharaFS
+  // lock itself; the join (10-20 s) must not run at ceiling priority 2
+  // over Bluetooth and the network tasks (docs/USB_NET_ARCHITECTURE.md)
+  if (shell_word_matches(line_buf, 0, ce, "wifi") == 1) && (mmio_read_u32(SHELL_FS_WIDE) == (0 as u32)) && (ce < line_len) {
+    let w1: i64 = ce + 1;
+    let w1e: i64 = shell_find_space(line_buf, w1, line_len);
+    if shell_word_matches(line_buf, w1, w1e, "join") == 1 { return true; }
+  }
   if (shell_word_matches(line_buf, 0, ce, "ntp") == 1) && (mmio_read_u32(SHELL_FS_WIDE) == (0 as u32)) {
     // `ntp`, `ntp sync`, `ntp kick`; `ntp servers ...` writes /config/ntp
     if ce >= line_len { return true; }
@@ -4979,13 +4998,12 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
       return 0;
     }
     if shell_word_matches(line_buf, sub_start, sub_end, "join") == 1 {
-      let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
-      let jr: i64 = wifi_real_join();
-      let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
+      let jr: i64 = wifi_real_join();   // join lock + per-transfer USB holds (2026-12-18)
       if jr == 0 {
         let _ = wifi_aj_want_set(1 as u32);   // from now on, re-join automatically if the link drops
         let _ = wifi_aj_next_set(0 as u32);
         let _ = wifi_aj_backoff_set(5000000 as u32);
+        if wifi_link_is_up() == 1 { let _ = wifi_join_report_dhcp(); }   // task_wrx runs DHCP meanwhile
       }
       return 0;
     }
@@ -5886,6 +5904,9 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
       return 0;
     }
     return stage0ota_status();
+  }
+  if shell_word_matches(line_buf, 0, cmd_end, "watchdog") == 1 {
+    return health_print();   // 2026-12-18: the health gate (core/health.vani)
   }
   if shell_word_matches(line_buf, 0, cmd_end, "blackbox") == 1 {
     // `blackbox` = previous boot's ring, `blackbox live` = this boot's
@@ -8455,6 +8476,16 @@ fn fault_conline_body() -> i64 {
 
 // `fault spawn` tasks: count runs in this task's slot, sleep, repeat
 static FAULT_SPAWN: [u8; TASK_TABLE_BYTES];
+// `fault deadlock`: lock a scheduler mutex this task already holds -- a
+// self-deadlock, the simplest wait-for cycle (mutex 1: only a boot self-test
+// uses it). The watchdog's health gate (core/health.vani) must report it.
+fn fault_deadlock_body() -> i64 {
+  let _ = dhruva_mutex_lock(1 as u32);
+  let _ = dhruva_mutex_lock(1 as u32);
+  while true { let _ = task_sleep_ms(1000); }
+  return 0;
+}
+
 fn fault_spawn_body() -> i64 {
   let me: u32 = current_task_get() & TASK_IDX_MASK;
   while true {

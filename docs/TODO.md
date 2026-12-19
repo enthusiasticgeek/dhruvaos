@@ -47,6 +47,12 @@ not calendar time.
   safely; the 11-28 FIQ/spsr_svc fix is in this build, so this is a
   different window. Investigate: who writes task 0's frame before its
   first switch, and the dump loop's pointer after page protection.
+  Seen again 12-18 (qemu_dharafs_tombstone_test, same signature). CANDIDATE
+  FIX 12-18: start_multitasking unmasked IRQ+FIQ between setting
+  current_task=0 and sched_enter_first_task's frame restore; a tick there
+  saved "task 0" with the half-popped entry stack as its frame. Now masked
+  into the first task (its saved CPSR opens interrupts). Keep open until a
+  soak shows no recurrence; the dump loop's own fault is still open.
 - Notes: the bad-block bitmap doubles as the recovery scan's
   "no valid record" cache (empty blocks are marked); netif has a single
   consumer (foreground sessions set netif_fg_session).

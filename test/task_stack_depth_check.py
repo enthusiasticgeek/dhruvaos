@@ -50,6 +50,7 @@ TASKS = [
     ("task_mutex_demo_low", 4096),
     ("task_mutex_demo_high", 4096),
     ("task_bles", 262144),
+    ("task_health", 4096),   # 2026-12-18: watchdog health supervisor (kernel stack; task_spawn_usr)
 ]
 
 

@@ -43,6 +43,7 @@ TESTS = [
     ("qemu_ui_hid_test", [], 1.8),
     ("qemu_console_login_test", [], 1.8),
     ("qemu_security_test", [], 1.7),
+    ("qemu_watchdog_health_test", [], 1.0),   # 2026-12-18: watchdog fed only while no task is hung; `fault deadlock` reported
     ("qemu_stage0_ota_test", ["build/stage0.img"], 1.5),
     ("qemu_kernel_upload_net_test", [], 1.4),
     ("qemu_critconfig_cache_test", [], 1.4),

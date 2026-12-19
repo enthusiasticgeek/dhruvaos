@@ -176,14 +176,19 @@ fn task_holds_any_mutex_self_test() -> i64 {
 
 // Drain the WiFi RX queue through the normal idle path (DHCP, ARP answers,
 // EAPOL group rekey inside the WiFi layer). Caller context: task_wrx or
-// task_e; takes USB_HC_MUTEX_ID itself.
+// task_e; holds the USB host controller itself -- owner-checked, because
+// task_e calls this from INSIDE its own USB-locked section (to arm the RX
+// queue after a join). It used dhruva_mutex_lock directly until 2026-12-18:
+// a self-deadlock (mutex 2 "LOCKED BY ITS OWN HOLDER", task_e and task_wrx
+// stuck forever, DHCP never bound), latent while the join's own blocking
+// DHCP pump always armed the queue first; seen live once it stopped.
 fn task_wrx_drain(my_mac: mut ref i64) -> i64 {
-  let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
+  let took: bool = usb_hc_hold();
   let _ = netif_get_mac(my_mac);
   let _ = wifi_bulkin_cap_set(1500 as u32);
   let _ = dhcp_client_pump(my_mac, 20000 as u32);
   let _ = wifi_bulkin_cap_set(0 as u32);
-  let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
+  let _ = usb_hc_release(took);
   return 0;
 }
 
@@ -224,6 +229,14 @@ fn task_wrx() -> i64 {
   while running == 1 {
     if (usb_rxq_want_get() == (1 as u32)) && (wifi_link_is_up() == 1) && (netif_fg_session_get() == (0 as u32)) {
       let _ = task_wrx_drain(my_mac);
+    }
+    // 2026-12-18: the automatic (re-)join runs here, in the WiFi task --
+    // idle exactly when a join is due (link down). It ran in the shell task
+    // until now, which froze the console for the whole join (~20-40 s with
+    // DHCP; seen live). Stack: wifi_autojoin_run 8.4 KB of this task's
+    // 14 KB budget (vanic stack-depth).
+    if wifi_aj_due_get() == (1 as u32) {
+      let _ = wifi_autojoin_run();
     }
     let _ = task_sleep_ms(1000);
   }
@@ -1597,15 +1610,15 @@ fn task_e() -> i64 {
     // (LAN9512, no cable needed) -- so that gate held forever after a link
     // loss and the board never re-joined (seen live after `wifi drop`).
     // With the WiFi link down no session is using WiFi; the join itself
-    // runs in the shell task only when it is idle, under the USB host mutex.
+    // runs in task_wrx (2026-12-18; was the idle shell task).
     if (wifi_aj_want_get() == (1 as u32)) && (wifi_link_is_up() == 0) {
       let aj_now: u32 = timer_now_us();
       if wifi_aj_next_get() == (0 as u32) {
         let _ = wifi_aj_next_set(wrapping_add(aj_now, wifi_aj_backoff_get()) | (1 as u32));
       } else {
         if (wrapping_sub(aj_now, wifi_aj_next_get()) < (0x80000000 as u32)) && (wifi_aj_due_get() == (0 as u32)) {
-          // the join itself (seconds, deep stack: join + DHCP) runs in the
-          // shell task when it is idle -- see wifi_autojoin_run
+          // the join itself (seconds, 8.4 KB of stack) runs in task_wrx --
+          // see wifi_autojoin_run
           let _ = wifi_aj_due_set(1 as u32);
         }
       }
@@ -1836,6 +1849,7 @@ fn task_f() -> i64 {
       // heartbeat_init's own hardcoded indices (kernel_main.vani).
       let task_f_loop_tick: u32 = scheduler_get_tick_count();
       let _ = task_heartbeat_last_tick_table_set_at(5 as u32, task_f_loop_tick);
+      let _ = health_progress_attest();   // 2026-12-18: and the watchdog's health gate
       // BUG FIX (2026-11-07, real-HW resumable-upload slowdown root
       // cause): maintenance_mode_engage() (called once at the START of
       // each resumechunk/stream command) stamps maintenance_mode_last_
@@ -2142,13 +2156,8 @@ fn task_f() -> i64 {
       let _ = dhruva_prio_unlock(3);
       let _ = fs_unlock();
     } else if ready == (0 as u32) {
-      if wifi_aj_due_get() == (1 as u32) {
-        let _ = fs_lock();
-        let _ = dhruva_prio_lock(2);
-        let _ = wifi_autojoin_run();
-        let _ = dhruva_prio_unlock(3);
-        let _ = fs_unlock();
-      } else if ntp_due() {
+      // (the automatic WiFi re-join runs in task_wrx since 2026-12-18)
+      if ntp_due() {
         let _ = ntp_background_run();     // 2026-12-05: hourly SNTP (network phases lock themselves)
       } else {
         let _ = task_sleep_ms(1000);

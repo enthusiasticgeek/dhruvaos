@@ -15,9 +15,24 @@ fn wifi_radio_orderly_power_off() -> i64 {
   }
   let _ = uart_puts("wifi: orderly radio power-off...\n");
   let _ = wifi_link_down(3);
-  let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
+  // 2026-12-18: a reboot must never hang on the USB host controller. Wait
+  // at most 3 s for it; if some task still holds it (real HW: a task
+  // deadlocked on it, `reboot` then hung forever and needed a power cycle)
+  // skip the power-off -- the next boot's probe resets the chip anyway.
+  let me: u32 = current_task_get();
+  let t0: u32 = timer_now_us();
+  while (mutex_owner_get_at(USB_HC_MUTEX_ID) != (255 as u32)) && (mutex_owner_get_at(USB_HC_MUTEX_ID) != me) && (wrapping_sub(timer_now_us(), t0) < (3000000 as u32)) {
+    let _ = task_sleep_ms(10);
+  }
+  let o: u32 = mutex_owner_get_at(USB_HC_MUTEX_ID);
+  if (o != (255 as u32)) && (o != me) {
+    let _ = uart_puts("wifi: USB host controller held by task ");
+    let _ = uart_put_i64(o as i64);
+    return uart_puts(" for 3 s -- skipping the radio power-off\n");
+  }
+  let took: bool = usb_hc_hold();
   let _ = wifi_radio_hw_power_off();
-  let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
+  let _ = usb_hc_release(took);
   let _ = uart_puts("wifi: radio powered off\n");
   return 0;
 }
@@ -899,7 +914,7 @@ fn wifi_autojoin_cmd(line_buf: mut ref i64, sub_end: i64, line_len: i64) -> i64 
   return uart_puts(if wifi_aj_want_get() == (1 as u32) { "; automatic re-join armed now\n" } else { "; automatic re-join not armed now\n" });
 }
 
-// Runs a due automatic join / re-join (task_f, idle, same locks as `wifi join`).
+// Runs a due automatic join / re-join (task_wrx; the join lock, as `wifi join`).
 fn wifi_autojoin_run() -> i64 {
   let _ = wifi_aj_due_set(0 as u32);
   if (wifi_aj_want_get() != (1 as u32)) || (wifi_link_is_up() == 1) { let _ = wifi_aj_next_set(0 as u32); return 0; }
@@ -907,9 +922,7 @@ fn wifi_autojoin_run() -> i64 {
   let _ = uart_puts("wifi: link down -- joining automatically (attempt ");
   let _ = uart_put_i64(wifi_aj_count_get() as i64);
   let _ = uart_puts(")\n");
-  let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
-  let r: i64 = wifi_real_join();
-  let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
+  let r: i64 = wifi_real_join();   // takes the join lock; USB per transfer (2026-12-18)
   if r == 0 {
     let _ = wifi_aj_backoff_set(5000000 as u32);
     let _ = wifi_aj_next_set(0 as u32);
@@ -1913,13 +1926,64 @@ fn wifi_send_deauth_leaving() -> i64 {
   return txst;
 }
 
+// 2026-12-18 (docs/USB_NET_ARCHITECTURE.md stage 2): a join no longer
+// holds the USB host controller for its whole 10-20 s. Callers take the
+// WiFi join lock (one join at a time: `wifi join` vs the automatic
+// re-join); each USB transfer of the radio driver holds the controller
+// only for itself, so Bluetooth and wired LAN keep running in between.
+// The two steps that change the link state -- tearing the old link down
+// here, bringing the new one up at the end -- hold it as one unit, since
+// task_wrx drains the RX queue under it while the link is up.
+static WIFI_JOIN_LK: [u8; 8];
+fn wifi_join_lock() -> i64 { return tlock_acquire(WIFI_JOIN_LK); }
+fn wifi_join_unlock() -> i64 { return tlock_release(WIFI_JOIN_LK); }
+
+// sleeps until DHCP is bound (true) or `ms` pass (false)
+fn wifi_join_wait_dhcp(ms: i64) -> bool {
+  let t0: u32 = timer_now_us();
+  while (wrapping_sub(timer_now_us(), t0) as i64) < ms * 1000 {
+    if dhcp_state_get_client_state() == dhcp_state_bound() { return true; }
+    let _ = watchdog_kick();
+    let _ = task_sleep_ms(20);
+  }
+  return dhcp_state_get_client_state() == dhcp_state_bound();
+}
+
+// `wifi join` (shell task): wait for the DHCP exchange task_wrx runs and
+// report it. Never call from task_wrx itself.
+fn wifi_join_report_dhcp() -> i64 {
+  if wifi_join_wait_dhcp(20000) {
+    let _ = uart_puts("DHCP (wifi): BOUND ip=");
+    let _ = uart_put_ip(dhcp_state_get_leased_ip());
+    let _ = uart_puts(" server=");
+    let _ = uart_put_ip(dhcp_state_get_server_ip());
+    return uart_puts("\n");
+  }
+  return uart_puts("DHCP (wifi): not bound after 20s (task_e keeps retrying in the background) -- see 'wifi link' counters\n");
+}
+
 fn wifi_real_join() -> i64 {
+  let _ = wifi_join_lock();
+  let r: i64 = wifi_real_join_body();
+  let _ = wifi_join_unlock();
+  return r;
+}
+
+fn wifi_real_join_body() -> i64 {
+  let td: bool = usb_hc_hold();
   let _ = wifi_rxq_release();   // 2026-11-30: the join polls bulk-IN on channel 0
   let _ = wifi_send_deauth_leaving();
-  let _ = wifi_config_password_ensure();   // lazy: first use decrypts (PBKDF2 once)
   // 2026-11-26: a (re)join tears down any existing data-path link
   // first -- its keys/PNs belong to the old association.
   let _ = wifi_link_down(1);
+  let _ = usb_hc_release(td);
+  // The one storage access of a join: the password lives in the critical
+  // config area on the SD card (shared with DharaFS). The rest of the join
+  // runs without the DharaFS lock and at the caller's own priority.
+  let fl: bool = mutex_owner_get_at(FS_MUTEX_ID) != current_task_get();
+  if fl { let _ = fs_lock(); }
+  let _ = wifi_config_password_ensure();   // lazy: first use decrypts (PBKDF2 once)
+  if fl { let _ = fs_unlock(); }
   let ssid_len: i64 = wifi_config_ssid_len_get() as i64;
   let password_len: i64 = wifi_config_password_len_get() as i64;
   if ssid_len == 0 {
@@ -1979,8 +2043,10 @@ fn wifi_real_join() -> i64 {
   // idempotent no-op otherwise); if it wasn't, this is the one spec-
   // defined fix that doesn't depend on figuring out how it drifted.
   let wifi_out_epaddr: u32 = usb_wifi_get_bulk_out_epaddr();
+  let tch: bool = usb_hc_hold();
   let _ = usb_build_clear_halt_setup(wifi_out_epaddr);
   let clear_halt_status: i64 = usb_control_no_data(devaddr, mps_out);
+  let _ = usb_hc_release(tch);
   let _ = usb_wifi_set_out_toggle(0 as u32);
   let _ = uart_puts("wifi join DIAG: pre-join CLEAR_FEATURE(ENDPOINT_HALT) on bulk-OUT ep, status=");
   let _ = uart_put_hex32(clear_halt_status as u32);
@@ -1991,8 +2057,10 @@ fn wifi_real_join() -> i64 {
   // and TX still worked -- the signature of an IN data-toggle desync, where
   // the host discards every packet as a retransmission. Re-sync both ends.
   let wifi_in_epaddr: u32 = usb_wifi_get_bulk_in_epaddr();
+  let tci: bool = usb_hc_hold();
   let _ = usb_build_clear_halt_setup(wifi_in_epaddr | (0x80 as u32));
   let clear_in_status: i64 = usb_control_no_data(devaddr, mps_out);
+  let _ = usb_hc_release(tci);
   let _ = usb_wifi_set_in_toggle(0 as u32);
   let _ = uart_puts("wifi join DIAG: pre-join CLEAR_FEATURE(ENDPOINT_HALT) on bulk-IN ep, status=");
   let _ = uart_put_hex32(clear_in_status as u32);
@@ -2466,6 +2534,7 @@ fn wifi_real_join() -> i64 {
       let _ = buf_write_byte(bssid_heap, bi2 as u32, bssid[bi2] as u32);
       bi2 = bi2 + 1;
     }
+    let tu: bool = usb_hc_hold();   // link up + first DISCOVER: one unit vs task_wrx (see wifi_real_join)
     let _ = wifi_radio_report_connect(devaddr, mps_out, bssid_heap);
     // 2026-11-26: bring up the data path (software CCMP with the TK/
     // GTK just negotiated) and point the netif at it, then start DHCP
@@ -2480,18 +2549,16 @@ fn wifi_real_join() -> i64 {
     let dhcp_mac: mut ref i64 = wpa2_eapol_own_mac_scratch_get();
     let _ = wifi_link_get_mac(dhcp_mac);
     let dhcp_st: i64 = dhcp_client_start(dhcp_mac, scheduler_get_tick_count());
+    let _ = usb_hc_release(tu);
     let _ = uart_puts("DHCP (wifi): client_start status=");
     let _ = uart_put_hex32(dhcp_st as u32);
     let _ = uart_puts(" (0=DISCOVER sent)\n");
-    if dhcp_client_acquire_blocking(dhcp_mac, 20000000 as u32) == 1 {
-      let _ = uart_puts("DHCP (wifi): BOUND ip=");
-      let _ = uart_put_ip(dhcp_state_get_leased_ip());
-      let _ = uart_puts(" server=");
-      let _ = uart_put_ip(dhcp_state_get_server_ip());
-      let _ = uart_puts("\n");
-    } else {
-      let _ = uart_puts("DHCP (wifi): not bound after 20s (task_e keeps retrying in the background) -- see 'wifi link' counters\n");
-    }
+    // 2026-12-18: the join ends here. The WiFi RX task (task_wrx) runs the
+    // DHCP exchange from the interrupt-driven RX queue and task_e retries
+    // the DISCOVER (was a blocking pump under the USB lock, ~5 s). The
+    // automatic join runs IN task_wrx, so it must not wait here: nobody
+    // would drain the replies. `wifi join` waits in the shell
+    // (wifi_join_report_dhcp).
     return 0;
   }
   let eapol_phase_elapsed_us: u32 = wrapping_sub(timer_now_us(), eapol_phase_t0);

@@ -1,0 +1,69 @@
+// ===================================================================
+// Task locks (2026-12-18): a recursive lock owned by one task, for
+// subsystem state (the Bluetooth host, a WiFi join) that must not be
+// guarded by a hardware lock. A waiter sleeps 1 ms per try instead of
+// spinning, and holding one never raises priority, so a long operation
+// under it (a WiFi join, a Bluetooth pairing) holds up only the tasks
+// that want the same subsystem -- never the USB host controller or the
+// CPU. Layout of the 8-byte lock: +0 owner task + 1 (0 = free),
+// +4 depth. Task context only.
+// ===================================================================
+
+// Per task: the lock it is waiting for (0 = none) and since when (tick) --
+// the watchdog's health gate (core/health.vani) follows these to find
+// deadlocks and hung waits, as it does for the scheduler mutexes.
+static TL_WAIT: [u8; TASK_TABLE_BYTES];
+static TL_WAIT_T0: [u8; TASK_TABLE_BYTES];
+
+fn tlock_acquire(lk: i64) -> i64 {
+  let t: u32 = current_task_get() & TASK_IDX_MASK;
+  let me: u32 = wrapping_add(t, 1 as u32);
+  let waiting: bool = false;
+  while true {
+    let c: u32 = dhruva_crit_enter();
+    let o: u32 = mmio_read_u32(lk);
+    if (o == (0 as u32)) || (o == me) {
+      let _ = mmio_write_u32(lk, me);
+      let _ = mmio_write_u32(lk + 4, mmio_read_u32(lk + 4) + (1 as u32));
+      let _ = mmio_write_u32(TL_WAIT + ((t as i64) << 2), 0 as u32);
+      let _ = dhruva_crit_exit(c);
+      return 0;
+    }
+    if !waiting {
+      waiting = true;
+      let _ = mmio_write_u32(TL_WAIT_T0 + ((t as i64) << 2), scheduler_get_tick_count());
+      let _ = mmio_write_u32(TL_WAIT + ((t as i64) << 2), lk as u32);
+    }
+    let _ = dhruva_crit_exit(c);
+    let _ = task_sleep_ms(1);
+  }
+  return 0;
+}
+
+// health gate: the task t waits for (holder of its lock), or 0xFFFFFFFF
+fn tlock_wait_owner(t: u32) -> u32 {
+  let lk: u32 = mmio_read_u32(TL_WAIT + (((t & TASK_IDX_MASK) as i64) << 2));
+  if lk == (0 as u32) { return 0xFFFFFFFF as u32; }
+  let o: u32 = mmio_read_u32(lk as i64);
+  return if o == (0 as u32) { 0xFFFFFFFF as u32 } else { wrapping_sub(o, 1 as u32) & TASK_IDX_MASK };
+}
+fn tlock_wait_since(t: u32) -> u32 { return mmio_read_u32(TL_WAIT_T0 + (((t & TASK_IDX_MASK) as i64) << 2)); }
+
+fn tlock_release(lk: i64) -> i64 {
+  let me: u32 = wrapping_add(current_task_get(), 1 as u32);
+  let c: u32 = dhruva_crit_enter();
+  if mmio_read_u32(lk) == me {
+    let d: u32 = mmio_read_u32(lk + 4);
+    if d <= (1 as u32) {
+      let _ = mmio_write_u32(lk + 4, 0 as u32);
+      let _ = mmio_write_u32(lk, 0 as u32);
+    } else {
+      let _ = mmio_write_u32(lk + 4, d - (1 as u32));
+    }
+  }
+  let _ = dhruva_crit_exit(c);
+  return 0;
+}
+
+// 1 = some task holds it (diagnostics)
+fn tlock_held(lk: i64) -> bool { return mmio_read_u32(lk) != (0 as u32); }

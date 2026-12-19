@@ -1,0 +1,219 @@
+// ===================================================================
+// System health gate for the hardware watchdog (2026-12-18).
+//
+// Until now the timer interrupt fed the hardware watchdog every 500 ms
+// unconditionally, so it only ever caught a dead interrupt path or a dead
+// scheduler. Real HW, 2026-12-18: task_e deadlocked on the USB host mutex
+// it already held, task_wrx and then the shell (`reboot`) blocked behind
+// it -- the board sat hung for good and needed a power cycle, with the
+// watchdog fed the whole time. Now the hardware is fed only while no task
+// is hung. Once a hang is seen the feeding stops for good; the hardware
+// resets the board within its 15 s window.
+//
+// What counts as hung:
+//   1 DEADLOCK   -- a wait-for cycle: task t waits on a lock (scheduler
+//                   mutex or task lock) whose holder, following holders,
+//                   leads back to t. Includes a task waiting on a lock it
+//                   holds itself. Permanent by definition.
+//   2 LOCKUP     -- a task runnable (running or ready) with no progress for
+//                   HEALTH_LOCKUP_MS: it spins without sleeping, or it is
+//                   starved. Progress = it slept, blocked, was seen off the
+//                   CPU, or called watchdog_kick() (a long loop's "alive").
+//   3 HUNG WAIT  -- a task waiting on one lock for HEALTH_WAIT_MS: the
+//                   holder is alive (else 1 or 2) but never lets go.
+//   4 SUPERVISOR -- the checker below has not run for HEALTH_SUP_MS. It is
+//                   the highest-priority task, so only a priority-0 task
+//                   spinning or an interrupt storm can hold it off -- a
+//                   hang in itself.
+// A dead interrupt path / scheduler stops the feeding by itself (the
+// hardware covers it); a panic/FATAL arms a reset and is never fed.
+//
+// Split as Linux's soft-lockup detector (a per-CPU watchdog thread plus an
+// hrtimer that checks the thread ran): task_health, priority 0, examines
+// every task each 500 ms with no time budget; the timer interrupt only
+// checks "no verdict, and task_health ran recently" -- a few loads, so the
+// tick's WCET is unchanged in kind. The verdict and its details go to the
+// persistent BLACKBOX header, so the next boot says why the board reset.
+// ===================================================================
+
+const HEALTH_LOCKUP_MS: i64 = 120000;       // Linux hung_task default
+const HEALTH_WAIT_MS: i64 = 600000;         // a lock wait this long is never legitimate
+const HEALTH_PERIOD_MS: i64 = 500;
+const HEALTH_SUP_MS: i64 = 10000;           // 20 missed supervisor periods
+const HEALTH_NONE: u32 = 0xFFFFFFFF;
+const HEALTH_DEADLOCK: u32 = 1;
+const HEALTH_LOCKUP: u32 = 2;
+const HEALTH_HUNG_WAIT: u32 = 3;
+const HEALTH_SUPERVISOR: u32 = 4;
+
+// +0 armed (scheduler running), +4 verdict kind (0 = healthy), +8 tick
+// task_health last completed a sweep, +12 task, +16 other task (holder),
+// +20 how long (ticks), +24 sweeps done, +28 printed, +32 supervisor limit
+// (ticks, precomputed: the timer interrupt does no division)
+static HEALTH: [u8; 40];
+static HEALTH_PROGRESS: [u8; TASK_TABLE_BYTES];   // per task: tick of its last progress
+
+fn health_arm() -> i64 {
+  let now: u32 = scheduler_get_tick_count();
+  for i from 0 to TASK_SLOTS { let _ = mmio_write_u32(HEALTH_PROGRESS + i * 4, now); }
+  let _ = mmio_write_u32(HEALTH + 8, now);
+  let _ = mmio_write_u32(HEALTH + 32, sched_ms_to_ticks(HEALTH_SUP_MS));
+  return mmio_write_u32(HEALTH, 1 as u32);
+}
+fn health_armed() -> bool { return mmio_read_u32(HEALTH) == (1 as u32); }
+fn health_verdict() -> u32 { return mmio_read_u32(HEALTH + 4); }
+fn health_sweeps() -> u32 { return mmio_read_u32(HEALTH + 24); }
+
+#[inline]
+fn health_progress_mark(t: u32) -> i64 {
+  return mmio_write_u32(HEALTH_PROGRESS + (((t & TASK_IDX_MASK) as i64) << 2), mmio_read_u32(tick_count));
+}
+// a task's own "I am making progress" (watchdog_kick in task context)
+fn health_progress_attest() -> i64 { return health_progress_mark(current_task_get()); }
+
+fn health_task_live(t: u32) -> bool { return (t < TASK_SLOTS_U) && (eff_prio_table_get_at(t) != (255 as u32)); }
+
+// the task t is waiting for (the holder of the lock it waits on), or NONE
+fn health_wait_owner(t: u32) -> u32 {
+  if t >= TASK_SLOTS_U { return HEALTH_NONE; }
+  if sleep_until_table_get_at(t) == SLEEP_BLOCKED {
+    for m from 0 to 4 {   // SCHED_MUTEXES
+      if sched_mutex_is_waiting(m as u32, t) {
+        let o: u32 = mutex_owner_get_at(m as u32);
+        return if o < TASK_SLOTS_U { o } else { HEALTH_NONE };
+      }
+    }
+    return HEALTH_NONE;
+  }
+  return tlock_wait_owner(t);
+}
+
+// tick the current wait of t started at (valid when health_wait_owner(t) != NONE)
+fn health_wait_since(t: u32) -> u32 {
+  if sleep_until_table_get_at(t) == SLEEP_BLOCKED { return mmio_read_u32(sm_slot(mutex_block_start_tick_table, t)); }
+  return tlock_wait_since(t);
+}
+
+// does following holders from t lead back to t (bounded walk)
+fn health_on_cycle(t: u32) -> bool {
+  let o: u32 = health_wait_owner(t);
+  let hit: bool = false;
+  for s from 0 to 16 {
+    if (!hit) && (o != HEALTH_NONE) {
+      if o == t { hit = true; } else { o = health_wait_owner(o); }
+    }
+  }
+  return hit;
+}
+
+fn health_condemn(kind: u32, t: u32, other: u32, ticks: u32) -> i64 {
+  let c: u32 = dhruva_crit_enter();
+  if mmio_read_u32(HEALTH + 4) == (0 as u32) {   // the first verdict stands
+    let _ = mmio_write_u32(HEALTH + 12, t);
+    let _ = mmio_write_u32(HEALTH + 16, other);
+    let _ = mmio_write_u32(HEALTH + 20, ticks);
+    let _ = mmio_write_u32(HEALTH + 4, kind);
+    let _ = hang_record_store(kind, t, other, ticks);
+  }
+  let _ = dhruva_crit_exit(c);
+  return 0;
+}
+
+// examine one task
+fn health_check_task(t: u32, now: u32, me: u32) -> i64 {
+  if (!health_task_live(t)) || (t == me) { return 0; }
+  let su: u32 = sleep_until_table_get_at(t);
+  // task_health runs at priority 0: every other task is off the CPU now
+  let runnable: bool = (su != SLEEP_BLOCKED) && sched_until_ready(su, now);
+  let waits_for: u32 = health_wait_owner(t);
+  if waits_for != HEALTH_NONE {
+    if health_on_cycle(t) {
+      return health_condemn(HEALTH_DEADLOCK, t, waits_for, wrapping_sub(now, health_wait_since(t)));
+    }
+    let w: u32 = wrapping_sub(now, health_wait_since(t));
+    if w >= sched_ms_to_ticks(HEALTH_WAIT_MS) {
+      return health_condemn(HEALTH_HUNG_WAIT, t, waits_for, w);
+    }
+  }
+  if (!runnable) || (t == SCHED_IDLE_TASK) {
+    return health_progress_mark(t);   // off the CPU by its own choice: not stuck
+  }
+  let since: u32 = wrapping_sub(now, mmio_read_u32(HEALTH_PROGRESS + ((t as i64) << 2)));
+  if since >= sched_ms_to_ticks(HEALTH_LOCKUP_MS) {
+    return health_condemn(HEALTH_LOCKUP, t, HEALTH_NONE, since);
+  }
+  return 0;
+}
+
+// The supervisor: priority 0, every HEALTH_PERIOD_MS, examines every task.
+fn task_health() -> i64 {
+  let me: u32 = current_task_get() & TASK_IDX_MASK;
+  while true {
+    if health_armed() && (health_verdict() == (0 as u32)) {
+      let now: u32 = scheduler_get_tick_count();
+      for i from 0 to TASK_SLOTS {
+        if health_verdict() == (0 as u32) { let _ = health_check_task(i as u32, now, me); }
+      }
+      let _ = mmio_write_u32(HEALTH + 24, wrapping_add(health_sweeps(), 1 as u32));
+      let _ = mmio_write_u32(HEALTH + 8, scheduler_get_tick_count());
+    }
+    if health_verdict() != (0 as u32) { let _ = health_report(); }
+    let _ = task_sleep_ms(HEALTH_PERIOD_MS);
+  }
+  return 0;
+}
+
+// Timer interrupt, every 500 ms: true = feed the hardware watchdog. A few
+// loads and compares only (the tick's WCET budget has no headroom).
+fn sys_health_ok() -> bool {
+  if mmio_read_u32(HEALTH) != (1 as u32) { return true; }   // before the scheduler runs
+  if mmio_read_u32(HEALTH + 4) != (0 as u32) { return false; }
+  let now: u32 = mmio_read_u32(tick_count);
+  let age: u32 = wrapping_sub(now, mmio_read_u32(HEALTH + 8));
+  if (age as i32) > (mmio_read_u32(HEALTH + 32) as i32) {
+    let _ = mmio_write_u32(HEALTH + 12, HEALTH_NONE);
+    let _ = mmio_write_u32(HEALTH + 16, HEALTH_NONE);
+    let _ = mmio_write_u32(HEALTH + 20, age);
+    let _ = mmio_write_u32(HEALTH + 4, HEALTH_SUPERVISOR);
+    let _ = hang_record_store(HEALTH_SUPERVISOR, HEALTH_NONE, HEALTH_NONE, age);
+    return false;
+  }
+  return true;
+}
+
+// once, from task_health (a supervisor stall is only in the next boot's record)
+fn health_report() -> i64 {
+  if mmio_read_u32(HEALTH + 28) != (0 as u32) { return 0; }
+  let _ = mmio_write_u32(HEALTH + 28, 1 as u32);
+  let _ = uart_puts("\nWATCHDOG: ");
+  let _ = uart_puts(health_kind_name(health_verdict()));
+  let _ = uart_puts(": task ");
+  let _ = uart_put_i64(mmio_read_u32(HEALTH + 12) as i64);
+  let ho: u32 = mmio_read_u32(HEALTH + 16);
+  if ho != HEALTH_NONE {
+    let _ = uart_puts(" waiting for task ");
+    let _ = uart_put_i64(ho as i64);
+  }
+  let _ = uart_puts(", ");
+  let _ = uart_put_i64(mmio_read_u32(HEALTH + 20) as i64);
+  return uart_puts(" ticks -- watchdog no longer fed, reset within 15 s\n");
+}
+fn health_kind_name(k: u32) -> Str {
+  if k == HEALTH_DEADLOCK { return "DEADLOCK"; }
+  if k == HEALTH_LOCKUP { return "LOCKUP (runnable, no progress for 120 s)"; }
+  if k == HEALTH_HUNG_WAIT { return "HUNG WAIT (one lock for 10 min)"; }
+  if k == HEALTH_SUPERVISOR { return "SUPERVISOR STALLED (task_health did not run for 10 s)"; }
+  return "?";
+}
+
+// `watchdog` shell command
+fn health_print() -> i64 {
+  let _ = uart_puts("watchdog: ");
+  let _ = uart_puts(if !health_armed() { "health gate not armed yet" } else if health_verdict() == (0 as u32) { "healthy -- fed by the timer interrupt" } else { health_kind_name(health_verdict()) });
+  let _ = uart_puts("; ");
+  let _ = uart_put_i64(health_sweeps() as i64);
+  let _ = uart_puts(" sweeps, last ");
+  let _ = uart_put_i64(wrapping_sub(scheduler_get_tick_count(), mmio_read_u32(HEALTH + 8)) as i64);
+  let _ = uart_puts(" ticks ago (deadlock cycle, runnable without progress 120 s, lock wait 10 min, supervisor 10 s)\n");
+  return hang_record_print_prev();
+}
