@@ -144,6 +144,25 @@ fn sp_budget_charge(cur: u32, tick: u32) -> i64 {
   }
   return 0;
 }
+// 2026-12-19: one charge per timer tick, to the task the tick found running.
+// The picker also runs when a task sleeps (sched_sleep_prepare), blocks on a
+// mutex (sched_mutex_block) or is switched by a non-timer interrupt, and
+// every call charged a full tick: a task that sleeps often was billed for
+// time it never used. Real HW: the Bluetooth task, ~10% CPU (measured in us)
+// but ~270 sleeps a second, was charged ~270 of 1000 ticks, ran into its
+// 300-tick budget and was demoted ~once a second -- each demotion a window
+// in which any other task could starve the A2DP stream. Same for run_ticks
+// (`tasks`). Deferred ticks (preemption deferred in SVC) are charged at the
+// next pick, to the same task.
+static SP_CHARGED_TICK: [u8; 4];
+#[inline]
+fn sp_charge_tick(cur: u32, tick_u: u32) -> i64 {
+  if tick_u == mmio_read_u32(SP_CHARGED_TICK) { return 0; }
+  let _ = mmio_write_u32(SP_CHARGED_TICK, tick_u);
+  let _ = mmio_write_u32(sp_addr(task_run_ticks_table, cur),
+                         wrapping_add(sp_word(task_run_ticks_table, cur), 1 as u32));
+  return sp_budget_charge(cur, tick_u);
+}
 // demoted tasks whose window has ended get their priority back (they may
 // not have run since, so the charge path above would not see it).
 // 2026-12-06: two demoted tasks per tick, round robin over the demoted set
@@ -209,9 +228,7 @@ fn sched_pick_next() -> u32 {
 fn sched_pick_o1() -> u32 {
   let tick_u: u32 = mmio_read_u32(tick_count);
   let cur: u32 = mmio_read_u32(current_task) & TASK_IDX_MASK;
-  let _ = mmio_write_u32(sp_addr(task_run_ticks_table, cur),
-                         wrapping_add(sp_word(task_run_ticks_table, cur), 1 as u32));
-  let _ = sp_budget_charge(cur, tick_u);
+  let _ = sp_charge_tick(cur, tick_u);
   let _ = sp_budget_expire(tick_u);
   let _ = rq_timeouts(tick_u);
   let best: u32 = rq_choose(cur, tick_u);
@@ -235,9 +252,7 @@ fn sched_pick_linear() -> u32 {
   let tick_u: u32 = mmio_read_u32(tick_count);
   let tick: i32 = tick_u as i32;
   let cur: u32 = mmio_read_u32(current_task) & TASK_IDX_MASK;   // always < 16; the mask makes it provable
-  let _ = mmio_write_u32(sp_addr(task_run_ticks_table, cur),
-                         wrapping_add(sp_word(task_run_ticks_table, cur), 1 as u32));
-  let _ = sp_budget_charge(cur, tick_u);   // 2026-12-04: CPU budgets
+  let _ = sp_charge_tick(cur, tick_u);   // 2026-12-04: CPU budgets; 2026-12-19: once per tick
   let _ = sp_budget_expire(tick_u);
   let _ = sp_refresh_stale(tick_u);
 

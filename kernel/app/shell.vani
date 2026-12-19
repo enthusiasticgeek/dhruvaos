@@ -1241,6 +1241,8 @@ fn shell_dispatch_su(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 
 // why this project has no real RNG) and its PBKDF2-HMAC-SHA256
 // output. Factored into its own function for the same
 // #[bounded_stack] reason as shell_dispatch_su above.
+static PASSWD_NEW_SALT: [u8; 16];   // 2026-12-19: `passwd` builds salt + hash here, then installs them
+static PASSWD_NEW_HASH: [u8; 32];
 fn shell_dispatch_passwd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   if cmd_end >= line_len {
     let _ = uart_puts("usage: passwd <uid> <new_password>\n");
@@ -1283,14 +1285,9 @@ fn shell_dispatch_passwd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> 
     return 0;
   }
 
-  let slot: i64 = auth_find_slot(uid as u32);
-  if slot < (0 as i64) {
-    slot = auth_find_free_slot();
-    if slot < (0 as i64) {
-      let _ = uart_puts("passwd: user table full\n");
-      return 0;
-    }
-    let _ = auth_set_uid(slot as u32, uid as u32);
+  if (auth_find_slot(uid as u32) < (0 as i64)) && (auth_find_free_slot() < (0 as i64)) {
+    let _ = uart_puts("passwd: user table full\n");
+    return 0;
   }
 
   // Salt only needs to be UNIQUE, not secret -- this project has no
@@ -1302,16 +1299,28 @@ fn shell_dispatch_passwd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> 
   // reset, without claiming this is cryptographically secure
   // randomness -- it explicitly is not.
   // 2026-12-04: a random salt (was a counter + the tick count: predictable)
-  let salt_ptr: mut ref i64 = auth_salt_ptr(slot as u32);
+  // 2026-12-19 (race + latency): salt and hash are built in scratch and
+  // installed in one short step under the password-check lock. They were
+  // written straight into the live entry -- the new salt first, then ~800 ms
+  // of PBKDF2 into the hash -- so a login checked in between (sshd) paired
+  // the new salt with the old hash, failed and counted towards lockout.
+  // The hashing itself runs without the DharaFS lock and ceiling priority
+  // (shell_lock_drop), like `login`: it starved the A2DP sink for 800 ms.
+  let salt_ptr: mut ref i64 = addr_ref(PASSWD_NEW_SALT);
   let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), salt_ptr, 16);
-
-  let hash_ptr: mut ref i64 = auth_hash_ptr(slot as u32);
+  let hash_ptr: mut ref i64 = addr_ref(PASSWD_NEW_HASH);
   // See pbkdf2_auth_iterations's own comment for the real, measured
   // tradeoff behind this iteration count.
+  let dl: bool = shell_lock_drop();
   let _ = pbkdf2_hmac_sha256(pw_buf, pw_len, salt_ptr, 16, pbkdf2_auth_iterations(), hash_ptr);
-
-  let _ = auth_set_fail_count(slot as u32, 0 as u32);
-  let _ = auth_set_lockout_until(slot as u32, 0 as u32);
+  let _ = shell_lock_retake(dl);
+  let slot: i64 = auth_install_password(uid as u32, salt_ptr, hash_ptr);
+  let z: i64 = 0;
+  while z < 32 { let _ = buf_write_byte(hash_ptr, z as u32, 0 as u32); z = z + 1; }
+  if slot < (0 as i64) {
+    let _ = uart_puts("passwd: user table full\n");
+    return 0;
+  }
   let _ = seclog_event(SEC_PASSWD_CHANGE, uid as u32, 0 as u32);
   if authstore_save_passwords() != 0 {
     let _ = uart_puts("ok (RAM only -- not persisted: no device key)\n");

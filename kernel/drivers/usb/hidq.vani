@@ -850,7 +850,7 @@ fn usb_hq_service_body() -> i64 {
         return hq_start(i);
       }
       let _ = btq_commit(sid, got);
-      let _ = bq_w(BQ_PEND, 2);          // woken by usb_hq_service
+      let _ = bq_w(BQ_PEND, if btq_wake_due(sid) { 2 } else { 1 });   // woken by usb_hq_service
       return hq_finish(i, if got == he(i, HE_MPS) { 0 } else { iv_us });
     }
     let _ = hq_deliver(i, got);
@@ -876,7 +876,7 @@ fn usb_hq_service_body() -> i64 {
   if (hi & HI_NAK) != 0 {
     let _ = he_inc(i, HE_NAKS);    // no new report: device idle
     // the end of a chained ACL burst: wake the Bluetooth task once for it
-    if (he(i, HE_STREAM) != 0) && (bq(BQ_PEND) != 0) { let _ = bq_w(BQ_PEND, 2); }
+    if (he(i, HE_STREAM) != 0) && (bq(BQ_PEND) != 0) && btq_wake_due(he(i, HE_STREAM)) { let _ = bq_w(BQ_PEND, 2); }
     return hq_finish(i, iv_us);
   }
   if (hi & HI_DATATGL) != 0 {
@@ -1024,6 +1024,7 @@ const BQ_EV_OFF: i64 = 28;        // bytes of the tail slot already read
 const BQ_ACL_OFF: i64 = 32;
 const BQ_ACL_FULL: i64 = 36;      // 2026-12-18: reads that found the ACL ring full (the poller had stopped; the dongle held data)
 const BQ_ACL_HWM: i64 = 40;       // most ACL slots ever waiting for the task
+const BQ_WANT: i64 = 48;          // 2026-12-19: wake the ACL reader once BQ_BYTES reaches this (0 = every burst); set by the task only
 const BQ_PEND: i64 = 44;          // 2026-12-19: 1 = data committed in a chained run, task not yet woken; 2 = wake it now
 #[inline]
 fn bq(o: i64) -> i64 { return mmio_read_u32(BTQ_ST + o) as i64; }
@@ -1075,6 +1076,22 @@ fn btq_commit(sid: i64, got: i64) -> i64 {
   let _ = mem_barrier_dmb();
   let _ = bq_w(ho, head + 1);
   return bq_w(BQ_BYTES, bq(BQ_BYTES) + got);
+}
+// 2026-12-19: should ACL/event data just committed wake the task now? Events
+// always; ACL once the bytes the task asked for (usb_bt_stream_wake_after:
+// the rest of the L2CAP frame it is reassembling) have arrived, or the ring
+// is three-quarters full. The task's own 20 ms sleep is the fallback.
+#[inline]
+fn btq_wake_due(sid: i64) -> bool {
+  if (sid == 1) || (bq(BQ_WANT) == 0) { return true; }
+  if ((bq(BQ_BYTES) - bq(BQ_WANT)) & 0xFFFFFFFF) < 0x80000000 { return true; }
+  return btq_room(sid) < (BQ_ACL_N / 4);
+}
+// task side: wake me once `bytes` more bytes have arrived (<= 0: every burst)
+fn usb_bt_stream_wake_after(bytes: i64) -> i64 {
+  if bytes <= 0 { return bq_w(BQ_WANT, 0); }
+  let t: i64 = (bq(BQ_BYTES) + bytes) & 0xFFFFFFFF;
+  return bq_w(BQ_WANT, if t == 0 { 1 } else { t });
 }
 fn btq_wake() -> i64 {
   let _ = bq_w(BQ_PEND, 0);
@@ -1137,7 +1154,7 @@ fn usb_hq_bt_start(dev: u32, ev_ep: u32, ev_mps: u32, ev_toggle: u32, acl_ep: u3
   if mmio_read_u32(BTQ_DMA) == (0 as u32) { return 0 - 1; }
   let c: u32 = dhruva_crit_enter();
   let o: i64 = 0;
-  while o < 44 { let _ = bq_w(o, 0); o = o + 4; }
+  while o < 52 { let _ = bq_w(o, 0); o = o + 4; }
   let _ = bq_w(BQ_WAKE, wake as i64);
   // the event (interrupt) endpoint goes through the TT's NON-periodic path,
   // as the polled path always did (the full-speed IN token is the same):
