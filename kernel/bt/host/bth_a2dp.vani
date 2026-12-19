@@ -383,6 +383,7 @@ fn a2_pump_ms(ms: i64) -> i64 {
 // The streaming loop. mode 1 = sink (while our sink streams), 2 = source
 // (real time, `secs` seconds or until `bt stop`), 3 = loopback (source and
 // sink on this host, `pkts` packets, unpaced). Returns 0 or < 0.
+const A2_STREAM_PRIO: u32 = 1;   // priority of a live audio stream (see a2dp_session)
 fn a2dp_session(mode: i64, secs: i64, pkts: i64, hz: i64) -> i64 {
   let enc: [i32; 2048] = [0 as i32; 2048];
   let dec: [i32; 2048] = [0 as i32; 2048];
@@ -420,6 +421,18 @@ fn a2dp_session(mode: i64, secs: i64, pkts: i64, hz: i64) -> i64 {
   let end_us: i64 = secs * 1000000;
   let running: bool = true;
   let last_pump: u32 = last;
+  // 2026-12-19: a live audio stream runs at priority 1 -- above WiFi RX,
+  // sshd, the shell and the WiFi join (priority 3), which it lost to: A/B on
+  // the board with a phone streaming and `wifi join` mid-stream, priority 3
+  // lost 97 media packets (ring full while the join ran) and priority 1 lost
+  // none. The CPU budget (300 ms per second, kernel_main) still caps the
+  // task, so the rest of the system -- kernel updates included -- keeps at
+  // least 70% of the CPU. Restored when the stream ends. Not for the
+  // unpaced loopback test (mode 3).
+  let me: u32 = current_task_get();
+  let base0: u32 = base_prio_table_get_at(me);
+  let rt: bool = (mode <= 2) && (base0 > A2_STREAM_PRIO);
+  if rt { let _ = sched_set_base_prio(me, A2_STREAM_PRIO); }
   while running {
     let now: u32 = timer_now_us();
     elapsed_us = elapsed_us + (wrapping_sub(now, last) as i64);
@@ -469,6 +482,7 @@ fn a2dp_session(mode: i64, secs: i64, pkts: i64, hz: i64) -> i64 {
       }
     }
   }
+  if rt { let _ = sched_set_base_prio(me, base0); }
   if mode == 3 { let _ = a2_pump_ms(50); let _ = a2_drain(mut ref dec, mut ref frame, mut ref out); }
   return 0;
 }
