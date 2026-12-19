@@ -7,15 +7,52 @@ self-test + `phase4_milestone.py` battery, `heap_stress.py`/
 `power_yank.py`, commit). S/M/L/XL below is sized against that unit,
 not calendar time.
 
-## Current status — 2026-11-27 (read this first; supersedes older notes below where they conflict)
+## Scope line for the Pi 1B — 2026-12-19 (read this first)
+
+Target: low-cost DIY hardware ($20-$100) for startups. Limited scope, robust.
+Everything already tested STAYS (no deletions); a product build may leave
+subsystems out through the CONFIG_* flags, the code and its tests remain.
+
+**In scope (Pi 1B):** SD card storage (DharaFS), USB host, WiFi, Bluetooth LE +
+classic (A2DP and the other profiles), UART, GPIO, wired Ethernet (LAN9512,
+kept: tested, and the QEMU network tests run over CDC-ECM), HDMI console (kept,
+tested; optional in a product build), signed kernel updates over UART and
+network, SSH / TLS / MQTT / NTP.
+
+**Remaining work, in order:**
+- [ ] WiFi setup over Bluetooth: a GATT service taking the SSID and passphrase,
+      only over a bonded, encrypted link; stored encrypted in the critical
+      config store; triggers a join. (Headless setup without UART.)
+- [ ] WiFi access point mode (hotspot: beacons, open/WPA2-PSK authenticator,
+      DHCP server), then concurrent station + access point if the RTL8188CU
+      allows it (same channel as the upstream AP).
+- [ ] Security audit of the rest: tlsd, MQTT, SCP, USB descriptors (malicious
+      device), DharaFS metadata (tampered card); parser fuzzing under QEMU.
+- [ ] SENTINEL early-boot halt (QEMU, below): soak the candidate fix.
+- [ ] Flight recorder on watchdog reset; real-time regression thresholds in CI.
+- [ ] Product build profile: no demo tasks / test commands (kept in the QEMU
+      profile).
+
+**Out of scope for the Pi 1B (future list, not started):**
+- Pi Zero W / Zero 2 W (no board yet): onboard CYW43438/CYW43436 radios --
+  WiFi over SDIO, Bluetooth HCI over UART (the host stack carries over).
+  Certified radio modules: the better base for a commercial product.
+- DharaFS on raw NAND / SPI flash (new external chip driver).
+- Pi 4/5 (XHCI, EMMC2, GENET, RNG200).
+- Languages/locales plan below (large; little value on headless boards):
+  shelved -- UTF-8 passes through the console unchanged.
+- Already out: MIPI CSI-2 camera, MJPEG video (below).
+
+## Current status — 2026-11-27 (supersedes older notes below where they conflict)
 
 **Pi 1B (real hardware available — priority):**
 (2026-12-18: the open work is now tracked in the checkbox list under "Isolation + memory
  expansion" below, docs/HARD_REALTIME_PLAN.md (steps 1-6 done) and docs/A2DP_PLAN.md.)
 (2026-12-19, goal: as close to a real RTOS as possible, keep tested features, kernel update
  always available:
- - [ ] A2DP gaps during `wifi join` (0.4%): measure with `bt gaps` + `budget`, A/B with
-       `prio 14 1`; then a real-time class for the audio path (docs/USB_NET_ARCHITECTURE.md 5)
+ - [x] A2DP gaps during `wifi join`: A/B on the board -- priority 3 lost 97 packets, priority 1
+       none; live streams now run at priority 1 under their CPU budget (145722c). Also fixed:
+       login PBKDF2 under the shell ceiling (92b0f06), budgets charged per pick not per tick
  - [x] timer_tick_dispatch #[wcet] "zero headroom" (estimate == budget): measured on the
        board 12-19 (`diagnose`): avg 12 us, worst 40 us vs the 136836-cycle bound (~195 us at
        700 MHz) -- real margin ~80%. The equality is only the static gate: anything added to
