@@ -996,6 +996,22 @@ fn wifi_link_get_mac(out_buf: mut ref i64) -> i64 {
   return 0;
 }
 
+// 2026-12-19 (race): the USB hotplug code clears the radio's "present" flag
+// when the dongle detaches or re-attaches (usb_hotplug_clear_device_at_addr);
+// only wifi_radio_bind sets it again, and every join binds after taking the
+// link down. So "link up but radio not present" means the association
+// outlived its chip: the link used to stay up, sending keepalives and data
+// to a chip mid re-enumeration and firmware upload, until the AP timed out.
+// Take it down now (reason 4); the automatic re-join binds the new chip.
+// Called by task_e after each hotplug pass and by the data path.
+fn wifi_radio_lost() -> bool {
+  if wifi_link_is_up() != 1 { return false; }
+  if wifi_radio_get_present() == (1 as u32) { return false; }
+  let _ = uart_puts("wifi: the WiFi dongle detached or re-attached -- dropping the association\n");
+  let _ = wifi_link_down(4);
+  return true;
+}
+
 fn wifi_link_down(reason: i64) -> i64 {
   let _ = wifi_rxq_release();   // channel 0 owns bulk-IN again (join, re-sync)
   let st: mut ref i64 = wifi_link_state_scratch_get();
@@ -1395,6 +1411,7 @@ fn wifi_link_parse_mpdu(link: mut ref i64, frame: mut ref i64, frame_len: i64, e
 fn wifi_link_send_eth(eth: mut ref i64, eth_len: i64) -> i64 {
   let link: mut ref i64 = wifi_link_state_scratch_get();
   let frame: mut ref i64 = wifi_link_tx_frame_scratch_get();
+  if wifi_radio_lost() { return 0 - 1; }
   let seq: i64 = buf_read_u16_le(link, WIFI_LINK_TX_SEQ_OFF) as i64;
   let pw0: u32 = timer_now_us();
   let mpdu_len: i64 = wifi_link_build_mpdu(link, eth, eth_len, frame);   // 802.11 header + software CCMP
@@ -1702,6 +1719,7 @@ fn wifi_rxdiag_classify(link: mut ref i64, frame: mut ref i64, frame_len: i64, e
 fn wifi_link_recv_eth(out_buf: mut ref i64, max_len: i64) -> i64 {
   let link: mut ref i64 = wifi_link_state_scratch_get();
   let frame: mut ref i64 = wifi_link_rx_frame_scratch_get();
+  if wifi_radio_lost() { return 0 - 1; }
   let rx_len: i64 = wifi_radio_rx_frame(wifi_radio_get_devaddr(), wifi_radio_get_mps_in(), frame);
   if rx_len < 0 { return 0 - 1; }
   let eth_len: i64 = wifi_link_parse_mpdu(link, frame, rx_len, out_buf, max_len);
@@ -2054,10 +2072,7 @@ fn wifi_real_join_body() -> i64 {
   // idempotent no-op otherwise); if it wasn't, this is the one spec-
   // defined fix that doesn't depend on figuring out how it drifted.
   let wifi_out_epaddr: u32 = usb_wifi_get_bulk_out_epaddr();
-  let tch: bool = usb_hc_hold();
-  let _ = usb_build_clear_halt_setup(wifi_out_epaddr);
-  let clear_halt_status: i64 = usb_control_no_data(devaddr, mps_out);
-  let _ = usb_hc_release(tch);
+  let clear_halt_status: i64 = usb_clear_halt(devaddr, mps_out, wifi_out_epaddr);
   let _ = usb_wifi_set_out_toggle(0 as u32);
   let _ = uart_puts("wifi join DIAG: pre-join CLEAR_FEATURE(ENDPOINT_HALT) on bulk-OUT ep, status=");
   let _ = uart_put_hex32(clear_halt_status as u32);
@@ -2068,10 +2083,7 @@ fn wifi_real_join_body() -> i64 {
   // and TX still worked -- the signature of an IN data-toggle desync, where
   // the host discards every packet as a retransmission. Re-sync both ends.
   let wifi_in_epaddr: u32 = usb_wifi_get_bulk_in_epaddr();
-  let tci: bool = usb_hc_hold();
-  let _ = usb_build_clear_halt_setup(wifi_in_epaddr | (0x80 as u32));
-  let clear_in_status: i64 = usb_control_no_data(devaddr, mps_out);
-  let _ = usb_hc_release(tci);
+  let clear_in_status: i64 = usb_clear_halt(devaddr, mps_out, wifi_in_epaddr | (0x80 as u32));
   let _ = usb_wifi_set_in_toggle(0 as u32);
   let _ = uart_puts("wifi join DIAG: pre-join CLEAR_FEATURE(ENDPOINT_HALT) on bulk-IN ep, status=");
   let _ = uart_put_hex32(clear_in_status as u32);

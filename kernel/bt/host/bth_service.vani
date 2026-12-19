@@ -156,6 +156,7 @@ fn bles_bring_up() -> i64 {
   let _ = btc_lock();
   let r: i64 = bth_init(BTH_TP_USB);
   let _ = btc_unlock();
+  if r == (0 - 9) { return 0 - 9; }                                  // dongle firmware restarting (bth_vendor_restart)
   if r != 0 { return 0 - 2; }
   let _ = bth_bonds_boot();
   let _ = bsm_gs(BSM_IOCAP, 3 as u32);                               // Just Works
@@ -189,12 +190,30 @@ fn bles_pass() -> i64 {
     if bles_get(BLES_UP) == (1 as u32) { let _ = bles_shut_down(); }
     return 200;
   }
+  // 2026-12-19: the dongle sent corrupted packets (or `bt reset`): take the
+  // host down; the bring-up below restarts the dongle's firmware
+  if (bles_get(BLES_UP) == (1 as u32)) && bth_usb_restart_wanted() {
+    if bth_usb_restart_begin() {
+      let _ = uart_puts("bt: restarting the Bluetooth dongle (corrupted USB packets or `bt reset`) -- links drop, phones reconnect\n");
+      let _ = bles_shut_down();
+    }
+  }
   if bles_get(BLES_UP) == (0 as u32) {
     if usb_probe0_pending_get() == (1 as u32) { return 500; }        // boot: the USB devices are not enumerated yet
+    if !bth_vendor_restart_settled() { return 500; }                 // the dongle is re-attaching after a firmware restart
     let r: i64 = bles_bring_up();
+    if r == (0 - 9) { return 500; }
     if r != 0 {
       let f: u32 = bles_get(BLES_FAILS) + (1 as u32);
       let _ = bles_set(BLES_FAILS, f);
+      // 2026-12-19: a dongle that is there but does not answer: re-enumerate
+      // it (port reset puts both ends' data toggles back to DATA0), every
+      // 2nd failure
+      if (r == (0 - 2)) && ((f % (2 as u32)) == (0 as u32)) {
+        let _ = uart_puts("ble service: the Bluetooth dongle does not answer -- re-enumerating it\n");
+        let _ = bth_usb_reenumerate();
+        return 500;
+      }
       if f == (1 as u32) {
         let _ = uart_puts("ble service: not started (");
         let _ = uart_puts(if r == (0 - 1) { "no USB Bluetooth dongle" } else { "host init failed" });

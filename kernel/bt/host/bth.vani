@@ -255,6 +255,99 @@ static BTH_USB_ACL: [u8; 344];     // +0 held, +8 data (<= 4 + 264 + one packet)
 static BTH_USB_PKT: [u8; 64];
 static BTH_USB_ERR: [u8; 8];        // +0 desynchronised streams reset, +4 last "dongle stuck" hint (us)
 static BTH_USB_SKIP: [u8; 8];       // bytes still to discard: +0 events, +4 ACL
+// 2026-12-19: dongle recovery without a replug. The BCM20702 stuck state
+// (each ACL USB transfer carries the PREVIOUS packet's length, see below)
+// survives USB port resets and board reboots; restarting the controller
+// firmware (bth_vendor_restart) is the software equivalent of a power
+// cycle. Corruption is scored: an impossible ACL header 2, a short USB
+// packet that ends inside an HCI packet 1 (a transfer always ends at a
+// packet boundary on a healthy controller); 3 within 10 s asks the
+// service task to restart the dongle. At most 3 automatic restarts per
+// 10 minutes, so a dongle that is really broken cannot keep audio down.
+static BTH_RECOV: [u8; 48];   // +0 score, +4 window start us, +8 request, +12 restarts, +16 restart-window start us, +20 restarts in window, +24 short-packet mismatches, +28 firmware restart (0 none, 1 waiting for re-attach, 2 done), +32 attach count at restart, +36 restart time us, +40 attach count last seen, +44 when it last changed
+fn bth_rc(o: i64) -> u32 { return mmio_read_u32(BTH_RECOV + o); }
+fn bth_rc_set(o: i64, v: u32) -> i64 { return mmio_write_u32(BTH_RECOV + o, v); }
+fn bth_usb_trouble(score: u32) -> i64 {
+  let now: u32 = timer_now_us();
+  if wrapping_sub(now, bth_rc(4)) > (10000000 as u32) { let _ = bth_rc_set(0, 0 as u32); let _ = bth_rc_set(4, now); }
+  let s: u32 = bth_rc(0) + score;
+  let _ = bth_rc_set(0, s);
+  if s >= (3 as u32) { let _ = bth_rc_set(8, 1 as u32); }
+  return 0;
+}
+fn bth_usb_restart_request() -> i64 { return bth_rc_set(8, 2 as u32); }        // 2 = asked for (`bt reset`): not rate limited
+fn bth_usb_restart_wanted() -> bool { return bth_rc(8) != (0 as u32); }
+// called by the service task before it restarts the host; false = refused (rate limit)
+fn bth_usb_restart_begin() -> bool {
+  let forced: bool = bth_rc(8) == (2 as u32);
+  let _ = bth_rc_set(8, 0 as u32);
+  let _ = bth_rc_set(0, 0 as u32);
+  let now: u32 = timer_now_us();
+  if wrapping_sub(now, bth_rc(16)) > (600000000 as u32) { let _ = bth_rc_set(16, now); let _ = bth_rc_set(20, 0 as u32); }
+  if (!forced) && (bth_rc(20) >= (3 as u32)) {
+    let _ = uart_puts("bt: the dongle keeps sending corrupted packets after 3 restarts in 10 minutes -- not restarting again (`bt reset` forces one)\n");
+    return false;
+  }
+  let _ = bth_rc_set(20, bth_rc(20) + (1 as u32));
+  let _ = bth_rc_set(12, bth_rc(12) + (1 as u32));
+  return true;
+}
+static BTH_VPARAM: [u8; 4];
+// Restarts a Broadcom controller's firmware: Launch_RAM (vendor opcode
+// 0xFC4E) at address 0xFFFFFFFF, what Linux btbcm sends after a patch
+// download to boot the controller again. Board, 2026-12-19: the BCM20702
+// then drops off USB and re-attaches -- a real replug, which is what
+// clears its stuck state -- and the USB hotplug poll re-enumerates it.
+// So this only starts the restart: returns 2 (bring the host up once the
+// dongle is back, bth_vendor_restart_settled), 0 nothing to do (another
+// vendor, or the controller was just restarted).
+fn bth_vendor_restart() -> i64 {
+  if bth_rc(28) != (0 as u32) { let _ = bth_rc_set(28, 0 as u32); return 0; }   // fresh from a restart
+  if bth_cmd0(0x1001 as u32) != (0 as u32) { return 0; }                 // Read_Local_Version_Information
+  if bth_get(BS_CMD_RLEN) < (8 as u32) { return 0; }
+  if buf_read_u16_le(bth_cmd_ret(), 4) != (0x000F as u32) { return 0; }  // manufacturer: Broadcom
+  let p: mut ref i64 = addr_ref(BTH_VPARAM);
+  let _ = mmio_write_u32(BTH_VPARAM, 0xFFFFFFFF as u32);
+  let _ = bth_wait_reattach_arm();
+  let ls: u32 = bth_cmd(0xFC4E as u32, p, 4);
+  let _ = bth_usb_reset_streams();
+  let _ = uart_puts("bth: Broadcom controller firmware restarting (Launch_RAM status 0x");
+  let _ = uart_put_hex32(ls);
+  let _ = uart_puts(") -- the dongle re-attaches over USB, host up after that\n");
+  return 2;
+}
+// false while a restarted dongle has not re-attached yet (at most 30 s:
+// a controller that restarts without leaving USB carries on after that)
+// (the dongle is re-enumerated: the host comes up once that has finished
+// -- 3 s without another claim -- never while the enumeration still talks
+// to the controller: two owners of the endpoints put the data toggles out
+// of step and the controller looked dead, board 2026-12-19)
+fn bth_wait_reattach_arm() -> i64 {
+  let c: u32 = usb_bt_attach_count();
+  let _ = bth_rc_set(32, c);
+  let _ = bth_rc_set(40, c);
+  let _ = bth_rc_set(36, timer_now_us());
+  let _ = bth_rc_set(44, timer_now_us());
+  return bth_rc_set(28, 1 as u32);
+}
+// the dongle stopped answering: re-enumerate it (port reset), then the host
+fn bth_usb_reenumerate() -> i64 {
+  let _ = bth_wait_reattach_arm();
+  return usb_bt_reenumerate_request();
+}
+fn bth_vendor_restart_settled() -> bool {
+  if bth_rc(28) != (1 as u32) { return true; }
+  let c: u32 = usb_bt_attach_count();
+  let now: u32 = timer_now_us();
+  if c != bth_rc(40) { let _ = bth_rc_set(40, c); let _ = bth_rc_set(44, now); }
+  if (usb_bt_get_kind() != (0 as u32)) && (c != bth_rc(32)) && (wrapping_sub(now, bth_rc(44)) > (3000000 as u32)) { let _ = bth_rc_set(28, 2 as u32); return true; }
+  if wrapping_sub(timer_now_us(), bth_rc(36)) > (30000000 as u32) {
+    let _ = uart_puts("bth: the dongle did not re-attach within 30 s of its firmware restart -- carrying on\n");
+    let _ = bth_rc_set(28, 2 as u32);
+    return true;
+  }
+  return false;
+}
 fn bth_usb_reset_streams() -> i64 {
   let _ = mmio_write_u32(BTH_USB_SKIP, 0 as u32);
   let _ = mmio_write_u32(BTH_USB_SKIP + 4, 0 as u32);
@@ -315,7 +408,7 @@ fn bth_usb_next(ev: bool, out: mut ref i64) -> i64 {
           let _ = mmio_write_u32(BTH_USB_ERR + 4, timer_now_us());
           let _ = uart_puts("bth: if Bluetooth pairing keeps failing or crawling, the dongle is stuck -- unplug and replug it (or power-cycle the board)\n");
         }
-        if bogus { let _ = mmio_write_u32(base, 0 as u32); return 0; }
+        if bogus { let _ = bth_usb_trouble(2 as u32); let _ = mmio_write_u32(base, 0 as u32); return 0; }
         let _ = mmio_write_u32(skip_at, need as u32);
       } else if held >= need {
         let i: i64 = 0;
@@ -338,6 +431,17 @@ fn bth_usb_next(ev: bool, out: mut ref i64) -> i64 {
     let k: i64 = 0;
     while k < r { let _ = buf_write_byte(d, (held + k) as u32, buf_read_byte(pk, k as u32)); k = k + 1; }
     let _ = mmio_write_u32(base, (held + r) as u32);
+    // a short USB packet ends the transfer, and a healthy controller ends
+    // each transfer at an HCI packet boundary: one that stops inside a
+    // packet is the stuck-dongle signature (counted, scored)
+    if (!ev) && (r < m) && (mmio_read_u32(skip_at) == (0 as u32)) {
+      let nh: i64 = held + r;
+      let want: i64 = if nh >= hdr { hdr + (buf_read_u16_le(d, 2) as i64) } else { nh + 1 };
+      if want > nh {
+        let _ = bth_rc_set(24, bth_rc(24) + (1 as u32));
+        let _ = bth_usb_trouble(1 as u32);
+      }
+    }
     tries = tries + 1;
   }
   return 0;
@@ -766,6 +870,12 @@ fn bth_init(tp: u32) -> i64 {
   while i < BTH_MAX_CONN { let _ = bth_cset(i, BC_USED, 0 as u32); i = i + 1; }
   if tp == BTH_TP_VIRT { let _ = vctl_reset_state(); }
   if bth_cmd0(0x0C03 as u32) != (0 as u32) { return 0 - 1; }              // Reset
+  // 2026-12-19: HCI Reset does not clear the dongle's stuck USB state and
+  // the dongle stays powered across board reboots: restart its firmware
+  // at every host bring-up (Broadcom only; ~0.3 s)
+  if tp == BTH_TP_USB { if bth_vendor_restart() == 2 { return 0 - 9; } }   // -9: restarting, try again once it is back
+  let _ = bth_rc_set(8, 0 as u32);                                         // a fresh controller: no restart pending
+  let _ = bth_rc_set(0, 0 as u32);
   // event mask: everything we handle, plus LE meta
   let em: mut ref i64 = addr_ref(BTH_TXPKT + 200);
   let j: i64 = 0;
@@ -873,6 +983,10 @@ fn bth_status_print() -> i64 {
   let _ = uart_put_i64(bth_stash_drops() as i64);
   let _ = uart_puts(" usb_resync=");
   let _ = uart_put_i64(mmio_read_u32(BTH_USB_ERR) as i64);
+  let _ = uart_puts(" short_mid_packet=");
+  let _ = uart_put_i64(bth_rc(24) as i64);
+  let _ = uart_puts(" dongle_restarts=");
+  let _ = uart_put_i64(bth_rc(12) as i64);
   if usb_bt_stream_on() {
     let _ = uart_puts("\nbth: usb poller bytes=");
     let _ = uart_put_i64(usb_bt_stream_stat(0));

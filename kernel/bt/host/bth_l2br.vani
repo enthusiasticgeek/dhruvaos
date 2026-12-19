@@ -37,6 +37,29 @@ const L2B_OUR_MTU: u32 = 672;     // = BTH_L2_RX_MAX - 4
 static L2B_ST: [u8; 16];          // +0 next local cid, +4 ident, +8 signalling frames received, +12 rejects sent
 static L2B_TX: [u8; 64];
 
+// 2026-12-19: `bt trace on|off` -- one line per classic L2CAP signalling
+// command and per SDP / AVDTP PDU, both ways (off by default: UART time)
+static L2B_TRACE: [u8; 4];
+fn l2br_trace_on() -> bool { return mmio_read_u32(L2B_TRACE) == (1 as u32); }
+fn l2br_trace_set(on: bool) -> i64 { return mmio_write_u32(L2B_TRACE, if on { 1 as u32 } else { 0 as u32 }); }
+fn l2br_tr(what: Str, a: u32, b: u32, c: u32) -> i64 {
+  if !l2br_trace_on() { return 0; }
+  let _ = uart_puts("bt trace: ");
+  return l2br_tr_tail(what, a, b, c);
+}
+fn l2br_tr_tail(what: Str, a: u32, b: u32, c: u32) -> i64 {
+  let _ = uart_puts(what);
+  let _ = uart_puts(" 0x");
+  let _ = uart_put_hex32(a);
+  let _ = uart_puts(" 0x");
+  let _ = uart_put_hex32(b);
+  let _ = uart_puts(" 0x");
+  let _ = uart_put_hex32(c);
+  return uart_puts("\n");
+}
+fn l2br_purpose_name(p: u32) -> Str {
+  return if p == L2P_SDP_SRV { "sdp-server" } else { if p == L2P_SDP_CLI { "sdp-client" } else { if p == L2P_AV_SIG { "avdtp-sig" } else { if p == L2P_AV_MEDIA { "avdtp-media" } else { "?" } } } };
+}
 fn lc_base(ch: i64) -> i64 { return L2B_CH + ch * L2B_SZ; }
 fn lc_get(ch: i64, o: i64) -> u32 { return mmio_read_u32(lc_base(ch) + o); }
 fn lc_set(ch: i64, o: i64, v: u32) -> i64 { return mmio_write_u32(lc_base(ch) + o, v); }
@@ -104,6 +127,7 @@ fn l2br_sig_send(ci: i64, code: u32, ident: u32, dlen: i64) -> i64 {
   let _ = buf_write_byte(t, 0 as u32, code);
   let _ = buf_write_byte(t, 1 as u32, ident);
   let _ = buf_write_u16_le(t, 2, dlen as u32);
+  let _ = l2br_tr("tx sig code/ident/word4", code, ident, if dlen >= 6 { buf_read_u16_le(t, 8) } else { if dlen >= 2 { buf_read_u16_le(t, 4) } else { 0 as u32 } });
   return bth_l2_send(ci, 0x0001 as u32, t, 0, 4 + dlen);
 }
 fn l2br_send_config_req(ch: i64) -> i64 {
@@ -302,7 +326,8 @@ fn l2br_rx(ci: i64, cid: u32, f: mut ref i64, off: i64, n: i64) -> i64 {
       let code: u32 = buf_read_byte(f, (off + o) as u32);
       let ident: u32 = buf_read_byte(f, (off + o + 1) as u32);
       let dlen: i64 = buf_read_u16_le(f, off + o + 2) as i64;
-      if o + 4 + dlen > n { return 0; }                            // truncated command: drop the rest
+      if o + 4 + dlen > n { let _ = l2br_tr("rx sig TRUNCATED code/dlen/n", code, dlen as u32, n as u32); return 0; }   // truncated command: drop the rest
+      let _ = l2br_tr("rx sig code/ident/word0", code, ident, if dlen >= 2 { buf_read_u16_le(f, off + o + 4) } else { 0 as u32 });
       let _ = l2br_sig_one(ci, f, off + o, code, ident, dlen);
       o = o + 4 + dlen;
     }
@@ -310,8 +335,9 @@ fn l2br_rx(ci: i64, cid: u32, f: mut ref i64, off: i64, n: i64) -> i64 {
   }
   if cid < (0x40 as u32) { return 0; }
   let ch: i64 = l2br_find_lcid(ci, cid);
-  if (ch < 0) || (lc_get(ch, LC_STATE) != (3 as u32)) { return 0; }
+  if (ch < 0) || (lc_get(ch, LC_STATE) != (3 as u32)) { let _ = l2br_tr("rx DROPPED cid/channel/state", cid, ch as u32, if ch >= 0 { lc_get(ch, LC_STATE) } else { 0 as u32 }); return 0; }
   let p: u32 = lc_get(ch, LC_PURPOSE);
+  if (p != L2P_AV_MEDIA) && l2br_trace_on() { let _ = uart_puts("bt trace: rx "); let _ = uart_puts(l2br_purpose_name(p)); let _ = l2br_tr_tail(" n/b0/b1", n as u32, if n > 0 { buf_read_byte(f, off as u32) } else { 0 as u32 }, if n > 1 { buf_read_byte(f, (off + 1) as u32) } else { 0 as u32 }); }
   if p == L2P_SDP_SRV { return sdp_server_rx(ch, f, off, n); }
   if p == L2P_SDP_CLI { return sdp_client_rx(ch, f, off, n); }
   if p == L2P_AV_SIG { return avdtp_sig_rx(ch, f, off, n); }
@@ -322,7 +348,9 @@ fn l2br_rx(ci: i64, cid: u32, f: mut ref i64, off: i64, n: i64) -> i64 {
 // sends one SDU on an open channel (<= the peer's MTU and our frame size)
 fn l2br_send(ch: i64, buf: mut ref i64, off: i64, n: i64) -> i64 {
   if !l2br_open(ch) { return 0 - 1; }
-  if (n > l2br_ch_rmtu(ch)) || (n + 4 > BTH_L2_MAX) { return 0 - 2; }
+  if (n > l2br_ch_rmtu(ch)) || (n + 4 > BTH_L2_MAX) { let _ = l2br_tr("tx REFUSED (size) n/rmtu/max", n as u32, l2br_ch_rmtu(ch) as u32, BTH_L2_MAX as u32); return 0 - 2; }
+  let tp: u32 = lc_get(ch, LC_PURPOSE);
+  if (tp != L2P_AV_MEDIA) && l2br_trace_on() { let _ = uart_puts("bt trace: tx "); let _ = uart_puts(l2br_purpose_name(tp)); let _ = l2br_tr_tail(" n/b0/b1", n as u32, if n > 0 { buf_read_byte(buf, off as u32) } else { 0 as u32 }, if n > 1 { buf_read_byte(buf, (off + 1) as u32) } else { 0 as u32 }); }
   return bth_l2_send(l2br_ch_ci(ch), lc_get(ch, LC_RCID), buf, off, n);
 }
 

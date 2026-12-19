@@ -3912,11 +3912,13 @@ fn dwc2_fetch_and_set_configuration(devaddr: u32, mps: u32, config_index: u32, i
     let _ = uart_puts("\n");
   }
   if (found_cdc_control == 1) && (found_net_bulk_eps == 1) {
-    let _ = usb_net_set_kind(1 as u32);
+    // 2026-12-19 (race): kind is what other tasks test before using the
+    // device, so it is published last, after the state it guards.
     let _ = usb_net_set_devaddr(devaddr);
     let _ = usb_net_set_cdc_data_iface_num((cdc_data_iface_target as u32));
     let _ = usb_net_set_in_toggle(0 as u32);
     let _ = usb_net_set_out_toggle(0 as u32);
+    let _ = usb_net_set_kind(1 as u32);
     let _ = uart_puts("USB: CDC-ECM interface detected, data_iface=");
     let _ = uart_put_hex32(cdc_data_iface_target as u32);
     let _ = uart_puts(" bulk_in_ep=");
@@ -3930,10 +3932,10 @@ fn dwc2_fetch_and_set_configuration(devaddr: u32, mps: u32, config_index: u32, i
     let _ = uart_puts("\n");
   }
   if (is_lan9512 == (1 as u32)) && (found_net_bulk_eps == 1) {
-    let _ = usb_net_set_kind(2 as u32);
     let _ = usb_net_set_devaddr(devaddr);
     let _ = usb_net_set_in_toggle(0 as u32);
     let _ = usb_net_set_out_toggle(0 as u32);
+    let _ = usb_net_set_kind(2 as u32);   // last: see the CDC-ECM claim above
     let _ = uart_puts("USB: LAN9512 Ethernet function detected, bulk_in_ep=");
     let _ = uart_put_hex32(usb_net_get_bulk_in_epaddr());
     let _ = uart_puts(" mps=");
@@ -3945,11 +3947,13 @@ fn dwc2_fetch_and_set_configuration(devaddr: u32, mps: u32, config_index: u32, i
     let _ = uart_puts("\n");
   }
   if (found_bt == 1) && (found_bt_bulk_eps == 1) && (found_bt_intr_ep == 1) {
-    let _ = usb_bt_set_kind(1 as u32);
     let _ = usb_bt_set_devaddr(devaddr);
     let _ = usb_bt_set_bulk_in_toggle(0 as u32);
     let _ = usb_bt_set_bulk_out_toggle(0 as u32);
     let _ = usb_bt_set_intr_in_toggle(0 as u32);
+    // last (also bumps the attach count the Bluetooth host watches): a host
+    // that sees the dongle must see its new address and DATA0 toggles
+    let _ = usb_bt_set_kind(1 as u32);
     let _ = uart_puts("USB: Bluetooth HCI interface detected, bulk_in_ep=");
     let _ = uart_put_hex32(usb_bt_get_bulk_in_epaddr());
     let _ = uart_puts(" mps=");
@@ -3965,8 +3969,8 @@ fn dwc2_fetch_and_set_configuration(devaddr: u32, mps: u32, config_index: u32, i
     let _ = uart_puts("\n");
   }
   if (found_hid_kind != 0) && (found_hid_intr_ep == 1) {
-    let _ = usb_hid_set_kind(found_hid_kind as u32);
     let _ = usb_hid_set_intr_in_toggle(0 as u32);
+    let _ = usb_hid_set_kind(found_hid_kind as u32);   // last: see the CDC-ECM claim
     let _ = uart_puts("USB: HID ");
     if found_hid_kind == 1 {
       let _ = uart_puts("keyboard");
@@ -6513,7 +6517,21 @@ fn usb_hotplug_clear_device_at_addr(addr: u32) -> i64 {
     let _ = uart_puts("\n");
   }
   if (usb_wifi_get_kind() != (0 as u32)) && (usb_wifi_get_devaddr() == addr) {
+    // 2026-12-19 (race): the WiFi receive queue polls the dongle on its own
+    // host channel from the USB interrupt. Left running, it kept issuing
+    // IN transfers to this address with a stale data toggle while the
+    // re-enumeration below reset the port and re-uploaded the firmware to
+    // the device at the same address -- the WiFi twin of the Bluetooth
+    // toggle race. Stop it first; a re-attached chip starts at DATA0.
+    if (usb_rxq_on_get() == (1 as u32)) && (rt_r(V_RXQ_DEV) == addr) {
+      let _ = usb_rxq_stop();
+    }
+    let _ = usb_wifi_set_in_toggle(0 as u32);
+    let _ = usb_wifi_set_out_toggle(0 as u32);
     let _ = usb_wifi_set_kind(0 as u32);
+    // present = 0 tells the WiFi link layer its radio is gone: it drops the
+    // association (keys, channel and firmware state died with the chip) and
+    // the automatic re-join binds the re-enumerated chip (wifi_radio_lost).
     let _ = wifi_radio_set_present(0 as u32);
     let _ = uart_puts("USB hotplug: WiFi dongle disconnected, addr=");
     let _ = uart_put_hex32(addr);
@@ -6583,6 +6601,25 @@ fn usb_hotplug_replug(hub_addr: u32, hub_mps: u32, port: u32, addr: u32, idx: i6
   return 0;
 }
 
+// 2026-12-19: the Bluetooth host asks for its dongle to be re-enumerated
+// (port reset + enumeration, as a replug) when the dongle stops answering
+// -- e.g. the IN data toggles fell out of step. Served by the next hotplug
+// pass (task_e), so the hub is only touched from one task.
+static USB_BT_REENUM: [u8; 4];
+fn usb_bt_reenumerate_request() -> i64 { return mmio_write_u32(USB_BT_REENUM, 1 as u32); }
+fn usb_bt_reenumerate_serve(hub_addr: u32, hub_mps: u32) -> i64 {
+  if mmio_read_u32(USB_BT_REENUM) == (0 as u32) { return 0; }
+  let _ = mmio_write_u32(USB_BT_REENUM, 0 as u32);
+  if usb_bt_get_kind() == (0 as u32) { return 0; }
+  let a: u32 = usb_bt_get_devaddr();
+  let idx: i64 = if a == dwc2_downstream_addr() { 1 } else { if a == dwc2_downstream_addr2() { 2 } else { if a == dwc2_downstream_addr3() { 3 } else { 0 } } };
+  if idx == 0 { return 0; }
+  let port: u32 = if idx == 1 { dwc2_hub_port1() } else { if idx == 2 { dwc2_hub_port2() } else { dwc2_hub_port3() } };
+  let _ = uart_puts("USB: re-enumerating the Bluetooth dongle (asked by the Bluetooth host)\n");
+  let _ = mmio_write_u32(HOTPLUG_REPLUG_TRIES + (idx - 1) * 4, 0 as u32);
+  return usb_hotplug_replug(hub_addr, hub_mps, port, a, idx);
+}
+
 fn usb_hotplug_poll() -> i64 {
   if usb_hub_get_ready() == (0 as u32) {
     return 0; // no hub was ever found+configured at boot -- nothing to poll
@@ -6626,6 +6663,7 @@ fn usb_hotplug_poll() -> i64 {
   // cleanup) is cheap, software-only state teardown, not a real
   // transfer, so it still runs every pass regardless.
   let defer_bringup: u32 = maintenance_mode_is_active();
+  if defer_bringup == (0 as u32) { let _ = usb_bt_reenumerate_serve(hub_addr, hub_mps); }
   // 2026-10-23 (circuit breaker, continued): tracks whether THIS pass
   // saw any port sample fail/go unstable -- feeds usb_hub_fail_streak
   // at the end (incremented on any failure, reset to 0 on a clean
@@ -7068,12 +7106,26 @@ fn usb_bt_acl_in(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len: i64) ->
 // its data until the next poll.
 fn usb_bt_event_poll(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len: i64) -> i64 { return dwc2_hci_interrupt_in_budget(devaddr, mps, out_buf, want_len, 2000); }
 fn usb_bt_acl_poll(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len: i64) -> i64 { return dwc2_bt_bulk_in_budget(devaddr, mps, out_buf, want_len, 2000); }
-#[inline]
-fn usb_hub_port_status(hub_addr: u32, hub_mps: u32, port: u32, out_buf: mut ref i64) -> i64 { return dwc2_hub_get_port_status(hub_addr, hub_mps, port, out_buf); }
-#[inline]
-fn usb_control_no_data(devaddr: u32, mps: u32) -> i64 { return dwc2_control_no_data(devaddr, mps); }
-#[inline]
-fn usb_build_clear_halt_setup(ep_addr: u32) -> i64 { return dwc2_build_clear_feature_endpoint_halt_setup(ep_addr); }
+// 2026-12-19 (race): channel-0 control transfers build their SETUP packet in
+// one shared buffer and then send it -- two steps that are only safe while the
+// caller holds the host controller. `ble scan` read the hub port status without
+// it, so a concurrent transfer could swap the SETUP bytes in between. The
+// contract entry points now hold it themselves (usb_hc_hold: no-op when the
+// caller already holds it), and CLEAR_FEATURE(ENDPOINT_HALT) is one call
+// instead of the former build-then-send pair.
+fn usb_hub_port_status(hub_addr: u32, hub_mps: u32, port: u32, out_buf: mut ref i64) -> i64 {
+  let took: bool = usb_hc_hold();
+  let r: i64 = dwc2_hub_get_port_status(hub_addr, hub_mps, port, out_buf);
+  let _ = usb_hc_release(took);
+  return r;
+}
+fn usb_clear_halt(devaddr: u32, mps: u32, ep_addr: u32) -> i64 {
+  let took: bool = usb_hc_hold();
+  let _ = dwc2_build_clear_feature_endpoint_halt_setup(ep_addr);
+  let r: i64 = dwc2_control_no_data(devaddr, mps);
+  let _ = usb_hc_release(took);
+  return r;
+}
 #[inline]
 fn usb_probe_device0() -> i64 { return dwc2_probe_device0(); }
 #[inline]
