@@ -1205,7 +1205,9 @@ fn shell_dispatch_su(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 
   }
   let pw_buf: mut ref i64 = passwd_scratch_ptr();
   let _ = shell_copy_range(line_buf, pw_start, pw_end, pw_buf);
+  let dl: bool = shell_lock_drop();   // RAM-only check: no DharaFS lock, no ceiling
   let v: i64 = auth_verify_password(uid as u32, pw_buf, pw_len, 2 as u32);
+  let _ = shell_lock_retake(dl);
   if v == (0 - 2) {
     let _ = uart_puts("su: that account has no password -- only root can switch to it\n");
     let _ = seclog_event(SEC_AUTH_FAIL, 2 as u32, uid as u32);
@@ -4168,7 +4170,9 @@ fn console_login_gate(line_buf: mut ref i64, line_len: i64) -> i64 {
   }
   let pw: mut ref i64 = passwd_scratch_ptr();
   let _ = shell_copy_range(line_buf, ps, pe, pw);
+  let dl: bool = shell_lock_drop();   // RAM-only check: no DharaFS lock, no ceiling
   let v: i64 = auth_verify_password(uid as u32, pw, pe - ps, tty_src());
+  let _ = shell_lock_retake(dl);
   let z: i64 = 0;
   while z < 64 { let _ = buf_write_byte(pw, z as u32, 0 as u32); z = z + 1; }
   if v == 1 {
@@ -4523,15 +4527,30 @@ fn shell_cmd_pmem(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   let _ = uart_puts("usage: pmem [test <pages> | lockprobe]\n");
   return 0;
 }
+// 2026-12-19: the shell runs each command holding the DharaFS mutex at
+// ceiling priority 2 -- above Bluetooth audio, sshd and WiFi RX (priority 3).
+// Work that needs neither runs without them: drop (if this task holds the
+// dispatch's single level, and no command asked for the wide hold), then
+// retake. Was inline in shell_exec_line; now also used around password
+// hashing (PBKDF2, ~800 ms on the Pi 1): a console `login` under the ceiling
+// starved the A2DP sink for 800 ms -- 22-24 packets lost per login (board).
+fn shell_lock_drop() -> bool {
+  let me: u32 = current_task_get();
+  if (mmio_read_u32(SHELL_FS_WIDE) != (0 as u32)) || (mutex_owner_get_at(FS_MUTEX_ID) != me) || (ceiling_depth_table_get_at(me) != (1 as u32)) { return false; }
+  let _ = dhruva_prio_unlock(base_prio_table_get_at(me) as i64);
+  let _ = fs_unlock();
+  return true;
+}
+fn shell_lock_retake(dropped: bool) -> i64 {
+  if dropped {
+    let _ = fs_lock();
+    let _ = dhruva_prio_lock(2);
+  }
+  return 0;
+}
 fn shell_exec_line(line_buf: mut ref i64, line_len: i64) -> i64 {
   let ce: i64 = shell_find_space(line_buf, 0, line_len);
-  let me: u32 = current_task_get();
-  let drop_fs: bool = shell_cmd_fs_free(line_buf, ce, line_len) && (mutex_owner_get_at(FS_MUTEX_ID) == me)
-                      && (ceiling_depth_table_get_at(me) == (1 as u32));
-  if drop_fs {
-    let _ = dhruva_prio_unlock(base_prio_table_get_at(me) as i64);
-    let _ = fs_unlock();
-  }
+  let drop_fs: bool = if shell_cmd_fs_free(line_buf, ce, line_len) { shell_lock_drop() } else { false };
   let ping: bool = shell_word_matches(line_buf, 0, ce, "ping") == 1;
   let ep: i64 = if ping { netep_bind(NETEP_PROTO_ICMP, SHELL_PING_ECHO_ID) } else { 0 - 1 };
   let excl: bool = shell_uses_tcp_slots(line_buf, ce) && (!netif_owner_is_me());
@@ -4539,10 +4558,7 @@ fn shell_exec_line(line_buf: mut ref i64, line_len: i64) -> i64 {
   let r: i64 = shell_exec_line_body(line_buf, line_len);
   if excl { let _ = netif_fg_session_set(0 as u32); }
   if ep >= 0 { let _ = netep_release(ep); }
-  if drop_fs {
-    let _ = fs_lock();
-    let _ = dhruva_prio_lock(2);
-  }
+  let _ = shell_lock_retake(drop_fs);
   return r;
 }
 fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {

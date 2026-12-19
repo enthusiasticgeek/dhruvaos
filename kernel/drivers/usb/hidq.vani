@@ -771,8 +771,17 @@ fn hq_deliver(i: i64, got: i64) -> i64 {
 // 2026-12-17: 13400 -> 13500: non-periodic streams retry CSPLIT on NYET (no lost events)
 // 2026-12-18: 13500 -> 14800: an ACL read is chained after any data and the
 // BT task woken per packet (A2DP sink lost 24% waiting for the tick); +~1.8 us
+// 2026-12-19: the Bluetooth task is woken at ONE point, after the handler
+// (usb_hq_service_body only marks BQ_PEND = 2): one wake per burst of ACL
+// fragments instead of one per fragment, and one wake call site instead of
+// two in the WCET-gated path.
 #[wcet(cycles = 14800)]
 fn usb_hq_service() -> i64 {
+  let r: i64 = usb_hq_service_body();
+  if bq(BQ_PEND) == 2 { let _ = btq_wake(); }
+  return r;
+}
+fn usb_hq_service_body() -> i64 {
   let hi: i64 = hc(HQ_CH, 0x08);
   if (hi & HI_CHHLTD) == 0 {
     return 0;
@@ -827,14 +836,21 @@ fn usb_hq_service() -> i64 {
       if (full || more_acl) && (btq_room(sid) >= 2) {
         let _ = btq_commit(sid, got);
         if !full {
-          let _ = btq_wake();
+          // 2026-12-19: one wake per burst, not per ACL fragment. A media
+          // packet arrives as several ACL packets back to back; waking on
+          // each made the sink task run ~268 passes a second for ~76
+          // packets, 74% of them finding only part of a packet (real HW).
+          // The run ends with a NAK (the dongle has no more: woken there),
+          // at HQ_ACL_CHAIN_MAX or with the ring short of room (woken by
+          // the final commit below); a quarter of the ring left wakes now.
           let _ = hg_w(HG_CHAIN_RUN, hg(HG_CHAIN_RUN) + 1);
+          let _ = bq_w(BQ_PEND, if btq_room(sid) < (BQ_ACL_N / 4) { 2 } else { 1 });
         }
         let _ = btq_inc(BQ_CHAINS);
         return hq_start(i);
       }
       let _ = btq_commit(sid, got);
-      let _ = btq_wake();
+      let _ = bq_w(BQ_PEND, 2);          // woken by usb_hq_service
       return hq_finish(i, if got == he(i, HE_MPS) { 0 } else { iv_us });
     }
     let _ = hq_deliver(i, got);
@@ -859,6 +875,8 @@ fn usb_hq_service() -> i64 {
   }
   if (hi & HI_NAK) != 0 {
     let _ = he_inc(i, HE_NAKS);    // no new report: device idle
+    // the end of a chained ACL burst: wake the Bluetooth task once for it
+    if (he(i, HE_STREAM) != 0) && (bq(BQ_PEND) != 0) { let _ = bq_w(BQ_PEND, 2); }
     return hq_finish(i, iv_us);
   }
   if (hi & HI_DATATGL) != 0 {
@@ -1006,6 +1024,7 @@ const BQ_EV_OFF: i64 = 28;        // bytes of the tail slot already read
 const BQ_ACL_OFF: i64 = 32;
 const BQ_ACL_FULL: i64 = 36;      // 2026-12-18: reads that found the ACL ring full (the poller had stopped; the dongle held data)
 const BQ_ACL_HWM: i64 = 40;       // most ACL slots ever waiting for the task
+const BQ_PEND: i64 = 44;          // 2026-12-19: 1 = data committed in a chained run, task not yet woken; 2 = wake it now
 #[inline]
 fn bq(o: i64) -> i64 { return mmio_read_u32(BTQ_ST + o) as i64; }
 #[inline]
@@ -1058,6 +1077,7 @@ fn btq_commit(sid: i64, got: i64) -> i64 {
   return bq_w(BQ_BYTES, bq(BQ_BYTES) + got);
 }
 fn btq_wake() -> i64 {
+  let _ = bq_w(BQ_PEND, 0);
   if bq(BQ_WAKE) != 0 { let _ = dhruva_wake_task(bq(BQ_WAKE) as u32); }
   return 0;
 }

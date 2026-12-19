@@ -139,7 +139,20 @@ fn auth_lockout_left_s(uid: u32) -> u32 {
 // verify uid's password; 1 ok, 0 wrong, -1 locked out, -2 no password set.
 // Failed attempts count toward the per-account lockout; every outcome is
 // in the security log. source: 1 console login, 2 su, 3 ssh.
+// 2026-12-19 (race): the computed hash lives in one shared scratch buffer
+// (su_hash_scratch_ptr) and is compared from there. sshd (priority 3) and the
+// console `login`/`su` (shell, ceiling 2) could interleave: the shell
+// preempting sshd mid-check overwrote sshd's buffer, and with the same uid a
+// correct console password could make sshd accept a wrong one. Checks (and
+// the fail counters / lockout they update) are now serialized.
+static AUTH_VERIFY_LK: [u8; 8];
 fn auth_verify_password(uid: u32, pw_buf: mut ref i64, pw_len: i64, source: u32) -> i64 {
+  let _ = tlock_acquire(AUTH_VERIFY_LK);
+  let r: i64 = auth_verify_password_locked(uid, pw_buf, pw_len, source);
+  let _ = tlock_release(AUTH_VERIFY_LK);
+  return r;
+}
+fn auth_verify_password_locked(uid: u32, pw_buf: mut ref i64, pw_len: i64, source: u32) -> i64 {
   let slot: i64 = auth_find_slot(uid);
   if slot < 0 { return 0 - 2; }
   let now: u32 = scheduler_get_tick_count();
