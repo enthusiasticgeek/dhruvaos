@@ -16,12 +16,15 @@ not calendar time.
  always available:
  - [ ] A2DP gaps during `wifi join` (0.4%): measure with `bt gaps` + `budget`, A/B with
        `prio 14 1`; then a real-time class for the audio path (docs/USB_NET_ARCHITECTURE.md 5)
- - [ ] timer_tick_dispatch #[wcet] has zero headroom (estimate == budget): measure the real
-       worst case on the board (irq_tick_worst_us), then trim the slow path to ~20% margin
- - [ ] CVE audit follow-ups (docs/SECURITY_AUDIT.md "Open"): random DNS client port, TCP
-       window from unvalidated segments, require strict KEX in sshd, BIAS/BLUFFS need a
-       Secure Connections controller; next audit: tlsd, MQTT, SCP, USB descriptors, DharaFS
-       metadata; continuous parser fuzzing under QEMU
+ - [x] timer_tick_dispatch #[wcet] "zero headroom" (estimate == budget): measured on the
+       board 12-19 (`diagnose`): avg 12 us, worst 40 us vs the 136836-cycle bound (~195 us at
+       700 MHz) -- real margin ~80%. The equality is only the static gate: anything added to
+       the tick fails the build, so new work goes to tasks (as task_health did). No change.
+ - [x] CVE audit follow-ups: random DNS client port + serialized lookups, TCP window only
+       from in-sequence segments, strict KEX required in sshd (12-19)
+ - [ ] BIAS/BLUFFS need a Bluetooth 4.2+ controller with Secure Connections (hardware)
+ - [ ] next audit: tlsd, MQTT, SCP, USB descriptors (malicious device), DharaFS metadata
+       (tampered card); continuous parser fuzzing under QEMU
  - [ ] scheduler demo lock cycles are off on the board (`demo on`), on under QEMU)
 - DONE, real-HW verified: WPA2 join (Message 2 now carries the STA RSNE;
   eae666b) and DHCP over WiFi via software CCMP (4a70259); SD fixes —

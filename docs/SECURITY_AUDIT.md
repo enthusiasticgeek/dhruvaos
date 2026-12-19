@@ -24,12 +24,12 @@ next audit can re-check quickly); "Open" items are known and not yet done.
 |---|---|
 | DNS reply overrun (AMNESIA:33 / NAME:WRECK class) | **Fixed**: the UDP length (up to ~1500 bytes) was copied into a 512-byte array -- any host on the LAN could crash the board during a lookup. Replies over 512 bytes are now dropped |
 | DNS hostname overrun | **Fixed**: a hostname over 63 characters overran a 64-byte array (`nslookup`, also from ssh) |
-| DNS spoofing (RFC 5452) | **Fixed**: replies must come from the queried server, port 53, and echo the question exactly; random 16-bit ID was already in place. Open: the client port is fixed (50053) -- randomizing it per lookup would add 16 bits more |
+| DNS spoofing (RFC 5452) | **Fixed**: replies must come from the queried server, port 53, and echo the question exactly; random 16-bit ID was already in place. **Fixed** (same day): each lookup uses a random source port (49152-65535) and lookups are serialized (DNS_LK) -- the query state was shared, so concurrent lookups (NTP + `nslookup`) could corrupt each other |
 | DNS compression-pointer loops | OK: names are skipped structurally, pointers never followed (vendor netstack) |
 | IPv4 header options / IHL | OK: `ipv4_header_is_well_formed` (version 4, IHL 5) before TCP's fixed offsets |
 | TCP payload bounds | OK: data offset and payload checked against the received length and the caller's buffer |
 | Blind RST (CVE-2004-0230, RFC 5961) | OK: only an exactly in-sequence RST closes a connection |
-| TCP window from unvalidated segments | Open (minor): the peer window is recorded before the segment's sequence number is checked; an off-path host knowing the 4-tuple could stall a connection with a zero window |
+| TCP window from unvalidated segments | **Fixed**: in ESTABLISHED the peer window is taken only from an exactly in-sequence segment (RFC 9293 3.10.7.4); an off-path host knowing the 4-tuple could stall a connection with a zero window |
 | Firewall filter copy | OK: copy clamped to 512 bytes (parser reads headers only) |
 
 ## Bluetooth classic and BLE (kernel/bt/host/)
@@ -49,7 +49,7 @@ next audit can re-check quickly); "Open" items are known and not yet done.
 
 | Class | Result |
 |---|---|
-| Terrapin (CVE-2023-48795) | OK: strict KEX (kex-strict-s-v00) with sequence-number resets when the client supports it. Open (hardening): refuse clients without strict KEX |
+| Terrapin (CVE-2023-48795) | OK: strict KEX (kex-strict-s-v00) with sequence-number resets. **Fixed** (hardening): clients without strict KEX are refused (OpenSSH 9.6+ / PuTTY 0.80+ needed) |
 
 ## Next audit targets
 

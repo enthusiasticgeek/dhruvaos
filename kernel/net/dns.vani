@@ -13,7 +13,16 @@
 // comment for the full scope rationale (no CNAME-chain following, no
 // EDNS0, no TC-bit/retry-over-TCP, answer-section compression pointers
 // skipped structurally and never dereferenced).
-fn dns_client_port() -> u32 { return 50053 as u32; }
+// 2026-12-19: one lookup at a time (DNS_LK: the query ID, question and
+// query buffer below are shared), each from a random source port (RFC 5452
+// s4: 16 more bits a forger must guess). 50053 when no lookup runs (the
+// self-test and the firewall's idle rule).
+static DNS_LK: [u8; 8];
+static DNS_PORT: [u8; 4];
+fn dns_client_port() -> u32 {
+  let p: u32 = mmio_read_u32(DNS_PORT);
+  return if p != (0 as u32) { p } else { 50053 as u32 };
+}
 
 static DNS_XID: [u8; 8];
 // 2026-12-19: length of the query last sent (its question section is
@@ -124,9 +133,25 @@ fn dns_resolve_poll(expect_xid: u32, server_ip: u32, out_ip: mut ref i64) -> i64
 // 2026-12-06: the client port is a bound endpoint for the lookup (see
 // ntp_exchange): replies pulled by another task are queued for us.
 fn dns_resolve(my_mac: mut ref i64, my_ip: u32, dns_server_ip: u32, hostname: mut ref i64, hostname_len: i64) -> u32 {
-  let ep: i64 = netep_bind(NETEP_PROTO_UDP, dns_client_port());
-  let r: u32 = dns_resolve_body(my_mac, my_ip, dns_server_ip, hostname, hostname_len);
-  let _ = netep_release(ep);
+  let _ = tlock_acquire(DNS_LK);
+  let ep: i64 = 0 - 1;
+  let tries: i64 = 0;
+  let rb: mut ref i64 = dns_xid_scratch();
+  while (ep < 0) && (tries < 4) {
+    let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), rb, 2);
+    let port: u32 = (49152 as u32) + (((buf_read_byte(rb, 0 as u32) << (8 as u32)) | buf_read_byte(rb, 1 as u32)) & (0x3FFF as u32));
+    // never a port already bound (netep_bind hands back an endpoint the
+    // caller owns, which netep_release below would then take away)
+    if netep_find((NETEP_PROTO_UDP << (16 as u32)) | port) < 0 {
+      let _ = mmio_write_u32(DNS_PORT, port);
+      ep = netep_bind(NETEP_PROTO_UDP, port);
+    }
+    tries = tries + 1;
+  }
+  let r: u32 = if ep >= 0 { dns_resolve_body(my_mac, my_ip, dns_server_ip, hostname, hostname_len) } else { 0 as u32 };
+  if ep >= 0 { let _ = netep_release(ep); }
+  let _ = mmio_write_u32(DNS_PORT, 0 as u32);
+  let _ = tlock_release(DNS_LK);
   return r;
 }
 fn dns_resolve_body(my_mac: mut ref i64, my_ip: u32, dns_server_ip: u32, hostname: mut ref i64, hostname_len: i64) -> u32 {
