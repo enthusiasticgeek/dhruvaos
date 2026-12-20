@@ -1,0 +1,239 @@
+# DhruvaOS command reference
+
+Every command the DhruvaOS shell accepts, grouped by area. The shell runs
+on the UART console (115200 8N1 on the Pi 1 Model B; `-serial stdio`
+under QEMU) and, when enabled, over SSH. Type a command and press Enter.
+An unrecognized word prints a short hint.
+
+`docs/DHRUVAOS_MANUAL.md` explains the system behind these commands
+(scheduler, memory model, boot), and `docs/DHARAFS_MANUAL.md` covers the
+filesystem. When this page and the code disagree, the code wins. Each
+command prints its own `usage:` line when given wrong arguments.
+
+## Conventions
+
+- `<x>` is required, `[x]` is optional, `a|b` means one of them.
+- **Capabilities.** Commands that change the system need a capability
+  that the logged-in user must hold. Root (uid 0) holds all of them.
+  Reading status (no argument) is usually open to every user.
+
+  | Capability | Covers |
+  |---|---|
+  | `CAP_SYS` | reboot, shutdown, fault injection, scheduler and cache settings |
+  | `CAP_UPDATE` | kernel and stage0 updates, slot selection, WiFi firmware keys |
+  | `CAP_KEYS` | users, device key, critical config, credentials, TLS keys |
+  | `CAP_NET_ADMIN` | WiFi, Bluetooth, firewall, network services |
+  | `CAP_FS_ADMIN` | `chown`, `fsrepair`, `sdcheck` |
+  | `CAP_AUDIT` | security log, crash log, black box, incident report |
+
+- Settings described as "persisted" are stored in the critical config
+  store on the card and survive a reboot. Everything else returns to its
+  default after a reboot.
+
+## Login and users
+
+| Command | What it does |
+|---|---|
+| `login <root\|uid> <password>` | Log in on the console. On first boot the shell asks you to set the root password with `passwd root <password>` (8+ characters; the password is not echoed). The console logs out after a period of inactivity. |
+| `logout` | End the console session. |
+| `passwd <uid> <new_password>` | Set or change a password (root, or the user themself). Stored as a salted PBKDF2-HMAC-SHA256 hash; 8+ characters; weak passwords are refused. |
+| `su <user> [<gid> <password>]` | Switch identity. Wrong passwords lock the account out after 3 tries. |
+| `exit` | Leave `su` and return to the identity from before the first `su`. |
+| `id` | Show the current uid and gid. |
+| `who` | Logged-in sessions: tty0 (UART), tty1 (HDMI keyboard), ssh0 (SSH). |
+| `users` | List user names. |
+| `useradd <name> <uid>` | Add a user name: `a-z0-9_-`, up to 15 characters, starting with a letter, uid > 0. |
+| `userdel <name>` | Remove a user name. |
+| `sshkey add <uid> <ssh-ed25519 AAAA...\|64-hex-key>` / `sshkey rm <uid>` / `sshkey list` | Manage Ed25519 public keys for SSH login. |
+
+## Files (DharaFS)
+
+| Command | What it does |
+|---|---|
+| `ls [prefix]` | List every path starting with `prefix`, or all paths. `ls /dev` lists device files. |
+| `cat <path>` | Print a file, permission-checked as the current user. `cat /dev/<name>` reads a device. |
+| `catv <path>` | Like `cat`, and also check the SHA-256 written by `writev`. Prints `INTEGRITY FAILURE` on a mismatch. |
+| `write <path> <text>` | Create or replace a file (mode 0644, owned by the current user). |
+| `writev <path> <text>` | Like `write`, and also store `<path>.sha256` for `catv`. |
+| `rm <path>` | Delete a file. |
+| `mv <old-path> <new-path>` | Rename. Atomic across a power loss. |
+| `log <name> <text>` | Append a line to `/logs/<name>-NNNN.log`. Rolls over to a new numbered file near 3.5 KB. |
+| `chmod <path> <mode-decimal>` | Set the mode in decimal, e.g. `420` = 0644 = `rw-r--r--`. Owner or root only. |
+| `chown <path> <uid> <gid>` | Change the owner. Root only. |
+| `attr <path> [<immutable\|append\|system> <on\|off>]` | Show or set attributes. Owners may set `immutable`/`append`; only root clears them. |
+| `verify <path>` | Check `<path>` against an Ed25519 signature in `<path>.sig`. |
+| `stream write <path> <bytes> [seed]` / `stream read <path> [seed]` / `stream rm <path>` | Large files stored as 4 KB segments behind a manifest. A crash mid-write keeps the previous version. `write` stores a test pattern; `read` verifies it when given the seed. |
+| `fsstat` | Space used, free and reclaimable on the card. |
+| `catchup` | Run a filesystem garbage-collection pass now (root). |
+| `fsrepair [selftest]` | Check and repair the filesystem (root). |
+| `crypto on\|off\|status` | At-rest encryption of the card (ChaCha20-Poly1305 with tamper detection), switched live. |
+| `fslock [wide\|narrow]` | How long shell file commands hold the filesystem lock. Diagnostic. |
+
+## System status
+
+| Command | What it does |
+|---|---|
+| `uptime` | Time since boot. |
+| `date` / `date set YYYY-MM-DD HH:MM:SS` / `date utc <unix seconds>` | Show or set the UTC clock (2026-2099). NTP corrects it when reachable. |
+| `timezone [<Region/City \| POSIX rule>]` | Show or set the local time zone, e.g. `Asia/Kolkata`, `America/New_York`, `EST5EDT,M3.2.0,M11.1.0` (setting needs CAP_SYS). |
+| `ntp` / `ntp sync` / `ntp kick` / `ntp servers <host[:port]> ...` | NTP status, sync now, or set up to 4 servers (none = built-in list). |
+| `tasks` | Every task: priority, state, CPU use, stack headroom, budget, lock misuse counters. |
+| `diagnose` | One-shot health report: heap, scheduler, IRQs, mutex contention, recent activity, kernel-log queue, console counters. |
+| `heap` | Kernel heap use. |
+| `latency start [period_ms]` / `stop` / `reset` / `show` / `nohz on\|off` | Scheduling-latency measurement. `show` also names the task holding a lock the longest. |
+| `profile` / `profile period <5..86400 s>` | CPU profile by task. |
+| `watchdog` | Hardware watchdog and health gate state (the watchdog is fed only while no task is hung). |
+| `resetreason` | Why the board last reset. |
+| `blackbox [live]` | The previous boot's event ring, or this boot's with `live`. |
+| `crashlog` | The last fatal error record. |
+| `seclog` | Recent security events (logins, refusals, updates). |
+| `incident` | Integrity report: what changed, failed or was refused. |
+| `bootlog [verbose\|quiet]` | Show boot diagnostics on the console. Default quiet; persisted. |
+| `bootdebug [on\|off]` | Run the full set of early-boot self-tests at the next boots. Slow; off in production; persisted. |
+| `eval <expr>` | Integer calculator (`+ - * / ( )`). Overflow and divide-by-zero are reported. |
+| `bench` | Timing micro-benchmarks of the software crypto paths (CCMP). |
+| `ready` | Prints a fixed marker. Scripts use it to confirm the console is in sync. |
+
+## Scheduling and memory
+
+| Command | What it does |
+|---|---|
+| `prio <task> <0-3>` | Change a task's priority (0 = highest). |
+| `budget` / `budget <task> <budget_ms> <period_ms>` / `budget <task> off` | CPU budgets: a task may use at most `budget_ms` of every `period_ms`. |
+| `sched [picker linear\|o1]` | Show the scheduler, or choose the task picker. |
+| `demo [on\|off]` | The lock-protocol demo tasks (priority ceiling, inheritance). Off on the board. |
+| `pagetables [on\|off]` | Per-task page tables from the next boot. |
+| `memprot on\|off` | Kernel memory protection (on by default). |
+| `cachectl data on\|off` | The CPU data cache. |
+| `pmem [test <pages> \| lockprobe]` | Pageable memory for best-effort tasks: status, a write/verify test, or a lock check. |
+| `dhdl list` / `dhdl query <name>` / `dhdl set <name> <value>` | Hardware description values for this board. |
+
+## Power and reset
+
+| Command | What it does |
+|---|---|
+| `reboot` | Flush the filesystem and restart. |
+| `shutdown` | Flush the filesystem and stop, so power can be removed safely. **Always use it before unplugging.** |
+| `usbpowercycle` / `usbhubpowercycle` | Reset the USB controller or the USB hub and enumerate again. |
+
+## Kernel updates (A/B slots)
+
+The board keeps two kernel slots and boots the active one. A new kernel is
+always written to the inactive slot, checked, and only then activated, so
+the running kernel can always be replaced over UART or the network.
+
+| Command | What it does |
+|---|---|
+| `kernelslot status` / `version` | Active slot, each slot's version and signature state. |
+| `kernelslot activate <a\|b>` | Boot that slot next. A slot that fails to boot is rolled back. |
+| `kernelslot allowdowngrade` | Allow the next activation to go to an older version. |
+| `kernelupload net [port]` | Receive a signed kernel over TLS (default port 4433) into the inactive slot. Dropped connections resume. Use `test/kernel_upload_net.py` on the PC. |
+| `kernelupload netresume [on\|off]` | Resume support for `kernelupload net` (default on). |
+| `kernelupload stream <len>` / `commit <len> <sha256>` / `sig1\|sig2 <hex>` / `abort` | Upload over the UART. Used by `test/realhw_deploy*.py`. |
+| `kernelupload resumebegin\|resumechunk\|resumeverify\|resumestatus\|resumeabort ...` | Chunked, resumable upload over the UART. |
+| `kernelsig status` / `setkey <hex64>` / `setslh <hex64>` / `authorize <len> <sha256>` | Kernel-signing public keys (Ed25519, plus SLH-DSA as a post-quantum second signature). |
+| `stage0 status` / `stage0 net` | The first-stage boot loader: show it, or replace it with a signed one over TLS (port 4434). |
+
+## Keys and configuration
+
+| Command | What it does |
+|---|---|
+| `critconfig list` / `get <key>` / `set <key> <value> [--encrypted]` | The critical config store: settings that must survive a reboot. `--encrypted` seals the value with the device key. |
+| `devkey status` / `devkey migrate` | The per-device key (provisioned from the PC with `test/devkey_provision.py`). |
+| `wificreds` | Check that the stored WiFi credentials decrypt and match (prints hashes, never the secrets). |
+| `wifikey begin <len>` / `chunk <hex>` / `commit <len> <sha256>` / `abort` | Load the WiFi firmware/key blob over the UART. |
+
+## Networking
+
+| Command | What it does |
+|---|---|
+| `ifconfig` | Interfaces: MAC, IP address, DHCP state. |
+| `netstat` | ARP cache and TCP connections. |
+| `ping <a.b.c.d>` | ICMP echo. |
+| `nslookup <hostname> [server_ip]` | DNS lookup. |
+| `fw status` / `fw list` / `fw flush` / `fw default <allow\|deny>` / `fw add <allow\|deny> <any\|icmp\|tcp\|udp> <src_ip\|any> <dst_port\|any>` | Packet filter (8 rules). |
+| `sshd start\|stop\|status\|fingerprint` | SSH server (logins with Ed25519 keys from `sshkey`). |
+| `tlsd status\|keygen\|pubkey\|client <hex64>\|certbegin\|certchunk <hex>\|certend\|serve [port]` | TLS 1.3 server keys, certificate and listener. |
+| `tcpsink [port]` | Accept a TCP stream and count it (throughput test). |
+| `tcpecho`, `udpecho`, `tlsecho`, `httpecho`, `mqttecho <text>` | Loopback self-tests of each protocol. |
+| `tcprtx` | Prove TCP retransmission works by dropping the first SYN. |
+| `sshtest` | SSH protocol self-test. |
+
+## WiFi
+
+The board joins the network in `wifi_ssid`/`wifi_psk` (critical config) by
+itself at boot, and joins again with backoff if the link drops.
+
+| Command | What it does |
+|---|---|
+| `wifi` | Link state, signal, rates, counters. |
+| `wifi join` / `wifi drop` | Join now / leave. |
+| `wifi link` | Detailed link report. |
+| `wifi autojoin [on\|off]` | Join at boot and after drops (default on; persisted). |
+| `wifi setup [ble [minutes 1-30 \| off]]` | Set WiFi credentials from a phone over Bluetooth LE. |
+| `wifi maxrate [<1-54 Mb/s>\|off]` | Highest rate offered at the next join. |
+| `wifi listen <channel 1-14>` | Listen on one channel and log what is heard. |
+| `wifi rxstats` / `wifi mgmtlog` | Receive counters / management-frame log. |
+| `wifi rxdiag [reset]` / `wifi rxdiag crc on\|off` / `wifi rxdiag promisc on\|off` | Per-frame receive accounting and capture options. |
+| `wifi rxhw on\|off` | Decrypt in the radio chip (default on) or in software. |
+| `wifi selftest` | Frame and crypto self-tests (no radio needed). |
+| `wifi ap config <ssid> <passphrase 8-63> [channel 1-11]` | Set up the access point (WPA2-PSK). Stored encrypted. |
+| `wifi ap test [seconds 10-600]` | Run the board as an access point (192.168.4.1, with DHCP) for a limited time, then return to the home network automatically. Never starts at boot. |
+| `wifi ap stop` / `wifi ap` | Stop the access point early / show its state and counters. |
+
+## Bluetooth
+
+| Command | What it does |
+|---|---|
+| `ble service [on\|off]` | Run the board as a BLE keyboard plus Nordic UART echo, advertising as "DhruvaOS" (persisted; default off). |
+| `ble type <text>` / `ble typeln <text>` | Type on the paired host through the BLE keyboard (`typeln` adds Enter). |
+| `ble bonds [load\|save\|forget\|persist on\|off]` | Bonded devices. Keys are stored encrypted under the device key. |
+| `ble hscan [seconds]` | Scan for BLE devices. |
+| `ble hconnect <AA:BB:CC:DD:EE:FF> [public\|random]` / `ble hpair [sc\|legacy]` / `ble hdisconnect` | Connect as central, discover services, pair, disconnect. |
+| `ble hadv [seconds] [display] [kbd]` | Interactive peripheral session (advertise, serve, log pairing). |
+| `ble host [usb\|virt]` | BLE host state; start it on the USB dongle or the virtual controller. |
+| `ble loop [small]` | Full BLE stack self-test against a virtual controller. |
+| `ble trace [on\|off]` | Print every L2CAP frame. |
+| `bt` / `bt on\|off` | Classic Bluetooth status / power. |
+| `bt inquiry [s]` / `bt pair <addr>` / `bt keys [forget]` | Discover and pair classic devices. |
+| `bt play <addr> [seconds] [tone Hz]` / `bt stop` | Stream audio (A2DP, SBC) to a speaker or headset. |
+| `bt sink on\|off` | Act as an audio sink. |
+| `bt trace on\|off` / `bt reset` / `bt loop` | Debugging and self-test. |
+| `sbc test\|bench` | SBC/mSBC audio codec check and timing. |
+
+## Display, input, GPIO
+
+| Command | What it does |
+|---|---|
+| `ui status` / `ui display off\|console\|desktop` / `ui hid on\|off` / `ui res auto\|<w> <h>` | HDMI output mode, USB keyboard/mouse input and resolution. |
+| `fb init <w> <h> <bpp>` / `fb status` / `fb fill <x> <y> <r> <g> <b>` | Raw framebuffer access. |
+| `hid poll\|status` | USB keyboard/mouse. |
+| `gpio` / `gpio <pin> in\|out\|read\|write <0\|1>\|pull none\|up\|down` | GPIO pins 0-53. |
+| `gpio claim\|release <pin>` | Reserve a pin for a task. |
+| `gpio bb [precise] <program>` / `gpio run [precise] <file>` | Bit-bang a timed pin program, inline or from a file. |
+
+## Developer and test commands
+
+These exist for testing and diagnosis. Some halt or stress the system on
+purpose.
+
+| Command | What it does |
+|---|---|
+| `fault alloc\|write\|irqburst\|netdrop\|stuck\|stuckceiling\|stuckmutex <n>` | Inject a fault. `alloc` halts the system on purpose. |
+| `fault contain [on\|off]` / `fault spawn <n>` / `fault conline <1-16>` | Fault containment and console stress tests. |
+| `sdcheck <block> [reads]` | Repeated reads of one SD block (root). |
+| `sdclock <hz>` | SD clock (100 kHz-50 MHz; default 25 MHz). |
+| `sdmb on\|off\|status\|test [batch]` | SD multi-block transfers: mode and a write/read-back test. |
+| `sdckpt`, `sentdump`, `lrdump` | Dump crash checkpoints saved on the card by earlier failures. |
+| `usbstat` | USB controller register state. |
+
+## From the PC
+
+Scripts in `test/` drive the board from a Linux PC:
+
+| Script | Purpose |
+|---|---|
+| `test/realhw_probe.py "<cmd>" 0` | Send one command over the UART. |
+| `test/realhw_deploy_net.py <image>` | Upload and activate a kernel over the network. |
+| `test/kernel_upload_net.py` | Signed TLS kernel upload (used by the above). |
+| `test/devkey_provision.py` | Provision the device key. |

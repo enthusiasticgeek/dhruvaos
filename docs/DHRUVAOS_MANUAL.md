@@ -399,6 +399,9 @@ state.
 An interactive command line over the UART console (visible under QEMU
 via `-serial stdio`/`-nographic`). Type a command and press Enter.
 
+`docs/COMMANDS.md` lists every command; the tables below cover the
+filesystem, network and diagnostic commands in more depth.
+
 ### Filesystem commands
 
 | Command | Usage | Notes |

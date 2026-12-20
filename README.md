@@ -1,0 +1,72 @@
+<p align="center">
+  <img src="docs/images/dhruvaos-logo.png" alt="DhruvaOS" width="280">
+</p>
+
+# DhruvaOS
+
+A small real-time operating system for the Raspberry Pi 1 Model B, written in
+[vāṇी](https://github.com/enthusiasticgeek/vani-compiler). It is a hobby
+project held to an RTOS bar: lost data, missed deadlines and remote lock-outs
+count as defects. The kernel can always be updated over UART or WiFi.
+
+*Dhruva* (ध्रुव) is the pole star: fixed and dependable.
+
+## What it has
+
+- **Kernel:** preemptive priority scheduler with an O(1) picker, 1 kHz tick,
+  priority ceiling and inheritance, per-task CPU budgets, per-task page tables,
+  fault containment for user tasks, and a hardware watchdog fed only while no
+  task is hung.
+- **Storage:** [DharaFS](https://github.com/enthusiasticgeek/dharafs), a
+  log-structured, power-loss-safe filesystem on the SD card. It has
+  permissions, snapshots, BCH ECC, wear levelling and optional
+  ChaCha20-Poly1305 encryption at rest.
+- **Updates:** A/B kernel slots, Ed25519 + SLH-DSA signed images, rollback if
+  a new kernel fails to boot, and upload over the UART or TLS (resumable).
+- **Networking:** USB Ethernet and USB WiFi (RTL8188CU, WPA2). WiFi can be
+  configured from a phone over BLE, and an access-point mode is in testing.
+  The TCP/IP stack has DHCP, DNS, NTP, TLS 1.3 and SSH, plus a packet filter.
+- **Bluetooth:** a BLE host stack (GATT, pairing, bonds, HID keyboard, Nordic
+  UART) and Classic A2DP audio out.
+- **Other:** HDMI console and desktop, USB keyboard/mouse, GPIO with timed
+  bit-banging, users and capabilities, a security log and a crash black box.
+
+## Hardware
+
+- Raspberry Pi 1 Model B (BCM2835, ARM1176JZF-S).
+- An SD card.
+- Optional: an RTL8188CU USB WiFi dongle and a Broadcom USB Bluetooth dongle.
+- A 3.3 V USB-serial adapter on the UART pins for the console.
+
+Everything also runs under QEMU (`-M raspi1ap`), and the regression suite
+uses it.
+
+## Quick start
+
+```sh
+./build.sh                                     # kernel for QEMU -> build/dhruva.elf (+ checks)
+python3 test/run_qemu_suite.py --quick         # smoke tests (~5 min)
+python3 test/run_qemu_suite.py                 # full suite
+./build_real_hw.sh                             # real-hardware image -> build/dhruva_real_hw.img
+```
+
+You need `vanic` (the vāṇी compiler), the `arm-none-eabi` toolchain, LLVM
+and `qemu-system-arm`. See `docs/HARDWARE_IN_LOOP.md` to prepare a card and
+connect a board, and `docs/PI1B_BOOT_SEQUENCE.md` for how it boots.
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [docs/COMMANDS.md](docs/COMMANDS.md) | Every shell command |
+| [docs/DHRUVAOS_MANUAL.md](docs/DHRUVAOS_MANUAL.md) | How the system works |
+| [docs/DHARAFS_MANUAL.md](docs/DHARAFS_MANUAL.md) | The filesystem |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Layers and HAL contracts |
+| [docs/BLE.md](docs/BLE.md) | Bluetooth |
+| [docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md) | Security review |
+| [docs/TODO.md](docs/TODO.md) | Open work |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
