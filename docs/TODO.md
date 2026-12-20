@@ -27,12 +27,16 @@ network, SSH / TLS / MQTT / NTP.
       SSH, MQTT), no internet:
   - [x] WPA2-PSK authenticator (wifi/ap_auth.vani), verified against the
         supplicant that joins real routers (ap_wpa_self_test, QEMU boot)
-  - [ ] milestone 1 (wifi/ap.vani): software beacons, probe/auth/assoc,
-        4-way handshake over the air; `wifi ap config|test|stop`; every
-        test reverts to station mode at its deadline or on any failure
-        (test/ap_client_test.sh: client side, always restores the PC)
-  - [ ] milestone 2: per-station CCMP data path, board on 192.168.4.1/24,
-        DHCP server (.10-.13), netif routed to the access point while up
+  - [x] milestone 1 (wifi/ap.vani, e6fb8db): software beacons, probe/auth/
+        assoc, 4-way handshake over the air; `wifi ap config|test|stop`;
+        every test reverts at its deadline or on any failure (chip reset by
+        USB re-enumeration, AP on its own locally administered address --
+        the router ignored the station address after it beaconed)
+  - [x] milestone 2 (wifi/ap_data.vani, b3a1259): per-station CCMP data
+        path, board on 192.168.4.1/24, DHCP server (.10-.13), netif routed
+        to the access point while up
+  - [ ] client test: phone, or .214 with test/ap_client_test.sh under sudo
+        (always restores the PC) -- association, handshake, DHCP, ping
   - [ ] later: hardware beacon queue, power-save buffering (TIM), group key
         rotation
 
