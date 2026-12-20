@@ -31,6 +31,26 @@ count as defects. The kernel can always be updated over UART or WiFi.
 - **Other:** HDMI console and desktop, USB keyboard/mouse, GPIO with timed
   bit-banging, users and capabilities, a security log and a crash black box.
 
+## Why a Raspberry Pi 1 Model B?
+
+The Pi 1 Model B came out in 2012 and is long obsolete. It was chosen
+because it was there: a board already on hand, not needed by any other
+project, and free to test on, crash and reflash as often as needed.
+
+That choice turned into a goal. Millions of these boards (and the USB WiFi
+and Bluetooth dongles from the same era) sit in drawers or head for
+landfill. Modern operating systems have outgrown them, but a 700 MHz ARM
+with 512 MB of RAM is plenty for a real-time OS. DhruvaOS aims to turn that
+hardware back into something useful for DIY projects: a sensor node, a
+GPIO controller, a Bluetooth keyboard, an audio streamer or a small network
+appliance, updated over WiFi like any current device. Reusing what already
+exists means less e-waste and a cheaper way in.
+
+Old hardware is also a good teacher. Its limits keep the design small,
+bounded and predictable, which is what an RTOS should be anyway. The
+hardware-specific parts sit behind HAL contracts, so the same kernel can
+move to newer boards later.
+
 ## Hardware
 
 - Raspberry Pi 1 Model B (BCM2835, ARM1176JZF-S).
