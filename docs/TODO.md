@@ -35,10 +35,23 @@ network, SSH / TLS / MQTT / NTP.
   - [x] milestone 2 (wifi/ap_data.vani, b3a1259): per-station CCMP data
         path, board on 192.168.4.1/24, DHCP server (.10-.13), netif routed
         to the access point while up
-  - [ ] client test: phone, or .214 with test/ap_client_test.sh under sudo
-        (always restores the PC) -- association, handshake, DHCP, ping
-  - [ ] later: hardware beacon queue, power-save buffering (TIM), group key
-        rotation
+  - [x] hardware beacon queue (2026-12-20): software beacons on the
+        management queue were held by the chip in AP mode and blocked every
+        frame behind them (TX pages ran out, no scanner saw the network)
+  - [x] AP data frames on the best-effort queue / second bulk-OUT endpoint,
+        as Linux rtl8192cu (2026-12-20): broadcast data on the management
+        queue stalled it the same way (726 sends refused -> 0)
+  - [x] ARP/ping while the access point runs (2026-12-20): sshd, the task
+        that drains received frames in the background, idled while the
+        station link was down (netif_link_up now counts the access point)
+  - [x] client test, .214 with test/ap_client_test.sh: scan, association,
+        WPA2 handshake, DHCP lease 192.168.4.10, ARP replies
+  - [ ] ping: the chip does not ACK unicast frames sent to the access
+        point's address (client retries ~25x per frame, deauth reason 4);
+        station mode ACKs fine. Ruled out: RRSR, OFDM TX, RCR, MACID/BSSID.
+        Next: the vendor driver's AP register sequence, AP on the factory
+        address. `wifi reg|reg8` reads/writes chip registers live.
+  - [ ] later: power-save buffering (TIM), group key rotation
 
 **Future (documented, not started):**
 - Internet through the access point (travel-router): two network interfaces at

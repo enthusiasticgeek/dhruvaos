@@ -18,12 +18,11 @@
 // starts at boot; a reset always comes back as a station. The UART console
 // and kernel updates over UART work throughout.
 //
-// Beacons are sent by software (every 102.4 ms on the management queue,
-// timestamp = microseconds since boot) -- the hardware beacon queue
-// (rtl8188cu_ap_start_tx_beacon) is a later step. Power-save clients are
+// Beacons come from the radio's hardware beacon queue (loaded once at
+// start, sent every 100 TU with the radio's own timestamp). Power-save clients are
 // not buffered for yet: they get frames when awake (hardware retries).
 
-static AP_ST: [u8; 72];          // see AP_* offsets
+static AP_ST: [u8; 112];         // see AP_* offsets
 const AP_ON: i64 = 0;            // 1 = running
 const AP_REQ: i64 = 4;           // 1 start requested, 2 stop requested
 const AP_DEADLINE: i64 = 8;      // us
@@ -31,7 +30,7 @@ const AP_SECS: i64 = 12;         // requested duration
 const AP_AJ_WAS: i64 = 16;       // automatic re-join was armed before the access point
 const AP_CHAN: i64 = 20;
 const AP_SSID_LEN: i64 = 24;
-const AP_BCN_T: i64 = 28;        // last beacon (us)
+const AP_BCN_OK: i64 = 28;       // beacon load result (1 confirmed by the chip, 0 unconfirmed, < 0 failed)
 const AP_SEQ: i64 = 32;          // management sequence number
 const AP_BEACONS: i64 = 36;
 const AP_PROBES: i64 = 40;
@@ -42,6 +41,16 @@ const AP_FAILS: i64 = 56;        // handshake / association refusals
 const AP_RADIO: i64 = 60;        // 1 = the radio was switched to access point mode (revert resets the chip)
 const AP_REJOIN_AT: i64 = 64;    // us: make the re-join due then (0 = none)
 const AP_PRQ: i64 = 68;          // probe requests heard (answered or not)
+// 2026-12-20 transmit diagnostics: no scanner saw the first on-air test
+const AP_TXERR: i64 = 72;        // sends the radio driver refused
+const AP_TXLAST: i64 = 76;       // its last error status
+const AP_D_TXPAUSE: i64 = 80;    // chip snapshot (once a second): TX pause
+const AP_D_FIFO: i64 = 84;       //   free TX pages per queue
+const AP_D_BCN: i64 = 88;        //   beacon/link-mode registers
+const AP_D_RQPN: i64 = 92;       //   TX page reservation
+const AP_D_T: i64 = 96;          //   when (us)
+const AP_D0_FIFO: i64 = 100;     // free TX pages right after the switch to AP mode
+const AP_CLS3: i64 = 104;        // data frames from stations not associated (answered with a deauthentication)
 static AP_SSID: [u8; 32];
 static AP_PW: [u8; 200];         // critical_config_read needs 200 bytes
 static AP_PMKB: [u8; 32];
@@ -111,21 +120,36 @@ fn ap_seq_next() -> i64 {
   return s as i64;
 }
 fn ap_send(len: i64, bcast: bool) -> i64 {
-  return wifi_radio_tx_frame(ap_dev(), ap_mps_out(), addr_ref(AP_TX), len, if bcast { 1 } else { 0 }, ap_seq_next());
+  let st: i64 = wifi_radio_tx_frame(ap_dev(), ap_mps_out(), addr_ref(AP_TX), len, if bcast { 1 } else { 0 }, ap_seq_next());
+  if st < 0 { let _ = ap_inc(AP_TXERR); let _ = ap_set(AP_TXLAST, st as u32); }
+  return st;
 }
-fn ap_send_beacon() -> i64 {
+// chip transmit state (caller holds the USB host lock)
+fn ap_diag_snap() -> i64 {
+  let _ = ap_set(AP_D_TXPAUSE, wifi_radio_hw_diag(ap_dev(), ap_mps_out(), 0 as u32));
+  let _ = ap_set(AP_D_RQPN, wifi_radio_hw_diag(ap_dev(), ap_mps_out(), 2 as u32));
+  let _ = ap_set(AP_D_FIFO, wifi_radio_hw_diag(ap_dev(), ap_mps_out(), 3 as u32));
+  let _ = ap_set(AP_D_BCN, wifi_radio_hw_diag(ap_dev(), ap_mps_out(), 4 as u32));
+  return ap_set(AP_D_T, timer_now_us());
+}
+// The beacon goes into the chip's beacon queue once; the chip sends it
+// every 100 TU with its own timestamp. (Software beacons on the
+// management queue were held by the chip in AP mode and blocked every
+// frame queued behind them.) Caller holds the USB host lock.
+fn ap_load_beacon() -> i64 {
   let own: [u8; 6] = ap_mac_arr(addr_ref(AP_OWN), 0);
   let ss: [u8; 32] = ap_ssid_arr();
   let rsn: [u8; 22] = [0 as u8; 22];
   let out: [u8; 100] = [0 as u8; 100];
   let n: i64 = beacon_build(ref own, ref ss, ap_get(AP_SSID_LEN) as i64, ref rsn, 0, 100, mut ref out);
   let _ = ap_copy_out(ref out, n);
-  let t: u32 = timer_now_us();                                       // timestamp: us since boot (low 32 bits)
-  let _ = buf_write_u32_le(addr_ref(AP_TX), 24, t);
+  let _ = buf_write_u32_le(addr_ref(AP_TX), 24, 0 as u32);           // timestamp: the chip fills it
   let _ = buf_write_u32_le(addr_ref(AP_TX), 28, 0 as u32);
   let len: i64 = ap_append_ies(n, true);
   let _ = ap_inc(AP_BEACONS);
-  return ap_send(len, true);
+  let st: i64 = wifi_radio_hw_beacon_load(ap_dev(), ap_mps_out(), addr_ref(AP_TX), len);
+  let _ = ap_set(AP_BCN_OK, st as u32);
+  return st;
 }
 fn ap_send_probe_resp(sta: mut ref i64, soff: i64) -> i64 {
   let own: [u8; 6] = ap_mac_arr(addr_ref(AP_OWN), 0);
@@ -213,6 +237,12 @@ fn ap_ssid_matches(arr: ref [u8; 32], n: i64) -> bool {
 }
 fn ap_addressed_to_us(f: mut ref i64) -> bool { return ap_equal(f, 4, addr_ref(AP_OWN), 0, 6); }
 
+fn ap_print_sta(f: mut ref i64, off: i64) -> i64 {
+  let _ = uart_puts("wifi ap: station ");
+  let k: i64 = 0;
+  while k < 6 { if k > 0 { let _ = uart_puts(":"); } let _ = uart_put_hex_byte(buf_read_byte(f, (off + k) as u32)); k = k + 1; }
+  return 0;
+}
 fn ap_station_connected(i: i64) -> i64 {
   let e: mut ref i64 = ap_sta(i);
   let _ = ap_inc(AP_UPS);
@@ -238,6 +268,13 @@ fn ap_rx_mgmt(f: mut ref i64, n: i64, st: u32) -> i64 {
     let alg: u32 = buf_read_u16_le(f, 24);
     let seq: u32 = buf_read_u16_le(f, 26);
     if (alg != (0 as u32)) || (seq != (1 as u32)) { return ap_send_auth_resp(f, 10, 13 as u32); }   // unsupported algorithm
+    let prev: i64 = ap_sta_find(f, 10);
+    if prev >= 0 {
+      let _ = ap_print_sta(f, 10);
+      let _ = uart_puts(" authenticating again (was ");
+      let _ = uart_put_i64(ap_sta_state(prev) as i64);
+      let _ = uart_puts(")\n");
+    }
     let ai: i64 = ap_sta_add(f, 10);
     if ai < 0 { let _ = ap_inc(AP_FAILS); return ap_send_auth_resp(f, 10, 17 as u32); }   // AP full
     return ap_send_auth_resp(f, 10, 0 as u32);
@@ -271,7 +308,13 @@ fn ap_rx_mgmt(f: mut ref i64, n: i64, st: u32) -> i64 {
   }
   if (st == (12 as u32)) || (st == (10 as u32)) {                    // Deauthentication / Disassociation
     let di: i64 = ap_sta_find(f, 10);
-    if di >= 0 { let _ = ap_sta_remove(di); }
+    if di >= 0 {
+      let _ = ap_print_sta(f, 10);
+      let _ = uart_puts(if st == (12 as u32) { " left (deauthentication, reason " } else { " left (disassociation, reason " });
+      let _ = uart_put_i64(if n >= 26 { buf_read_u16_le(f, 24) as i64 } else { 0 - 1 });
+      let _ = uart_puts(")\n");
+      let _ = ap_sta_remove(di);
+    }
     return 0;
   }
   return 0;
@@ -281,7 +324,17 @@ fn ap_rx_data(f: mut ref i64, n: i64, fc1: u32) -> i64 {
   if (fc1 & (0x03 as u32)) != (0x01 as u32) { return 0; }            // ToDS only
   if !ap_addressed_to_us(f) { return 0; }
   let i: i64 = ap_sta_find(f, 10);
-  if i < 0 { return ap_send_deauth(f, 10, 7 as u32); }               // class 3 frame from a non-associated station
+  if i < 0 {                                                         // class 3 frame from a non-associated station
+    if ap_get(AP_CLS3) == (0 as u32) { let _ = ap_print_sta(f, 10); let _ = uart_puts(" sent data while not associated -- deauthenticated\n"); }
+    let _ = ap_inc(AP_CLS3);
+    return ap_send_deauth(f, 10, 7 as u32);
+  }
+  // 802.11 duplicate filter: a retransmission (Retry bit) of the frame
+  // last received from this station is dropped before any other check
+  let sc: u32 = buf_read_u16_le(f, 22) + (1 as u32);
+  let e: mut ref i64 = ap_sta(i);
+  if ((fc1 & (0x08 as u32)) != (0 as u32)) && (buf_read_u32_le(e, APS_RXSEQ) == sc) { return apd_inc(44); }
+  let _ = buf_write_u32_le(e, APS_RXSEQ, sc);
   let qos: bool = (buf_read_byte(f, 0 as u32) & (0x80 as u32)) != (0 as u32);
   let h: i64 = if qos { 26 } else { 24 };
   if (fc1 & (0x40 as u32)) != (0 as u32) { return ap_data_rx(i, f, n, qos); }   // protected data (ap_data.vani)
@@ -402,8 +455,15 @@ fn ap_revert(why: Str) -> i64 {
   return uart_puts(") -- back to station mode, re-joining the home network\n");
 }
 
+// 2026-12-20: the last revert's dongle reset or re-join still pending.
+// Starting again then raced the re-enumeration (board: "WiFi dongle gone").
+fn ap_recovering() -> bool {
+  return usb_wifi_reenumerate_pending() || (ap_get(AP_REJOIN_AT) != (0 as u32));
+}
+
 fn ap_start() -> i64 {
   let _ = ap_set(AP_REQ, 0 as u32);
+  if ap_recovering() { return uart_puts("wifi ap: not started -- the radio is still resetting after the last test\n"); }
   if wifi_radio_bind() == 0 { return ap_revert("no USB WiFi device"); }
   let fl: bool = mutex_owner_get_at(FS_MUTEX_ID) != current_task_get();
   if fl { let _ = fs_lock(); }
@@ -452,11 +512,19 @@ fn ap_start() -> i64 {
   // the station link's keys, so its crypto engine stays out of the way
   let _ = wifi_radio_hw_rx_decrypt_set(0);
   let _ = wifi_radio_hw_tx_encrypt_set(0);
+  let _ = wifi_radio_hw_beacon_start(ap_dev(), ap_mps_out(), 100 as u32);
+  let bl: i64 = ap_load_beacon();
+  let _ = ap_diag_snap();
+  let _ = ap_set(AP_D0_FIFO, ap_get(AP_D_FIFO));
+  let _ = ap_set(AP_TXERR, 0 as u32);
+  let _ = ap_set(AP_TXLAST, 0 as u32);
+  let _ = ap_set(AP_CLS3, 0 as u32);
   let _ = usb_hc_release(t2);
   if cr != 0 { return ap_revert("could not set the channel"); }
+  if bl < 0 { return ap_revert("could not load the beacon into the radio"); }
+  if bl == 0 { let _ = uart_puts("wifi ap: the radio did not confirm the beacon download (continuing)\n"); }
   let secs: u32 = ap_get(AP_SECS);
   let _ = ap_set(AP_DEADLINE, wrapping_add(timer_now_us(), secs * (1000000 as u32)));
-  let _ = ap_set(AP_BCN_T, timer_now_us());
   // the board is 192.168.4.1/24 on the access point (no router: no internet)
   let _ = ap_data_reset();
   let _ = dhcp_state_set_leased_ip(AP_IP);
@@ -491,10 +559,6 @@ fn wifi_ap_service() -> i64 {
   if wrapping_sub(timer_now_us(), ap_get(AP_DEADLINE)) < (0x80000000 as u32) { let _ = ap_revert("test time over"); return 1000; }
   if (wifi_radio_get_present() != (1 as u32)) || (usb_wifi_get_kind() != (1 as u32)) { let _ = ap_revert("WiFi dongle gone"); return 1000; }
   let t0: u32 = timer_now_us();
-  if wrapping_sub(t0, ap_get(AP_BCN_T)) >= (102400 as u32) {
-    let _ = ap_set(AP_BCN_T, t0);
-    let _ = ap_send_beacon();
-  }
   // received frames for up to 20 ms (each poll bounded by the bulk-IN cap)
   let _ = wifi_bulkin_cap_set(1500 as u32);
   while wrapping_sub(timer_now_us(), t0) < (20000 as u32) {
@@ -502,13 +566,14 @@ fn wifi_ap_service() -> i64 {
     let n: i64 = wifi_radio_rx_frame(ap_dev(), wifi_radio_get_mps_in(), addr_ref(AP_RX));
     let _ = usb_hc_release(took);
     if n > 0 { let _ = ap_rx_one(addr_ref(AP_RX), n); }
-    if wrapping_sub(timer_now_us(), ap_get(AP_BCN_T)) >= (102400 as u32) {
-      let _ = ap_set(AP_BCN_T, timer_now_us());
-      let _ = ap_send_beacon();
-    }
   }
   let _ = wifi_bulkin_cap_set(0 as u32);
   let _ = ap_handshake_timers();
+  if wrapping_sub(timer_now_us(), ap_get(AP_D_T)) >= (1000000 as u32) {
+    let td: bool = usb_hc_hold();
+    let _ = ap_diag_snap();
+    let _ = usb_hc_release(td);
+  }
   return 2;
 }
 
@@ -526,8 +591,11 @@ fn ap_print_status() -> i64 {
   }
   let _ = uart_puts("; probe requests heard ");
   let _ = uart_put_i64(ap_get(AP_PRQ) as i64);
-  let _ = uart_puts(", beacons ");
+  let _ = uart_puts(", beacon loads ");
   let _ = uart_put_i64(ap_get(AP_BEACONS) as i64);
+  let _ = uart_puts(" (last ");
+  let _ = uart_put_i64((ap_get(AP_BCN_OK) as i32) as i64);
+  let _ = uart_puts(")");
   let _ = uart_puts(", probe responses ");
   let _ = uart_put_i64(ap_get(AP_PROBES) as i64);
   let _ = uart_puts(", associations ");
@@ -538,6 +606,23 @@ fn ap_print_status() -> i64 {
   let _ = uart_put_i64(ap_get(AP_FAILS) as i64);
   let _ = uart_puts(", frames received ");
   let _ = uart_put_i64(ap_get(AP_RXF) as i64);
+  let _ = uart_puts("\n");
+  let _ = uart_puts("wifi ap tx: driver refused ");
+  let _ = uart_put_i64(ap_get(AP_TXERR) as i64);
+  let _ = uart_puts(" (last status ");
+  let _ = uart_put_i64((ap_get(AP_TXLAST) as i32) as i64);
+  let _ = uart_puts("); chip free pages at start 0x");
+  let _ = uart_put_hex32(ap_get(AP_D0_FIFO));
+  let _ = uart_puts(" now 0x");
+  let _ = uart_put_hex32(ap_get(AP_D_FIFO));
+  let _ = uart_puts(", reserved 0x");
+  let _ = uart_put_hex32(ap_get(AP_D_RQPN));
+  let _ = uart_puts(", txpause 0x");
+  let _ = uart_put_hex32(ap_get(AP_D_TXPAUSE));
+  let _ = uart_puts(", bcnctl/msr/txqctl/tbtt 0x");
+  let _ = uart_put_hex32(ap_get(AP_D_BCN));
+  let _ = uart_puts("; data from non-associated stations ");
+  let _ = uart_put_i64(ap_get(AP_CLS3) as i64);
   let _ = uart_puts("\n");
   let _ = ap_data_print();
   let i: i64 = 0;
@@ -568,6 +653,7 @@ fn wifi_ap_cmd(line_buf: mut ref i64, a0: i64, line_len: i64) -> i64 {
     let secs: i64 = if a1 < line_len { shell_parse_decimal(line_buf, a1, shell_find_space(line_buf, a1, line_len)) } else { AP_DEFAULT_SECS };
     if (secs < 10) || (secs > AP_MAX_SECS) { return uart_puts("usage: wifi ap test [seconds 10-600]\n"); }
     if wifi_ap_active() { return uart_puts("wifi ap: already up (`wifi ap stop` first)\n"); }
+    if ap_recovering() { return uart_puts("wifi ap: the radio is still resetting after the last test -- try again once it has re-joined the home network\n"); }
     let _ = ap_set(AP_SECS, secs as u32);
     let _ = ap_set(AP_REQ, 1 as u32);
     return uart_puts("wifi ap: starting -- the board leaves the home network until the test ends (UART stays)\n");

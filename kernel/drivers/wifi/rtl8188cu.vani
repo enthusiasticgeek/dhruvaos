@@ -1945,6 +1945,9 @@ fn rtl_rx_desc_self_test() -> i64 {
 // frame builders don't set this themselves -- it's session/stream
 // state the CALLER owns, matching how wpa_hs_process_msg1's own
 // SNonce parameter is caller-supplied by design).
+// 2026-12-20: 1 while the chip is in access point link mode
+// (wifi_radio_hw_ap_mode); data frames then go on the best-effort queue.
+static RTL_AP_LINK: [u8; 4];
 fn rtl8188cu_tx_frame(devaddr: u32, mps: u32, frame_buf: mut ref i64, frame_len: i64, is_broadcast: i64, seq_num: i64) -> i64 {
   // Round 2026-11-22: relaxed from 512 to 1632, matching rtl_tx_buf_
   // scratch/usb_bulk_data_scratch's own new MTU-scale size and dwc2_
@@ -1975,9 +1978,19 @@ fn rtl8188cu_tx_frame(devaddr: u32, mps: u32, frame_buf: mut ref i64, frame_len:
   // QSLT_BE/the Normal queue stays wired up in rtl8188cu_mac_queue_
   // setup for whenever this driver sends real bulk IP data after a
   // join succeeds, just unused by anything today.
-  let queue_sel: i64 = RTL_TXDESC_QUEUE_MGNT;
   // 802.11 frame type from FC byte 0 (bits 2-3): 2 = data
-  let _ = wifi_tx_is_data_set(if (frame_len >= 1) && ((buf_read_byte(frame_buf, 0 as u32) & (0x0C as u32)) == (0x08 as u32)) { 1 as u32 } else { 0 as u32 });
+  let is_data: bool = (frame_len >= 1) && ((buf_read_byte(frame_buf, 0 as u32) & (0x0C as u32)) == (0x08 as u32));
+  // 2026-12-20: in access point mode, data frames go on the best-effort
+  // queue (QSLT_BE, second bulk-OUT endpoint, Normal DMA queue), as Linux
+  // rtl8192cu sends every data frame (rtl8192cu_mq_to_hwq: only beacons and
+  // management frames use their own queues). In AP link mode the chip held
+  // broadcast frames on the management queue (first on-air test: the beacon;
+  // then the client test: 726 sends refused, HIGH queue pages at 0), and
+  // every frame queued behind them stalled. Station mode keeps the
+  // management queue for everything (proven on the home network).
+  let ap_data: bool = is_data && (mmio_read_u32(RTL_AP_LINK) == (1 as u32));
+  let queue_sel: i64 = if ap_data { RTL_TXDESC_QUEUE_BE } else { RTL_TXDESC_QUEUE_MGNT };
+  let _ = wifi_tx_is_data_set(if is_data { 1 as u32 } else { 0 as u32 });
   let _ = rtl_tx_desc_write(tx_buf, frame_len, is_broadcast, seq_num, queue_sel);
   let _ = wifi_tx_is_data_set(0 as u32);
   let i: i64 = 0;
@@ -4110,6 +4123,17 @@ fn rtl8188cu_init_sta_mac_params(devaddr: u32, mps: u32) -> i64 {
   let _ = rtl_reg_write8(devaddr, mps, 0x0558 as u32, 5 as u32); // REG_DRIVER_EARLY_INT (DRIVER_EARLY_INT_TIME)
   let _ = rtl_reg_write8(devaddr, mps, 0x0559 as u32, 2 as u32); // REG_BEACON_DMA_TIME (BEACON_DMA_ATIME_INT_TIME)
   let _ = rtl_reg_write16(devaddr, mps, 0x0510 as u32, 0x660f as u32); // REG_BEACON_TCFG
+  // 2026-12-20: the access point's beacon enables off explicitly. The
+  // dongle stays powered across a reboot and a re-enumeration, so a state
+  // left by an access point test (wifi_radio_hw_beacon_start) must not
+  // survive into station mode: EN_BCNQ_DL (REG_FWHW_TXQ_CTRL+2 bit 6) and
+  // the TBTT-prohibit enable (REG_TBTT_PROHIBIT+2 bit 0). BCN_CTRL (EN_BCN
+  // clear) and MSR (station) are written above and below.
+  let q2: u32 = rtl_reg_read8(devaddr, mps, 0x0422 as u32);
+  let _ = rtl_reg_write8(devaddr, mps, 0x0422 as u32, q2 & (0xBF as u32));
+  let t2: u32 = rtl_reg_read8(devaddr, mps, 0x0542 as u32);
+  let _ = rtl_reg_write8(devaddr, mps, 0x0542 as u32, t2 & (0xFE as u32));
+  let _ = mmio_write_u32(RTL_AP_LINK, 0 as u32);
 
   // Same audit pass: REG_MAR (0x0620, multicast address filter bitmap)
   // was never written -- RCR_ACCEPT_MCAST being set alone only enables
@@ -5199,50 +5223,6 @@ fn rtl8188cu_ap_start(devaddr: u32, mps: u32, bssid: mut ref i64, beacon_interva
   return 0;
 }
 
-// `rtl8xxxu_send_beacon_frame`: BCN_VALID clear, SW_BCN_SEL select
-// port 0, transmit through the NORMAL TX path (confirmed directly in
-// Linux's own source: `rtl8xxxu_tx`, not a separate beacon-specific
-// DMA mechanism), then poll for BCN_VALID to be set back by hardware.
-// Reuses this driver's own single existing bulk-OUT endpoint
-// (`dwc2_wifi_bulk_out`) rather than a second, beacon-dedicated USB
-// pipe real `rtl8xxxu` selects on some chip generations (`pipe_out[
-// TXDESC_QUEUE_BEACON]`) -- this project's own USB enumeration for
-// this dongle (`dwc2_fetch_and_set_configuration`'s own `is_wifi`
-// branch) only ever captures ONE bulk-OUT endpoint's MPS, confirming
-// gen1 RTL8188CU's own USB descriptor doesn't expose a second one to
-// multiplex onto in the first place -- the TX descriptor's own queue-
-// select field (`TXDESC_QUEUE_BEACON=0x10`, matching `rtl_tx_desc_
-// write`'s existing `RTL_TXDESC_QUEUE_MGNT=0x12` constant's own
-// pattern) is what actually routes the frame to the right MAC-level
-// queue in hardware, independent of which USB pipe carried it.
-fn rtl8188cu_ap_send_beacon(devaddr: u32, mps: u32, frame_buf: mut ref i64, frame_len: i64) -> i64 {
-  let v: u32 = rtl_reg_read8(devaddr, mps, RTL_AP_REG_TDECTRL + (2 as u32));
-  let _ = rtl_reg_write8(devaddr, mps, RTL_AP_REG_TDECTRL + (2 as u32), v | (0x01 as u32));
-
-  let v2: u32 = rtl_reg_read8(devaddr, mps, RTL_AP_REG_DWBCN1_CTRL + (2 as u32));
-  let not_bit4: u32 = (0x10 as u32) ^ (0xFF as u32);
-  let _ = rtl_reg_write8(devaddr, mps, RTL_AP_REG_DWBCN1_CTRL + (2 as u32), v2 & not_bit4);
-
-  let took: bool = usb_hc_hold();
-  let _ = dwc2_wifi_bulk_out(devaddr, mps, frame_buf, frame_len);
-  let _ = usb_hc_release(took);
-
-  let retry: i64 = 0;
-  let valid: i64 = 0;
-  while retry < 100 {
-    let v3: u32 = rtl_reg_read8(devaddr, mps, RTL_AP_REG_TDECTRL + (2 as u32));
-    if (v3 & (0x01 as u32)) != (0 as u32) {
-      valid = 1;
-      break;
-    }
-    retry = retry + 1;
-  }
-  if valid != 1 {
-    let _ = uart_puts("USB: RTL8188CU beacon TX did not confirm BCN_VALID (sent anyway, not necessarily lost -- see rtl8xxxu_send_beacon_frame's own real-driver behavior, which only logs this as a warning)\n");
-  }
-  return 0;
-}
-
 // RTL8188CU adapter for the vendor-agnostic WiFi radio interface
 // (boot/wifi_radio_state.S) -- the ONLY place in this whole join path
 // that knows this chip exists. `rtl8188cu_rx_frame` returns a struct
@@ -5596,6 +5576,7 @@ fn wifi_radio_hw_key_install(devaddr: u32, bssid: mut ref i64, tk: mut ref i64, 
 fn wifi_radio_hw_ap_mode(devaddr: u32, mps: u32, on: bool, bssid: mut ref i64) -> i64 {
   let msr: u32 = rtl_reg_read8(devaddr, mps, 0x0102 as u32) & (0xFC as u32);
   let _ = rtl_reg_write8(devaddr, mps, 0x0102 as u32, msr | (if on { 3 as u32 } else { 2 as u32 }));
+  let _ = mmio_write_u32(RTL_AP_LINK, if on { 1 as u32 } else { 0 as u32 });
   if on {
     // the access point's own address (wifi/ap.vani derives it from ours, so
     // the router never sees our station address act as an access point):
@@ -5604,10 +5585,83 @@ fn wifi_radio_hw_ap_mode(devaddr: u32, mps: u32, on: bool, bssid: mut ref i64) -
     let _ = rtl8188cu_ap_set_bssid(devaddr, mps, bssid);
     let _ = rtl8188cu_ap_set_beacon_interval(devaddr, mps, 100 as u32);
   } else {
-    // off: `bssid` carries our station address -- MACID back to it
+    // off: hardware beaconing stops (the revert also resets the chip)
+    let _ = rtl8188cu_ap_stop_tx_beacon(devaddr, mps);
+    let bc: u32 = rtl_reg_read8(devaddr, mps, 0x0550 as u32);
+    let _ = rtl_reg_write8(devaddr, mps, 0x0550 as u32, bc & ((0x08 as u32) ^ (0xFF as u32)));
+    // `bssid` carries our station address -- MACID back to it
     let _ = rtl8188cu_set_mac_addr(devaddr, mps, bssid);
     let i: i64 = 0;
     while i < 6 { let _ = rtl_reg_write8(devaddr, mps, (RTL_AP_REG_BSSID as i64 + i) as u32, 0 as u32); i = i + 1; }
+  }
+  return 0;
+}
+
+// 2026-12-20: hardware beaconing for access point mode. The first on-air
+// test sent beacons by software on the management queue with the
+// broadcast flag: the chip, in AP link mode, kept every one of them (its
+// free TX pages ran to zero in ~40 s, then bulk-OUT was refused) and the
+// unicast probe responses queued behind them never left either -- no
+// scanner saw the network. This chip transmits group-addressed frames in
+// AP mode around its own beacon, so the beacon has to come from the
+// beacon queue. Register sequence as Linux rtlwifi rtl8192cu for AP:
+// rtl92cu_set_beacon_related_registers (ATIM window 2, interval, beacon
+// parameters, slot 9, TSF reset, RX TSF offsets 0x50, beacon function on
+// + RD_CTRL+1 0x6F), then _rtl92cu_set_media_status's AP part
+// (_rtl92cu_resume_tx_beacon, beacon sub-function bit 1, BCNTCFG+1 = 0).
+fn wifi_radio_hw_beacon_start(devaddr: u32, mps: u32, interval: u32) -> i64 {
+  let _ = rtl_reg_write16(devaddr, mps, 0x055A as u32, 2 as u32);           // REG_ATIMWND
+  let _ = rtl_reg_write16(devaddr, mps, 0x0554 as u32, interval);           // REG_BCN_INTERVAL
+  let _ = rtl_reg_write16(devaddr, mps, 0x0550 as u32, 0x1010 as u32);      // REG_BCN_CTRL (both ports: DIS_TSF_UDT)
+  let _ = rtl_reg_write16(devaddr, mps, 0x0540 as u32, 0x6404 as u32);      // REG_TBTT_PROHIBIT
+  let _ = rtl_reg_write8(devaddr, mps, 0x0558 as u32, 5 as u32);            // REG_DRVERLYINT
+  let _ = rtl_reg_write8(devaddr, mps, 0x0559 as u32, 2 as u32);            // REG_BCNDMATIM
+  let _ = rtl_reg_write16(devaddr, mps, 0x0510 as u32, 0x660F as u32);      // REG_BCNTCFG
+  let _ = rtl_reg_write8(devaddr, mps, 0x051B as u32, 9 as u32);            // REG_SLOT
+  let tcr: u32 = rtl_reg_read32(devaddr, mps, 0x0604 as u32);               // REG_TCR: TSFRST 0 -> 1
+  let _ = rtl_reg_write32(devaddr, mps, 0x0604 as u32, tcr & (0xFFFFFFFE as u32));
+  let _ = rtl_reg_write32(devaddr, mps, 0x0604 as u32, tcr | (1 as u32));
+  let _ = rtl_reg_write8(devaddr, mps, 0x055E as u32, 0x50 as u32);         // REG_RXTSF_OFFSET_CCK
+  let _ = rtl_reg_write8(devaddr, mps, 0x055F as u32, 0x50 as u32);         // REG_RXTSF_OFFSET_OFDM
+  let bc: u32 = rtl_reg_read8(devaddr, mps, 0x0550 as u32);
+  let _ = rtl_reg_write8(devaddr, mps, 0x0550 as u32, bc | (0x1A as u32));  // DIS_TSF_UDT | EN_BCN_FUNCTION | bit 1
+  let _ = rtl_reg_write8(devaddr, mps, 0x0525 as u32, 0x6F as u32);         // REG_RD_CTRL + 1
+  // _rtl92cu_resume_tx_beacon (normal chip)
+  let q: u32 = rtl_reg_read8(devaddr, mps, 0x0422 as u32);
+  let _ = rtl_reg_write8(devaddr, mps, 0x0422 as u32, q | (0x40 as u32));   // EN_BCNQ_DL
+  let _ = rtl_reg_write8(devaddr, mps, 0x0541 as u32, 0xFF as u32);
+  let t2: u32 = rtl_reg_read8(devaddr, mps, 0x0542 as u32);
+  let _ = rtl_reg_write8(devaddr, mps, 0x0542 as u32, t2 | (1 as u32));
+  let _ = rtl_reg_write8(devaddr, mps, 0x0511 as u32, 0 as u32);            // REG_BCNTCFG + 1 (AP)
+  return 0;
+}
+// Load the beacon frame into the chip's beacon queue (TX descriptor queue
+// select 0x10, broadcast); the chip sends it every interval with its own
+// timestamp. BCN_VALID (REG_TDECTRL+2 bit 0, write 1 to clear) is set back
+// by the chip once the download is complete. 1 = confirmed, 0 = not
+// confirmed, < 0 = the bulk-OUT failed. Caller holds the USB host lock.
+const RTL_TXDESC_QUEUE_BEACON: i64 = 0x10;
+fn wifi_radio_hw_beacon_load(devaddr: u32, mps: u32, frame_buf: mut ref i64, frame_len: i64) -> i64 {
+  if (frame_len <= 0) || ((RTL_TXDESC_LEN + frame_len) > (512 as i64)) { return 0 - 1; }
+  let tx_buf: mut ref i64 = rtl_tx_buf_scratch_get();
+  let _ = wifi_tx_is_data_set(0 as u32);
+  let _ = rtl_tx_desc_write(tx_buf, frame_len, 1, 0, RTL_TXDESC_QUEUE_BEACON);
+  let i: i64 = 0;
+  while i < frame_len {
+    let _ = buf_write_byte(tx_buf, (RTL_TXDESC_LEN + i) as u32, buf_read_byte(frame_buf, i as u32));
+    i = i + 1;
+  }
+  let v: u32 = rtl_reg_read8(devaddr, mps, RTL_AP_REG_TDECTRL + (2 as u32));
+  let _ = rtl_reg_write8(devaddr, mps, RTL_AP_REG_TDECTRL + (2 as u32), v | (0x01 as u32));
+  let _ = usb_wifi_set_use_second_bulk_out(0 as u32);
+  let took: bool = usb_hc_hold();
+  let st: i64 = dwc2_wifi_bulk_out(devaddr, mps, tx_buf, RTL_TXDESC_LEN + frame_len);
+  let _ = usb_hc_release(took);
+  if st < 0 { return 0 - 2; }
+  let retry: i64 = 0;
+  while retry < 100 {
+    if (rtl_reg_read8(devaddr, mps, RTL_AP_REG_TDECTRL + (2 as u32)) & (0x01 as u32)) != (0 as u32) { return 1; }
+    retry = retry + 1;
   }
   return 0;
 }
@@ -5628,10 +5682,32 @@ fn wifi_radio_hw_short_preamble(devaddr: u32, mps: u32, on: u32) -> i64 {
   return rtl_reg_write8(devaddr, mps, 0x442 as u32, if on == (1 as u32) { 0x80 as u32 } else { 0 as u32 });
 }
 // diagnostics: 0 = TX queue pause (REG_TXPAUSE 0x522), 1 = MAC control
-// (REG_CR 0x100), 2 = TX page allocation (REG_RQPN 0x200)
+// (REG_CR 0x100), 2 = TX page allocation (REG_RQPN 0x200), 3 = free TX
+// pages per queue (REG_FIFOPAGE 0x204), 4 = beacon/mode bytes packed:
+// REG_BCN_CTRL 0x550 | REG_MSR 0x102 << 8 | REG_FWHW_TXQ_CTRL+2 0x422 << 16
+// | REG_TBTT_PROHIBIT+1 0x541 << 24 (2026-12-20: why AP frames stay off the air)
+// 2026-12-20: one chip register, read (width 1 or 4 bytes) or written then
+// read back, for diagnosis from the shell (`wifi reg`). MAC and baseband
+// space only (below 0x1000); the caller holds the USB host lock.
+fn wifi_radio_hw_reg(devaddr: u32, mps: u32, addr: u32, width: u32, do_write: bool, val: u32) -> u32 {
+  if do_write {
+    if width == (1 as u32) { let _ = rtl_reg_write8(devaddr, mps, addr, val & (0xff as u32)); }
+    else { let _ = rtl_reg_write32(devaddr, mps, addr, val); }
+  }
+  return if width == (1 as u32) { rtl_reg_read8(devaddr, mps, addr) } else { rtl_reg_read32(devaddr, mps, addr) };
+}
+
 fn wifi_radio_hw_diag(devaddr: u32, mps: u32, id: u32) -> u32 {
   if id == (0 as u32) { return rtl_reg_read8(devaddr, mps, 0x0522 as u32); }
   if id == (1 as u32) { return rtl_reg_read16(devaddr, mps, 0x0100 as u32); }
+  if id == (3 as u32) { return rtl_reg_read32(devaddr, mps, 0x0204 as u32); }
+  if id == (4 as u32) {
+    let b: u32 = rtl_reg_read8(devaddr, mps, 0x0550 as u32);
+    let m: u32 = rtl_reg_read8(devaddr, mps, 0x0102 as u32);
+    let q: u32 = rtl_reg_read8(devaddr, mps, 0x0422 as u32);
+    let t: u32 = rtl_reg_read8(devaddr, mps, 0x0541 as u32);
+    return b | (m << (8 as u32)) | (q << (16 as u32)) | (t << (24 as u32));
+  }
   return rtl_reg_read32(devaddr, mps, 0x0200 as u32);
 }
 

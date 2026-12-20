@@ -177,6 +177,7 @@ itself at boot, and joins again with backoff if the link drops.
 | `wifi rxdiag [reset]` / `wifi rxdiag crc on\|off` / `wifi rxdiag promisc on\|off` | Per-frame receive accounting and capture options. |
 | `wifi rxhw on\|off` | Decrypt in the radio chip (default on) or in software. |
 | `wifi selftest` | Frame and crypto self-tests (no radio needed). |
+| `wifi reg <hex addr> [hex value]` / `wifi reg8 ...` | Read, or write and read back, one radio chip register below 0x1000 (32-bit or 8-bit). Diagnosis only. |
 | `wifi ap config <ssid> <passphrase 8-63> [channel 1-11]` | Set up the access point (WPA2-PSK). Stored encrypted. |
 | `wifi ap test [seconds 10-600]` | Run the board as an access point (192.168.4.1, with DHCP) for a limited time, then return to the home network automatically. Never starts at boot. |
 | `wifi ap stop` / `wifi ap` | Stop the access point early / show its state and counters. |

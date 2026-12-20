@@ -21,7 +21,8 @@ const APD_RING_N: i64 = 4;
 const APD_SLOT: i64 = 1600;
 
 static APD_RING: [u8; 6400];            // APD_RING_N * APD_SLOT received Ethernet frames
-static APD_ST: [u8; 64];                // +0 head, +4 tail, +8 drops, +12 rx ok, +16 rx bad (MIC/replay), +20 tx, +24 dhcp offers, +28 dhcp acks, +32 group PN (8)
+static APD_ST: [u8; 64];                // +0 head, +4 tail, +8 drops, +12 rx ok, +16 MIC failures, +20 tx, +24 dhcp offers, +28 dhcp acks, +32 group PN (8),
+                                        // +40 replays (PN not increasing), +44 802.11 duplicates (retransmissions), +48 queued, +52 ARP in, +56 ARP out, +60 tx failures
 static APD_FR: [u8; 1664];              // MPDU being built
 static APD_BODY: [u8; 1600];
 static APD_AAD: [u8; 32];
@@ -97,7 +98,7 @@ fn ap_data_rx(i: i64, f: mut ref i64, n: i64, qos: bool) -> i64 {
   while ctp < ct_len { let _ = buf_write_byte(addr_ref(APD_BODY), ctp as u32, buf_read_byte(f, (h + 8 + ctp) as u32)); ctp = ctp + 1; }
   if aes_ccmp_decrypt(addr_ref(AP_STA + i * AP_STA_SZ + APS_TK), addr_ref(APD_NONCE), addr_ref(APD_AAD), aad_len,
                       addr_ref(APD_BODY), ct_len, addr_ref(APD_TAG), addr_ref(APD_BODY)) != 0 { return apd_inc(16); }
-  if !apd_replay_ok(i, f, h) { return apd_inc(16); }
+  if !apd_replay_ok(i, f, h) { return apd_inc(40); }
   // LLC/SNAP aa aa 03 00 00 00 + ethertype
   if (buf_read_byte(addr_ref(APD_BODY), 0 as u32) != (0xaa as u32)) || (buf_read_byte(addr_ref(APD_BODY), 1 as u32) != (0xaa as u32)) { return 0; }
   let plen: i64 = ct_len - 8;
@@ -115,10 +116,12 @@ fn ap_data_rx(i: i64, f: mut ref i64, n: i64, qos: bool) -> i64 {
   while j < plen { let _ = buf_write_byte(eth, (14 + j) as u32, buf_read_byte(addr_ref(APD_BODY), (8 + j) as u32)); j = j + 1; }
   let elen: i64 = 14 + plen;
   let _ = apd_inc(12);
+  if buf_read_u16_be(eth, 12) == (0x0806 as u32) { let _ = apd_inc(52); }
   let for_us: bool = ap_equal(eth, 0, addr_ref(AP_OWN), 0, 6);
   let bcast: bool = (buf_read_byte(eth, 0 as u32) & (1 as u32)) != (0 as u32);
   if !(for_us || bcast) { return 0; }                                // no station-to-station forwarding
   if ap_dhcpd_frame(i, eth, elen) { return 0; }
+  let _ = apd_inc(48);
   return apd_ring_put(eth, elen);
 }
 
@@ -183,9 +186,11 @@ fn wifi_ap_send_eth(eth: mut ref i64, eth_len: i64) -> i64 {
   k = 0;
   while k < 8 { let _ = buf_write_byte(f, (32 + blen + k) as u32, buf_read_byte(addr_ref(APD_TAG), k as u32)); k = k + 1; }
   let _ = apd_inc(20);
+  if buf_read_u16_be(eth, 12) == (0x0806 as u32) { let _ = apd_inc(56); }
   let took: bool = usb_hc_hold();
   let r: i64 = wifi_radio_tx_frame(ap_dev(), ap_mps_out(), f, 32 + blen + 8, if bcast { 1 } else { 0 }, sq);
   let _ = usb_hc_release(took);
+  if r != 0 { let _ = apd_inc(60); }
   return if r == 0 { 0 } else { 0 - 1 };
 }
 
@@ -264,12 +269,25 @@ fn ap_dhcpd_frame(i: i64, eth: mut ref i64, n: i64) -> bool {
 fn ap_data_print() -> i64 {
   let _ = uart_puts("wifi ap data: rx ok ");
   let _ = uart_put_i64(apd_get(12) as i64);
-  let _ = uart_puts(", rx refused (MIC/replay) ");
+  let _ = uart_puts(" (queued ");
+  let _ = uart_put_i64(apd_get(48) as i64);
+  let _ = uart_puts(", ARP ");
+  let _ = uart_put_i64(apd_get(52) as i64);
+  let _ = uart_puts("), MIC failures ");
   let _ = uart_put_i64(apd_get(16) as i64);
+  let _ = uart_puts(", replays ");
+  let _ = uart_put_i64(apd_get(40) as i64);
+  let _ = uart_puts(", duplicates ");
+  let _ = uart_put_i64(apd_get(44) as i64);
   let _ = uart_puts(", queue drops ");
   let _ = uart_put_i64(apd_get(8) as i64);
   let _ = uart_puts(", tx ");
   let _ = uart_put_i64(apd_get(20) as i64);
+  let _ = uart_puts(" (ARP ");
+  let _ = uart_put_i64(apd_get(56) as i64);
+  let _ = uart_puts(", failed ");
+  let _ = uart_put_i64(apd_get(60) as i64);
+  let _ = uart_puts(")");
   let _ = uart_puts(", DHCP offers ");
   let _ = uart_put_i64(apd_get(24) as i64);
   let _ = uart_puts(", acks ");
