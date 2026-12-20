@@ -1,0 +1,198 @@
+// kernel/bt/host/bth_wifiprov.vani -- WiFi setup over Bluetooth LE (2026-12-19)
+//
+// GATT service 5A1D0001-6468-7275-7661-6F7377696669 ("dhruvaoswifi"):
+//   ...0002 SSID        write (encrypted link), 1-32 bytes
+//   ...0003 Passphrase  write (encrypted link), 8-63 characters or 64 hex
+//   ...0004 Control     write (encrypted link): 0x01 = apply
+//   ...0005 Status      read (encrypted link) + notify: [state, ip0..ip3]
+//        state 0 idle, 1 stored, 2 joining, 3 connected (ip = DHCP lease),
+//              4 join failed, 5 refused (link not secure enough / setup
+//              window closed), 6 invalid SSID or passphrase, 7 storage failed
+//
+// Security (credentials are the keys to the network):
+//   * the link must be encrypted with keys from LE Secure Connections
+//     pairing (legacy pairing can be decrypted by anyone who recorded it --
+//     the "crackle" attack); the ATT layer already refuses these writes on
+//     an unencrypted link (GDB_P_ENC_W);
+//   * keys from MITM-authenticated pairing (passkey) are accepted any time;
+//     Just Works keys only while the setup window is open (wifi/provision.vani:
+//     no network configured yet, or `wifi setup ble` on the console);
+//   * SSID and passphrase are never readable over GATT, and are wiped from
+//     the attribute store and from these buffers once applied or refused;
+//     stored encrypted with the device key (critical config store).
+// Writes only record the bytes (ATT receive path); the Bluetooth task's
+// pass (bwp_pass) checks the link and stores them; task_wrx joins.
+
+static BWP_SVC: [u8; 16] = [0x69, 0x66, 0x69, 0x77, 0x73, 0x6F, 0x61, 0x76,
+                            0x75, 0x72, 0x68, 0x64, 0x01, 0x00, 0x1D, 0x5A];
+static BWP_C_SSID: [u8; 16] = [0x69, 0x66, 0x69, 0x77, 0x73, 0x6F, 0x61, 0x76,
+                               0x75, 0x72, 0x68, 0x64, 0x02, 0x00, 0x1D, 0x5A];
+static BWP_C_PW: [u8; 16] = [0x69, 0x66, 0x69, 0x77, 0x73, 0x6F, 0x61, 0x76,
+                             0x75, 0x72, 0x68, 0x64, 0x03, 0x00, 0x1D, 0x5A];
+static BWP_C_CTL: [u8; 16] = [0x69, 0x66, 0x69, 0x77, 0x73, 0x6F, 0x61, 0x76,
+                              0x75, 0x72, 0x68, 0x64, 0x04, 0x00, 0x1D, 0x5A];
+static BWP_C_ST: [u8; 16] = [0x69, 0x66, 0x69, 0x77, 0x73, 0x6F, 0x61, 0x76,
+                             0x75, 0x72, 0x68, 0x64, 0x05, 0x00, 0x1D, 0x5A];
+
+const BWP_H_SSID: i64 = 0;
+const BWP_H_PW: i64 = 4;
+const BWP_H_CTL: i64 = 8;
+const BWP_H_ST: i64 = 12;
+const BWP_APPLY: i64 = 16;      // connection index + 1 that asked to apply (0 = none)
+const BWP_ERR: i64 = 20;        // last refusal / error state (5..7), 0 = none
+const BWP_LAST: i64 = 24;       // status value last published (packed), 0xFFFFFFFF = never
+const BWP_SSID_LEN: i64 = 28;
+const BWP_PW_LEN: i64 = 32;
+const BWP_LAST_IP: i64 = 36;
+static BWP_ST: [u8; 48];
+static BWP_SSIDB: [u8; 32];
+static BWP_PWB: [u8; 64];
+static BWP_ZERO: [u8; 64];
+static BWP_V: [u8; 8];
+
+fn bwp_get(o: i64) -> u32 { return mmio_read_u32(BWP_ST + o); }
+fn bwp_set(o: i64, v: u32) -> i64 { return mmio_write_u32(BWP_ST + o, v); }
+
+// added to the local database by bth_svc_register; 0 or < 0
+fn bwp_register() -> i64 {
+  let z: mut ref i64 = addr_ref(BWP_ZERO);
+  if gdb_add_service128(addr_ref(BWP_SVC)) == (0 as u32) { return 0 - 1; }
+  let enc_w: u32 = GDB_P_WRITE | GDB_P_ENC_W | GDB_P_HOOK;
+  let _ = bwp_set(BWP_H_SSID, gdb_add_char128(addr_ref(BWP_C_SSID), 0x08 as u32, enc_w, z, 0, 32));
+  let _ = bwp_set(BWP_H_PW, gdb_add_char128(addr_ref(BWP_C_PW), 0x08 as u32, enc_w, z, 0, 64));
+  let _ = bwp_set(BWP_H_CTL, gdb_add_char128(addr_ref(BWP_C_CTL), 0x08 as u32, enc_w, z, 0, 1));
+  let _ = bwp_set(BWP_H_ST, gdb_add_char128(addr_ref(BWP_C_ST), 0x12 as u32, GDB_P_READ | GDB_P_ENC_R, z, 5, 5));
+  let _ = bwp_set(BWP_LAST, 0xFFFFFFFF as u32);
+  let _ = bwp_set(BWP_APPLY, 0 as u32);
+  if (bwp_get(BWP_H_SSID) == (0 as u32)) || (bwp_get(BWP_H_PW) == (0 as u32)) || (bwp_get(BWP_H_CTL) == (0 as u32)) || (bwp_get(BWP_H_ST) == (0 as u32)) { return 0 - 2; }
+  return 0;
+}
+
+// wipe a written secret from the attribute store (its bytes, not just its length)
+fn bwp_wipe_attr(h: u32, max: i64) -> i64 {
+  let _ = gdb_set_value(h, addr_ref(BWP_ZERO), 0, max);
+  return gdb_set_value(h, addr_ref(BWP_ZERO), 0, 0);
+}
+fn bwp_wipe() -> i64 {
+  let i: i64 = 0;
+  while i < 64 { let _ = buf_write_byte(addr_ref(BWP_PWB), i as u32, 0 as u32); i = i + 1; }
+  let j: i64 = 0;
+  while j < 32 { let _ = buf_write_byte(addr_ref(BWP_SSIDB), j as u32, 0 as u32); j = j + 1; }
+  let _ = bwp_set(BWP_PW_LEN, 0 as u32);
+  let _ = bwp_set(BWP_SSID_LEN, 0 as u32);
+  let _ = bwp_wipe_attr(bwp_get(BWP_H_PW), 64);
+  return bwp_wipe_attr(bwp_get(BWP_H_SSID), 32);
+}
+
+// ATT receive path (bth_app_on_write): true if the handle is ours
+fn bwp_on_write(ci: i64, h: u32, q: mut ref i64, off: i64, n: i64) -> bool {
+  if h == (0 as u32) { return false; }
+  if h == bwp_get(BWP_H_SSID) {
+    let m: i64 = if n > 32 { 33 } else { n };                        // 33 = too long (refused at apply)
+    let k: i64 = 0;
+    while (k < m) && (k < 32) { let _ = buf_write_byte(addr_ref(BWP_SSIDB), k as u32, buf_read_byte(q, (off + k) as u32)); k = k + 1; }
+    let _ = bwp_set(BWP_SSID_LEN, m as u32);
+    let _ = bwp_wipe_attr(h, 32);
+    return true;
+  }
+  if h == bwp_get(BWP_H_PW) {
+    let m: i64 = if n > 64 { 65 } else { n };
+    let k: i64 = 0;
+    while (k < m) && (k < 64) { let _ = buf_write_byte(addr_ref(BWP_PWB), k as u32, buf_read_byte(q, (off + k) as u32)); k = k + 1; }
+    let _ = bwp_set(BWP_PW_LEN, m as u32);
+    let _ = bwp_wipe_attr(h, 64);
+    return true;
+  }
+  if h == bwp_get(BWP_H_CTL) {
+    if (n >= 1) && (buf_read_byte(q, off as u32) == (1 as u32)) { let _ = bwp_set(BWP_APPLY, (ci + 1) as u32); }
+    return true;
+  }
+  return false;
+}
+
+// LE Secure Connections keys: this connection paired with SC, or it was
+// re-encrypted with a stored bond made with SC (SC bonds carry EDIV 0)
+fn bwp_link_sc(ci: i64) -> bool {
+  if bth_smp_sc_used(ci) { return true; }
+  let k: i64 = bsm_find(BSM_OUR_KEYS, bth_conn_ref(ci), BC_PEER, bth_cget(ci, BC_PEER_TYPE));
+  if k < 0 { return false; }
+  return buf_read_u16_le(bsm_entry(BSM_OUR_KEYS, k), 26) == (0 as u32);
+}
+fn bwp_link_ok(ci: i64) -> bool {
+  if !bth_conn_used(ci) || bth_conn_is_br(ci) || !bth_conn_encrypted(ci) { return false; }
+  if !bwp_link_sc(ci) { return false; }
+  if bth_cget(ci, BC_AUTH) == (1 as u32) { return true; }           // passkey (MITM) pairing
+  return wifi_setup_window_open();                                   // Just Works: only while open
+}
+
+// why a link was refused -- link facts only, never the credentials
+fn bwp_print_link(ci: i64) -> i64 {
+  let used: bool = bth_conn_used(ci);
+  let _ = uart_puts("  link: connected ");
+  let _ = uart_puts(if used { "yes" } else { "no" });
+  if !used { return uart_puts("\n"); }
+  let _ = uart_puts(", LE ");
+  let _ = uart_puts(if bth_conn_is_br(ci) { "no (classic)" } else { "yes" });
+  let _ = uart_puts(", encrypted ");
+  let _ = uart_puts(if bth_conn_encrypted(ci) { "yes" } else { "no" });
+  let _ = uart_puts(", paired with Secure Connections on this link ");
+  let _ = uart_puts(if bth_smp_sc_used(ci) { "yes" } else { "no" });
+  let k: i64 = bsm_find(BSM_OUR_KEYS, bth_conn_ref(ci), BC_PEER, bth_cget(ci, BC_PEER_TYPE));
+  let _ = uart_puts(", stored bond ");
+  if k < 0 { let _ = uart_puts("none"); }
+  else {
+    let _ = uart_puts(if buf_read_u16_le(bsm_entry(BSM_OUR_KEYS, k), 26) == (0 as u32) { "Secure Connections" } else { "legacy" });
+  }
+  let _ = uart_puts(", passkey-authenticated ");
+  let _ = uart_puts(if bth_cget(ci, BC_AUTH) == (1 as u32) { "yes" } else { "no" });
+  let _ = uart_puts(", setup window ");
+  let _ = uart_puts(if wifi_setup_window_open() { "open" } else { "closed" });
+  let _ = uart_puts(", peer address type ");
+  let _ = uart_put_i64(bth_cget(ci, BC_PEER_TYPE) as i64);
+  return uart_puts("\n");
+}
+
+// Bluetooth task, every pass of the service loop (caller holds no locks)
+fn bwp_pass() -> i64 {
+  let a: u32 = bwp_get(BWP_APPLY);
+  if a != (0 as u32) {
+    let _ = bwp_set(BWP_APPLY, 0 as u32);
+    let ci: i64 = (a as i64) - 1;
+    if !bwp_link_ok(ci) {
+      let _ = bwp_set(BWP_ERR, 5 as u32);
+      let _ = uart_puts("ble wifi setup: refused -- needs an encrypted LE Secure Connections link, and passkey pairing or an open setup window (`wifi setup ble`)\n");
+      let _ = bwp_print_link(ci);
+    } else {
+      let r: i64 = wifi_provision_store(addr_ref(BWP_SSIDB), bwp_get(BWP_SSID_LEN) as i64, addr_ref(BWP_PWB), bwp_get(BWP_PW_LEN) as i64);
+      let _ = bwp_set(BWP_ERR, if r == 0 { 0 as u32 } else { if r == (0 - 3) { 7 as u32 } else { 6 as u32 } });
+      let _ = uart_puts(if r == 0 { "ble wifi setup: network stored -- joining\n" } else { if r == (0 - 3) { "ble wifi setup: could not store the network (device key / card)\n" } else { "ble wifi setup: invalid SSID or passphrase\n" } });
+    }
+    let _ = btc_lock();
+    let _ = bwp_wipe();
+    let _ = btc_unlock();
+  }
+  // publish the status when it changes
+  let st: u32 = if bwp_get(BWP_ERR) != (0 as u32) { bwp_get(BWP_ERR) } else { wifi_provision_state() };
+  let ip: u32 = if st == (3 as u32) { dhcp_state_get_leased_ip() } else { 0 as u32 };
+  if (st == bwp_get(BWP_LAST)) && (ip == bwp_get(BWP_LAST_IP)) { return 0; }
+  let _ = bwp_set(BWP_LAST, st);
+  let _ = bwp_set(BWP_LAST_IP, ip);
+  let v: mut ref i64 = addr_ref(BWP_V);
+  let _ = buf_write_byte(v, 0 as u32, st);
+  let _ = buf_write_byte(v, 1 as u32, (ip >> (24 as u32)) & (0xFF as u32));
+  let _ = buf_write_byte(v, 2 as u32, (ip >> (16 as u32)) & (0xFF as u32));
+  let _ = buf_write_byte(v, 3 as u32, (ip >> (8 as u32)) & (0xFF as u32));
+  let _ = buf_write_byte(v, 4 as u32, ip & (0xFF as u32));
+  let h: u32 = bwp_get(BWP_H_ST);
+  let _ = btc_lock();
+  let _ = gdb_set_value(h, v, 0, 5);
+  let ci: i64 = 0;
+  while ci < BTH_MAX_CONN {
+    if bth_conn_used(ci) && !bth_conn_is_br(ci) && bth_conn_encrypted(ci) { let _ = gdb_notify(ci, h, false); }
+    ci = ci + 1;
+  }
+  let _ = btc_unlock();
+  // a refusal/error is reported once; later passes show the WiFi state again
+  if bwp_get(BWP_ERR) != (0 as u32) { let _ = bwp_set(BWP_ERR, 0 as u32); }
+  return 0;
+}

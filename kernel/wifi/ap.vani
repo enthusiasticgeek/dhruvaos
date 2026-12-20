@@ -1,0 +1,580 @@
+// kernel/wifi/ap.vani -- WiFi access point (hotspot), milestone 1 (2026-12-19)
+//
+// `wifi ap config <ssid> <passphrase> [channel]` stores the network (the
+// passphrase encrypted with the device key); `wifi ap test [seconds]` runs
+// the access point for a bounded time; `wifi ap stop`; `wifi ap` = status.
+//
+// Milestone 1 (this file): beacons, probe responses, open-system
+// authentication, association, and the WPA2-PSK 4-way handshake
+// (ap_auth.vani) -- a phone sees the network and connects. Milestone 2
+// (next): the data path (per-station CCMP), the board on 192.168.4.1 and a
+// DHCP server.
+//
+// SAFETY (remote board): the access point replaces the station link -- the
+// board leaves the home network while it runs. So it is only ever started
+// with a deadline: when it passes, or on any failure while starting, the
+// WiFi task (task_wrx) stops the access point and rejoins the home network
+// through the automatic re-join, whatever happened. The access point never
+// starts at boot; a reset always comes back as a station. The UART console
+// and kernel updates over UART work throughout.
+//
+// Beacons are sent by software (every 102.4 ms on the management queue,
+// timestamp = microseconds since boot) -- the hardware beacon queue
+// (rtl8188cu_ap_start_tx_beacon) is a later step. Power-save clients are
+// not buffered for yet: they get frames when awake (hardware retries).
+
+static AP_ST: [u8; 72];          // see AP_* offsets
+const AP_ON: i64 = 0;            // 1 = running
+const AP_REQ: i64 = 4;           // 1 start requested, 2 stop requested
+const AP_DEADLINE: i64 = 8;      // us
+const AP_SECS: i64 = 12;         // requested duration
+const AP_AJ_WAS: i64 = 16;       // automatic re-join was armed before the access point
+const AP_CHAN: i64 = 20;
+const AP_SSID_LEN: i64 = 24;
+const AP_BCN_T: i64 = 28;        // last beacon (us)
+const AP_SEQ: i64 = 32;          // management sequence number
+const AP_BEACONS: i64 = 36;
+const AP_PROBES: i64 = 40;
+const AP_ASSOCS: i64 = 44;
+const AP_UPS: i64 = 48;          // handshakes completed
+const AP_RXF: i64 = 52;          // frames received
+const AP_FAILS: i64 = 56;        // handshake / association refusals
+const AP_RADIO: i64 = 60;        // 1 = the radio was switched to access point mode (revert resets the chip)
+const AP_REJOIN_AT: i64 = 64;    // us: make the re-join due then (0 = none)
+static AP_SSID: [u8; 32];
+static AP_PW: [u8; 200];         // critical_config_read needs 200 bytes
+static AP_PMKB: [u8; 32];
+static AP_OWN: [u8; 8];
+static AP_TX: [u8; 320];
+static AP_EAP: [u8; 256];
+static AP_RX: [u8; 1664];
+static AP_ARR: [u8; 256];        // frame copy for the ieee80211 package parsers
+
+const AP_DEFAULT_SECS: i64 = 120;
+const AP_MAX_SECS: i64 = 600;
+
+fn ap_get(o: i64) -> u32 { return mmio_read_u32(AP_ST + o); }
+fn ap_set(o: i64, v: u32) -> i64 { return mmio_write_u32(AP_ST + o, v); }
+fn ap_inc(o: i64) -> i64 { return ap_set(o, ap_get(o) + (1 as u32)); }
+fn wifi_ap_active() -> bool { return ap_get(AP_ON) == (1 as u32); }
+
+fn ap_dev() -> u32 { return wifi_radio_get_devaddr(); }
+fn ap_mps_out() -> u32 { return wifi_radio_get_mps_out(); }
+
+// ---- frames -------------------------------------------------------------
+fn ap_put(o: i64, v: u32) -> i64 { return buf_write_byte(addr_ref(AP_TX), o as u32, v); }
+fn ap_mac_arr(src: mut ref i64, off: i64) -> [u8; 6] {
+  let a: [u8; 6] = [0 as u8; 6];
+  let i: i64 = 0;
+  while i < 6 { a[i] = buf_read_byte(src, (off + i) as u32) as u8; i = i + 1; }
+  return a;
+}
+fn ap_ssid_arr() -> [u8; 32] {
+  let a: [u8; 32] = [0 as u8; 32];
+  let i: i64 = 0;
+  while i < 32 { a[i] = buf_read_byte(addr_ref(AP_SSID), i as u32) as u8; i = i + 1; }
+  return a;
+}
+// DS Parameter Set, [TIM], RSN, Extended Supported Rates after the
+// header + SSID + Supported Rates the ieee80211 package builds (element
+// order as 802.11-2016 9.3.3.3); Privacy set in the capability field
+fn ap_append_ies(off0: i64, tim: bool) -> i64 {
+  let o: i64 = off0;
+  let _ = ap_put(o, 3 as u32); let _ = ap_put(o + 1, 1 as u32); let _ = ap_put(o + 2, ap_get(AP_CHAN));
+  o = o + 3;
+  if tim {
+    let _ = ap_put(o, 5 as u32); let _ = ap_put(o + 1, 4 as u32);
+    let _ = ap_put(o + 2, 0 as u32); let _ = ap_put(o + 3, 1 as u32); let _ = ap_put(o + 4, 0 as u32); let _ = ap_put(o + 5, 0 as u32);
+    o = o + 6;
+  }
+  let i: i64 = 0;
+  while i < 22 { let _ = ap_put(o + i, buf_read_byte(addr_ref(AP_RSNE), i as u32)); i = i + 1; }
+  o = o + 22;
+  let xr: [u8; 8] = [0x0c as u8, 0x12 as u8, 0x18 as u8, 0x24 as u8, 0x30 as u8, 0x48 as u8, 0x60 as u8, 0x6c as u8];
+  let _ = ap_put(o, 50 as u32); let _ = ap_put(o + 1, 8 as u32);
+  i = 0;
+  while i < 8 { let _ = ap_put(o + 2 + i, xr[i] as u32); i = i + 1; }
+  o = o + 10;
+  let cap: u32 = buf_read_byte(addr_ref(AP_TX), 34 as u32);
+  let _ = ap_put(34, cap | (0x10 as u32));                            // Privacy
+  return o;
+}
+fn ap_copy_out(arr: ref [u8; 100], n: i64) -> i64 {
+  let i: i64 = 0;
+  while i < n { let _ = ap_put(i, arr[i] as u32); i = i + 1; }
+  return n;
+}
+fn ap_seq_next() -> i64 {
+  let s: u32 = ap_get(AP_SEQ);
+  let _ = ap_set(AP_SEQ, (s + (1 as u32)) & (0xFFF as u32));
+  return s as i64;
+}
+fn ap_send(len: i64, bcast: bool) -> i64 {
+  return wifi_radio_tx_frame(ap_dev(), ap_mps_out(), addr_ref(AP_TX), len, if bcast { 1 } else { 0 }, ap_seq_next());
+}
+fn ap_send_beacon() -> i64 {
+  let own: [u8; 6] = ap_mac_arr(addr_ref(AP_OWN), 0);
+  let ss: [u8; 32] = ap_ssid_arr();
+  let rsn: [u8; 22] = [0 as u8; 22];
+  let out: [u8; 100] = [0 as u8; 100];
+  let n: i64 = beacon_build(ref own, ref ss, ap_get(AP_SSID_LEN) as i64, ref rsn, 0, 100, mut ref out);
+  let _ = ap_copy_out(ref out, n);
+  let t: u32 = timer_now_us();                                       // timestamp: us since boot (low 32 bits)
+  let _ = buf_write_u32_le(addr_ref(AP_TX), 24, t);
+  let _ = buf_write_u32_le(addr_ref(AP_TX), 28, 0 as u32);
+  let len: i64 = ap_append_ies(n, true);
+  let _ = ap_inc(AP_BEACONS);
+  return ap_send(len, true);
+}
+fn ap_send_probe_resp(sta: mut ref i64, soff: i64) -> i64 {
+  let own: [u8; 6] = ap_mac_arr(addr_ref(AP_OWN), 0);
+  let dst: [u8; 6] = ap_mac_arr(sta, soff);
+  let ss: [u8; 32] = ap_ssid_arr();
+  let rsn: [u8; 22] = [0 as u8; 22];
+  let out: [u8; 100] = [0 as u8; 100];
+  let n: i64 = probe_response_build(ref dst, ref own, ref ss, ap_get(AP_SSID_LEN) as i64, ref rsn, 0, 100, mut ref out);
+  let _ = ap_copy_out(ref out, n);
+  let _ = buf_write_u32_le(addr_ref(AP_TX), 24, timer_now_us());
+  let len: i64 = ap_append_ies(n, false);
+  let _ = ap_inc(AP_PROBES);
+  return ap_send(len, false);
+}
+// management header (24 bytes) towards a station: A1 = sta, A2 = A3 = us
+fn ap_mgmt_hdr(stype: u32, sta: mut ref i64, soff: i64) -> i64 {
+  let _ = ap_put(0, stype); let _ = ap_put(1, 0 as u32); let _ = ap_put(2, 0 as u32); let _ = ap_put(3, 0 as u32);
+  let i: i64 = 0;
+  while i < 6 {
+    let _ = ap_put(4 + i, buf_read_byte(sta, (soff + i) as u32));
+    let _ = ap_put(10 + i, buf_read_byte(addr_ref(AP_OWN), i as u32));
+    let _ = ap_put(16 + i, buf_read_byte(addr_ref(AP_OWN), i as u32));
+    i = i + 1;
+  }
+  let _ = ap_put(22, 0 as u32); let _ = ap_put(23, 0 as u32);
+  return 24;
+}
+fn ap_send_auth_resp(sta: mut ref i64, soff: i64, status: u32) -> i64 {
+  let _ = ap_mgmt_hdr(0xB0 as u32, sta, soff);
+  let _ = ap_put(24, 0 as u32); let _ = ap_put(25, 0 as u32);       // Open System
+  let _ = ap_put(26, 2 as u32); let _ = ap_put(27, 0 as u32);       // transaction 2
+  let _ = ap_put(28, status & (0xFF as u32)); let _ = ap_put(29, 0 as u32);
+  return ap_send(30, false);
+}
+fn ap_send_assoc_resp(i: i64, reassoc: bool, status: u32) -> i64 {
+  let e: mut ref i64 = ap_sta(i);
+  let _ = ap_mgmt_hdr(if reassoc { 0x30 as u32 } else { 0x10 as u32 }, e, APS_MAC);
+  let _ = ap_put(24, 0x11 as u32); let _ = ap_put(25, 0 as u32);    // ESS + Privacy
+  let _ = ap_put(26, status & (0xFF as u32)); let _ = ap_put(27, 0 as u32);
+  let aid: u32 = buf_read_byte(e, APS_AID as u32) | (0xC000 as u32);
+  let _ = ap_put(28, aid & (0xFF as u32)); let _ = ap_put(29, aid >> (8 as u32));
+  let r: [u8; 12] = [0x01 as u8, 0x04 as u8, 0x82 as u8, 0x84 as u8, 0x8b as u8, 0x96 as u8,
+                     0x32 as u8, 0x04 as u8, 0x0c as u8, 0x18 as u8, 0x30 as u8, 0x60 as u8];
+  let k: i64 = 0;
+  while k < 12 { let _ = ap_put(30 + k, r[k] as u32); k = k + 1; }
+  return ap_send(42, false);
+}
+// an EAPOL-Key frame (AP_EAP, n bytes) to station i: data, FromDS, LLC/SNAP 888E
+fn ap_send_eapol(i: i64, n: i64) -> i64 {
+  let e: mut ref i64 = ap_sta(i);
+  let _ = ap_mgmt_hdr(0x08 as u32, e, APS_MAC);
+  let _ = ap_put(1, 0x02 as u32);                                    // FromDS
+  let snap: [u8; 8] = [0xaa as u8, 0xaa as u8, 0x03 as u8, 0 as u8, 0 as u8, 0 as u8, 0x88 as u8, 0x8e as u8];
+  let k: i64 = 0;
+  while k < 8 { let _ = ap_put(24 + k, snap[k] as u32); k = k + 1; }
+  k = 0;
+  while k < n { let _ = ap_put(32 + k, buf_read_byte(addr_ref(AP_EAP), k as u32)); k = k + 1; }
+  return ap_send(32 + n, false);
+}
+fn ap_send_deauth(sta: mut ref i64, soff: i64, reason: u32) -> i64 {
+  let _ = ap_mgmt_hdr(0xC0 as u32, sta, soff);
+  let _ = ap_put(24, reason); let _ = ap_put(25, 0 as u32);
+  return ap_send(26, false);
+}
+
+// ---- receive ------------------------------------------------------------
+fn ap_to_arr(f: mut ref i64, n: i64) -> i64 {
+  let m: i64 = if n > 256 { 256 } else { n };
+  let i: i64 = 0;
+  while i < m { let _ = buf_write_byte(addr_ref(AP_ARR), i as u32, buf_read_byte(f, i as u32)); i = i + 1; }
+  while i < 256 { let _ = buf_write_byte(addr_ref(AP_ARR), i as u32, 0 as u32); i = i + 1; }
+  return m;
+}
+fn ap_arr_val() -> [u8; 256] {
+  let a: [u8; 256] = [0 as u8; 256];
+  let i: i64 = 0;
+  while i < 256 { a[i] = buf_read_byte(addr_ref(AP_ARR), i as u32) as u8; i = i + 1; }
+  return a;
+}
+fn ap_ssid_matches(arr: ref [u8; 32], n: i64) -> bool {
+  if n != (ap_get(AP_SSID_LEN) as i64) { return false; }
+  let i: i64 = 0;
+  while i < n { if (arr[i] as u32) != buf_read_byte(addr_ref(AP_SSID), i as u32) { return false; } i = i + 1; }
+  return true;
+}
+fn ap_addressed_to_us(f: mut ref i64) -> bool { return ap_equal(f, 4, addr_ref(AP_OWN), 0, 6); }
+
+fn ap_station_connected(i: i64) -> i64 {
+  let e: mut ref i64 = ap_sta(i);
+  let _ = ap_inc(AP_UPS);
+  let _ = uart_puts("wifi ap: station ");
+  let k: i64 = 0;
+  while k < 6 { if k > 0 { let _ = uart_puts(":"); } let _ = uart_put_hex_byte(buf_read_byte(e, (APS_MAC + k) as u32)); k = k + 1; }
+  return uart_puts(" connected (WPA2 handshake complete)\n");
+}
+
+fn ap_rx_mgmt(f: mut ref i64, n: i64, st: u32) -> i64 {
+  if st == (4 as u32) {                                              // Probe Request
+    let pm: i64 = ap_to_arr(f, n);
+    let pa: [u8; 256] = ap_arr_val();
+    let pss: [u8; 32] = [0 as u8; 32];
+    let pr: ProbeReqInfo = probe_request_parse(ref pa, pm, mut ref pss);
+    if (pr.ok == 1) && ((pr.is_wildcard == 1) || ap_ssid_matches(ref pss, pr.ssid_len)) { return ap_send_probe_resp(f, 10); }
+    return 0;
+  }
+  if !ap_addressed_to_us(f) { return 0; }
+  if st == (11 as u32) {                                             // Authentication
+    if n < 30 { return 0; }
+    let alg: u32 = buf_read_u16_le(f, 24);
+    let seq: u32 = buf_read_u16_le(f, 26);
+    if (alg != (0 as u32)) || (seq != (1 as u32)) { return ap_send_auth_resp(f, 10, 13 as u32); }   // unsupported algorithm
+    let ai: i64 = ap_sta_add(f, 10);
+    if ai < 0 { let _ = ap_inc(AP_FAILS); return ap_send_auth_resp(f, 10, 17 as u32); }   // AP full
+    return ap_send_auth_resp(f, 10, 0 as u32);
+  }
+  if (st == (0 as u32)) || (st == (2 as u32)) {                      // (Re)Association Request
+    let si: i64 = ap_sta_find(f, 10);
+    if si < 0 { return ap_send_deauth(f, 10, 6 as u32); }             // class 2 frame from an unauthenticated station
+    let am: i64 = ap_to_arr(f, n);
+    let aa: [u8; 256] = ap_arr_val();
+    let ass: [u8; 32] = [0 as u8; 32];
+    let body: i64 = if st == (2 as u32) { 34 } else { 28 };          // reassoc carries the current AP address
+    let ar: AssocReqInfo = assoc_request_parse(ref aa, am, mut ref ass);
+    if (ar.ok != 1) || !ap_ssid_matches(ref ass, ar.ssid_len) { let _ = ap_inc(AP_FAILS); return ap_send_assoc_resp(si, st == (2 as u32), 1 as u32); }
+    if ar.has_rsn != 1 { let _ = ap_inc(AP_FAILS); return ap_send_assoc_resp(si, st == (2 as u32), 43 as u32); }   // invalid AKMP
+    // remember the station's RSNE exactly (msg2 must repeat it)
+    let p: i64 = body;
+    let got: bool = false;
+    while ((p + 2) <= n) && !got {
+      let id: u32 = buf_read_byte(f, p as u32);
+      let ln: i64 = buf_read_byte(f, (p + 1) as u32) as i64;
+      if (p + 2 + ln) > n { p = n; }
+      else if id == (48 as u32) { let _ = ap_sta_set_rsne(si, f, p, ln + 2); got = true; }
+      else { p = p + 2 + ln; }
+    }
+    if !got { let _ = ap_inc(AP_FAILS); return ap_send_assoc_resp(si, st == (2 as u32), 43 as u32); }
+    let _ = ap_sta_set_state(si, AP_S_ASSOC);
+    let _ = ap_inc(AP_ASSOCS);
+    let _ = ap_send_assoc_resp(si, st == (2 as u32), 0 as u32);
+    let m1: i64 = ap_build_msg1(si, addr_ref(AP_EAP));
+    return ap_send_eapol(si, m1);
+  }
+  if (st == (12 as u32)) || (st == (10 as u32)) {                    // Deauthentication / Disassociation
+    let di: i64 = ap_sta_find(f, 10);
+    if di >= 0 { let _ = ap_sta_remove(di); }
+    return 0;
+  }
+  return 0;
+}
+
+fn ap_rx_data(f: mut ref i64, n: i64, fc1: u32) -> i64 {
+  if (fc1 & (0x03 as u32)) != (0x01 as u32) { return 0; }            // ToDS only
+  if !ap_addressed_to_us(f) { return 0; }
+  let i: i64 = ap_sta_find(f, 10);
+  if i < 0 { return ap_send_deauth(f, 10, 7 as u32); }               // class 3 frame from a non-associated station
+  let qos: bool = (buf_read_byte(f, 0 as u32) & (0x80 as u32)) != (0 as u32);
+  let h: i64 = if qos { 26 } else { 24 };
+  if (fc1 & (0x40 as u32)) != (0 as u32) { return 0; }               // protected data: milestone 2
+  if n < (h + 8 + EAPOL_KEY_DATA_OFF) { return 0; }
+  if (buf_read_byte(f, (h + 6) as u32) != (0x88 as u32)) || (buf_read_byte(f, (h + 7) as u32) != (0x8e as u32)) { return 0; }
+  let el: i64 = n - h - 8;
+  let k: i64 = 0;
+  let m: i64 = if el > 256 { 256 } else { el };
+  while k < m { let _ = buf_write_byte(addr_ref(AP_EAP), k as u32, buf_read_byte(f, (h + 8 + k) as u32)); k = k + 1; }
+  let s: u32 = ap_sta_state(i);
+  if s == AP_S_MSG1 {
+    let r: i64 = ap_handle_msg2(i, addr_ref(AP_EAP), m);
+    if r != 0 {
+      let _ = ap_inc(AP_FAILS);
+      let _ = uart_puts("wifi ap: handshake message 2 refused (");
+      let _ = uart_put_i64(r);
+      return uart_puts(if r == (0 - 5) { ") -- wrong passphrase on the station?\n" } else { ")\n" });
+    }
+    let m3: i64 = ap_build_msg3(i, addr_ref(AP_EAP));
+    if m3 > 0 { return ap_send_eapol(i, m3); }
+    return 0;
+  }
+  if s == AP_S_MSG3 {
+    if ap_handle_msg4(i, addr_ref(AP_EAP), m) == 0 { return ap_station_connected(i); }
+    let _ = ap_inc(AP_FAILS);
+  }
+  return 0;
+}
+
+fn ap_rx_one(f: mut ref i64, n: i64) -> i64 {
+  if n < 24 { return 0; }
+  let _ = ap_inc(AP_RXF);
+  let fc0: u32 = buf_read_byte(f, 0 as u32);
+  let fc1: u32 = buf_read_byte(f, 1 as u32);
+  let ty: u32 = (fc0 >> (2 as u32)) & (3 as u32);
+  if ty == (0 as u32) { return ap_rx_mgmt(f, n, fc0 >> (4 as u32)); }
+  if ty == (2 as u32) { return ap_rx_data(f, n, fc1); }
+  return 0;
+}
+
+// handshake messages not answered within 1 s are sent again (3 times),
+// then the station is dropped
+fn ap_handshake_timers() -> i64 {
+  let now: u32 = timer_now_us();
+  let i: i64 = 0;
+  while i < AP_STA_N {
+    let s: u32 = ap_sta_state(i);
+    if (s == AP_S_MSG1) || (s == AP_S_MSG3) {
+      let e: mut ref i64 = ap_sta(i);
+      if wrapping_sub(now, buf_read_u32_le(e, APS_T)) > (1000000 as u32) {
+        let tries: u32 = buf_read_u32_le(e, APS_TRIES) + (1 as u32);
+        let _ = buf_write_u32_le(e, APS_TRIES, tries);
+        if tries > (3 as u32) {
+          let _ = ap_send_deauth(e, APS_MAC, 15 as u32);               // 4-way handshake timeout
+          let _ = ap_sta_remove(i);
+          let _ = ap_inc(AP_FAILS);
+        } else {
+          // resend: msg1 restarts with a new ANonce; msg3 rebuilt (replay + 1)
+          let _ = ap_sta_set_state(i, AP_S_ASSOC);
+          let n: i64 = if s == AP_S_MSG1 { ap_build_msg1(i, addr_ref(AP_EAP)) } else { ap_build_msg3(i, addr_ref(AP_EAP)) };
+          if s == AP_S_MSG3 { let _ = ap_sta_set_state(i, AP_S_MSG3); }
+          if n > 0 { let _ = ap_send_eapol(i, n); }
+        }
+      }
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// ---- start / stop (task_wrx) --------------------------------------------
+fn ap_revert(why: Str) -> i64 {
+  let was: bool = wifi_ap_active();
+  let _ = ap_set(AP_ON, 0 as u32);
+  let _ = ap_set(AP_REQ, 0 as u32);
+  let radio_touched: bool = ap_get(AP_RADIO) == (1 as u32);
+  let _ = ap_set(AP_RADIO, 0 as u32);
+  if radio_touched && (wifi_radio_get_present() == (1 as u32)) {
+    let sta: [u8; 6] = wifi_real_own_mac();
+    let q: i64 = 0;
+    while q < 6 { let _ = buf_write_byte(addr_ref(AP_OWN), q as u32, sta[q] as u32); q = q + 1; }
+    let took: bool = usb_hc_hold();
+    let _ = wifi_radio_hw_ap_mode(ap_dev(), ap_mps_out(), false, addr_ref(AP_OWN));
+    let _ = usb_hc_release(took);
+    // and a full chip reset: after access point mode the radio did not hear
+    // its router again until one (board, 2026-12-19). The USB layer reloads
+    // the firmware and re-runs the bring-up on its next hotplug pass (<= 10 s).
+    let _ = usb_wifi_reenumerate_request();
+  }
+  let i: i64 = 0;
+  while i < AP_STA_N { let _ = ap_sta_remove(i); i = i + 1; }
+  let z: i64 = 0;
+  while z < 32 { let _ = buf_write_byte(addr_ref(AP_PMKB), z as u32, 0 as u32); z = z + 1; }
+  // back to the home network: the automatic re-join, armed unconditionally
+  // (the board must never stay off its network after a test)
+  let _ = wifi_aj_want_set(1 as u32);
+  let _ = wifi_aj_backoff_set(5000000 as u32);
+  if radio_touched {
+    // first attempt once the re-enumeration has had time (hotplug pass 10 s
+    // + firmware load): task_wrx itself makes it due (wifi_ap_service), not
+    // task_e's re-join timer -- board 2026-12-19: that one did not fire for
+    // minutes while task_e slept through its long period
+    let _ = wifi_aj_next_set(0 as u32);
+    let _ = ap_set(AP_REJOIN_AT, wrapping_add(timer_now_us(), 20000000 as u32) | (1 as u32));
+  } else {
+    let _ = wifi_aj_next_set(0 as u32);
+    let _ = wifi_aj_due_set(1 as u32);
+  }
+  let _ = uart_puts("wifi ap: ");
+  let _ = uart_puts(if was { "stopped (" } else { "not started (" });
+  let _ = uart_puts(why);
+  return uart_puts(") -- back to station mode, re-joining the home network\n");
+}
+
+fn ap_start() -> i64 {
+  let _ = ap_set(AP_REQ, 0 as u32);
+  if wifi_radio_bind() == 0 { return ap_revert("no USB WiFi device"); }
+  let fl: bool = mutex_owner_get_at(FS_MUTEX_ID) != current_task_get();
+  if fl { let _ = fs_lock(); }
+  let sl: i64 = critical_config_read("ap_ssid", addr_ref(AP_PW));
+  let ok_ssid: bool = (sl >= 1) && (sl <= 32);
+  if ok_ssid {
+    let k: i64 = 0;
+    while k < 32 { let _ = buf_write_byte(addr_ref(AP_SSID), k as u32, if k < sl { buf_read_byte(addr_ref(AP_PW), k as u32) } else { 0 as u32 }); k = k + 1; }
+    let _ = ap_set(AP_SSID_LEN, sl as u32);
+  }
+  let cl: i64 = critical_config_read("ap_channel", addr_ref(AP_PW));
+  let ch: u32 = if cl >= 1 { buf_read_byte(addr_ref(AP_PW), 0 as u32) } else { 6 as u32 };
+  let pl: i64 = critical_config_read("ap_password", addr_ref(AP_PW));
+  if fl { let _ = fs_unlock(); }
+  if !ok_ssid || (pl < 8) || (pl > 63) { return ap_revert("not configured -- `wifi ap config <ssid> <passphrase> [channel]`"); }
+  let _ = ap_set(AP_CHAN, if (ch >= (1 as u32)) && (ch <= (11 as u32)) { ch } else { 6 as u32 });
+  // leave the home network (the deadline brings it back)
+  let _ = ap_set(AP_AJ_WAS, wifi_aj_want_get());
+  let _ = wifi_aj_want_set(0 as u32);
+  let _ = wifi_aj_due_set(0 as u32);
+  let took: bool = usb_hc_hold();
+  let _ = wifi_rxq_release();
+  if wifi_link_is_up() == 1 { let _ = wifi_send_deauth_leaving(); }
+  let _ = wifi_link_down(5);
+  let _ = usb_hc_release(took);
+  let _ = uart_puts("wifi ap: deriving the key (PBKDF2, ~2 s)...\n");
+  let _ = pbkdf2_hmac_sha1(addr_ref(AP_PW), pl, addr_ref(AP_SSID), sl, 4096, addr_ref(AP_PMKB), 32);
+  let z: i64 = 0;
+  while z < 200 { let _ = buf_write_byte(addr_ref(AP_PW), z as u32, 0 as u32); z = z + 1; }
+  // the access point's address: ours with the locally-administered bit set
+  // and the last byte flipped -- never the station address the home router
+  // knows (board 2026-12-19: after a test beaconing with the station address
+  // the router ignored that address's authentication for minutes). The chip
+  // gets its factory address back with the reset on revert.
+  let own: [u8; 6] = wifi_real_own_mac();
+  let k2: i64 = 0;
+  while k2 < 6 { let _ = buf_write_byte(addr_ref(AP_OWN), k2 as u32, own[k2] as u32); k2 = k2 + 1; }
+  let _ = buf_write_byte(addr_ref(AP_OWN), 0 as u32, (own[0] as u32) | (0x02 as u32));
+  let _ = buf_write_byte(addr_ref(AP_OWN), 5 as u32, (own[5] as u32) ^ (0x5A as u32));
+  let _ = ap_auth_init(addr_ref(AP_PMKB), addr_ref(AP_OWN));
+  let t2: bool = usb_hc_hold();
+  let cr: i64 = wifi_radio_set_channel(ap_dev(), ap_mps_out(), ap_get(AP_CHAN));
+  let _ = ap_set(AP_RADIO, 1 as u32);
+  let _ = wifi_radio_hw_ap_mode(ap_dev(), ap_mps_out(), true, addr_ref(AP_OWN));
+  let _ = usb_hc_release(t2);
+  if cr != 0 { return ap_revert("could not set the channel"); }
+  let secs: u32 = ap_get(AP_SECS);
+  let _ = ap_set(AP_DEADLINE, wrapping_add(timer_now_us(), secs * (1000000 as u32)));
+  let _ = ap_set(AP_BCN_T, timer_now_us());
+  let _ = ap_set(AP_ON, 1 as u32);
+  let _ = uart_puts("wifi ap: up -- SSID \"");
+  let k3: i64 = 0;
+  while k3 < sl { let _ = uart_putc(buf_read_byte(addr_ref(AP_SSID), k3 as u32) as i64); k3 = k3 + 1; }
+  let _ = uart_puts("\", WPA2-PSK, channel ");
+  let _ = uart_put_i64(ap_get(AP_CHAN) as i64);
+  let _ = uart_puts(", for ");
+  let _ = uart_put_i64(secs as i64);
+  return uart_puts(" s, then back to the home network\n");
+}
+
+// task_wrx, every pass: requests, the deadline, beacons, received frames.
+// Returns the sleep before the next pass (ms); 1000 when idle.
+fn wifi_ap_service() -> i64 {
+  let rq: u32 = ap_get(AP_REQ);
+  if (rq == (1 as u32)) && !wifi_ap_active() { let _ = ap_start(); }
+  if (rq == (2 as u32)) && wifi_ap_active() { return ap_revert("stopped by `wifi ap stop`") + 1000; }
+  if !wifi_ap_active() {
+    let ra: u32 = ap_get(AP_REJOIN_AT);
+    if (ra != (0 as u32)) && (wrapping_sub(timer_now_us(), ra) < (0x80000000 as u32)) {
+      let _ = ap_set(AP_REJOIN_AT, 0 as u32);
+      let _ = wifi_aj_next_set(0 as u32);
+      let _ = wifi_aj_due_set(1 as u32);                             // task_wrx runs it right after this call
+    }
+    return 1000;
+  }
+  if wrapping_sub(timer_now_us(), ap_get(AP_DEADLINE)) < (0x80000000 as u32) { let _ = ap_revert("test time over"); return 1000; }
+  if (wifi_radio_get_present() != (1 as u32)) || (usb_wifi_get_kind() != (1 as u32)) { let _ = ap_revert("WiFi dongle gone"); return 1000; }
+  let t0: u32 = timer_now_us();
+  if wrapping_sub(t0, ap_get(AP_BCN_T)) >= (102400 as u32) {
+    let _ = ap_set(AP_BCN_T, t0);
+    let _ = ap_send_beacon();
+  }
+  // received frames for up to 20 ms (each poll bounded by the bulk-IN cap)
+  let _ = wifi_bulkin_cap_set(1500 as u32);
+  while wrapping_sub(timer_now_us(), t0) < (20000 as u32) {
+    let took: bool = usb_hc_hold();
+    let n: i64 = wifi_radio_rx_frame(ap_dev(), wifi_radio_get_mps_in(), addr_ref(AP_RX));
+    let _ = usb_hc_release(took);
+    if n > 0 { let _ = ap_rx_one(addr_ref(AP_RX), n); }
+    if wrapping_sub(timer_now_us(), ap_get(AP_BCN_T)) >= (102400 as u32) {
+      let _ = ap_set(AP_BCN_T, timer_now_us());
+      let _ = ap_send_beacon();
+    }
+  }
+  let _ = wifi_bulkin_cap_set(0 as u32);
+  let _ = ap_handshake_timers();
+  return 2;
+}
+
+// ---- shell ----------------------------------------------------------------
+fn ap_print_status() -> i64 {
+  let _ = uart_puts("wifi ap: ");
+  if wifi_ap_active() {
+    let _ = uart_puts("up, channel ");
+    let _ = uart_put_i64(ap_get(AP_CHAN) as i64);
+    let _ = uart_puts(", ");
+    let _ = uart_put_i64((wrapping_sub(ap_get(AP_DEADLINE), timer_now_us()) / (1000000 as u32)) as i64);
+    let _ = uart_puts(" s left");
+  } else {
+    let _ = uart_puts("off");
+  }
+  let _ = uart_puts("; beacons ");
+  let _ = uart_put_i64(ap_get(AP_BEACONS) as i64);
+  let _ = uart_puts(", probe responses ");
+  let _ = uart_put_i64(ap_get(AP_PROBES) as i64);
+  let _ = uart_puts(", associations ");
+  let _ = uart_put_i64(ap_get(AP_ASSOCS) as i64);
+  let _ = uart_puts(", handshakes ");
+  let _ = uart_put_i64(ap_get(AP_UPS) as i64);
+  let _ = uart_puts(", refusals ");
+  let _ = uart_put_i64(ap_get(AP_FAILS) as i64);
+  let _ = uart_puts(", frames received ");
+  let _ = uart_put_i64(ap_get(AP_RXF) as i64);
+  let _ = uart_puts("\n");
+  let i: i64 = 0;
+  while i < AP_STA_N {
+    let s: u32 = ap_sta_state(i);
+    if s != AP_S_FREE {
+      let _ = uart_puts("  station ");
+      let k: i64 = 0;
+      while k < 6 { if k > 0 { let _ = uart_puts(":"); } let _ = uart_put_hex_byte(buf_read_byte(ap_sta(i), (APS_MAC + k) as u32)); k = k + 1; }
+      let _ = uart_puts(if s == AP_S_UP { " connected\n" } else { if s >= AP_S_MSG1 { " in handshake\n" } else { " associating\n" } });
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// `wifi ap ...` (line from the sub-command word on)
+fn wifi_ap_cmd(line_buf: mut ref i64, a0: i64, line_len: i64) -> i64 {
+  if a0 >= line_len { return ap_print_status(); }
+  let a0e: i64 = shell_find_space(line_buf, a0, line_len);
+  if !cred_has_cap(CAP_SYS) { return uart_puts("wifi ap: needs CAP_SYS\n"); }
+  if shell_word_matches(line_buf, a0, a0e, "stop") == 1 {
+    let _ = ap_set(AP_REQ, 2 as u32);
+    return uart_puts("wifi ap: stopping\n");
+  }
+  if shell_word_matches(line_buf, a0, a0e, "test") == 1 {
+    let a1: i64 = a0e + 1;
+    let secs: i64 = if a1 < line_len { shell_parse_decimal(line_buf, a1, shell_find_space(line_buf, a1, line_len)) } else { AP_DEFAULT_SECS };
+    if (secs < 10) || (secs > AP_MAX_SECS) { return uart_puts("usage: wifi ap test [seconds 10-600]\n"); }
+    if wifi_ap_active() { return uart_puts("wifi ap: already up (`wifi ap stop` first)\n"); }
+    let _ = ap_set(AP_SECS, secs as u32);
+    let _ = ap_set(AP_REQ, 1 as u32);
+    return uart_puts("wifi ap: starting -- the board leaves the home network until the test ends (UART stays)\n");
+  }
+  if shell_word_matches(line_buf, a0, a0e, "config") == 1 {
+    let s0: i64 = a0e + 1;
+    if s0 >= line_len { return uart_puts("usage: wifi ap config <ssid> <passphrase 8-63> [channel 1-11]\n"); }
+    let s1: i64 = shell_find_space(line_buf, s0, line_len);
+    let p0: i64 = s1 + 1;
+    if p0 >= line_len { return uart_puts("usage: wifi ap config <ssid> <passphrase 8-63> [channel 1-11]\n"); }
+    let p1: i64 = shell_find_space(line_buf, p0, line_len);
+    if ((s1 - s0) < 1) || ((s1 - s0) > 32) || ((p1 - p0) < 8) || ((p1 - p0) > 63) { return uart_puts("wifi ap config: SSID 1-32 characters, passphrase 8-63\n"); }
+    let ch: i64 = if (p1 + 1) < line_len { shell_parse_decimal(line_buf, p1 + 1, shell_find_space(line_buf, p1 + 1, line_len)) } else { 6 };
+    if (ch < 1) || (ch > 11) { return uart_puts("wifi ap config: channel 1-11\n"); }
+    let v: mut ref i64 = addr_ref(AP_PW);
+    let k: i64 = 0;
+    while k < (s1 - s0) { let _ = buf_write_byte(v, k as u32, buf_read_byte(line_buf, (s0 + k) as u32)); k = k + 1; }
+    let r1: i64 = critical_config_write("ap_ssid", v, s1 - s0, 0 as u32);
+    k = 0;
+    while k < (p1 - p0) { let _ = buf_write_byte(v, k as u32, buf_read_byte(line_buf, (p0 + k) as u32)); k = k + 1; }
+    let r2: i64 = critical_config_write("ap_password", v, p1 - p0, 1 as u32);
+    let _ = buf_write_byte(v, 0 as u32, ch as u32);
+    let r3: i64 = critical_config_write("ap_channel", v, 1, 0 as u32);
+    k = 0;
+    while k < 64 { let _ = buf_write_byte(v, k as u32, 0 as u32); k = k + 1; }
+    if (r1 != 0) || (r2 != 0) || (r3 != 0) { return uart_puts("wifi ap config: could not store (device key / card)\n"); }
+    return uart_puts("wifi ap config: stored (passphrase encrypted)\n");
+  }
+  return uart_puts("usage: wifi ap [test [seconds] | stop | config <ssid> <passphrase> [channel]]\n");
+}

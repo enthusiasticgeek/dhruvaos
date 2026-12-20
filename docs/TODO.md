@@ -23,9 +23,32 @@ network, SSH / TLS / MQTT / NTP.
 - [ ] WiFi setup over Bluetooth: a GATT service taking the SSID and passphrase,
       only over a bonded, encrypted link; stored encrypted in the critical
       config store; triggers a join. (Headless setup without UART.)
-- [ ] WiFi access point mode (hotspot: beacons, open/WPA2-PSK authenticator,
-      DHCP server), then concurrent station + access point if the RTL8188CU
-      allows it (same channel as the upstream AP).
+- [ ] WiFi access point mode -- a local network to reach the board (setup,
+      SSH, MQTT), no internet:
+  - [x] WPA2-PSK authenticator (wifi/ap_auth.vani), verified against the
+        supplicant that joins real routers (ap_wpa_self_test, QEMU boot)
+  - [ ] milestone 1 (wifi/ap.vani): software beacons, probe/auth/assoc,
+        4-way handshake over the air; `wifi ap config|test|stop`; every
+        test reverts to station mode at its deadline or on any failure
+        (test/ap_client_test.sh: client side, always restores the PC)
+  - [ ] milestone 2: per-station CCMP data path, board on 192.168.4.1/24,
+        DHCP server (.10-.13), netif routed to the access point while up
+  - [ ] later: hardware beacon queue, power-save buffering (TIM), group key
+        rotation
+
+**Future (documented, not started):**
+- Internet through the access point (travel-router): two network interfaces at
+  once (inside = access point, outside = uplink) with a default route, IPv4
+  forwarding + NAT (TCP/UDP/ICMP connection table) behind the stateful
+  firewall (inbound denied), DNS for clients (upstream server via DHCP, or a
+  relay). Uplink options, easiest first: wired Ethernet (driver exists), USB
+  LTE dongle presenting CDC-ECM (same driver class, QEMU usb-net tests it),
+  a second USB WiFi dongle as station (driver is single-instance today),
+  one dongle as station + access point on one channel (unproven on the
+  RTL8188CU), a serial modem with PPP (needs the mini UART; testable in QEMU
+  with pppd on the PC). Expect ~1-2 Mbit/s on the Pi 1B (software CCMP).
+- WiFi setup over Bluetooth: retest with the phone -- refusal now prints which
+  link check failed (a fresh pairing came out legacy, not Secure Connections).
 - [ ] Security audit of the rest: tlsd, MQTT, SCP, USB descriptors (malicious
       device), DharaFS metadata (tampered card); parser fuzzing under QEMU.
 - [ ] SENTINEL early-boot halt (QEMU, below): soak the candidate fix.

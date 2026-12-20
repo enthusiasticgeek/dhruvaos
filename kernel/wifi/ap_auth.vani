@@ -1,0 +1,285 @@
+// kernel/wifi/ap_auth.vani -- WiFi access point: stations + WPA2-PSK authenticator (2026-12-19)
+//
+// The access-point half of the 4-way handshake (IEEE 802.11-2016 12.7.6),
+// the mirror of wpa.vani's supplicant (wpa_hs_process_msg1/_msg3), which
+// joins real routers. Pairwise keys per station, one group key (GTK) for
+// broadcast. Radio-independent: builds and checks EAPOL-Key frames only;
+// ap.vani moves them over the air.
+//
+//   msg1  AP -> STA  ANonce, replay r                      (no MIC)
+//   msg2  STA -> AP  SNonce, MIC, STA RSNE (== its assoc request RSNE)
+//   msg3  AP -> STA  ANonce, replay r+1, MIC, Install, Secure,
+//                    Key Data = AES-wrap(KEK, AP RSNE + GTK KDE + pad)
+//   msg4  STA -> AP  MIC, Secure                            -> authorized
+//
+// Checks on the AP side (hostapd's wpa_receive is the reference): the
+// replay counter must echo the one we sent, the MIC must verify with the
+// KCK derived from our ANonce and the station's SNonce, and msg2's RSNE must
+// be byte-identical to the one in the station's Association Request
+// (downgrade protection). Verified by ap_wpa_self_test against the
+// supplicant code that already completes handshakes with real routers.
+
+const AP_STA_N: i64 = 4;
+const AP_STA_SZ: i64 = 192;
+// station entry
+const APS_STATE: i64 = 0;       // AP_S_*
+const APS_AID: i64 = 1;
+const APS_MAC: i64 = 2;         // 6
+const APS_REPLAY: i64 = 8;      // 8, big-endian, last value sent
+const APS_ANONCE: i64 = 16;     // 32
+const APS_KCK: i64 = 48;        // 16
+const APS_KEK: i64 = 64;        // 16
+const APS_TK: i64 = 80;         // 16
+const APS_RSNE_LEN: i64 = 96;   // 1
+const APS_RSNE: i64 = 97;       // up to 40: the station's RSNE from its Association Request
+const APS_TXPN: i64 = 144;      // 8: CCMP packet number we send with (low 48 bits used)
+const APS_RXPN: i64 = 152;      // 8: highest packet number received (replay check)
+const APS_T: i64 = 160;         // u32: when the last handshake message went out (us)
+const APS_TRIES: i64 = 164;     // u32: msg1/msg3 resends
+const APS_SEQ: i64 = 168;       // u32: 802.11 sequence number towards this station
+
+const AP_S_FREE: u32 = 0;
+const AP_S_AUTH: u32 = 1;       // open-system authenticated
+const AP_S_ASSOC: u32 = 2;      // associated, handshake not started
+const AP_S_MSG1: u32 = 3;       // msg1 sent, waiting for msg2
+const AP_S_MSG3: u32 = 4;       // msg3 sent, waiting for msg4
+const AP_S_UP: u32 = 5;         // authorized: data allowed
+
+static AP_STA: [u8; 768];       // AP_STA_N * AP_STA_SZ
+static AP_KEYS: [u8; 128];      // +0 PMK 32, +32 GTK 16, +48 GTK key id, +52 group TX PN (8), +64 own address 6
+static AP_RSNE: [u8; 24];       // the AP's own RSNE (22 bytes)
+static AP_KD: [u8; 64];         // msg3 Key Data before wrapping
+static AP_KDW: [u8; 72];        // wrapped
+static AP_SNONCE: [u8; 32];     // msg2's SNonce, copied out of the frame
+
+fn ap_sta(i: i64) -> mut ref i64 { return addr_ref(AP_STA + i * AP_STA_SZ); }
+fn ap_sta_state(i: i64) -> u32 { return buf_read_byte(ap_sta(i), APS_STATE as u32); }
+fn ap_sta_set_state(i: i64, s: u32) -> i64 { return buf_write_byte(ap_sta(i), APS_STATE as u32, s); }
+fn ap_pmk() -> mut ref i64 { return addr_ref(AP_KEYS); }
+fn ap_gtk() -> mut ref i64 { return addr_ref(AP_KEYS + 32); }
+fn ap_gtk_keyid() -> u32 { return mmio_read_u32(AP_KEYS + 48); }
+fn ap_own() -> mut ref i64 { return addr_ref(AP_KEYS + 64); }
+
+fn ap_copy(dst: mut ref i64, doff: i64, src: mut ref i64, soff: i64, n: i64) -> i64 {
+  let i: i64 = 0;
+  while i < n { let _ = buf_write_byte(dst, (doff + i) as u32, buf_read_byte(src, (soff + i) as u32)); i = i + 1; }
+  return 0;
+}
+fn ap_equal(a: mut ref i64, aoff: i64, b: mut ref i64, boff: i64, n: i64) -> bool {
+  let d: u32 = 0 as u32;
+  let i: i64 = 0;
+  while i < n { d = d | (buf_read_byte(a, (aoff + i) as u32) ^ buf_read_byte(b, (boff + i) as u32)); i = i + 1; }
+  return d == (0 as u32);
+}
+
+// Sets up the authenticator: PMK (PBKDF2 of passphrase + SSID, computed by
+// the caller), our address, a fresh random GTK (key id 1); forgets every
+// station. Also builds our RSNE.
+fn ap_auth_init(pmk: mut ref i64, own: mut ref i64) -> i64 {
+  let _ = ap_copy(ap_pmk(), 0, pmk, 0, 32);
+  let _ = ap_copy(ap_own(), 0, own, 0, 6);
+  let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), ap_gtk(), 16);
+  let _ = mmio_write_u32(AP_KEYS + 48, 1 as u32);
+  let i: i64 = 0;
+  while i < 8 { let _ = buf_write_byte(addr_ref(AP_KEYS), (52 + i) as u32, 0 as u32); i = i + 1; }
+  let z: i64 = 0;
+  while z < 768 { let _ = buf_write_byte(addr_ref(AP_STA), z as u32, 0 as u32); z = z + 1; }
+  let r: [u8; 22] = [0 as u8; 22];
+  let _ = rsn_ie_build_wpa2_psk_ccmp(mut ref r);
+  let k: i64 = 0;
+  while k < 22 { let _ = buf_write_byte(addr_ref(AP_RSNE), k as u32, r[k] as u32); k = k + 1; }
+  return 0;
+}
+
+fn ap_sta_find(mac: mut ref i64, moff: i64) -> i64 {
+  let i: i64 = 0;
+  while i < AP_STA_N {
+    if (ap_sta_state(i) != AP_S_FREE) && ap_equal(ap_sta(i), APS_MAC, mac, moff, 6) { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+// a station that authenticates: its entry (reset), or < 0 when the table is full
+fn ap_sta_add(mac: mut ref i64, moff: i64) -> i64 {
+  let i: i64 = ap_sta_find(mac, moff);
+  if i < 0 {
+    let k: i64 = 0;
+    while (k < AP_STA_N) && (i < 0) { if ap_sta_state(k) == AP_S_FREE { i = k; } k = k + 1; }
+  }
+  if i < 0 { return 0 - 1; }
+  let e: mut ref i64 = ap_sta(i);
+  let z: i64 = 0;
+  while z < AP_STA_SZ { let _ = buf_write_byte(e, z as u32, 0 as u32); z = z + 1; }
+  let _ = ap_copy(e, APS_MAC, mac, moff, 6);
+  let _ = buf_write_byte(e, APS_AID as u32, (i + 1) as u32);
+  let _ = ap_sta_set_state(i, AP_S_AUTH);
+  return i;
+}
+fn ap_sta_remove(i: i64) -> i64 {
+  let e: mut ref i64 = ap_sta(i);
+  let z: i64 = 0;
+  while z < AP_STA_SZ { let _ = buf_write_byte(e, z as u32, 0 as u32); z = z + 1; }
+  return 0;
+}
+// the station's RSNE from its Association Request (whole element, id + length)
+fn ap_sta_set_rsne(i: i64, ie: mut ref i64, off: i64, n: i64) -> i64 {
+  if (n < 2) || (n > 40) { return 0 - 1; }
+  let _ = buf_write_byte(ap_sta(i), APS_RSNE_LEN as u32, n as u32);
+  return ap_copy(ap_sta(i), APS_RSNE, ie, off, n);
+}
+
+// replay counter + 1 (big-endian 8 bytes in the entry), copied into frame
+fn ap_replay_next(i: i64, frame: mut ref i64) -> i64 {
+  let e: mut ref i64 = ap_sta(i);
+  let k: i64 = 7;
+  let carry: bool = true;
+  while (k >= 0) && carry {
+    let v: u32 = buf_read_byte(e, (APS_REPLAY + k) as u32) + (1 as u32);
+    let _ = buf_write_byte(e, (APS_REPLAY + k) as u32, v & (0xFF as u32));
+    carry = v > (0xFF as u32);
+    k = k - 1;
+  }
+  return ap_copy(frame, EAPOL_KEY_REPLAY_OFF, e, APS_REPLAY, 8);
+}
+
+// Message 1 into out (99 bytes); a fresh ANonce. Returns the frame length.
+fn ap_build_msg1(i: i64, out: mut ref i64) -> i64 {
+  let e: mut ref i64 = ap_sta(i);
+  let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), addr_ref(AP_STA + i * AP_STA_SZ + APS_ANONCE), 32);
+  let ki: i64 = EAPOL_KEY_INFO_DESC_V2_HMAC_SHA1_AES | EAPOL_KEY_INFO_KEY_TYPE_PAIRWISE | EAPOL_KEY_INFO_ACK;
+  let _ = eapol_key_build_header(out, 2, ki, 16, 0);
+  let _ = ap_replay_next(i, out);
+  let _ = ap_copy(out, EAPOL_KEY_NONCE_OFF, e, APS_ANONCE, 32);
+  let _ = ap_sta_set_state(i, AP_S_MSG1);
+  let _ = buf_write_u32_le(e, APS_T, timer_now_us());
+  return EAPOL_KEY_DATA_OFF;
+}
+
+// Message 2: 0 ok (PTK derived, MIC and RSNE checked); < 0 refused.
+fn ap_handle_msg2(i: i64, f: mut ref i64, n: i64) -> i64 {
+  if ap_sta_state(i) != AP_S_MSG1 { return 0 - 1; }
+  let p: EapolKeyParsed = eapol_key_parse(f, n);
+  if p.ok != 0 { return 0 - 2; }
+  let want: i64 = EAPOL_KEY_INFO_MIC | EAPOL_KEY_INFO_KEY_TYPE_PAIRWISE;
+  if ((p.key_info & want) != want) || ((p.key_info & (EAPOL_KEY_INFO_ACK | EAPOL_KEY_INFO_INSTALL)) != 0) { return 0 - 3; }
+  let e: mut ref i64 = ap_sta(i);
+  if !ap_equal(f, EAPOL_KEY_REPLAY_OFF, e, APS_REPLAY, 8) { return 0 - 4; }   // must echo ours
+  let _ = ap_copy(addr_ref(AP_SNONCE), 0, f, EAPOL_KEY_NONCE_OFF, 32);
+  let _ = wpa_ptk_derive(ap_pmk(), 32, ap_own(), addr_ref(AP_STA + i * AP_STA_SZ + APS_MAC),
+                         addr_ref(AP_STA + i * AP_STA_SZ + APS_ANONCE), addr_ref(AP_SNONCE),
+                         addr_ref(AP_STA + i * AP_STA_SZ + APS_KCK), addr_ref(AP_STA + i * AP_STA_SZ + APS_KEK), addr_ref(AP_STA + i * AP_STA_SZ + APS_TK));
+  if eapol_key_verify_mic(f, p.frame_len, addr_ref(AP_STA + i * AP_STA_SZ + APS_KCK), 16) != 0 { return 0 - 5; }
+  // the RSNE in Key Data must be exactly the Association Request's
+  let rl: i64 = buf_read_byte(e, APS_RSNE_LEN as u32) as i64;
+  if (rl < 2) || (p.key_data_length < rl) { return 0 - 6; }
+  if !ap_equal(f, EAPOL_KEY_DATA_OFF, e, APS_RSNE, rl) { return 0 - 6; }
+  return 0;
+}
+
+// Message 3 into out; returns the frame length (< 0 on a wrap failure).
+fn ap_build_msg3(i: i64, out: mut ref i64) -> i64 {
+  let e: mut ref i64 = ap_sta(i);
+  let kd: mut ref i64 = addr_ref(AP_KD);
+  let _ = ap_copy(kd, 0, addr_ref(AP_RSNE), 0, 22);
+  // GTK KDE (802.11-2016 12.7.2): dd len 00-0f-ac 01, KeyID/Tx, reserved, GTK
+  let _ = buf_write_byte(kd, 22 as u32, 0xdd as u32);
+  let _ = buf_write_byte(kd, 23 as u32, 22 as u32);
+  let _ = buf_write_byte(kd, 24 as u32, 0x00 as u32);
+  let _ = buf_write_byte(kd, 25 as u32, 0x0f as u32);
+  let _ = buf_write_byte(kd, 26 as u32, 0xac as u32);
+  let _ = buf_write_byte(kd, 27 as u32, 0x01 as u32);
+  let _ = buf_write_byte(kd, 28 as u32, ap_gtk_keyid() & (3 as u32));
+  let _ = buf_write_byte(kd, 29 as u32, 0 as u32);
+  let _ = ap_copy(kd, 30, ap_gtk(), 0, 16);
+  // 46 bytes -> padded to 48 (dd 00 ...) for the AES key wrap (RFC 3394)
+  let _ = buf_write_byte(kd, 46 as u32, 0xdd as u32);
+  let _ = buf_write_byte(kd, 47 as u32, 0 as u32);
+  if aes_key_wrap_heap(addr_ref(AP_STA + i * AP_STA_SZ + APS_KEK), kd, 48, addr_ref(AP_KDW)) != 0 { return 0 - 1; }
+  let ki: i64 = EAPOL_KEY_INFO_DESC_V2_HMAC_SHA1_AES | EAPOL_KEY_INFO_KEY_TYPE_PAIRWISE | EAPOL_KEY_INFO_INSTALL | EAPOL_KEY_INFO_ACK
+                | EAPOL_KEY_INFO_MIC | EAPOL_KEY_INFO_SECURE | EAPOL_KEY_INFO_ENCR_KEY_DATA;
+  let _ = eapol_key_build_header(out, 2, ki, 16, 56);
+  let _ = ap_replay_next(i, out);
+  let _ = ap_copy(out, EAPOL_KEY_NONCE_OFF, e, APS_ANONCE, 32);
+  let _ = ap_copy(out, EAPOL_KEY_RSC_OFF, addr_ref(AP_KEYS), 52, 6);      // group key's current TX PN
+  let _ = ap_copy(out, EAPOL_KEY_DATA_OFF, addr_ref(AP_KDW), 0, 56);
+  let _ = eapol_key_set_mic(out, EAPOL_KEY_DATA_OFF + 56, addr_ref(AP_STA + i * AP_STA_SZ + APS_KCK), 16);
+  let z: i64 = 0;
+  while z < 48 { let _ = buf_write_byte(kd, z as u32, 0 as u32); z = z + 1; }   // GTK copy out of the scratch
+  let _ = ap_sta_set_state(i, AP_S_MSG3);
+  let _ = buf_write_u32_le(e, APS_T, timer_now_us());
+  return EAPOL_KEY_DATA_OFF + 56;
+}
+
+// Message 4: 0 = station authorized (keys usable); < 0 refused.
+fn ap_handle_msg4(i: i64, f: mut ref i64, n: i64) -> i64 {
+  if ap_sta_state(i) != AP_S_MSG3 { return 0 - 1; }
+  let p: EapolKeyParsed = eapol_key_parse(f, n);
+  if p.ok != 0 { return 0 - 2; }
+  let want: i64 = EAPOL_KEY_INFO_MIC | EAPOL_KEY_INFO_KEY_TYPE_PAIRWISE | EAPOL_KEY_INFO_SECURE;
+  if ((p.key_info & want) != want) || ((p.key_info & EAPOL_KEY_INFO_ACK) != 0) { return 0 - 3; }
+  if !ap_equal(f, EAPOL_KEY_REPLAY_OFF, ap_sta(i), APS_REPLAY, 8) { return 0 - 4; }
+  if eapol_key_verify_mic(f, p.frame_len, addr_ref(AP_STA + i * AP_STA_SZ + APS_KCK), 16) != 0 { return 0 - 5; }
+  let _ = ap_sta_set_state(i, AP_S_UP);
+  return 0;
+}
+
+// NOTE: shares wpa.vani's supplicant state (KCK/KEK/replay counter, GTK key
+// id) with the live station link -- never run while WiFi is connected (it
+// would break the next group key renewal). Boot in QEMU, or `wifi selftest`
+// with the link down.
+// The authenticator against the supplicant that joins real routers: both
+// sides must agree on the pairwise key and the group key, and the AP must
+// refuse a tampered MIC and a mismatched RSNE. Prints one line.
+static APT_MSG: [u8; 256];
+static APT_MSG2: [u8; 256];
+static APT_PMK: [u8; 32];
+static APT_AA: [u8; 8];
+static APT_SA: [u8; 8];
+static APT_SN: [u8; 32];
+static APT_RSN: [u8; 24];
+static APT_GTK: [u8; 32];
+fn ap_wpa_self_test() -> i64 {
+  let ok: bool = true;
+  let k: i64 = 0;
+  while k < 32 { let _ = buf_write_byte(addr_ref(APT_PMK), k as u32, (k * 7 + 3) as u32); let _ = buf_write_byte(addr_ref(APT_SN), k as u32, (k * 13 + 5) as u32); k = k + 1; }
+  let aa: [u8; 6] = [0x02 as u8, 0x11 as u8, 0x22 as u8, 0x33 as u8, 0x44 as u8, 0x55 as u8];
+  let sa: [u8; 6] = [0x02 as u8, 0x66 as u8, 0x77 as u8, 0x88 as u8, 0x99 as u8, 0xaa as u8];
+  k = 0;
+  while k < 6 { let _ = buf_write_byte(addr_ref(APT_AA), k as u32, aa[k] as u32); let _ = buf_write_byte(addr_ref(APT_SA), k as u32, sa[k] as u32); k = k + 1; }
+  let r: [u8; 22] = [0 as u8; 22];
+  let _ = rsn_ie_build_wpa2_psk_ccmp(mut ref r);
+  k = 0;
+  while k < 22 { let _ = buf_write_byte(addr_ref(APT_RSN), k as u32, r[k] as u32); k = k + 1; }
+
+  let _ = ap_auth_init(addr_ref(APT_PMK), addr_ref(APT_AA));
+  let si: i64 = ap_sta_add(addr_ref(APT_SA), 0);
+  if si < 0 { ok = false; }
+  let _ = ap_sta_set_rsne(si, addr_ref(APT_RSN), 0, 22);
+  let _ = ap_sta_set_state(si, AP_S_ASSOC);
+  let m1: i64 = ap_build_msg1(si, addr_ref(APT_MSG));
+  let _ = wpa_hs_init(addr_ref(APT_PMK), addr_ref(APT_AA), addr_ref(APT_SA));
+  if wpa_hs_process_msg1(addr_ref(APT_MSG), m1, addr_ref(APT_SN), addr_ref(APT_RSN), 0, 22, addr_ref(APT_MSG2)) != WPA_HS_OK { ok = false; }
+  let m2len: i64 = EAPOL_KEY_DATA_OFF + 22;
+  // negative: a flipped MIC byte must be refused (then restored)
+  let mb: u32 = buf_read_byte(addr_ref(APT_MSG2), (EAPOL_KEY_MIC_OFF + 3) as u32);
+  let _ = buf_write_byte(addr_ref(APT_MSG2), (EAPOL_KEY_MIC_OFF + 3) as u32, mb ^ (0x40 as u32));
+  if ap_handle_msg2(si, addr_ref(APT_MSG2), m2len) != (0 - 5) { ok = false; }
+  let _ = buf_write_byte(addr_ref(APT_MSG2), (EAPOL_KEY_MIC_OFF + 3) as u32, mb);
+  // negative: an RSNE different from the association request's
+  let _ = buf_write_byte(ap_sta(si), (APS_RSNE + 9) as u32, buf_read_byte(ap_sta(si), (APS_RSNE + 9) as u32) ^ (1 as u32));
+  if ap_handle_msg2(si, addr_ref(APT_MSG2), m2len) != (0 - 6) { ok = false; }
+  let _ = ap_sta_set_rsne(si, addr_ref(APT_RSN), 0, 22);
+  if ap_handle_msg2(si, addr_ref(APT_MSG2), m2len) != 0 { ok = false; }
+  if !ap_equal(addr_ref(AP_STA + si * AP_STA_SZ + APS_TK), 0, wpa_hs_tk_ptr(), 0, 16) { ok = false; }
+  let m3: i64 = ap_build_msg3(si, addr_ref(APT_MSG));
+  if m3 <= 0 { ok = false; }
+  let g: i64 = wpa_hs_process_msg3(addr_ref(APT_MSG), m3, addr_ref(APT_MSG2), addr_ref(APT_GTK));
+  if g != 16 { ok = false; }
+  if !ap_equal(addr_ref(APT_GTK), 0, ap_gtk(), 0, 16) { ok = false; }
+  if wifi_gtk_keyid_get() != ap_gtk_keyid() { ok = false; }
+  if ap_handle_msg4(si, addr_ref(APT_MSG2), EAPOL_KEY_DATA_OFF) != 0 { ok = false; }
+  if ap_sta_state(si) != AP_S_UP { ok = false; }
+  let _ = ap_sta_remove(si);
+  let _ = uart_puts(if ok { "ap_wpa_self_test: PASS (AP authenticator <-> supplicant: same PTK and GTK; bad MIC and RSNE mismatch refused)\n" } else { "ap_wpa_self_test: FAIL\n" });
+  return if ok { 0 } else { 0 - 1 };
+}

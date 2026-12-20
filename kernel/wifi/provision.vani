@@ -1,0 +1,152 @@
+// kernel/wifi/provision.vani -- WiFi setup from another channel (2026-12-19)
+//
+// A headless board (no console attached) gets its WiFi network over
+// Bluetooth: kernel/bt/host/bth_wifiprov.vani takes the SSID and passphrase
+// over a secure link and calls wifi_provision_store. This file is the WiFi
+// half, independent of the transport:
+//
+//   * wifi_provision_store  validates and stores the credentials in the
+//     critical config store (SSID plain, passphrase encrypted with the device
+//     key -- the same entries `critconfig set` writes), then asks for a join.
+//   * the join itself runs in task_wrx (wifi_provision_service), like the
+//     automatic re-join: it takes seconds and 8+ KB of stack, which neither
+//     the Bluetooth task nor an interrupt-sized path should spend.
+//   * the setup window: credentials from an unauthenticated (Just Works)
+//     link are accepted only while it is open -- on a board with no WiFi
+//     network configured yet, or for a few minutes after `wifi setup ble`
+//     on the console.
+//
+// Locking: the critical config store has one shared table buffer and is
+// only touched under the DharaFS mutex (shell dispatch, the join's password
+// read); the RAM copy of the SSID under the WiFi join lock (a join reads it).
+
+static WPV_ST: [u8; 32];         // +0 rejoin requested, +4 window deadline (us), +8 window armed, +12 state, +16 stores
+static WPV_SSID: [u8; 200];      // critical_config_read needs a 200-byte buffer
+
+const WPV_IDLE: u32 = 0;
+const WPV_STORED: u32 = 1;
+const WPV_JOINING: u32 = 2;
+const WPV_JOINED: u32 = 3;
+const WPV_FAILED: u32 = 4;
+
+fn wpv_get(o: i64) -> u32 { return mmio_read_u32(WPV_ST + o); }
+fn wpv_set(o: i64, v: u32) -> i64 { return mmio_write_u32(WPV_ST + o, v); }
+
+// open: no WiFi network configured yet, or `wifi setup ble` armed it and the
+// deadline has not passed (wrap-safe: at most 30 minutes ahead)
+fn wifi_setup_window_open() -> bool {
+  if wifi_config_ssid_len_get() == (0 as u32) { return true; }
+  if wpv_get(8) != (1 as u32) { return false; }
+  if wrapping_sub(wpv_get(4), timer_now_us()) < (0x80000000 as u32) { return true; }
+  let _ = wpv_set(8, 0 as u32);
+  return false;
+}
+fn wifi_setup_window_arm(minutes: i64) -> i64 {
+  let m: i64 = if minutes < 1 { 1 } else { if minutes > 30 { 30 } else { minutes } };
+  let _ = wpv_set(4, wrapping_add(timer_now_us(), (m * 60000000) as u32));
+  return wpv_set(8, 1 as u32);
+}
+fn wifi_setup_window_close() -> i64 { return wpv_set(8, 0 as u32); }
+// seconds left in an armed window (0 = closed or not armed)
+fn wifi_setup_window_left_s() -> i64 {
+  if !wifi_setup_window_open() || (wpv_get(8) != (1 as u32)) { return 0; }
+  return (wrapping_sub(wpv_get(4), timer_now_us()) / (1000000 as u32)) as i64;
+}
+
+fn wifi_provision_state() -> u32 {
+  if wifi_link_is_up() == 1 { return WPV_JOINED; }
+  if (wpv_get(0) == (1 as u32)) || wifi_join_busy() { return WPV_JOINING; }
+  return wpv_get(12);
+}
+
+// Validates and stores; 0 ok, -1 invalid SSID, -2 invalid passphrase,
+// -3 storage failed (no device key, card error). Caller: any task.
+fn wifi_provision_store(ssid: mut ref i64, ssid_len: i64, pw: mut ref i64, pw_len: i64) -> i64 {
+  if (ssid_len < 1) || (ssid_len > 32) { return 0 - 1; }
+  // WPA2-PSK: a passphrase of 8-63 printable characters (IEEE 802.11i
+  // H.4.1), or the 64-hex-digit PSK itself
+  if (pw_len < 8) || (pw_len > 64) { return 0 - 2; }
+  let i: i64 = 0;
+  while i < pw_len {
+    let c: u32 = buf_read_byte(pw, i as u32);
+    let hex: bool = ((c >= (48 as u32)) && (c <= (57 as u32))) || ((c >= (65 as u32)) && (c <= (70 as u32))) || ((c >= (97 as u32)) && (c <= (102 as u32)));
+    if (c < (32 as u32)) || (c > (126 as u32)) { return 0 - 2; }
+    if (pw_len == 64) && !hex { return 0 - 2; }
+    i = i + 1;
+  }
+  let fl: bool = mutex_owner_get_at(FS_MUTEX_ID) != current_task_get();
+  if fl { let _ = fs_lock(); }
+  let r1: i64 = critical_config_write("wifi_ssid", ssid, ssid_len, 0 as u32);
+  let r2: i64 = if r1 == 0 { critical_config_write("wifi_password", pw, pw_len, 1 as u32) } else { 0 - 1 };
+  if fl { let _ = fs_unlock(); }
+  if (r1 != 0) || (r2 != 0) { return 0 - 3; }
+  let _ = wpv_set(16, wpv_get(16) + (1 as u32));
+  let _ = wpv_set(12, WPV_STORED);
+  let _ = wifi_setup_window_close();
+  let _ = wpv_set(0, 1 as u32);                                      // task_wrx joins it
+  return 0;
+}
+
+// task_wrx: a stored network waits to be joined. Reloads the SSID (the RAM
+// copy is read by every join, so it changes under the join lock), then joins
+// as `wifi join` does and arms the automatic re-join.
+fn wifi_provision_service() -> i64 {
+  if wpv_get(0) != (1 as u32) { return 0; }
+  let _ = wpv_set(0, 0 as u32);
+  let fl: bool = mutex_owner_get_at(FS_MUTEX_ID) != current_task_get();
+  if fl { let _ = fs_lock(); }
+  let n: i64 = critical_config_read("wifi_ssid", addr_ref(WPV_SSID));
+  if fl { let _ = fs_unlock(); }
+  if n <= 0 { let _ = wpv_set(12, WPV_FAILED); return 0 - 1; }
+  let m: i64 = if n > 32 { 32 } else { n };
+  let _ = wifi_join_lock();
+  let dst: mut ref i64 = wifi_config_ssid_buf_ptr();
+  let i: i64 = 0;
+  while i < m { let _ = buf_write_byte(dst, i as u32, buf_read_byte(addr_ref(WPV_SSID), i as u32)); i = i + 1; }
+  let _ = wifi_config_ssid_len_set(m as u32);
+  let _ = wifi_join_unlock();
+  let _ = uart_puts("wifi: new network configured over Bluetooth -- joining\n");
+  let _ = wpv_set(12, WPV_JOINING);
+  let r: i64 = wifi_real_join();
+  let _ = wifi_aj_want_set(1 as u32);                                // keep trying / re-join on loss
+  let _ = wifi_aj_next_set(0 as u32);
+  let _ = wifi_aj_backoff_set(5000000 as u32);
+  let _ = wpv_set(12, if r == 0 { WPV_JOINED } else { WPV_FAILED });
+  return r;
+}
+
+// `wifi setup ble [minutes]` / `wifi setup ble off` / `wifi setup`
+fn wifi_setup_cmd(line_buf: mut ref i64, a0: i64, line_len: i64) -> i64 {
+  if a0 < line_len {
+    let a0e: i64 = shell_find_space(line_buf, a0, line_len);
+    if shell_word_matches(line_buf, a0, a0e, "ble") != 1 { return uart_puts("usage: wifi setup [ble [minutes 1-30 | off]]\n"); }
+    let a1: i64 = a0e + 1;
+    if a1 < line_len {
+      let a1e: i64 = shell_find_space(line_buf, a1, line_len);
+      if shell_word_matches(line_buf, a1, a1e, "off") == 1 { let _ = wifi_setup_window_close(); }
+      else {
+        let mins: i64 = shell_parse_decimal(line_buf, a1, a1e);
+        if mins <= 0 { return uart_puts("usage: wifi setup [ble [minutes 1-30 | off]]\n"); }
+        let _ = wifi_setup_window_arm(mins);
+      }
+    } else {
+      let _ = wifi_setup_window_arm(10);
+    }
+  }
+  let _ = uart_puts("wifi setup: ");
+  if wifi_config_ssid_len_get() == (0 as u32) {
+    let _ = uart_puts("no network configured -- open to setup over Bluetooth");
+  } else if wifi_setup_window_open() {
+    let _ = uart_puts("open to setup over Bluetooth for ");
+    let _ = uart_put_i64(wifi_setup_window_left_s());
+    let _ = uart_puts(" s");
+  } else {
+    let _ = uart_puts("closed (authenticated Bluetooth links only; `wifi setup ble` opens it)");
+  }
+  let st: u32 = wifi_provision_state();
+  let _ = uart_puts("; state ");
+  let _ = uart_puts(if st == WPV_JOINED { "connected" } else { if st == WPV_JOINING { "joining" } else { if st == WPV_FAILED { "join failed" } else { if st == WPV_STORED { "stored" } else { "idle" } } } });
+  let _ = uart_puts(", networks set over Bluetooth ");
+  let _ = uart_put_i64(wpv_get(16) as i64);
+  return uart_puts("\n");
+}
