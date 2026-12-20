@@ -1,0 +1,278 @@
+// kernel/wifi/ap_data.vani -- WiFi access point, milestone 2: data path + DHCP server (2026-12-19)
+//
+// While the access point runs the board is 192.168.4.1/24 on it and the
+// network interface routes there (net/core.vani): frames to stations are
+// CCMP-encrypted per station (pairwise key from the 4-way handshake) or with
+// the group key for broadcast; frames from stations are decrypted, replay-
+// checked (packet number strictly increasing) and queued for the network
+// stack. No forwarding between stations and no internet (docs/TODO.md: the
+// router/NAT feature is future work).
+//
+// DHCP server (RFC 2131, the minimum): DISCOVER -> OFFER, REQUEST -> ACK,
+// one fixed address per station slot (192.168.4.10 + slot), lease 1 h,
+// subnet mask, server identifier; no router or DNS option (no internet).
+// Replies go to the client's hardware address over its pairwise key, to IP
+// 255.255.255.255 (accepted before the client has an address).
+
+const AP_IP: u32 = 0xC0A80401;          // 192.168.4.1
+const AP_NET_MASK: u32 = 0xFFFFFF00;
+const AP_POOL_BASE: u32 = 0xC0A8040A;   // 192.168.4.10 + station slot
+const APD_RING_N: i64 = 4;
+const APD_SLOT: i64 = 1600;
+
+static APD_RING: [u8; 6400];            // APD_RING_N * APD_SLOT received Ethernet frames
+static APD_ST: [u8; 64];                // +0 head, +4 tail, +8 drops, +12 rx ok, +16 rx bad (MIC/replay), +20 tx, +24 dhcp offers, +28 dhcp acks, +32 group PN (8)
+static APD_FR: [u8; 1664];              // MPDU being built
+static APD_BODY: [u8; 1600];
+static APD_AAD: [u8; 32];
+static APD_NONCE: [u8; 16];
+static APD_TAG: [u8; 16];
+static APD_PN: [u8; 8];
+static APD_DH: [u8; 600];               // DHCP reply (Ethernet frame)
+static APD_DP: [u8; 320];               // DHCP payload
+
+fn apd_get(o: i64) -> u32 { return mmio_read_u32(APD_ST + o); }
+fn apd_set(o: i64, v: u32) -> i64 { return mmio_write_u32(APD_ST + o, v); }
+fn apd_inc(o: i64) -> i64 { return apd_set(o, apd_get(o) + (1 as u32)); }
+
+fn ap_data_reset() -> i64 {
+  let z: i64 = 0;
+  while z < 64 { let _ = buf_write_byte(addr_ref(APD_ST), z as u32, 0 as u32); z = z + 1; }
+  return 0;
+}
+
+// ---- receive: stations -> board ------------------------------------------
+fn apd_ring_put(eth: mut ref i64, n: i64) -> i64 {
+  let head: u32 = apd_get(0);
+  let tail: u32 = apd_get(4);
+  if wrapping_sub(tail, head) >= (APD_RING_N as u32) { return apd_inc(8); }
+  let slot: i64 = ((tail % (APD_RING_N as u32)) as i64) * APD_SLOT;
+  let _ = buf_write_u16_le(addr_ref(APD_RING), slot, n as u32);
+  let i: i64 = 0;
+  while i < n { let _ = buf_write_byte(addr_ref(APD_RING), (slot + 2 + i) as u32, buf_read_byte(eth, i as u32)); i = i + 1; }
+  return apd_set(4, wrapping_add(tail, 1 as u32));
+}
+// network interface receive path (net/core.vani) while the access point runs
+fn wifi_ap_recv_eth(out: mut ref i64, max: i64) -> i64 {
+  let head: u32 = apd_get(0);
+  if head == apd_get(4) { return 0 - 1; }
+  let slot: i64 = ((head % (APD_RING_N as u32)) as i64) * APD_SLOT;
+  let n: i64 = buf_read_u16_le(addr_ref(APD_RING), slot) as i64;
+  let m: i64 = if n > max { max } else { n };
+  let i: i64 = 0;
+  while i < m { let _ = buf_write_byte(out, i as u32, buf_read_byte(addr_ref(APD_RING), (slot + 2 + i) as u32)); i = i + 1; }
+  let _ = apd_set(0, wrapping_add(head, 1 as u32));
+  return m;
+}
+
+// PN in the CCMP header (frame offset h) > station's last one? Then store it.
+fn apd_replay_ok(i: i64, f: mut ref i64, h: i64) -> bool {
+  let _ = wifi_ccmp_read_pn(f, h, addr_ref(APD_PN));
+  let e: mut ref i64 = ap_sta(i);
+  let k: i64 = 5;
+  let greater: i64 = 0 - 1;                          // -1 undecided
+  while (k >= 0) && (greater < 0) {
+    let a: u32 = buf_read_byte(addr_ref(APD_PN), k as u32);
+    let b: u32 = buf_read_byte(e, (APS_RXPN + k) as u32);
+    if a > b { greater = 1; }
+    if a < b { greater = 0; }
+    k = k - 1;
+  }
+  if greater != 1 { return false; }
+  return ap_copy(e, APS_RXPN, addr_ref(APD_PN), 0, 6) == 0;
+}
+
+// a protected data frame from station i (ToDS): decrypt into an Ethernet
+// frame; DHCP for us is answered here, anything else for us is queued
+fn ap_data_rx(i: i64, f: mut ref i64, n: i64, qos: bool) -> i64 {
+  if ap_sta_state(i) != AP_S_UP { return 0; }
+  let h: i64 = if qos { 26 } else { 24 };
+  let ct_len: i64 = n - h - 8 - 8;
+  if (ct_len < 8) || (ct_len > 1560) { return 0; }
+  if (buf_read_byte(f, (h + 3) as u32) & (0x20 as u32)) == (0 as u32) { return 0; }   // ExtIV
+  let aad_len: i64 = wifi_ccmp_build_aad_nonce(f, h, if qos { 1 } else { 0 }, addr_ref(APD_AAD), addr_ref(APD_NONCE));
+  let k: i64 = 0;
+  while k < 8 { let _ = buf_write_byte(addr_ref(APD_TAG), k as u32, buf_read_byte(f, (h + 8 + ct_len + k) as u32)); k = k + 1; }
+  let ctp: i64 = 0;
+  while ctp < ct_len { let _ = buf_write_byte(addr_ref(APD_BODY), ctp as u32, buf_read_byte(f, (h + 8 + ctp) as u32)); ctp = ctp + 1; }
+  if aes_ccmp_decrypt(addr_ref(AP_STA + i * AP_STA_SZ + APS_TK), addr_ref(APD_NONCE), addr_ref(APD_AAD), aad_len,
+                      addr_ref(APD_BODY), ct_len, addr_ref(APD_TAG), addr_ref(APD_BODY)) != 0 { return apd_inc(16); }
+  if !apd_replay_ok(i, f, h) { return apd_inc(16); }
+  // LLC/SNAP aa aa 03 00 00 00 + ethertype
+  if (buf_read_byte(addr_ref(APD_BODY), 0 as u32) != (0xaa as u32)) || (buf_read_byte(addr_ref(APD_BODY), 1 as u32) != (0xaa as u32)) { return 0; }
+  let plen: i64 = ct_len - 8;
+  // Ethernet: dst = A3 (DA), src = A2 (the station)
+  let eth: mut ref i64 = addr_ref(APD_FR);
+  let j: i64 = 0;
+  while j < 6 {
+    let _ = buf_write_byte(eth, j as u32, buf_read_byte(f, (16 + j) as u32));
+    let _ = buf_write_byte(eth, (6 + j) as u32, buf_read_byte(f, (10 + j) as u32));
+    j = j + 1;
+  }
+  let _ = buf_write_byte(eth, 12 as u32, buf_read_byte(addr_ref(APD_BODY), 6 as u32));
+  let _ = buf_write_byte(eth, 13 as u32, buf_read_byte(addr_ref(APD_BODY), 7 as u32));
+  j = 0;
+  while j < plen { let _ = buf_write_byte(eth, (14 + j) as u32, buf_read_byte(addr_ref(APD_BODY), (8 + j) as u32)); j = j + 1; }
+  let elen: i64 = 14 + plen;
+  let _ = apd_inc(12);
+  let for_us: bool = ap_equal(eth, 0, addr_ref(AP_OWN), 0, 6);
+  let bcast: bool = (buf_read_byte(eth, 0 as u32) & (1 as u32)) != (0 as u32);
+  if !(for_us || bcast) { return 0; }                                // no station-to-station forwarding
+  if ap_dhcpd_frame(i, eth, elen) { return 0; }
+  return apd_ring_put(eth, elen);
+}
+
+// ---- transmit: board -> stations -------------------------------------------
+fn apd_pn_next(base: mut ref i64, off: i64) -> i64 {
+  let carry: u32 = 1 as u32;
+  let k: i64 = 0;
+  while k < 6 {
+    let v: u32 = buf_read_byte(base, (off + k) as u32) + carry;
+    let _ = buf_write_byte(base, (off + k) as u32, v & (0xff as u32));
+    carry = if v > (0xff as u32) { 1 as u32 } else { 0 as u32 };
+    k = k + 1;
+  }
+  return 0;
+}
+// network interface transmit path while the access point runs: unicast to a
+// connected station (its pairwise key) or broadcast/multicast (group key)
+fn wifi_ap_send_eth(eth: mut ref i64, eth_len: i64) -> i64 {
+  if (eth_len < 14) || (eth_len > 1514) { return 0 - 1; }
+  let bcast: bool = (buf_read_byte(eth, 0 as u32) & (1 as u32)) != (0 as u32);
+  let si: i64 = if bcast { 0 - 1 } else { ap_sta_find(eth, 0) };
+  if !bcast && ((si < 0) || (ap_sta_state(si) != AP_S_UP)) { return 0 - 1; }
+  let f: mut ref i64 = addr_ref(APD_FR);
+  let _ = buf_write_byte(f, 0 as u32, 0x08 as u32);
+  let _ = buf_write_byte(f, 1 as u32, 0x42 as u32);                  // FromDS + Protected
+  let _ = buf_write_byte(f, 2 as u32, 0 as u32);
+  let _ = buf_write_byte(f, 3 as u32, 0 as u32);
+  let k: i64 = 0;
+  while k < 6 {
+    let _ = buf_write_byte(f, (4 + k) as u32, buf_read_byte(eth, k as u32));                 // A1 = DA
+    let _ = buf_write_byte(f, (10 + k) as u32, buf_read_byte(addr_ref(AP_OWN), k as u32));   // A2 = BSSID
+    let _ = buf_write_byte(f, (16 + k) as u32, buf_read_byte(eth, (6 + k) as u32));          // A3 = SA
+    k = k + 1;
+  }
+  let sq: i64 = ap_seq_next();
+  let _ = buf_write_u16_le(f, 22, ((sq & 0xfff) << 4) as u32);
+  // CCMP header: PN0 PN1 0 (ExtIV | KeyID<<6) PN2..PN5
+  let pnb: mut ref i64 = if bcast { addr_ref(APD_ST) } else { ap_sta(si) };
+  let pno: i64 = if bcast { 32 } else { APS_TXPN };
+  let _ = apd_pn_next(pnb, pno);
+  let _ = buf_write_byte(f, 24 as u32, buf_read_byte(pnb, pno as u32));
+  let _ = buf_write_byte(f, 25 as u32, buf_read_byte(pnb, (pno + 1) as u32));
+  let _ = buf_write_byte(f, 26 as u32, 0 as u32);
+  let _ = buf_write_byte(f, 27 as u32, (0x20 as u32) | (if bcast { (ap_gtk_keyid() & (3 as u32)) << (6 as u32) } else { 0 as u32 }));
+  k = 2;
+  while k < 6 { let _ = buf_write_byte(f, (26 + k) as u32, buf_read_byte(pnb, (pno + k) as u32)); k = k + 1; }
+  let body: mut ref i64 = addr_ref(APD_BODY);
+  let snap: [u8; 6] = [0xaa as u8, 0xaa as u8, 0x03 as u8, 0 as u8, 0 as u8, 0 as u8];
+  k = 0;
+  while k < 6 { let _ = buf_write_byte(body, k as u32, snap[k] as u32); k = k + 1; }
+  let _ = buf_write_byte(body, 6 as u32, buf_read_byte(eth, 12 as u32));
+  let _ = buf_write_byte(body, 7 as u32, buf_read_byte(eth, 13 as u32));
+  let plen: i64 = eth_len - 14;
+  k = 0;
+  while k < plen { let _ = buf_write_byte(body, (8 + k) as u32, buf_read_byte(eth, (14 + k) as u32)); k = k + 1; }
+  let blen: i64 = 8 + plen;
+  let aad_len: i64 = wifi_ccmp_build_aad_nonce(f, 24, 0, addr_ref(APD_AAD), addr_ref(APD_NONCE));
+  let key: mut ref i64 = if bcast { ap_gtk() } else { addr_ref(AP_STA + si * AP_STA_SZ + APS_TK) };
+  if aes_ccmp_encrypt(key, addr_ref(APD_NONCE), addr_ref(APD_AAD), aad_len, body, blen, body, addr_ref(APD_TAG)) != 0 { return 0 - 1; }
+  k = 0;
+  while k < blen { let _ = buf_write_byte(f, (32 + k) as u32, buf_read_byte(body, k as u32)); k = k + 1; }
+  k = 0;
+  while k < 8 { let _ = buf_write_byte(f, (32 + blen + k) as u32, buf_read_byte(addr_ref(APD_TAG), k as u32)); k = k + 1; }
+  let _ = apd_inc(20);
+  let took: bool = usb_hc_hold();
+  let r: i64 = wifi_radio_tx_frame(ap_dev(), ap_mps_out(), f, 32 + blen + 8, if bcast { 1 } else { 0 }, sq);
+  let _ = usb_hc_release(took);
+  return if r == 0 { 0 } else { 0 - 1 };
+}
+
+// ---- DHCP server ----------------------------------------------------------
+// true if the frame was a DHCP request to the server port (handled here)
+fn ap_dhcpd_frame(i: i64, eth: mut ref i64, n: i64) -> bool {
+  if n < (42 + 240) { return false; }
+  if buf_read_u16_be(eth, 12) != (0x0800 as u32) { return false; }
+  if ipv4_get_protocol(eth, 14) != (17 as u32) { return false; }
+  if udp_get_dst_port(eth, 34) != (67 as u32) { return false; }
+  let off: i64 = 42;
+  let dlen: i64 = n - off;
+  if dhcp_verify_magic_cookie(eth, off) != 1 { return true; }
+  if dhcp_get_op(eth, off) != dhcp_op_bootrequest() { return true; }
+  let mt: i64 = dhcp_find_option_byte(eth, off, dlen, 53 as u32);
+  let yi: u32 = AP_POOL_BASE + (i as u32);
+  let reply: i64 = if mt == (dhcp_msgtype_discover() as i64) { dhcp_msgtype_offer() as i64 } else { if mt == (dhcp_msgtype_request() as i64) { dhcp_msgtype_ack() as i64 } else { 0 } };
+  if reply == 0 { return true; }
+  if mt == (dhcp_msgtype_request() as i64) {
+    // a REQUEST for another server's offer, or another address: NAK by silence
+    let sid: u32 = dhcp_find_option_u32(eth, off, dlen, 54 as u32);
+    let req: u32 = dhcp_find_option_u32(eth, off, dlen, 50 as u32);
+    let ci: u32 = dhcp_get_ciaddr(eth, off);
+    if (sid != (0 as u32)) && (sid != AP_IP) { return true; }
+    if (req != (0 as u32)) && (req != yi) { return true; }
+    if (req == (0 as u32)) && (ci != (0 as u32)) && (ci != yi) { return true; }
+  }
+  // BOOTP reply: op 2, htype/hlen/hops from the request, same xid, flags, chaddr
+  let p: mut ref i64 = addr_ref(APD_DP);
+  let z: i64 = 0;
+  while z < 320 { let _ = buf_write_byte(p, z as u32, 0 as u32); z = z + 1; }
+  let _ = buf_write_byte(p, 0 as u32, 2 as u32);
+  let _ = buf_write_byte(p, 1 as u32, 1 as u32);
+  let _ = buf_write_byte(p, 2 as u32, 6 as u32);
+  let _ = ap_copy(p, 4, eth, off + 4, 4);                            // xid
+  let _ = ap_copy(p, 10, eth, off + 10, 2);                          // flags
+  let _ = buf_write_u32_be(p, 16, yi);                               // yiaddr
+  let _ = buf_write_u32_be(p, 20, AP_IP);                            // siaddr
+  let _ = ap_copy(p, 28, eth, off + 28, 16);                         // chaddr
+  let _ = buf_write_u32_be(p, 236, 0x63825363 as u32);               // magic cookie
+  let o: i64 = 240;
+  let _ = buf_write_byte(p, o as u32, 53 as u32); let _ = buf_write_byte(p, (o + 1) as u32, 1 as u32); let _ = buf_write_byte(p, (o + 2) as u32, reply as u32);
+  o = o + 3;
+  let _ = buf_write_byte(p, o as u32, 54 as u32); let _ = buf_write_byte(p, (o + 1) as u32, 4 as u32); let _ = buf_write_u32_be(p, o + 2, AP_IP);
+  o = o + 6;
+  let _ = buf_write_byte(p, o as u32, 51 as u32); let _ = buf_write_byte(p, (o + 1) as u32, 4 as u32); let _ = buf_write_u32_be(p, o + 2, 3600 as u32);
+  o = o + 6;
+  let _ = buf_write_byte(p, o as u32, 1 as u32); let _ = buf_write_byte(p, (o + 1) as u32, 4 as u32); let _ = buf_write_u32_be(p, o + 2, AP_NET_MASK);
+  o = o + 6;
+  let _ = buf_write_byte(p, o as u32, 255 as u32);
+  o = o + 1;
+  let plen: i64 = 300;                                               // BOOTP minimum size
+  // Ethernet to the client's hardware address, IP broadcast
+  let d: mut ref i64 = addr_ref(APD_DH);
+  let k: i64 = 0;
+  while k < 6 {
+    let _ = buf_write_byte(d, k as u32, buf_read_byte(eth, (6 + k) as u32));
+    let _ = buf_write_byte(d, (6 + k) as u32, buf_read_byte(addr_ref(AP_OWN), k as u32));
+    k = k + 1;
+  }
+  let _ = buf_write_u16_be(d, 12, 0x0800 as u32);
+  let _ = ipv4_build_header(d, 14, 20 + 8 + plen, 17 as u32, AP_IP, 0xFFFFFFFF as u32);
+  let _ = udp_build(d, 34, 67 as u32, 68 as u32, p, plen, AP_IP, 0xFFFFFFFF as u32);
+  let _ = apd_inc(if reply == (dhcp_msgtype_offer() as i64) { 24 } else { 28 });
+  if reply == (dhcp_msgtype_ack() as i64) {
+    let _ = uart_puts("wifi ap: DHCP lease 192.168.4.");
+    let _ = uart_put_i64((yi & (0xFF as u32)) as i64);
+    let _ = uart_puts(" to station slot ");
+    let _ = uart_put_i64(i);
+    let _ = uart_puts("\n");
+  }
+  let _ = wifi_ap_send_eth(d, 14 + 20 + 8 + plen);
+  return true;
+}
+
+fn ap_data_print() -> i64 {
+  let _ = uart_puts("wifi ap data: rx ok ");
+  let _ = uart_put_i64(apd_get(12) as i64);
+  let _ = uart_puts(", rx refused (MIC/replay) ");
+  let _ = uart_put_i64(apd_get(16) as i64);
+  let _ = uart_puts(", queue drops ");
+  let _ = uart_put_i64(apd_get(8) as i64);
+  let _ = uart_puts(", tx ");
+  let _ = uart_put_i64(apd_get(20) as i64);
+  let _ = uart_puts(", DHCP offers ");
+  let _ = uart_put_i64(apd_get(24) as i64);
+  let _ = uart_puts(", acks ");
+  let _ = uart_put_i64(apd_get(28) as i64);
+  return uart_puts(" -- board 192.168.4.1/24\n");
+}

@@ -41,6 +41,7 @@ const AP_RXF: i64 = 52;          // frames received
 const AP_FAILS: i64 = 56;        // handshake / association refusals
 const AP_RADIO: i64 = 60;        // 1 = the radio was switched to access point mode (revert resets the chip)
 const AP_REJOIN_AT: i64 = 64;    // us: make the re-join due then (0 = none)
+const AP_PRQ: i64 = 68;          // probe requests heard (answered or not)
 static AP_SSID: [u8; 32];
 static AP_PW: [u8; 200];         // critical_config_read needs 200 bytes
 static AP_PMKB: [u8; 32];
@@ -223,6 +224,7 @@ fn ap_station_connected(i: i64) -> i64 {
 
 fn ap_rx_mgmt(f: mut ref i64, n: i64, st: u32) -> i64 {
   if st == (4 as u32) {                                              // Probe Request
+    let _ = ap_inc(AP_PRQ);
     let pm: i64 = ap_to_arr(f, n);
     let pa: [u8; 256] = ap_arr_val();
     let pss: [u8; 32] = [0 as u8; 32];
@@ -282,7 +284,7 @@ fn ap_rx_data(f: mut ref i64, n: i64, fc1: u32) -> i64 {
   if i < 0 { return ap_send_deauth(f, 10, 7 as u32); }               // class 3 frame from a non-associated station
   let qos: bool = (buf_read_byte(f, 0 as u32) & (0x80 as u32)) != (0 as u32);
   let h: i64 = if qos { 26 } else { 24 };
-  if (fc1 & (0x40 as u32)) != (0 as u32) { return 0; }               // protected data: milestone 2
+  if (fc1 & (0x40 as u32)) != (0 as u32) { return ap_data_rx(i, f, n, qos); }   // protected data (ap_data.vani)
   if n < (h + 8 + EAPOL_KEY_DATA_OFF) { return 0; }
   if (buf_read_byte(f, (h + 6) as u32) != (0x88 as u32)) || (buf_read_byte(f, (h + 7) as u32) != (0x8e as u32)) { return 0; }
   let el: i64 = n - h - 8;
@@ -354,6 +356,12 @@ fn ap_handshake_timers() -> i64 {
 fn ap_revert(why: Str) -> i64 {
   let was: bool = wifi_ap_active();
   let _ = ap_set(AP_ON, 0 as u32);
+  if was {
+    // the access point's address goes; the station's DHCP client takes over
+    let _ = dhcp_state_set_leased_ip(0 as u32);
+    let _ = mmio_write_u32(DHCP_EXTRA, 0 as u32);
+    let _ = ap_data_print();
+  }
   let _ = ap_set(AP_REQ, 0 as u32);
   let radio_touched: bool = ap_get(AP_RADIO) == (1 as u32);
   let _ = ap_set(AP_RADIO, 0 as u32);
@@ -440,11 +448,20 @@ fn ap_start() -> i64 {
   let cr: i64 = wifi_radio_set_channel(ap_dev(), ap_mps_out(), ap_get(AP_CHAN));
   let _ = ap_set(AP_RADIO, 1 as u32);
   let _ = wifi_radio_hw_ap_mode(ap_dev(), ap_mps_out(), true, addr_ref(AP_OWN));
+  // software CCMP per station (ap_data.vani): the chip's key cache holds
+  // the station link's keys, so its crypto engine stays out of the way
+  let _ = wifi_radio_hw_rx_decrypt_set(0);
+  let _ = wifi_radio_hw_tx_encrypt_set(0);
   let _ = usb_hc_release(t2);
   if cr != 0 { return ap_revert("could not set the channel"); }
   let secs: u32 = ap_get(AP_SECS);
   let _ = ap_set(AP_DEADLINE, wrapping_add(timer_now_us(), secs * (1000000 as u32)));
   let _ = ap_set(AP_BCN_T, timer_now_us());
+  // the board is 192.168.4.1/24 on the access point (no router: no internet)
+  let _ = ap_data_reset();
+  let _ = dhcp_state_set_leased_ip(AP_IP);
+  let _ = mmio_write_u32(DHCP_EXTRA, AP_NET_MASK);
+  let _ = mmio_write_u32(DHCP_EXTRA + 4, 0 as u32);
   let _ = ap_set(AP_ON, 1 as u32);
   let _ = uart_puts("wifi ap: up -- SSID \"");
   let k3: i64 = 0;
@@ -507,7 +524,9 @@ fn ap_print_status() -> i64 {
   } else {
     let _ = uart_puts("off");
   }
-  let _ = uart_puts("; beacons ");
+  let _ = uart_puts("; probe requests heard ");
+  let _ = uart_put_i64(ap_get(AP_PRQ) as i64);
+  let _ = uart_puts(", beacons ");
   let _ = uart_put_i64(ap_get(AP_BEACONS) as i64);
   let _ = uart_puts(", probe responses ");
   let _ = uart_put_i64(ap_get(AP_PROBES) as i64);
@@ -520,6 +539,7 @@ fn ap_print_status() -> i64 {
   let _ = uart_puts(", frames received ");
   let _ = uart_put_i64(ap_get(AP_RXF) as i64);
   let _ = uart_puts("\n");
+  let _ = ap_data_print();
   let i: i64 = 0;
   while i < AP_STA_N {
     let s: u32 = ap_sta_state(i);
