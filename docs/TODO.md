@@ -113,8 +113,10 @@ network, SSH / TLS / MQTT / NTP.
       test/qemu_bulk_test.py. Board (12-21): the 16 GB card got its partition
       with sd_add_bulk_partition.sh (7 boot files verified); `bulk format`
       14,579 MB; a 20 MB file written in ~24 s and verified in ~12 s, SHA-256
-      equal to the PC's, 0 CRC errors. Open: scp to /bulk/ over WiFi on the
-      board (QEMU only so far); TRIM on delete; resume of an interrupted
+      equal to the PC's, 0 CRC errors. scp -O over WiFi on the board: 30 MB
+      up in 74 s, down in 130 s (was 333 s before the tlsd burst send),
+      byte-identical. Open: parse the peer's TCP MSS (tlsd sends 536-byte
+      segments; 1460 would cut per-segment cost ~2.7x); TRIM on delete; resume of an interrupted
       upload; >2 TiB (SDUC + GPT) out of scope on the Pi 1.
 - [ ] DharaFS package: a one-call `dharafs_shutdown()` (clean-shutdown
       checkpoint) for consumers; today they call dharafs_checkpoint_write
