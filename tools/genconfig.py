@@ -55,6 +55,7 @@ KNOWN = {
     'CONFIG_ARENA_BLE_KB': '32',
     'CONFIG_ARENA_FS_KB': '32',
     'CONFIG_ARENA_APP_KB': '32',
+    'CONFIG_TEST_CMDS': 'y',              # test/demo shell commands + fault injection; n = product build (config/rpi1-product.conf)
     'CONFIG_SSHD_AUTOSTART': 'y',         # start sshd at boot when an authorized key exists            # page tables/exception stacks/credentials not user-writable
 }
 REQUIRES = {

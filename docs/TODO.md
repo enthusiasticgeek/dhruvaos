@@ -71,12 +71,51 @@ network, SSH / TLS / MQTT / NTP.
   with pppd on the PC). Expect ~1-2 Mbit/s on the Pi 1B (software CCMP).
 - WiFi setup over Bluetooth: retest with the phone -- refusal now prints which
   link check failed (a fresh pairing came out legacy, not Secure Connections).
-- [ ] Security audit of the rest: tlsd, MQTT, SCP, USB descriptors (malicious
-      device), DharaFS metadata (tampered card); parser fuzzing under QEMU.
-- [ ] SENTINEL early-boot halt (QEMU, below): soak the candidate fix.
-- [ ] Flight recorder on watchdog reset; real-time regression thresholds in CI.
-- [ ] Product build profile: no demo tasks / test commands (kept in the QEMU
-      profile).
+- [x] Security audit of the rest (2026-12-21, d9b7d75): tlsd, MQTT, SCP, USB
+      descriptors, DharaFS metadata. Fixed: dstream read its 32-byte manifest
+      and 4 KB segments with the 20 KB read (`scp -f <ordinary file>`
+      overwrote kernel statics -- reproduced in QEMU); every DharaFS reader
+      with a smaller buffer now uses a capped read (crash/log headers, digest,
+      kernlog/boot/NTP config, TLS cert, pmem page, WiFi firmware); tlsd
+      ClientHello lengths bounded (pre-auth reads up to 64 KB past the
+      buffer); MQTT demo bound; USB mass-storage self-tests no longer write
+      LBA 100/200 of a user's stick on real hardware. The DharaFS package got
+      the same capped reads (a79dafb). Not found: problems in SCP path/size
+      handling, the USB config-descriptor walk, tlsd record/handshake lengths.
+- [ ] Parser fuzzing under QEMU (tlsd ClientHello, SSH packets, DHCP/DNS,
+      USB descriptors via a malicious usb gadget model): not started.
+- [ ] USB mass-storage probes allocate ~60 bytes per hotplug (never freed):
+      move to persistent scratch slots.
+- [x] SENTINEL early-boot halt (QEMU): the 12-18 candidate fix (IRQ/FIQ masked
+      into the first task) soaked 2026-12-21 -- 200/200 boots through the
+      first task switch, 3 in parallel (test/qemu_boot_soak.py); at the old
+      1-in-40 rate a clean run would be ~0.6%. Closed. Still open: the
+      sentinel's ring-dump loop itself faulted after page protection.
+- [x] Flight recorder (2026-12-21): the UART TX ring lives in never-cached
+      persistent RAM; after a watchdog/hang reset the boot report and
+      `blackbox console` print the previous boot's last console output
+      (verified on the board and in qemu_flight_recorder_test).
+- [x] Real-time regression thresholds (2026-12-21): test/realhw_rt_gate.py on
+      the board (QEMU is not cycle-accurate), baseline test/rt_thresholds.json
+      (wake avg 12 us / max 44 us, IRQ worst 23 us). Run after each deploy.
+- [x] Product build profile (2026-12-21): CONFIG_TEST_CMDS=n
+      (config/rpi1-product.conf) removes fault injection, demo/bench/echo
+      demos, tcpsink, sdmb and `wifi reg`; scheduler demo lock cycles compile
+      out. Development and QEMU builds keep them.
+- [x] Scheduler demo lock cycles: off on the board, on under QEMU (12-19); a
+      product build compiles them out.
+- [ ] Storage capacity: DharaFS's log region is fixed at 7,599 blocks (~3.3 MB
+      of data) on any card, and streams advertise 16 MB (3 hex segment
+      digits) they can never reach. For files of tens of MB+: a bulk-data
+      store on the rest of the card (raw extents, indexed from DharaFS) and/or
+      a larger log region (boot-scan time grows with it; checkpoint keeps
+      normal boots fast). Needs a design decision.
+- [ ] DharaFS package: a one-call `dharafs_shutdown()` (clean-shutdown
+      checkpoint) for consumers; today they call dharafs_checkpoint_write
+      with internal state.
+- [x] Tutorials (2026-12-21): mdBook in tutorials/ (beginner -> advanced, FAQ)
+      here and in the DharaFS repo (runnable examples). Not yet published to
+      GitHub Pages (vani-compiler deploys its book with a workflow).
 
 **Out of scope for the Pi 1B (future list, not started):**
 - Pi Zero W / Zero 2 W (no board yet): onboard CYW43438/CYW43436 radios --
@@ -105,9 +144,10 @@ network, SSH / TLS / MQTT / NTP.
  - [x] CVE audit follow-ups: random DNS client port + serialized lookups, TCP window only
        from in-sequence segments, strict KEX required in sshd (12-19)
  - [ ] BIAS/BLUFFS need a Bluetooth 4.2+ controller with Secure Connections (hardware)
- - [ ] next audit: tlsd, MQTT, SCP, USB descriptors (malicious device), DharaFS metadata
-       (tampered card); continuous parser fuzzing under QEMU
- - [ ] scheduler demo lock cycles are off on the board (`demo on`), on under QEMU)
+ - [x] next audit: tlsd, MQTT, SCP, USB descriptors, DharaFS metadata -- done 12-21 (above);
+       continuous parser fuzzing under QEMU still open (above)
+ - [x] scheduler demo lock cycles are off on the board (`demo on`), on under QEMU; product
+       builds compile them out (12-21)
 - DONE, real-HW verified: WPA2 join (Message 2 now carries the STA RSNE;
   eae666b) and DHCP over WiFi via software CCMP (4a70259); SD fixes —
   post-write CMD13 busy wait, write-through ECC parity, no reset on ECC
@@ -147,8 +187,9 @@ network, SSH / TLS / MQTT / NTP.
   FIX 12-18: start_multitasking unmasked IRQ+FIQ between setting
   current_task=0 and sched_enter_first_task's frame restore; a tick there
   saved "task 0" with the half-popped entry stack as its frame. Now masked
-  into the first task (its saved CPSR opens interrupts). Keep open until a
-  soak shows no recurrence; the dump loop's own fault is still open.
+  into the first task (its saved CPSR opens interrupts). SOAKED 12-21:
+  200/200 boots clean through the first task switch -- fix confirmed. The
+  dump loop's own fault is still open.
 - Notes: the bad-block bitmap doubles as the recovery scan's
   "no valid record" cache (empty blocks are marked); netif has a single
   consumer (foreground sessions set netif_fg_session).
