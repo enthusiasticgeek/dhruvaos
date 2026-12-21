@@ -94,6 +94,7 @@ connect a board, and `docs/PI1B_BOOT_SEQUENCE.md` for how it boots.
 
 | Document | Contents |
 |---|---|
+| [tutorials/](tutorials/README.md) | Step-by-step tutorials, beginner to advanced, and an FAQ (`mdbook serve` in `tutorials/`) |
 | [docs/COMMANDS.md](docs/COMMANDS.md) | Every shell command |
 | [docs/DHRUVAOS_MANUAL.md](docs/DHRUVAOS_MANUAL.md) | How the system works |
 | [docs/DHARAFS_MANUAL.md](docs/DHARAFS_MANUAL.md) | The filesystem |

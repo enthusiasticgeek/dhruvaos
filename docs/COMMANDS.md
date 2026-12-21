@@ -161,7 +161,7 @@ the running kernel can always be replaced over UART or the network.
 
 ## WiFi
 
-The board joins the network in `wifi_ssid`/`wifi_psk` (critical config) by
+The board joins the network in `wifi_ssid`/`wifi_password` (critical config; the password stored encrypted) by
 itself at boot, and joins again with backoff if the link drops.
 
 | Command | What it does |

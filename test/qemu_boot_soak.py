@@ -19,6 +19,23 @@ from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import phase4_milestone as p4  # noqa: E402
 
+DONE = b"background recovery scan complete"
+
+
+def read_until(q, marker, timeout_s):
+    import select
+    got = b""
+    end = time.time() + timeout_s
+    while marker not in got and time.time() < end:
+        r, _, _ = select.select([q.stdout], [], [], 0.5)
+        if r:
+            ch = q.stdout.read(1)
+            if not ch:
+                break
+            got += ch
+    return got
+
+
 BAD = (b"SENTINEL", b"FATAL", b"Data abort", b"Prefetch abort", b"Undefined instruction")
 
 
@@ -33,10 +50,14 @@ def one(elf, idx, logdir):
     t0 = time.time()
     try:
         buf = p4._wait_for_boot_ready(q, p4.BOOT_READY_TIMEOUT_S)
+        # The boot-complete line comes BEFORE multitasking starts; the 12-18
+        # halt was at the first task switch after it. Keep reading until a
+        # task (task_e's recovery scan) has reported, so that window is in.
+        buf += read_until(q, DONE, 60)
     finally:
         q.kill()
         q.wait()
-    done = p4.BOOT_MARKER in buf
+    done = p4.BOOT_MARKER in buf and DONE in buf
     bad = [m.decode() for m in BAD if m in buf]
     verdict = "ok" if done and not bad else ("BAD " + ",".join(bad) if bad else "NO-BOOT")
     if verdict != "ok":
