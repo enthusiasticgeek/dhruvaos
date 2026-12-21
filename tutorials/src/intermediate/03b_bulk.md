@@ -88,8 +88,9 @@ real files come in over scp.)
   There is no appending or editing in place. Use DharaFS for small files
   that change.
 - **Speed:** a 20 MB file writes at about 0.5 MB/s in QEMU. On the board
-  the limit is usually the network: WiFi on a Pi 1 moves about 1 MB/s, so
-  a 1 GB file takes roughly 20 minutes.
+  the limit is the network. Over WiFi a Pi 1 B measured about 400 KB/s
+  into the board and 530 KB/s out of it (a 30 MB file: 75 s up, 57 s
+  down), so a 1 GB file takes about 35 to 45 minutes.
 - **Limits:** 128 files. Files up to the size of the partition. Not
   encrypted (see the [FAQ](../faq.md)).
 

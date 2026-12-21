@@ -1,7 +1,7 @@
 // kernel/net/tlsd.vani -- TLS server daemon (kernel upload, services)
 // (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
 
-const TLSD_MEM_SIZE: i64 = 66560;
+const TLSD_MEM_SIZE: i64 = 84480;
 
 const TLSD_RX_OFF: i64 = 0;          // TCP byte stream, 24576
 
@@ -31,6 +31,12 @@ const TLSD_SMALL_OFF: i64 = 64160;   // 32 x 64-byte slots
 
 const TLSD_MSG_OFF: i64 = 66208;     // 256-byte scratch (CV content)
 
+const TLSD_STAGE_OFF: i64 = 66560;   // one outgoing TCP segment payload, 1536
+
+const TLSD_SND_OFF: i64 = 68096;     // send ring: sent, not yet acknowledged bytes, 16384
+
+const TLSD_SND_CAP: i64 = 16384;     // power of two: byte at seq s lives at s & (CAP - 1)
+
 // 2026-12-18: the session connection has its own slot (was 1, shared with
 // the loopback demos' server slot: a `tcpecho` inside an SSH session
 // overwrote the session's own TCP state). Slots: 0/1 loopback demos and
@@ -47,7 +53,6 @@ const TLSD_CONN: u32 = 6;
 // recovers each hole slowly. Revisit once TX encryption is offloaded.
 const TLSD_RX_TUNING: i64 = 1;   // documents the boot default of `tlsd rxtune on|off` (runtime_stubs.c tlsd_rxtune_v)
 
-const TLSD_MSS: i64 = 536;    // RFC 1122 default; we don't parse the peer's MSS option
 
 fn tlsd_p(off: i64) -> mut ref i64 {
   return tlsd_mem(off as u32);
@@ -127,6 +132,7 @@ fn tlsd_pump_once(my_mac: mut ref i64) -> i64 {
   // taken over (netif_fg_session_set preemption) must not consume frames or
   // touch the shared stream/TCP state the new owner is now using
   if !netif_owner_is_me() { return 0 - 1; }
+  if tlsd_snd_service(my_mac) < 0 { let _ = tlsd_st_set(TST_CLOSED, 1); }   // peer stopped acknowledging
   let frame: mut ref i64 = tlsd_p(TLSD_FRAME_OFF);
   let port: u32 = tlsd_st_get(TST_PORT) as u32;
   // 2026-11-29: a deferred ACK is flushed after 5 ms whatever the line is
@@ -298,57 +304,122 @@ fn tlsd_rx_wait(my_mac: mut ref i64, need: i64, timeout_us: u32) -> i64 {
   return 1;
 }
 
-// Reliable send: stop-and-wait segments of <= TLSD_MSS, each retransmitted
-// every 400 ms until ACKed (max 12 tries). Incoming data that arrives
-// meanwhile still lands in the RX stream (tlsd_pump_once). Returns 0 ok.
-// 2026-12-21: send a burst of up to TLSD_BURST segments (never more than
-// the peer's advertised window), then wait for the cumulative ACK of the
-// whole burst; a timeout resends the burst (go-back-N; the receiver drops
-// what it already has). Was stop-and-wait per 536-byte segment: every
-// segment cost a round trip plus the peer's delayed-ACK timer, so an scp
-// download from the board ran at ~90 KB/s while uploads ran at 400 KB/s.
-const TLSD_BURST: i64 = 8;
+// Reliable send, windowed. 2026-12-21 (third version): every byte sent is
+// kept in a 16 KB ring until the peer acknowledges it (SND.UNA, tracked by
+// tcp_conn_handle_segment), so a call returns as soon as its bytes are
+// sent -- the next SSH packet / TLS record goes out while the previous one
+// is still in flight. Sending blocks only while the ring or the peer's
+// window is full. Retransmission (tlsd_snd_service, run on every pump):
+// three duplicate ACKs resend the oldest segment at once (RFC 5681 fast
+// retransmit); 400 ms without progress resends up to 4 segments, 12 such
+// timeouts in a row end the session. Segments are the peer's MSS
+// (tcp_conn_send_mss). History: stop-and-wait per 536-byte segment (scp
+// download ~90 KB/s), then a burst per call that still waited for the ACK
+// of each call's bytes (30 MB: 130 s, 110 s with the peer's MSS).
+// Returns 0 ok, -1 when the connection is gone.
+fn tlsd_snd_mss() -> i64 {
+  let mss: i64 = tcp_conn_send_mss(TLSD_CONN);
+  return if mss > 1536 { 1536 } else { mss };   // TLSD_STAGE_OFF holds one segment
+}
+fn tlsd_snd_put(seq: u32, src: mut ref i64, soff: i64, n: i64) -> i64 {
+  let pos: i64 = (seq & ((TLSD_SND_CAP - 1) as u32)) as i64;
+  let first: i64 = if n < (TLSD_SND_CAP - pos) { n } else { TLSD_SND_CAP - pos };
+  let _ = tlsd_copy(tlsd_p(TLSD_SND_OFF), pos, src, soff, first);
+  if n > first { let _ = tlsd_copy(tlsd_p(TLSD_SND_OFF), 0, src, soff + first, n - first); }
+  return 0;
+}
+// send ring bytes [seq, seq+n) as one segment (n <= tlsd_snd_mss())
+fn tlsd_snd_xmit(my_mac: mut ref i64, seq: u32, n: i64) -> i64 {
+  let pos: i64 = (seq & ((TLSD_SND_CAP - 1) as u32)) as i64;
+  let first: i64 = if n < (TLSD_SND_CAP - pos) { n } else { TLSD_SND_CAP - pos };
+  let _ = tlsd_copy(tlsd_p(TLSD_STAGE_OFF), 0, tlsd_p(TLSD_SND_OFF), pos, first);
+  if n > first { let _ = tlsd_copy(tlsd_p(TLSD_STAGE_OFF), first, tlsd_p(TLSD_SND_OFF), 0, n - first); }
+  let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
+  let r: i64 = tcp_send_segment(my_mac, tlsd_s(TS_DSTMAC), tcp_conn_get_local_ip(TLSD_CONN), tcp_conn_get_remote_ip(TLSD_CONN), tcp_conn_get_local_port(TLSD_CONN), tcp_conn_get_remote_port(TLSD_CONN), seq, tcp_conn_get_remote_seq(TLSD_CONN), tcp_flag_psh() | tcp_flag_ack(), TCP_RCV_WINDOW as u32, tlsd_p(TLSD_STAGE_OFF), n);
+  let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
+  return r;
+}
+fn tlsd_snd_outstanding() -> i64 {
+  if tcp_conn_get_state(TLSD_CONN) != tcp_state_established() { return 0; }
+  return wrapping_sub(tcp_conn_get_local_seq(TLSD_CONN), tcp_snd_una_get(TLSD_CONN)) as i64;
+}
+fn tlsd_snd_reset() -> i64 {
+  let _ = tlsd_st_set(TST_SND_LAST, 0);
+  let _ = tlsd_st_set(TST_SND_T, timer_now_us() as i64);
+  return tlsd_st_set(TST_SND_TRIES, 0);
+}
+// Retransmission; -1 = the peer stopped acknowledging (give up).
+fn tlsd_snd_service(my_mac: mut ref i64) -> i64 {
+  let out: i64 = tlsd_snd_outstanding();
+  if (out <= 0) || (out > TLSD_SND_CAP) { return 0; }   // nothing in flight (or our FIN only: not in the ring)
+  let una: u32 = tcp_snd_una_get(TLSD_CONN);
+  let now: u32 = timer_now_us();
+  if (tlsd_st_get(TST_SND_LAST) as u32) != una {
+    let _ = tlsd_st_set(TST_SND_LAST, una as i64);   // progress: restart the timer
+    let _ = tlsd_st_set(TST_SND_T, now as i64);
+    let _ = tlsd_st_set(TST_SND_TRIES, 0);
+  }
+  let fast: bool = tcp_dupack_get(TLSD_CONN) >= (3 as u32);
+  let late: bool = wrapping_sub(now, tlsd_st_get(TST_SND_T) as u32) >= (400000 as u32);
+  if !(fast || late) { return 0; }
+  let nseg: i64 = 1;
+  if !fast {
+    let tries: i64 = tlsd_st_get(TST_SND_TRIES) + 1;
+    if tries > 12 { return 0 - 1; }
+    let _ = tlsd_st_set(TST_SND_TRIES, tries);
+    nseg = 4;
+    let _ = tlsd_snd_rto_inc();
+  } else {
+    let _ = tlsd_snd_frtx_inc();
+  }
+  let _ = tcp_dupack_set(TLSD_CONN, 0 as u32);
+  let mss: i64 = tlsd_snd_mss();
+  let k: i64 = 0;
+  while (k < out) && (nseg > 0) {
+    let take: i64 = if (out - k) < mss { out - k } else { mss };
+    let _ = tlsd_snd_xmit(my_mac, wrapping_add(una, k as u32), take);
+    k = k + take;
+    nseg = nseg - 1;
+  }
+  let _ = tlsd_st_set(TST_SND_T, now as i64);
+  return 0;
+}
+// Wait (bounded) until everything sent is acknowledged: before a FIN.
+fn tlsd_snd_drain(my_mac: mut ref i64, timeout_us: u32) -> i64 {
+  let t0: u32 = timer_now_us();
+  while (tlsd_snd_outstanding() > 0) && (tlsd_st_get(TST_CLOSED) == 0) && (wrapping_sub(timer_now_us(), t0) < timeout_us) {
+    let _ = watchdog_kick();
+    if tlsd_pump_once(my_mac) < 0 { return 0 - 1; }
+  }
+  return if tlsd_snd_outstanding() == 0 { 0 } else { 0 - 1 };
+}
 fn tlsd_tcp_send(my_mac: mut ref i64, src: mut ref i64, src_off: i64, n: i64) -> i64 {
-  let dmac: mut ref i64 = tlsd_s(TS_DSTMAC);
+  let mss: i64 = tlsd_snd_mss();
   let sent: i64 = 0;
   while sent < n {
-    let burst: i64 = n - sent;
-    if burst > TLSD_BURST * TLSD_MSS { burst = TLSD_BURST * TLSD_MSS; }
+    if (tcp_conn_get_state(TLSD_CONN) != tcp_state_established()) || (tlsd_st_get(TST_CLOSED) == 1) { return 0 - 1; }
+    let una: u32 = tcp_snd_una_get(TLSD_CONN);
+    let nxt: u32 = tcp_conn_get_local_seq(TLSD_CONN);
+    let out: i64 = wrapping_sub(nxt, una) as i64;
+    let rem: i64 = n - sent;
+    let take: i64 = if rem < mss { rem } else { mss };
     let win: i64 = tcp_conn_get_remote_window(TLSD_CONN) as i64;
-    if (burst > win) && (win >= TLSD_MSS) { burst = (win / TLSD_MSS) * TLSD_MSS; }
-    if (burst > TLSD_MSS) && (win < TLSD_MSS) { burst = TLSD_MSS; }   // a tiny window: one segment at a time, as before
-    let seq0: u32 = tcp_conn_get_local_seq(TLSD_CONN);
-    let target: u32 = wrapping_add(seq0, burst as u32);
-    let tries: i64 = 0;
-    let acked: i64 = 0;
-    while (acked == 0) && (tries < 12) {
-      let off: i64 = 0;
-      while off < burst {
-        let take: i64 = if (burst - off) < TLSD_MSS { burst - off } else { TLSD_MSS };
-        // staging area at TX+7600 (records are built below TX+5200)
-        let _ = tlsd_copy(tlsd_p(TLSD_TX_OFF + 7600), 0, src, src_off + sent + off, take);
-        let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
-        let _ = tcp_send_segment(my_mac, dmac, tcp_conn_get_local_ip(TLSD_CONN), tcp_conn_get_remote_ip(TLSD_CONN), tcp_conn_get_local_port(TLSD_CONN), tcp_conn_get_remote_port(TLSD_CONN), wrapping_add(seq0, off as u32), tcp_conn_get_remote_seq(TLSD_CONN), tcp_flag_psh() | tcp_flag_ack(), TCP_RCV_WINDOW as u32, tlsd_p(TLSD_TX_OFF + 7600), take);
-        let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
-        off = off + take;
+    // with nothing in flight one segment always goes (as before: a window
+    // smaller than a segment must not deadlock the session)
+    if ((out + take) <= TLSD_SND_CAP) && (((out + take) <= win) || (out == 0)) {
+      if out == 0 {
+        let _ = tlsd_st_set(TST_SND_LAST, una as i64);
+        let _ = tlsd_st_set(TST_SND_T, timer_now_us() as i64);
+        let _ = tlsd_st_set(TST_SND_TRIES, 0);
       }
-      // Our seq advances once (first try); the rtx timer in tcp_conn is
-      // used only as the ACK detector: rtx_seq/len describe the burst.
-      let _ = tcp_conn_set_local_seq(TLSD_CONN, target);
-      let _ = tcp_conn_set_rtx_seq(TLSD_CONN, seq0);
-      let _ = tcp_conn_set_rtx_len(TLSD_CONN, burst as u32);
-      let _ = tcp_conn_set_rtx_deadline(TLSD_CONN, 1 as u32); // nonzero = awaiting ACK
-      let t0: u32 = timer_now_us();
-      while (tcp_conn_get_rtx_deadline(TLSD_CONN) != (0 as u32)) && (wrapping_sub(timer_now_us(), t0) < (400000 as u32)) {
-        let _ = watchdog_kick();
-        if tlsd_pump_once(my_mac) < 0 { return 0 - 1; }
-        if tlsd_st_get(TST_CLOSED) == 1 { return 0 - 1; }
-      }
-      if tcp_conn_get_rtx_deadline(TLSD_CONN) == (0 as u32) { acked = 1; }
-      tries = tries + 1;
+      let _ = tlsd_snd_put(nxt, src, src_off + sent, take);
+      let _ = tlsd_snd_xmit(my_mac, nxt, take);
+      let _ = tcp_conn_set_local_seq(TLSD_CONN, wrapping_add(nxt, take as u32));
+      sent = sent + take;
+    } else {
+      let _ = watchdog_kick();
+      if tlsd_pump_once(my_mac) < 0 { return 0 - 1; }
     }
-    if acked == 0 { return 0 - 1; }
-    sent = sent + burst;
   }
   return 0;
 }
@@ -985,6 +1056,7 @@ fn stream_accept(my_mac: mut ref i64, port: u32, accept_timeout_us: u32) -> i64 
   let _ = tlsd_st_set(TST_RX_START, 0);
   let _ = tlsd_st_set(TST_RX_END, 0);
   let _ = tlsd_st_set(TST_CLOSED, 0);
+  let _ = tlsd_snd_reset();
   let _ = tlsd_st_set(TST_PORT, port as i64);
   let _ = tcp_conn_passive_open(TLSD_CONN, dhcp_state_get_leased_ip(), port);
   let _ = tcp_delack_set(TLSD_CONN, tlsd_rxtune_get());     // delayed ACK (see TLSD_RX_TUNING)
@@ -1057,6 +1129,7 @@ fn stream_close(my_mac: mut ref i64) -> i64 {
   let _ = tcp_ackpend_set(TLSD_CONN, 0 as u32);
   let _ = tcp_rcvwin_override_clear(TLSD_CONN);
   let dmac: mut ref i64 = tlsd_s(TS_DSTMAC);
+  let _ = tlsd_snd_drain(my_mac, 5000000 as u32);   // the last bytes before the FIN
   if tcp_conn_get_state(TLSD_CONN) == tcp_state_established() {
     let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
     let _ = tcp_conn_close(TLSD_CONN, my_mac, dmac);
@@ -1102,6 +1175,7 @@ fn tlsd_abort(my_mac: mut ref i64, desc: i64) -> i64 {
   if tcp_conn_get_state(TLSD_CONN) == tcp_state_established() {
     let _ = tlsd_send_record(my_mac, 21, a, 0, 2);
   }
+  let _ = tlsd_snd_drain(my_mac, 2000000 as u32);
   let dmac: mut ref i64 = tlsd_s(TS_DSTMAC);
   let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
   let _ = tcp_conn_close(TLSD_CONN, my_mac, dmac);
@@ -1149,6 +1223,7 @@ fn tlsd_close(my_mac: mut ref i64) -> i64 {
   let _ = buf_write_byte(a, 0 as u32, 1 as u32);   // warning
   let _ = buf_write_byte(a, 1 as u32, 0 as u32);   // close_notify
   let _ = tlsd_send_record(my_mac, 21, a, 0, 2);
+  let _ = tlsd_snd_drain(my_mac, 5000000 as u32);   // the last records (an upload's OK line) before the FIN
   let dmac: mut ref i64 = tlsd_s(TS_DSTMAC);
   let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
   let _ = tcp_conn_close(TLSD_CONN, my_mac, dmac);
@@ -1476,4 +1551,10 @@ const TST_CLOSED: i64 = 40;
 const TST_CERT_LEN: i64 = 44;
 
 const TST_CERT_CUR: i64 = 48;
+
+const TST_SND_LAST: i64 = 52;   // SND.UNA when the retransmit timer last restarted
+
+const TST_SND_T: i64 = 56;      // that time (us)
+
+const TST_SND_TRIES: i64 = 60;  // timeouts in a row without progress
 
