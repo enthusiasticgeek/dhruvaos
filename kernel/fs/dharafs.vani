@@ -1408,6 +1408,34 @@ fn dharafs_dirindex_snapshot_persist(generation: u32) -> i64 {
     slot = slot + 1;
   }
   let complete: u32 = if (dharafs_dirindex_complete_get() == (1 as u32)) && (count <= cap) { 1 as u32 } else { 0 as u32 };
+  // 2026-12-21 diagnostic: a valid slot whose path length the loader refuses
+  let badlen: i64 = 0;
+  slot = 0;
+  while slot < dirindex_max_slots() {
+    if dirindex_get_valid_at(slot as u32) == 1 {
+      let pl: i64 = dirindex_get_pathlen_at(slot as u32) as i64;
+      if (pl <= 0) || (pl > dirindex_max_path_bytes()) {
+        if badlen == 0 {
+          let _ = uart_puts("DharaFS: dirindex slot ");
+          let _ = uart_put_i64(slot);
+          let _ = uart_puts(" valid with path length ");
+          let _ = uart_put_i64(pl);
+          let _ = uart_puts(" block ");
+          let _ = uart_put_i64(dirindex_get_block_at(slot as u32) as i64);
+          let _ = uart_puts("\n");
+        }
+        badlen = badlen + 1;
+      }
+    }
+    slot = slot + 1;
+  }
+  if badlen > 0 {
+    let _ = uart_puts("DharaFS: dirindex slots with a bad path length: ");
+    let _ = uart_put_i64(badlen);
+    let _ = uart_puts(" of ");
+    let _ = uart_put_i64(count);
+    let _ = uart_puts("\n");
+  }
   if complete == (1 as u32) {
     let in_blk: i64 = 0;
     let blk: i64 = 0;
@@ -1499,6 +1527,15 @@ fn dharafs_dirindex_snapshot_load(expect_generation: u32) -> i64 {
       let off: i64 = 4 + e * dharafs_dirindex_snapshot_entry_bytes();
       let path_len: i64 = buf_read_byte(scratch, (off + 4) as u32) as i64;
       if (path_len <= 0) || (path_len > dirindex_max_path_bytes()) {
+        let _ = uart_puts("DharaFS: snapshot entry ");
+        let _ = uart_put_i64(loaded);
+        let _ = uart_puts(" of ");
+        let _ = uart_put_i64(count);
+        let _ = uart_puts(" (data block ");
+        let _ = uart_put_i64(blk);
+        let _ = uart_puts(") has path length ");
+        let _ = uart_put_i64(path_len);
+        let _ = uart_puts("\n");
         let _ = dharafs_dirindex_reset();
         return 0 - 9;
       }
@@ -1712,6 +1749,12 @@ fn dharafs_dirindex_upsert(buf: mut ref i64, path_offset: i64, path_len: i64, bl
 }
 
 fn dharafs_dirindex_upsert_acct(buf: mut ref i64, path_offset: i64, path_len: i64, block: i64, span: u32, kind: i64) -> i64 {
+  // 2026-12-21: only real paths. The recovery scan inserted every block of a
+  // transaction group, continuation blocks included (path length 0): a slot
+  // no lookup can ever match, which made the saved snapshot unloadable
+  // (board: 1 of 260 entries -> no Tier 1 boot). A length over the slot's 32
+  // bytes would also have overrun into the next slot's path.
+  if (path_len <= 0) || (path_len > dirindex_max_path_bytes()) { return 0; }
   let h: u32 = dharafs_dirindex_hash(buf, path_offset, path_len);
   let existing: i64 = dharafs_dirindex_find_slot(buf, path_offset, path_len, h);
   if existing >= 0 {
