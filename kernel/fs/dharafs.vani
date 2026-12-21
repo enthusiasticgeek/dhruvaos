@@ -1450,30 +1450,35 @@ fn dharafs_dirindex_snapshot_persist(generation: u32) -> i64 {
   let _ = buf_write_u32(header, 4 as u32, generation);
   let _ = buf_write_byte(header, 8 as u32, complete);
   let _ = buf_write_u32(header, 12 as u32, count as u32);
-  let _ = buf_write_u32(header, 504 as u32, buf_checksum(header, 8 as u32, 504 as u32));
+  // 2026-12-21: bytes [8, 504) -- the old (8, 504) meant start 8, LENGTH 504,
+  // i.e. [8, 512), which includes this checksum field itself (0 when summed
+  // here, the checksum when summed at load): no snapshot ever verified, so
+  // no boot was Tier 1 (every board boot since early December was Tier 2).
+  let _ = buf_write_u32(header, 504 as u32, buf_checksum(header, 8 as u32, 496 as u32));
   if blockdev_write(dharafs_dirindex_snapshot_header_block(), header) != 0 { return 0 - 1; }
   return 0;
 }
 
 // Returns 1 if a valid, generation-matching snapshot was loaded into
-// the (already-reset) RAM dirindex, 0 otherwise -- a 0 return means
+// the (already-reset) RAM dirindex, <= 0 otherwise (2026-12-21: minus the
+// number of the check that refused it, for the boot line) -- such a return means
 // "proceed exactly as if this function didn't exist," never a
 // correctness risk, since dharafs_dirindex_reset() already left
 // every slot invalid and dharafs_find_latest_block_raw's own miss
 // path always falls back to a real scan regardless.
 fn dharafs_dirindex_snapshot_load(expect_generation: u32) -> i64 {
   let header: mut ref i64 = dhruva_scratch_slot(32, 512);   // shared with persist (never nested); was a per-call leak
-  if blockdev_read(dharafs_dirindex_snapshot_header_block(), header) != 0 { return 0; }
-  if buf_read_u32(header, 0 as u32) != (0x44584932 as u32) { return 0; }   // not "DXI2" (incl. the old format)
-  if buf_read_u32(header, 4 as u32) != expect_generation { return 0; }
-  if buf_checksum(header, 8 as u32, 504 as u32) != buf_read_u32(header, 504 as u32) { return 0; }
+  if blockdev_read(dharafs_dirindex_snapshot_header_block(), header) != 0 { return 0 - 1; }
+  if buf_read_u32(header, 0 as u32) != (0x44584932 as u32) { return 0 - 2; }   // not "DXI2" (incl. the old format)
+  if buf_read_u32(header, 4 as u32) != expect_generation { return 0 - 3; }
+  if buf_checksum(header, 8 as u32, 496 as u32) != buf_read_u32(header, 504 as u32) { return 0 - 4; }   // [8, 504)
   if buf_read_byte(header, 8 as u32) != (1 as u32) {
     let _ = uart_puts("DharaFS: directory-index snapshot was saved incomplete -- not trusting it, full scan\n");
-    return 0;
+    return 0 - 5;
   }
   let count: i64 = buf_read_u32(header, 12 as u32) as i64;
   let per_blk: i64 = dharafs_dirindex_snapshot_entries_per_block();
-  if (count < 0) || (count > per_blk * dharafs_dirindex_snapshot_v2_blocks()) { return 0; }
+  if (count < 0) || (count > per_blk * dharafs_dirindex_snapshot_v2_blocks()) { return 0 - 6; }
   let scratch: mut ref i64 = dhruva_scratch_slot(31, 512);   // shared with persist (never nested); was a per-call leak
   let loaded: i64 = 0;
   let blk: i64 = 0;
@@ -1483,11 +1488,11 @@ fn dharafs_dirindex_snapshot_load(expect_generation: u32) -> i64 {
     }
     if blockdev_read(dharafs_dirindex_snapshot_v2_base() + blk, scratch) != 0 {
       let _ = dharafs_dirindex_reset();
-      return 0;
+      return 0 - 7;
     }
     if buf_read_u32(scratch, 0 as u32) != buf_checksum(scratch, 4 as u32, 508 as u32) {
       let _ = dharafs_dirindex_reset();
-      return 0;
+      return 0 - 8;
     }
     let e: i64 = 0;
     while (e < per_blk) && (loaded < count) {
@@ -1495,12 +1500,12 @@ fn dharafs_dirindex_snapshot_load(expect_generation: u32) -> i64 {
       let path_len: i64 = buf_read_byte(scratch, (off + 4) as u32) as i64;
       if (path_len <= 0) || (path_len > dirindex_max_path_bytes()) {
         let _ = dharafs_dirindex_reset();
-        return 0;
+        return 0 - 9;
       }
       let _ = dharafs_acct_unknown();                                   // snapshot entries carry no span
       if dharafs_dirindex_upsert(scratch, off + 5, path_len, buf_read_u32(scratch, (off + 37) as u32) as i64) != 0 {
         let _ = dharafs_dirindex_reset();
-        return 0;
+        return 0 - 10;
       }
       loaded = loaded + 1;
       e = e + 1;
@@ -1509,7 +1514,7 @@ fn dharafs_dirindex_snapshot_load(expect_generation: u32) -> i64 {
   }
   if dharafs_dirindex_overflowed_get() == (1 as u32) {
     let _ = dharafs_dirindex_reset();
-    return 0;
+    return 0 - 11;
   }
   return 1;
 }
@@ -2967,6 +2972,21 @@ fn dharafs_init() -> i64 {
     // this feature) -- fall through to Tier 2's own bounded scan
     // below exactly as if clean_shutdown had been 0. Never trust
     // log_end/next_seq without the matching dirindex.
+    let _ = uart_puts("DharaFS: Tier 1 not used: dirindex snapshot load returned ");
+    let _ = uart_put_i64(snapshot_loaded);
+    let _ = uart_puts("\n");
+  } else if checkpoint.valid == 1 {
+    // 2026-12-21: say why a checkpoint did not give a Tier 1 boot (every
+    // board boot since early December was Tier 2, unseen)
+    let _ = uart_puts("DharaFS: Tier 1 not used: clean=");
+    let _ = uart_put_i64(checkpoint.clean_shutdown as i64);
+    let _ = uart_puts(" cursor valid=");
+    let _ = uart_put_i64(write_cursor.valid as i64);
+    let _ = uart_puts(" checkpoint cursor gen=");
+    let _ = uart_put_hex32(checkpoint.cursor_generation);
+    let _ = uart_puts(" live cursor gen=");
+    let _ = uart_put_hex32(write_cursor.generation);
+    let _ = uart_puts("\n");
   }
   // Three-tier recovery plan, Tier 2 (2026-10-31): an UNCLEAN exit
   // (crash/watchdog/power-loss -- Tier 1 didn't apply or its own
@@ -8970,10 +8990,17 @@ fn dharafs_crypto_key_ensure() -> i64 {
     return 0;
   }
   let _ = uart_puts("DharaFS: deriving the media-encryption key (PBKDF2, a few seconds)...\n");
-  let passphrase: mut ref i64 = dharafs_crypto_scratch_ptr();
+  // 2026-12-21: own buffers. This ran on dharafs_crypto_scratch_ptr() --
+  // the very buffer dharafs_block_read holds the CIPHERTEXT in when it
+  // calls decrypt (which calls this on first need): the passphrase
+  // overwrote the first 30 ciphertext bytes, the tag failed and the read
+  // said "not found". Unseen while every boot scanned (the scan derived the
+  // key first); the first legacy-key read after a Tier 1 boot hit it.
+  let kbuf: mut ref i64 = dhruva_scratch_slot(69, 64);
+  let passphrase: mut ref i64 = kbuf;
   let pass_len: i64 = str_len_bytes("dhruva-media-encryption-key-v1");
   let _ = str_copy_to_buf("dhruva-media-encryption-key-v1", passphrase);
-  let salt: mut ref i64 = dharafs_crypto_keystream_ptr(); // scratch; overwritten on first real use
+  let salt: mut ref i64 = u32_to_ptr(ptr_to_u32(kbuf) + (32 as u32));
   let salt_len: i64 = str_len_bytes("dhruva-dharafs-media-salt");
   let _ = str_copy_to_buf("dhruva-dharafs-media-salt", salt);
   let key: mut ref i64 = dharafs_crypto_key_ptr();
@@ -9268,7 +9295,17 @@ fn dharafs_shutdown() -> i64 {
   let slot: i64 = if old.valid == 1 { dharafs_checkpoint_next_slot(ref old) } else { 0 };
   let generation: u32 = if old.valid == 1 { old.generation + (1 as u32) } else { 1 as u32 };
   let clean: u32 = if dharafs_dirindex_snapshot_persist(generation) == 0 { 1 as u32 } else { 0 as u32 };
-  let w: i64 = dharafs_checkpoint_write(generation, log_start, next_block, slot, clean, next_seq, dharafs_write_cursor_last_generation_get());
+  let cgen: u32 = dharafs_write_cursor_last_generation_get();
+  let w: i64 = dharafs_checkpoint_write(generation, log_start, next_block, slot, clean, next_seq, cgen);
+  let _ = uart_puts("DharaFS: shutdown checkpoint gen=");
+  let _ = uart_put_hex32(generation);
+  let _ = uart_puts(" clean=");
+  let _ = uart_put_i64(clean as i64);
+  let _ = uart_puts(" cursor gen=");
+  let _ = uart_put_hex32(cgen);
+  let _ = uart_puts(" write=");
+  let _ = uart_put_i64(w);
+  let _ = uart_puts("\n");
   if w != 0 { return if w < 0 { w } else { 0 - w }; }
   return if clean == 1 { 0 } else { 1 };
 }

@@ -61,7 +61,8 @@ TESTS = [
     ("qemu_dstream_test", [], 2.0),
     ("qemu_flight_recorder_test", [], 1.5),
     ("qemu_bulk_test", [], 2.5),
-    ("qemu_netfuzz_test", [], 2.5),   # 2026-12-21: seeded malformed SSH / TLS ClientHello input, no fault, servers still answer
+    ("qemu_netfuzz_test", [], 2.5),
+    ("qemu_dharafs_tier1_test", [], 2.0),   # 2026-12-21: clean shutdown -> Tier 1 boot; power cut after it -> not Tier 1, nothing lost   # 2026-12-21: seeded malformed SSH / TLS ClientHello input, no fault, servers still answer
     ("qemu_pagetables_test", [], 1.5),
     ("qemu_console_line_test", [], 0.8),
     ("qemu_kernel_upload_resumable_test", [], 1.0),

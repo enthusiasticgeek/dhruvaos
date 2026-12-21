@@ -39,8 +39,9 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "test"))
 import phase4_milestone as p4  # noqa: E402
 
-SSH_PORT = 22232
-TLS_PORT = 4433
+SSH_PORT = 22242     # host side; unique among the suite's tests (they run in parallel)
+TLS_PORT = 4443      # host side -> guest 4433
+GUEST_TLS = 4433
 FAULTS = ("FATAL:", "Data Abort", "Prefetch Abort", "Undefined Instruction", "SENTINEL", "contained:")
 
 
@@ -205,7 +206,7 @@ def main():
     q = subprocess.Popen([p4.QEMU_BIN, "-M", p4.MACHINE, "-nographic", "-kernel", elf,
                           "-drive", f"file={sd},if=sd,format=raw,cache=writethrough",
                           "-device", "usb-net,netdev=n0",
-                          "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{SSH_PORT}-:22,hostfwd=tcp:127.0.0.1:{TLS_PORT}-:{TLS_PORT}"],
+                          "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{SSH_PORT}-:22,hostfwd=tcp:127.0.0.1:{TLS_PORT}-:{GUEST_TLS}"],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     state = {"buf": b"", "run": True}
     lock = threading.Lock()

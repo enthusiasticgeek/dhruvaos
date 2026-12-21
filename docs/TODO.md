@@ -127,6 +127,19 @@ network, SSH / TLS / MQTT / NTP.
       counters: 1 timeout in 30 MB), byte-identical; kernel upload over
       WiFi verified on the new kernel. Open: TRIM on delete; resume of an
       interrupted upload; >2 TiB (SDUC + GPT) out of scope on the Pi 1.
+- [x] Tier 1 boots never happened (found 2026-12-21): the dirindex snapshot
+      header checksum covered its own field (buf_checksum(8, 504) = bytes
+      [8, 512)), so no snapshot ever verified and every clean shutdown still
+      booted Tier 2 (board: 0 Tier 1 boots since early December; the old
+      UART log shows 220). Fixed in the kernel and the DharaFS package
+      (b4de99b, whose host test only checked "recovery not active" and now
+      requires the snapshot to load). Enabling Tier 1 exposed a second bug:
+      the lazy media-key derivation wrote its passphrase into the buffer that
+      held the ciphertext being decrypted, so the first legacy-key read after
+      a Tier 1 boot said "not found" (qemu_media_crypto_test); it has its own
+      buffer now. New test/qemu_dharafs_tier1_test.py: clean shutdown -> Tier
+      1 with every file; writes then a power cut -> not Tier 1, nothing lost;
+      Tier 1 again. Boot lines now say why Tier 1 was refused.
 - [x] `dharafs_shutdown()` (2026-12-21): one call for the clean-shutdown
       checkpoint, in the DharaFS package (83bcbd1, host tests) and the kernel;
       the shell's `shutdown` and `reboot` use it.
