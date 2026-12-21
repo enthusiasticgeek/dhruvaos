@@ -82,10 +82,17 @@ network, SSH / TLS / MQTT / NTP.
       LBA 100/200 of a user's stick on real hardware. The DharaFS package got
       the same capped reads (a79dafb). Not found: problems in SCP path/size
       handling, the USB config-descriptor walk, tlsd record/handshake lengths.
-- [ ] Parser fuzzing under QEMU (tlsd ClientHello, SSH packets, DHCP/DNS,
-      USB descriptors via a malicious usb gadget model): not started.
-- [ ] USB mass-storage probes allocate ~60 bytes per hotplug (never freed):
-      move to persistent scratch slots.
+- [~] Parser fuzzing under QEMU: test/qemu_netfuzz_test.py (2026-12-21, in
+      the suite) -- seeded malformed input to the two pre-auth parsers any
+      host can reach: 300 sshd cases (random bytes, version-line abuse,
+      hostile packet/padding lengths, mutated KEXINIT; every case confirmed
+      to reach the parser) and 100 tlsd ClientHellos (mutated lengths,
+      truncation, flips); no fault, both servers still work. Open: DHCP/DNS
+      replies (needs a raw L2 peer instead of QEMU's user network) and USB
+      descriptors (a malicious gadget model).
+- [x] USB mass-storage / CDC-ECM probes allocated buffers on every hotplug
+      (never freed): persistent scratch slots 40/50/67/68/83/94/95
+      (2026-12-21); QEMU usb-storage probe passes.
 - [x] SENTINEL early-boot halt (QEMU): the 12-18 candidate fix (IRQ/FIQ masked
       into the first task) soaked 2026-12-21 -- 200/200 boots through the
       first task switch, 3 in parallel (test/qemu_boot_soak.py); at the old
@@ -120,9 +127,9 @@ network, SSH / TLS / MQTT / NTP.
       counters: 1 timeout in 30 MB), byte-identical; kernel upload over
       WiFi verified on the new kernel. Open: TRIM on delete; resume of an
       interrupted upload; >2 TiB (SDUC + GPT) out of scope on the Pi 1.
-- [ ] DharaFS package: a one-call `dharafs_shutdown()` (clean-shutdown
-      checkpoint) for consumers; today they call dharafs_checkpoint_write
-      with internal state.
+- [x] `dharafs_shutdown()` (2026-12-21): one call for the clean-shutdown
+      checkpoint, in the DharaFS package (83bcbd1, host tests) and the kernel;
+      the shell's `shutdown` and `reboot` use it.
 - [x] Tutorials (2026-12-21): mdBook in tutorials/ (beginner -> advanced, FAQ)
       here and in the DharaFS repo (runnable examples). Not yet published to
       GitHub Pages (vani-compiler deploys its book with a workflow).

@@ -9247,3 +9247,28 @@ fn dharafs_encryption_self_check() -> i64 {
   return 0;
 }
 
+
+// 2026-12-21: one call for a clean shutdown (shell `shutdown` and `reboot`;
+// same function as the DharaFS package's src/recovery.vani). Flushes every
+// cached metadata table (bad-block bitmap with one extra rotation, suspect
+// table, ECC and wear caches), persists the dirindex snapshot, then writes a
+// fresh checkpoint -- clean_shutdown=1 only if the snapshot committed, so the
+// next boot can trust it and skip the recovery scan (Tier 1). The caller
+// holds off every other writer (the ceiling lock) and writes nothing after.
+// Returns 0 clean, 1 written but not clean, < 0 the checkpoint write failed.
+fn dharafs_shutdown() -> i64 {
+  let _ = dharafs_badblock_bitmap_persist(1 as u32);
+  let _ = dharafs_suspect_table_persist();
+  let _ = dharafs_ecc_cache_flush();
+  let _ = dharafs_wear_cache_flush();
+  let log_start: u32 = dharafs_state_get_log_start();
+  let next_block: u32 = dharafs_state_get_next_block();
+  let next_seq: u32 = dharafs_state_get_next_seq();
+  let old: DharaFsCheckpoint = dharafs_checkpoint_lookup();
+  let slot: i64 = if old.valid == 1 { dharafs_checkpoint_next_slot(ref old) } else { 0 };
+  let generation: u32 = if old.valid == 1 { old.generation + (1 as u32) } else { 1 as u32 };
+  let clean: u32 = if dharafs_dirindex_snapshot_persist(generation) == 0 { 1 as u32 } else { 0 as u32 };
+  let w: i64 = dharafs_checkpoint_write(generation, log_start, next_block, slot, clean, next_seq, dharafs_write_cursor_last_generation_get());
+  if w != 0 { return if w < 0 { w } else { 0 - w }; }
+  return if clean == 1 { 0 } else { 1 };
+}
