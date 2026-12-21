@@ -67,4 +67,4 @@ gpio bb: ok, 0 sample(s), 160 us
 
 `docs/GPIO.md` has the measured timings.
 
-Next: [Bluetooth](05_bluetooth.md).
+Next: [sound out of the headphone jack](04b_audio.md).

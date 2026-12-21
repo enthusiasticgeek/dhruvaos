@@ -29,6 +29,15 @@ is stored in the clear, and a deleted file stays on the card until it is
 overwritten. Keep secrets in DharaFS. If the card can be taken, encrypt the
 files before copying them in.
 
+### Can it play sound? Record it?
+
+It plays: `audio tone` and `audio play` (WAV files) drive the 3.5 mm jack,
+see [Sound out of the headphone jack](intermediate/04b_audio.md), and it
+streams to Bluetooth speakers. It cannot record: the Pi 1 B has no audio
+input. A microphone would need extra hardware (an I2S microphone, which on
+this board means soldering a header, an SPI ADC, or a USB sound card, which
+needs USB isochronous transfers the USB driver does not have yet).
+
 ### Will I lose data if I pull the power?
 
 You will not get a corrupted or half-written file: after the next boot each

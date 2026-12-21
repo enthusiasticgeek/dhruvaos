@@ -19,6 +19,7 @@
 - [Large files: streams](intermediate/03_streams.md)
 - [Very large files: the bulk store](intermediate/03b_bulk.md)
 - [GPIO and bit-banged protocols](intermediate/04_gpio.md)
+- [Sound out of the headphone jack](intermediate/04b_audio.md)
 - [Bluetooth: keyboard, phone setup, audio](intermediate/05_bluetooth.md)
 - [The board as a WiFi access point](intermediate/06_access_point.md)
 - [When something goes wrong: diagnosis](intermediate/07_diagnosis.md)

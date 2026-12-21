@@ -1,0 +1,301 @@
+// kernel/services/audio.vani -- `audio`: play sound out of the board
+// (2026-12-21). Portable: the output is the hal/audio.vani contract (Pi 1 B:
+// PWM on the 3.5 mm jack).
+//
+//   audio                      status (rate, resolution, underruns, volume)
+//   audio tone <hz> [ms]       a sine tone (default 1000 ms, 44.1 kHz)
+//   audio play <path>          a WAV file: /bulk/<name> (bulk store) or a
+//                              DharaFS stream; PCM 8/16-bit, mono/stereo,
+//                              8000..48000 Hz, played at its own rate
+//   audio vol <0..100>         volume for later playback (default 80)
+// Playback runs in the calling task and ends at the end of the file, or
+// when a key is pressed on the console. The DharaFS lock is taken only
+// around each file read (one batch / segment), never across the playback.
+
+static AU_IN: [u8; 4096];       // file bytes (WAV header, then samples)
+static AU_PCM: [u8; 4096];      // 1024 frames, signed 16-bit stereo
+static AU_NAME: [u8; 48];
+// +0 volume (percent, 0 = unset -> 80), +4 last frames played, +8 last
+// underruns, +12 last rate
+static AU_ST: [u8; 16];
+
+fn au_vol() -> i64 { let v: u32 = mmio_read_u32(AU_ST); return if v == (0 as u32) { 80 } else { (v as i64) - 1 }; }
+
+fn au_lock() -> i64 { let _ = fs_lock(); return dhruva_prio_lock(2); }
+fn au_unlock() -> i64 { let _ = dhruva_prio_unlock(base_prio_table_get_at(current_task_get()) as i64); return fs_unlock(); }
+
+// a key on the console ends playback
+fn au_stop_key() -> bool { return (shell_get_line_len() > (0 as u32)) || (shell_line_ready_get() == (1 as u32)); }
+
+fn au_put_s16(o: i64, v: i64) -> i64 {
+  let x: i64 = if v > 32767 { 32767 } else { if v < (0 - 32768) { 0 - 32768 } else { v } };
+  let u: i64 = if x < 0 { x + 65536 } else { x };
+  let _ = buf_write_byte(addr_ref(AU_PCM), o as u32, (u & 255) as u32);
+  return buf_write_byte(addr_ref(AU_PCM), (o + 1) as u32, ((u >> 8) & 255) as u32);
+}
+
+// sin(2 pi p / 65536) * 32767, Bhaskara I's approximation (error < 0.2%)
+fn au_sine(phase16: i64) -> i64 {
+  let half: i64 = 32768;
+  let p: i64 = phase16 % 65536;
+  let neg: bool = p >= half;
+  let q: i64 = if neg { p - half } else { p };
+  let t: i64 = q * (half - q);
+  let v: i64 = (16 * t * 32767) / (5 * half * half - 4 * t);
+  return if neg { 0 - v } else { v };
+}
+
+// Feed `frames` frames already in AU_PCM to the output, sleeping while its
+// ring is full. false = stopped by a key.
+fn au_feed(frames: i64) -> bool {
+  let off: i64 = 0;
+  let t_prog: u32 = timer_now_us();
+  while off < frames {
+    let t: i64 = audio_out_write(addr_ref(AU_PCM), off * 4, frames - off);
+    off = off + t;
+    if t > 0 { t_prog = timer_now_us(); }
+    if off < frames {
+      if au_stop_key() { return false; }
+      // the hardware stopped taking samples (a full ring for 1 s: its
+      // buffers last ~0.1 s): give up instead of waiting forever
+      if wrapping_sub(timer_now_us(), t_prog) > (1000000 as u32) {
+        let _ = uart_puts("audio: the output is not playing (no buffer finished in 1 s) -- stopped\n");
+        return false;
+      }
+      let _ = task_sleep_ms(4);
+      let _ = audio_out_service();
+    }
+  }
+  return true;
+}
+
+// everything queued is heard, then the output stops
+fn au_finish(played: i64) -> i64 {
+  let t0: u32 = timer_now_us();
+  while (audio_out_flush() > 0) && (wrapping_sub(timer_now_us(), t0) < (2000000 as u32)) {
+    let _ = task_sleep_ms(4);
+    let _ = audio_out_service();
+  }
+  let rate: u32 = audio_out_rate();
+  if rate > (0 as u32) { let _ = task_sleep_ms((1024000 / (rate as i64)) + 5); }   // the last buffer
+  let _ = audio_out_service();
+  let _ = mmio_write_u32(AU_ST + 4, played as u32);
+  let _ = mmio_write_u32(AU_ST + 8, audio_out_underruns());
+  let _ = mmio_write_u32(AU_ST + 12, rate);
+  let _ = uart_puts("audio: played ");
+  let _ = uart_put_i64(played);
+  let _ = uart_puts(" frames (");
+  let ms: i64 = if rate > (0 as u32) { (played * 1000) / (rate as i64) } else { 0 };
+  let _ = uart_put_i64(ms / 1000);
+  let _ = uart_puts(".");
+  let _ = uart_put_i64((ms % 1000) / 100);
+  let _ = uart_puts(" s) at ");
+  let _ = uart_put_i64(rate as i64);
+  let _ = uart_puts(" Hz, ");
+  let _ = uart_put_i64(audio_out_bits());
+  let _ = uart_puts(" bits, underruns ");
+  let _ = uart_put_i64(audio_out_underruns() as i64);
+  let _ = uart_puts("\n");
+  return audio_out_close();
+}
+
+fn au_tone(hz: i64, ms: i64) -> i64 {
+  if (hz < 20) || (hz > 20000) || (ms <= 0) || (ms > 600000) {
+    return uart_puts("usage: audio tone <20..20000 Hz> [1..600000 ms]\n");
+  }
+  let rate: i64 = 44100;
+  let o: i64 = audio_out_open(rate as u32);
+  if o != 0 { return au_open_err(o); }
+  let total: i64 = (rate * ms) / 1000;
+  let dphase: i64 = (hz * 65536 * 65536) / rate;     // phase per frame, 32-bit fraction
+  let phase: i64 = 0;
+  let vol: i64 = au_vol();
+  let done: i64 = 0;
+  let going: bool = true;
+  while going && (done < total) {
+    let n: i64 = if (total - done) < 1024 { total - done } else { 1024 };
+    let k: i64 = 0;
+    while k < n {
+      let s: i64 = (au_sine((phase >> 16) & 65535) * vol) / 100;
+      let _ = au_put_s16(k * 4, s);
+      let _ = au_put_s16(k * 4 + 2, s);
+      phase = (phase + dphase) & 0xFFFFFFFF;
+      k = k + 1;
+    }
+    going = au_feed(n);
+    done = done + n;
+  }
+  if !going { let _ = uart_puts("audio: stopped\n"); }
+  return au_finish(done);
+}
+
+fn au_open_err(r: i64) -> i64 {
+  if r == (0 - 1) { return uart_puts("audio: sample rate out of range (8000..48000 Hz)\n"); }
+  if r == (0 - 2) { return uart_puts("audio: no DMA channel free\n"); }
+  return uart_puts("audio: output failed to start\n");
+}
+
+// the source file: /bulk/<name> -> bulk store (kind 1), else a stream (2)
+fn au_src_read(kind: i64, h: i64, off: i64, n: i64) -> i64 {
+  let _ = au_lock();
+  let r: i64 = if kind == 1 { bulk_read(h, addr_ref(AU_IN), off, n) } else { dstream_read(h, addr_ref(AU_IN), off, n) };
+  let _ = au_unlock();
+  return r;
+}
+fn au_src_close(kind: i64, h: i64) -> i64 {
+  let _ = au_lock();
+  let _ = if kind == 1 { bulk_close_read(h) } else { dstream_close_read(h) };
+  return au_unlock();
+}
+fn au_le16(o: i64) -> i64 { return (buf_read_byte(addr_ref(AU_IN), o as u32) as i64) | ((buf_read_byte(addr_ref(AU_IN), (o + 1) as u32) as i64) << 8); }
+fn au_le32(o: i64) -> i64 { return au_le16(o) | (au_le16(o + 2) << 16); }
+fn au_tag(o: i64, a: u32, b: u32, c: u32, d: u32) -> bool {
+  let p: mut ref i64 = addr_ref(AU_IN);
+  return (buf_read_byte(p, o as u32) == a) && (buf_read_byte(p, (o + 1) as u32) == b) && (buf_read_byte(p, (o + 2) as u32) == c) && (buf_read_byte(p, (o + 3) as u32) == d);
+}
+
+fn au_play(line_buf: mut ref i64, ps: i64, pe: i64) -> i64 {
+  let pl: i64 = pe - ps;
+  if (pl <= 0) || (pl > 40) { return uart_puts("usage: audio play </bulk/name | stream path>\n"); }
+  let _ = shell_copy_range(line_buf, ps, pe, addr_ref(AU_NAME));
+  let nm: mut ref i64 = addr_ref(AU_NAME);
+  let is_bulk: bool = (pl > 6) && (buf_read_byte(nm, 0 as u32) == (47 as u32)) && (buf_read_byte(nm, 1 as u32) == (98 as u32))
+                      && (buf_read_byte(nm, 2 as u32) == (117 as u32)) && (buf_read_byte(nm, 3 as u32) == (108 as u32))
+                      && (buf_read_byte(nm, 4 as u32) == (107 as u32)) && (buf_read_byte(nm, 5 as u32) == (47 as u32));
+  let kind: i64 = if is_bulk { 1 } else { 2 };
+  let _ = au_lock();
+  let h: i64 = if is_bulk { bulk_open_read(u32_to_ptr(ptr_to_u32(nm) + (6 as u32)), pl - 6) } else { dstream_open_read(nm, pl) };
+  let _ = au_unlock();
+  if h < 0 { return uart_puts("audio: no such file (or permission denied)\n"); }
+  // header: up to 4096 bytes
+  let have: i64 = 0;
+  let r: i64 = 1;
+  while (have < 4096) && (r > 0) {
+    r = au_src_read(kind, h, have, 4096 - have);
+    if r > 0 { have = have + r; }
+  }
+  if (have < 44) || !au_tag(0, 82 as u32, 73 as u32, 70 as u32, 70 as u32) || !au_tag(8, 87 as u32, 65 as u32, 86 as u32, 69 as u32) {
+    let _ = au_src_close(kind, h);
+    return uart_puts("audio: not a WAV file (RIFF/WAVE)\n");
+  }
+  let pos: i64 = 12;
+  let fmt_ok: bool = false;
+  let chans: i64 = 0;
+  let rate: i64 = 0;
+  let bits: i64 = 0;
+  let data_off: i64 = 0 - 1;
+  let data_len: i64 = 0;
+  while (pos + 8 <= have) && (data_off < 0) {
+    let clen: i64 = au_le32(pos + 4);
+    if au_tag(pos, 102 as u32, 109 as u32, 116 as u32, 32 as u32) && (clen >= 16) && (pos + 8 + 16 <= have) {   // "fmt "
+      fmt_ok = au_le16(pos + 8) == 1;          // PCM
+      chans = au_le16(pos + 10);
+      rate = au_le32(pos + 12);
+      bits = au_le16(pos + 22);
+    }
+    if au_tag(pos, 100 as u32, 97 as u32, 116 as u32, 97 as u32) {                                                // "data"
+      data_off = pos + 8;
+      data_len = clen;
+    } else {
+      if (clen < 0) || (clen > 4096) { pos = have; } else { pos = pos + 8 + clen + (clen & 1); }
+    }
+  }
+  if (!fmt_ok) || (data_off < 0) || ((chans != 1) && (chans != 2)) || ((bits != 8) && (bits != 16)) || (rate < 8000) || (rate > 48000) {
+    let _ = au_src_close(kind, h);
+    return uart_puts("audio: unsupported WAV (needs PCM, 1-2 channels, 8/16-bit, 8000..48000 Hz, data in the first 4 KB)\n");
+  }
+  let o: i64 = audio_out_open(rate as u32);
+  if o != 0 { let _ = au_src_close(kind, h); return au_open_err(o); }
+  let _ = uart_puts("audio: playing ");
+  let _ = uart_put_i64(rate);
+  let _ = uart_puts(" Hz ");
+  let _ = uart_puts(if chans == 2 { "stereo " } else { "mono " });
+  let _ = uart_put_i64(bits);
+  let _ = uart_puts("-bit, ");
+  let _ = uart_put_i64(data_len);
+  let _ = uart_puts(" bytes -- press a key to stop\n");
+  let bpf: i64 = chans * (bits / 8);               // bytes per frame
+  let vol: i64 = au_vol();
+  let cur: i64 = data_off;                         // next unread byte in AU_IN
+  let left: i64 = data_len;                        // data bytes not yet consumed
+  let played: i64 = 0;
+  let going: bool = true;
+  let eof: bool = false;
+  while going && (left >= bpf) {
+    // whole frames available in AU_IN, at most 1024
+    let avail: i64 = (have - cur) / bpf;
+    if (avail == 0) && !eof {
+      // move the partial frame to the front and read more
+      let rem: i64 = have - cur;
+      let k: i64 = 0;
+      while k < rem { let _ = buf_write_byte(addr_ref(AU_IN), k as u32, buf_read_byte(addr_ref(AU_IN), (cur + k) as u32)); k = k + 1; }
+      have = rem;
+      cur = 0;
+      let rr: i64 = au_src_read(kind, h, have, 4096 - have);
+      if rr <= 0 { eof = true; } else { have = have + rr; }
+    } else if avail == 0 {
+      left = 0;                                    // the file ended early
+    } else {
+      let n0: i64 = if avail > 1024 { 1024 } else { avail };
+      let n: i64 = if (n0 * bpf) > left { left / bpf } else { n0 };
+      let k: i64 = 0;
+      while k < n {
+        let b: i64 = cur + k * bpf;
+        let l: i64 = if bits == 16 { au_le16(b) } else { ((buf_read_byte(addr_ref(AU_IN), b as u32) as i64) - 128) << 8 };
+        let ls: i64 = if (bits == 16) && (l >= 32768) { l - 65536 } else { l };
+        let rr2: i64 = if chans == 1 { ls } else { if bits == 16 { au_le16(b + 2) } else { ((buf_read_byte(addr_ref(AU_IN), (b + 1) as u32) as i64) - 128) << 8 } };
+        let rs: i64 = if (chans == 2) && (bits == 16) && (rr2 >= 32768) { rr2 - 65536 } else { rr2 };
+        let _ = au_put_s16(k * 4, (ls * vol) / 100);
+        let _ = au_put_s16(k * 4 + 2, (rs * vol) / 100);
+        k = k + 1;
+      }
+      cur = cur + n * bpf;
+      left = left - n * bpf;
+      going = au_feed(n);
+      played = played + n;
+    }
+  }
+  let _ = au_src_close(kind, h);
+  if !going { let _ = uart_puts("audio: stopped\n"); }
+  return au_finish(played);
+}
+
+fn audio_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  if cmd_end >= line_len {
+    let r: u32 = mmio_read_u32(AU_ST + 12);
+    let _ = uart_puts("audio: output PWM 3.5 mm jack, volume ");
+    let _ = uart_put_i64(au_vol());
+    let _ = uart_puts("%; last playback ");
+    let _ = uart_put_i64(mmio_read_u32(AU_ST + 4) as i64);
+    let _ = uart_puts(" frames at ");
+    let _ = uart_put_i64(r as i64);
+    let _ = uart_puts(" Hz, underruns ");
+    let _ = uart_put_i64(mmio_read_u32(AU_ST + 8) as i64);
+    let _ = uart_puts("\nusage: audio tone <hz> [ms] | audio play </bulk/name | stream> | audio vol <0..100>\n");
+    return 0;
+  }
+  let a1: i64 = cmd_end + 1;
+  let a1e: i64 = shell_find_space(line_buf, a1, line_len);
+  let a2: i64 = a1e + 1;
+  let a2e: i64 = shell_find_space(line_buf, a2, line_len);
+  let a3: i64 = a2e + 1;
+  let a3e: i64 = shell_find_space(line_buf, a3, line_len);
+  if shell_word_matches(line_buf, a1, a1e, "tone") == 1 {
+    let hz: i64 = if a1e < line_len { shell_parse_decimal(line_buf, a2, a2e) } else { 0 - 1 };
+    let ms: i64 = if a2e < line_len { shell_parse_decimal(line_buf, a3, a3e) } else { 1000 };
+    return au_tone(hz, ms);
+  }
+  if shell_word_matches(line_buf, a1, a1e, "play") == 1 {
+    if a1e >= line_len { return uart_puts("usage: audio play </bulk/name | stream path>\n"); }
+    return au_play(line_buf, a2, a2e);
+  }
+  if shell_word_matches(line_buf, a1, a1e, "vol") == 1 {
+    let v: i64 = if a1e < line_len { shell_parse_decimal(line_buf, a2, a2e) } else { 0 - 1 };
+    if (v < 0) || (v > 100) { return uart_puts("usage: audio vol <0..100>\n"); }
+    let _ = mmio_write_u32(AU_ST, (v + 1) as u32);
+    let _ = uart_puts("audio: volume ");
+    let _ = uart_put_i64(v);
+    return uart_puts("%\nok\n");
+  }
+  return uart_puts("usage: audio tone <hz> [ms] | audio play </bulk/name | stream> | audio vol <0..100>\n");
+}

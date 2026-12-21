@@ -27,7 +27,7 @@ count as defects. The kernel can always be updated over UART or WiFi.
   configured from a phone over BLE, and an access-point mode is in testing.
   The TCP/IP stack has DHCP, DNS, NTP, TLS 1.3 and SSH, plus a packet filter.
 - **Bluetooth:** a BLE host stack (GATT, pairing, bonds, HID keyboard, Nordic
-  UART) and Classic A2DP audio out.
+  UART) and Classic A2DP audio out; sound out of the 3.5 mm jack (`audio`).
 - **Other:** HDMI console and desktop, USB keyboard/mouse, GPIO with timed
   bit-banging, users and capabilities, a security log and a crash black box.
 
