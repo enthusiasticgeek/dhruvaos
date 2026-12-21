@@ -127,6 +127,11 @@ network, SSH / TLS / MQTT / NTP.
       counters: 1 timeout in 30 MB), byte-identical; kernel upload over
       WiFi verified on the new kernel. Open: TRIM on delete; resume of an
       interrupted upload; >2 TiB (SDUC + GPT) out of scope on the Pi 1.
+- [x] Audio out (2026-12-21, 18f42c6): `audio tone/play/vol`, PWM on the
+      3.5 mm jack via a DMA ring. Board: heard by the user -- left-only,
+      right-only, both tones in the right ears; 0 underruns. Open: A2DP
+      sink -> jack (needs the sink's ~24% packet loss fixed first);
+      microphone needs extra hardware (out of scope by the user's choice).
 - [x] Tier 1 boots never happened (found 2026-12-21): the dirindex snapshot
       header checksum covered its own field (buf_checksum(8, 504) = bytes
       [8, 512)), so no snapshot ever verified and every clean shutdown still
