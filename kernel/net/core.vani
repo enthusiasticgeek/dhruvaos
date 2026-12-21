@@ -318,6 +318,54 @@ fn netif_maybe_auto_answer_arp(frame: mut ref i64, frame_len: i64) -> i64 {
   return 1;
 }
 
+// 2026-12-20: answer ICMP echo requests (ping) for our address centrally,
+// like ARP above. Before this only icmp_poll answered them, and icmp_poll
+// runs only inside the shell's own `ping` command -- the background drain
+// (task_sshd -> tcp_conn_poll) dropped every non-TCP frame, so the board
+// never answered a ping on any link (found with a phone on the WiFi access
+// point: 4 ARP requests answered, every echo request silently dropped; the
+// same on the home network). The reply is built IN PLACE in the received
+// frame (swap addresses, type 8 -> 0, fresh checksums), so it shares no
+// scratch buffer with any other task's send path. The firewall has already
+// rate-limited echo requests (filter.vani FW_ICMP_RATE) before this runs.
+// Only real links call this; the internal loopback queue keeps delivering
+// echo requests to icmp_poll (its self-tests rely on that).
+// Returns 1 if the frame was an echo request for us (answered and
+// consumed), 0 otherwise (deliver it as usual).
+fn netif_maybe_auto_answer_icmp_echo(frame: mut ref i64, frame_len: i64) -> i64 {
+  if frame_len < 42 { return 0; }                                   // 14 + 20 + 8
+  if buf_read_u16_be(frame, 12) != (0x0800 as u32) { return 0; }
+  if ipv4_header_is_well_formed(frame, 14) != 1 { return 0; }       // IPv4, no options
+  if ipv4_get_protocol(frame, 14) != (1 as u32) { return 0; }
+  if icmp_get_type(frame, 34) != icmp_type_echo_request() { return 0; }
+  let my_ip: u32 = dhcp_state_get_leased_ip();
+  if my_ip == (0 as u32) { return 0; }
+  if ipv4_get_dst_ip(frame, 14) != my_ip { return 0; }              // no broadcast pings
+  let total_len: i64 = ipv4_get_total_len(frame, 14) as i64;
+  if (total_len < 28) || ((14 + total_len) > frame_len) { return 0; }
+  if ipv4_verify_checksum(frame, 14) != 1 { return 0; }
+  if icmp_verify_checksum(frame, 34, total_len - 20) != 1 { return 0; }
+  if (buf_read_byte(frame, 6 as u32) & (1 as u32)) != (0 as u32) { return 0; } // multicast source MAC
+  let src_ip: u32 = ipv4_get_src_ip(frame, 14);
+  // Ethernet: destination = the requester, source = us
+  let mi: i64 = 0;
+  while mi < 6 {
+    let _ = buf_write_byte(frame, mi as u32, buf_read_byte(frame, (6 + mi) as u32));
+    mi = mi + 1;
+  }
+  let _ = netif_get_mac(addr_ref(ref_addr(frame) + 6));
+  // ICMP: echo reply, same identifier/sequence/payload, new checksum
+  let icmp_len: i64 = total_len - 20;
+  let _ = buf_write_byte(frame, 34 as u32, icmp_type_echo_reply());
+  let _ = buf_write_byte(frame, 35 as u32, 0 as u32);
+  let _ = buf_write_u16_be(frame, 36, 0 as u32);
+  let csum: u32 = (icmp_checksum(frame, 34, icmp_len) ^ (0xFFFF as u32)) & (0xFFFF as u32);
+  let _ = buf_write_u16_be(frame, 36, csum);
+  let _ = ipv4_build_header(frame, 14, total_len, 1 as u32, my_ip, src_ip);
+  let _ = netif_send_frame(frame, 14 + total_len);
+  return 1;
+}
+
 fn netif_recv_frame_inner(out_buf: mut ref i64, max_len: i64) -> i64 {
   // 2026-11-26: WiFi backend (see netif_send_frame's matching branch).
   if wifi_ap_active() {
@@ -326,6 +374,7 @@ fn netif_recv_frame_inner(out_buf: mut ref i64, max_len: i64) -> i64 {
     if alen < 0 { return 0 - 1; }
     if filter_check_frame(out_buf, alen, 0 as u32) == (0 as u32) { return 0 - 1; }
     if netif_maybe_auto_answer_arp(out_buf, alen) == 1 { return 0 - 1; }
+    if netif_maybe_auto_answer_icmp_echo(out_buf, alen) == 1 { return 0 - 1; }
     return alen;
   }
   if wifi_link_is_up() == 1 {
@@ -337,6 +386,9 @@ fn netif_recv_frame_inner(out_buf: mut ref i64, max_len: i64) -> i64 {
       return 0 - 1;
     }
     if netif_maybe_auto_answer_arp(out_buf, wlen) == 1 {
+      return 0 - 1;
+    }
+    if netif_maybe_auto_answer_icmp_echo(out_buf, wlen) == 1 {
       return 0 - 1;
     }
     return wlen;
@@ -351,6 +403,9 @@ fn netif_recv_frame_inner(out_buf: mut ref i64, max_len: i64) -> i64 {
       return 0 - 1;
     }
     if netif_maybe_auto_answer_arp(out_buf, ulen) == 1 {
+      return 0 - 1;
+    }
+    if netif_maybe_auto_answer_icmp_echo(out_buf, ulen) == 1 {
       return 0 - 1;
     }
     return ulen;

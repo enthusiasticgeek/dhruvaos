@@ -46,11 +46,16 @@ network, SSH / TLS / MQTT / NTP.
         station link was down (netif_link_up now counts the access point)
   - [x] client test, .214 with test/ap_client_test.sh: scan, association,
         WPA2 handshake, DHCP lease 192.168.4.10, ARP replies
-  - [ ] ping: the chip does not ACK unicast frames sent to the access
-        point's address (client retries ~25x per frame, deauth reason 4);
-        station mode ACKs fine. Ruled out: RRSR, OFDM TX, RCR, MACID/BSSID.
-        Next: the vendor driver's AP register sequence, AP on the factory
-        address. `wifi reg|reg8` reads/writes chip registers live.
+  - [x] ping (2026-12-21): nothing answered ICMP echo in the background on
+        ANY link (only the shell's own `ping` command polled for it);
+        net/core.vani now answers echo requests centrally beside ARP.
+        Verified: .214 -> AP 3/3, home network 5/5, 1400-byte pings,
+        rate limit holds (20/s)
+  - [ ] ACK retries: an over-the-air capture (2026-12-20, phone client)
+        shows the chip ACKs frames to the AP address (20/146 retries); the
+        ~700-duplicate storms seen with .214 did not recur on 12-21 (11).
+        Watch for it; if it returns, sniff with a third device while .214
+        is the client. `wifi reg|reg8` reads/writes chip registers live.
   - [ ] later: power-save buffering (TIM), group key rotation
 
 **Future (documented, not started):**
