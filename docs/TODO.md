@@ -139,7 +139,12 @@ network, SSH / TLS / MQTT / NTP.
       a Tier 1 boot said "not found" (qemu_media_crypto_test); it has its own
       buffer now. New test/qemu_dharafs_tier1_test.py: clean shutdown -> Tier
       1 with every file; writes then a power cut -> not Tier 1, nothing lost;
-      Tier 1 again. Boot lines now say why Tier 1 was refused.
+      Tier 1 again. Boot lines now say why Tier 1 was refused. Third bug,
+      found that way on the board: the recovery scan put transaction-group
+      continuation blocks (no path) into the index; one empty-path entry made
+      the snapshot unloadable (ebc249f, package f2e2d7a). Board 12-21: clean
+      reboot -> "scan skipped entirely (Tier 1 fast path)", files and bulk
+      store intact.
 - [x] `dharafs_shutdown()` (2026-12-21): one call for the clean-shutdown
       checkpoint, in the DharaFS package (83bcbd1, host tests) and the kernel;
       the shell's `shutdown` and `reboot` use it.
