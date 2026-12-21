@@ -75,6 +75,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # block numbers, and kernel_main.vani's own reservation comment next to
 # rtl8188cu_fw_raw_sd_base_block. docs/HARDWARE_IN_LOOP.md §4.2.
 BOOT_PART_START_SECTOR=36864
+BOOT_PART_MB=256           # the rest of the card is the bulk-store partition
 MOUNT_POINT="/tmp/dhruva_sdcard_mount_$$"
 
 WIFI_SERIAL_DEVICE=""
@@ -165,9 +166,19 @@ for part in "${DEVICE}"?*; do
     [ -b "$part" ] && sudo umount "$part" 2>/dev/null || true
 done
 
-echo "=== Partitioning $DEVICE (MBR, one FAT32 partition starting at sector $BOOT_PART_START_SECTOR) ==="
-sudo parted --script "$DEVICE" mklabel msdos
-sudo parted --script "$DEVICE" mkpart primary fat32 "${BOOT_PART_START_SECTOR}s" 100%
+# 2026-12-21: two partitions. The FAT32 boot partition (GPU firmware,
+# config.txt, stage0 as kernel.img) needs a few MB; it is 256 MB. The rest
+# of the card is the bulk store (docs/BULK_STORE.md): MBR type 0xDA
+# ("non-file-system data"), found by the kernel at first use, formatted
+# with `bulk format`. Before this the boot partition took the whole card
+# and DharaFS's ~3.3 MB log was the only storage the board could use.
+echo "=== Partitioning $DEVICE (MBR: FAT32 boot ${BOOT_PART_MB} MB at sector $BOOT_PART_START_SECTOR, bulk store 0xDA on the rest) ==="
+BULK_PART_START_SECTOR=$((BOOT_PART_START_SECTOR + BOOT_PART_MB * 2048))
+sudo sfdisk --wipe never --wipe-partitions always "$DEVICE" <<EOF_SFDISK
+label: dos
+start=${BOOT_PART_START_SECTOR}, size=$((BOOT_PART_MB * 2048)), type=c
+start=${BULK_PART_START_SECTOR}, type=da
+EOF_SFDISK
 
 BOOT_PART="${DEVICE}1"
 if [ ! -b "$BOOT_PART" ]; then

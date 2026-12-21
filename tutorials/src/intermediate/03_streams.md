@@ -29,6 +29,6 @@ every byte.
 The format allows 16 MB, but the filesystem region is about 3.3 MB in
 total, and **replacing** a stream needs room for both versions until the
 new one commits. Plan on streams of up to about 1.5 MB. Media files of
-tens of MB or more do not fit — see the [FAQ](../faq.md).
+tens of MB or more go in the bulk store.
 
-Next: [GPIO](04_gpio.md).
+Next: [very large files: the bulk store](03b_bulk.md).

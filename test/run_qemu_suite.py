@@ -60,6 +60,7 @@ TESTS = [
     ("qemu_dharafs_sustained_write_test", [], 1.5),
     ("qemu_dstream_test", [], 2.0),
     ("qemu_flight_recorder_test", [], 1.5),
+    ("qemu_bulk_test", [], 2.5),
     ("qemu_pagetables_test", [], 1.5),
     ("qemu_console_line_test", [], 0.8),
     ("qemu_kernel_upload_resumable_test", [], 1.0),

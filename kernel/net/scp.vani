@@ -29,12 +29,33 @@ const SCP_FBUF_MAX: i64 = 20480;      // an ordinary file (dharafs_file_max_len)
 // state: +0 mode (0 off, 1 sink, 2 source) +4 phase +8 bytes left +12 stream
 // handle (-1 none) +16 line length +20 target length +24 target is a
 // directory +28 error +32 files done +36 source: 1 stream / 2 file
-// +40 source size +44 target (32) +76 file path (32) +108 line (200)
-static SCP_ST: [u8; 320];
+// +40 source size (low 32 bits; see +320) +44 target (32) +76 file path
+// (32) +108 line (200) +312 bytes left (64-bit) +320 source size (64-bit)
+// +328 1 = the current file is in the bulk store (fs/bulk.vani)
+//
+// 2026-12-21: paths under /bulk/ go to the bulk store (docs/BULK_STORE.md):
+// any size the partition holds (sizes are 64-bit here), streamed one
+// batch per call like the DharaFS streams. Elsewhere the 16 MB stream
+// limit stays.
+static SCP_ST: [u8; 336];
 static SCP_FBUF: [u8; 20480];
 fn scp_r(o: i64) -> i64 { return (mmio_read_u32(SCP_ST + o) as i32) as i64; }
 fn scp_w(o: i64, v: i64) -> i64 { return mmio_write_u32(SCP_ST + o, (v & 0xFFFFFFFF) as u32); }
 fn scp_b(o: i64) -> mut ref i64 { return addr_ref(SCP_ST + o); }
+fn scp_r64(o: i64) -> i64 { return ((mmio_read_u32(SCP_ST + o + 4) as i64) * 4294967296) + (mmio_read_u32(SCP_ST + o) as i64); }
+fn scp_w64(o: i64, v: i64) -> i64 {
+  let _ = mmio_write_u32(SCP_ST + o, (v & 0xFFFFFFFF) as u32);
+  return mmio_write_u32(SCP_ST + o + 4, (v / 4294967296) as u32);
+}
+fn scp_bulk() -> bool { return scp_r(328) == 1; }
+// the file path (+76, length pl) is "/bulk/<name>"
+fn scp_is_bulk_path(pl: i64) -> bool {
+  if pl < 7 { return false; }
+  let pre: [u8; 6] = [47 as u8, 98 as u8, 117 as u8, 108 as u8, 107 as u8, 47 as u8];
+  let i: i64 = 0;
+  while i < 6 { if buf_read_byte(scp_b(76), i as u32) != (pre[i] as u32) { return false; } i = i + 1; }
+  return true;
+}
 
 fn scp_active() -> bool { return scp_r(0) != 0; }
 
@@ -60,7 +81,11 @@ fn scp_send_err(my_mac: mut ref i64, msg: Str) -> i64 {
 fn scp_finish(my_mac: mut ref i64) -> i64 {
   if scp_r(12) >= 0 {
     let _ = scp_lock();
-    if scp_r(0) == 1 { let _ = dstream_abort(scp_r(12)); } else { let _ = dstream_close_read(scp_r(12)); }
+    if scp_bulk() {
+      if scp_r(0) == 1 { let _ = bulk_abort(scp_r(12)); } else { let _ = bulk_close_read(scp_r(12)); }
+    } else {
+      if scp_r(0) == 1 { let _ = dstream_abort(scp_r(12)); } else { let _ = dstream_close_read(scp_r(12)); }
+    }
     let _ = scp_unlock();
     let _ = scp_w(12, 0 - 1);
   }
@@ -89,6 +114,7 @@ fn scp_start(my_mac: mut ref i64, line: mut ref i64, n: i64) -> i64 {
   let _ = scp_w(16, 0);
   let _ = scp_w(28, 0);
   let _ = scp_w(32, 0);
+  let _ = scp_w(328, 0);
   let mode: i64 = 0;
   let recursive: bool = false;
   let p: i64 = shell_find_space(line, 0, n) + 1;
@@ -163,7 +189,7 @@ fn scp_sink_cfile(my_mac: mut ref i64, ll: i64) -> i64 {
   p = p + 1;
   let size: i64 = 0;
   let digits: i64 = 0;
-  while (p < ll) && (buf_read_byte(ln, p as u32) >= (48 as u32)) && (buf_read_byte(ln, p as u32) <= (57 as u32)) && (digits < 10) {
+  while (p < ll) && (buf_read_byte(ln, p as u32) >= (48 as u32)) && (buf_read_byte(ln, p as u32) <= (57 as u32)) && (digits < 12) {
     size = size * 10 + ((buf_read_byte(ln, p as u32) - (48 as u32)) as i64);
     p = p + 1;
     digits = digits + 1;
@@ -175,15 +201,21 @@ fn scp_sink_cfile(my_mac: mut ref i64, ll: i64) -> i64 {
   let bad: bool = nl <= 0;
   while k < nl { let c: u32 = buf_read_byte(ln, (no + k) as u32); if (c == (47 as u32)) || (c < (33 as u32)) || (c > (126 as u32)) { bad = true; } k = k + 1; }
   if bad { return scp_send_err(my_mac, "scp: bad file name"); }
-  if size > (16 * 1024 * 1024) { return scp_send_err(my_mac, "scp: file too large (16 MB max)"); }
   let pl: i64 = scp_path(no, nl);
-  if (pl <= 0) || (pl > 26) { return scp_send_err(my_mac, "scp: path too long (26 characters max)"); }
+  if pl <= 0 { return scp_send_err(my_mac, "scp: path too long"); }
+  let bulk: bool = scp_is_bulk_path(pl);
+  if (!bulk) && (size > (16 * 1024 * 1024)) { return scp_send_err(my_mac, "scp: file too large for DharaFS (16 MB max) -- larger files go under /bulk/"); }
+  if (!bulk) && (pl > 26) { return scp_send_err(my_mac, "scp: path too long (26 characters max)"); }
   let _ = scp_lock();
-  let h: i64 = dstream_open_write(scp_b(76), pl);
+  let h: i64 = if bulk { bulk_open_write(scp_b(82), pl - 6, size) } else { dstream_open_write(scp_b(76), pl) };
   let _ = scp_unlock();
-  if h < 0 { return scp_send_err(my_mac, if h == (0 - 2) { "scp: permission denied" } else { "scp: cannot open the file" }); }
+  if h < 0 {
+    if bulk { return scp_send_err(my_mac, if h == (0 - 2) { "scp: permission denied" } else { if h == (0 - 4) { "scp: bulk store full" } else { if h == (0 - 1) { "scp: no bulk store on this card (bulk info)" } else { if h == (0 - 3) { "scp: bad bulk file name" } else { "scp: cannot open the bulk file" } } } }); }
+    return scp_send_err(my_mac, if h == (0 - 2) { "scp: permission denied" } else { "scp: cannot open the file" });
+  }
+  let _ = scp_w(328, if bulk { 1 } else { 0 });
   let _ = scp_w(12, h);
-  let _ = scp_w(8, size);
+  let _ = scp_w64(312, size);
   let _ = scp_w(4, if size == 0 { 2 } else { 1 });
   return scp_send_byte(my_mac, 0 as u32);
 }
@@ -191,9 +223,15 @@ fn scp_sink_cfile(my_mac: mut ref i64, ll: i64) -> i64 {
 // the last byte of a file is in and its 0x00 came: commit, acknowledge
 fn scp_sink_commit(my_mac: mut ref i64) -> i64 {
   let _ = scp_lock();
-  let r: i64 = dstream_close(scp_r(12));
-  while r == 1 { r = dstream_close(scp_r(12)); }
+  let r: i64 = 0;
+  if scp_bulk() {
+    r = bulk_close(scp_r(12));
+  } else {
+    r = dstream_close(scp_r(12));
+    while r == 1 { r = dstream_close(scp_r(12)); }
+  }
   let _ = scp_unlock();
+  let _ = scp_w(328, 0);
   let _ = scp_w(12, 0 - 1);
   let _ = scp_w(4, 0);
   if r < 0 { return scp_send_err(my_mac, "scp: write failed (file system full?)"); }
@@ -206,18 +244,20 @@ fn scp_sink_input(my_mac: mut ref i64, buf: mut ref i64, n: i64) -> i64 {
   while (i < n) && (scp_r(28) == 0) && (scp_r(0) == 1) {
     let ph: i64 = scp_r(4);
     if ph == 1 {                                                             // file bytes
-      let take: i64 = if (n - i) < scp_r(8) { n - i } else { scp_r(8) };
+      let left: i64 = scp_r64(312);
+      let take: i64 = if (n - i) < left { n - i } else { left };
       let done: i64 = 0;
-      let _ = scp_lock();
       while done < take {
-        let w: i64 = dstream_write(scp_r(12), buf, i + done, take - done);
+        // one call per lock hold: a bulk write moves at most one batch
+        let _ = scp_lock();
+        let w: i64 = if scp_bulk() { bulk_write(scp_r(12), buf, i + done, take - done) } else { dstream_write(scp_r(12), buf, i + done, take - done) };
+        let _ = scp_unlock();
         if w <= 0 { done = take + 1; } else { done = done + w; }
       }
-      let _ = scp_unlock();
       if done > take { let _ = scp_send_err(my_mac, "scp: write failed (file system full?)"); return scp_finish(my_mac); }
-      let _ = scp_w(8, scp_r(8) - take);
+      let _ = scp_w64(312, left - take);
       i = i + take;
-      if scp_r(8) == 0 { let _ = scp_w(4, 2); }
+      if scp_r64(312) == 0 { let _ = scp_w(4, 2); }
     } else if ph == 2 {                                                      // the 0x00 after the bytes
       let c: u32 = buf_read_byte(buf, i as u32);
       i = i + 1;
@@ -253,9 +293,12 @@ fn scp_source_header(my_mac: mut ref i64) -> i64 {
   let i: i64 = 0;
   while i < tl { let _ = buf_write_byte(scp_b(76), i as u32, buf_read_byte(scp_b(44), i as u32)); i = i + 1; }
   let _ = scp_lock();
-  let h: i64 = dstream_open_read(scp_b(76), tl);
+  let bulk: bool = scp_is_bulk_path(tl);
+  let h: i64 = if bulk { bulk_open_read(scp_b(82), tl - 6) } else { dstream_open_read(scp_b(76), tl) };
   let size: i64 = 0;
-  if h >= 0 {
+  if bulk {
+    if h >= 0 { let _ = scp_w(12, h); let _ = scp_w(36, 3); let _ = scp_w(328, 1); size = bulk_size(h); } else { size = 0 - 1; }
+  } else if h >= 0 {
     let _ = scp_w(12, h);
     let _ = scp_w(36, 1);
     size = dstream_size(h);
@@ -266,6 +309,7 @@ fn scp_source_header(my_mac: mut ref i64) -> i64 {
   let _ = scp_unlock();
   if size < 0 { let _ = scp_send_err(my_mac, "scp: no such file or permission denied"); return scp_finish(my_mac); }
   let _ = scp_w(40, size);
+  let _ = scp_w64(320, size);
   // "C0644 <size> <basename>\n"
   let ln: mut ref i64 = scp_b(108);
   let o: i64 = 0;
@@ -290,8 +334,23 @@ fn scp_source_header(my_mac: mut ref i64) -> i64 {
 
 // source: the file's bytes, then 0x00
 fn scp_source_body(my_mac: mut ref i64) -> i64 {
-  let size: i64 = scp_r(40);
-  if scp_r(36) == 2 {
+  let size: i64 = scp_r64(320);
+  if scp_r(36) == 3 {
+    let sent: i64 = 0;
+    while sent < size {
+      let _ = scp_lock();
+      let r: i64 = bulk_read(scp_r(12), addr_ref(SCP_FBUF), 0, 4096);
+      let _ = scp_unlock();
+      if r <= 0 { let _ = scp_w(28, 1); return scp_finish(my_mac); }    // damaged data: the client sees a short file
+      if sshd_chan_send_data(my_mac, addr_ref(SCP_FBUF), 0, r) != 0 { let _ = scp_w(28, 1); return scp_finish(my_mac); }
+      sent = sent + r;
+    }
+    let _ = scp_lock();
+    let _ = bulk_close_read(scp_r(12));
+    let _ = scp_unlock();
+    let _ = scp_w(12, 0 - 1);
+    let _ = scp_w(328, 0);
+  } else if scp_r(36) == 2 {
     if sshd_chan_send_data(my_mac, addr_ref(SCP_FBUF), 0, size) != 0 { let _ = scp_w(28, 1); return scp_finish(my_mac); }
   } else {
     let sent: i64 = 0;

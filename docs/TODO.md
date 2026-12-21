@@ -104,12 +104,15 @@ network, SSH / TLS / MQTT / NTP.
       out. Development and QEMU builds keep them.
 - [x] Scheduler demo lock cycles: off on the board, on under QEMU (12-19); a
       product build compiles them out.
-- [ ] Storage capacity: DharaFS's log region is fixed at 7,599 blocks (~3.3 MB
-      of data) on any card, and streams advertise 16 MB (3 hex segment
-      digits) they can never reach. For files of tens of MB+: a bulk-data
-      store on the rest of the card (raw extents, indexed from DharaFS) and/or
-      a larger log region (boot-scan time grows with it; checkpoint keeps
-      normal boots fast). Needs a design decision.
+- [~] Storage capacity (2026-12-21, decided: a separate bulk store):
+      kernel/fs/bulk.vani + docs/BULK_STORE.md -- an MBR partition of type
+      0xDA, 32 KB write-once units with a CRC per block, catalog in DharaFS
+      (atomic commit), `/bulk/<name>` over scp, `bulk` shell command, 16 GB
+      to 2 TiB cards; flash_sd_card.sh makes the partition,
+      tools/sd_add_bulk_partition.sh adds it to old cards. QEMU test
+      test/qemu_bulk_test.py. Open: the board's card needs the partition
+      (user, card in a PC); real-HW throughput; TRIM on delete; resume of
+      an interrupted upload; >2 TiB (SDUC + GPT) out of scope on the Pi 1.
 - [ ] DharaFS package: a one-call `dharafs_shutdown()` (clean-shutdown
       checkpoint) for consumers; today they call dharafs_checkpoint_write
       with internal state.

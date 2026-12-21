@@ -4372,6 +4372,241 @@ fn shell_stream_err(r: i64) -> i64 {
   let _ = uart_puts(if r == (0 - 1) { "stream: no free stream handle\n" } else { if r == (0 - 2) { "stream: permission denied\n" } else { if r == (0 - 3) { "stream: path too long (26 bytes at most)\n" } else { if r == (0 - 4) { "stream: no buffer (FS arena)\n" } else { if r == (0 - 5) { "stream: write failed (log full?)\n" } else { if r == (0 - 6) { "stream: too large\n" } else { if r == (0 - 8) { "stream: not a stream\n" } else { if r == (0 - 9) { "stream: DAMAGED (a segment is missing or the wrong size)\n" } else { "stream: error\n" } } } } } } } });
   return 0;
 }
+// ---------------------------------------------------------------------
+// `bulk`: the bulk store (fs/bulk.vani, docs/BULK_STORE.md). 2026-12-21.
+//   bulk [info]                  partition, units in use, files
+//   bulk ls                      name, size, SHA-256, first unit
+//   bulk verify <name> [seed]    read it all: every block's CRC, the SHA-256
+//                                (and the `bulk fill` pattern with a seed)
+//   bulk rm <name>
+//   bulk format                  new store id, empty catalog (root)
+//   bulk fill <name> <bytes> [seed]   test: write a pattern file
+// The DharaFS mutex is dropped between batches (shell_fs_yield).
+// ---------------------------------------------------------------------
+static BULK_NAME: [u8; 32];
+static BULK_CHUNK: [u8; 8192];
+static BULK_SHA: [u8; 32];
+
+fn shell_bulk_err(r: i64) -> i64 {
+  let _ = uart_puts("bulk: ");
+  let _ = uart_puts(if r == (0 - 1) { (if bulk_state() == (2 as u32) { "not formatted -- run `bulk format`" } else { "no bulk store (see `bulk info`)" }) } else {
+    if r == (0 - 2) { "permission denied" } else { if r == (0 - 3) { "bad name (1-31 printable characters, no '/')" } else {
+    if r == (0 - 4) { "no space" } else { if r == (0 - 5) { "I/O error" } else { if r == (0 - 6) { "too fragmented (more than 32 extents)" } else {
+    if r == (0 - 7) { "catalog full (128 files)" } else { if r == (0 - 8) { "no memory (FS arena)" } else { if r == (0 - 9) { "DAMAGED data (a block's CRC, or a unit header, does not match)" } else {
+    if r == (0 - 10) { "wrong length" } else { if r == (0 - 11) { "busy (open elsewhere, or no free handle)" } else { if r == (0 - 12) { "file system still scanning -- try again shortly" } else {
+    if r == (0 - 13) { "no such file" } else { if r == (0 - 14) { "read-only: the catalog has an inconsistency (bulk ls shows DAMAGED entries)" } else { "error" } } } } } } } } } } } } } });
+  let _ = uart_puts("\n");
+  return 0;
+}
+
+fn shell_bulk_mb(blocks: i64) -> i64 { return blocks / 2048; }
+
+fn shell_bulk_info() -> i64 {
+  let m: i64 = bulk_mount();
+  let st: u32 = bulk_state();
+  if (st == (1 as u32)) || (st == (0 as u32)) {
+    let r: u32 = bulk_probe_reason();
+    let _ = uart_puts("bulk: no bulk partition (");
+    let _ = uart_puts(if r == (1 as u32) { "block 0 unreadable" } else { if r == (2 as u32) { "no partition table on the card" } else { if r == (3 as u32) { "no partition of type 0xDA" } else {
+      if r == (4 as u32) { "more than one partition of type 0xDA" } else { if r == (5 as u32) { "the 0xDA partition starts inside the raw area or is too small" } else {
+      if r == (6 as u32) { "the 0xDA partition overlaps another partition" } else { if r == (7 as u32) { "its last block is unreadable: larger than the card?" } else { "not probed" } } } } } } });
+    let _ = uart_puts(").\nCards flashed before 2026-12-21: tools/sd_add_bulk_partition.sh on a PC adds it. docs/BULK_STORE.md\n");
+    return 0;
+  }
+  let _ = uart_puts("bulk: partition at block ");
+  let _ = uart_put_i64(bulk_part_start());
+  let _ = uart_puts(", ");
+  let _ = uart_put_i64(bulk_part_blocks());
+  let _ = uart_puts(" blocks (");
+  let _ = uart_put_i64(shell_bulk_mb(bulk_part_blocks()));
+  let _ = uart_puts(" MB)\n");
+  if st == (2 as u32) { let _ = uart_puts("bulk: not formatted -- run `bulk format`\n"); return 0; }
+  if st == (4 as u32) { return shell_bulk_err(0 - 8); }
+  if m != 0 { return shell_bulk_err(m); }
+  let _ = uart_puts("bulk: ");
+  let _ = uart_put_i64(bulk_units_used());
+  let _ = uart_puts(" of ");
+  let _ = uart_put_i64(bulk_units_total());
+  let _ = uart_puts(" units in use (");
+  let _ = uart_put_i64(bulk_unit_bytes());
+  let _ = uart_puts(" bytes each), ");
+  let _ = uart_put_i64(bulk_files());
+  let _ = uart_puts(" files, ");
+  let _ = uart_put_i64(((bulk_units_total() - bulk_units_used()) * bulk_unit_bytes()) / 1048576);
+  let _ = uart_puts(" MB free");
+  if bulk_read_only() { let _ = uart_puts(" -- READ-ONLY (catalog inconsistency)"); }
+  let _ = uart_puts("\nbulk: units written ");
+  let _ = uart_put_i64(bulk_stat(48) as i64);
+  let _ = uart_puts(", batches read ");
+  let _ = uart_put_i64(bulk_stat(52) as i64);
+  let _ = uart_puts(", CRC/header errors ");
+  let _ = uart_put_i64(bulk_stat(56) as i64);
+  let _ = uart_puts("\n");
+  return 0;
+}
+
+fn shell_bulk_hex8(b: u32) -> i64 {
+  let hx: [u8; 16] = [48 as u8, 49 as u8, 50 as u8, 51 as u8, 52 as u8, 53 as u8, 54 as u8, 55 as u8, 56 as u8, 57 as u8, 97 as u8, 98 as u8, 99 as u8, 100 as u8, 101 as u8, 102 as u8];
+  let _ = uart_putc(hx[((b >> (4 as u32)) & (15 as u32)) as i64] as i64);
+  return uart_putc(hx[(b & (15 as u32)) as i64] as i64);
+}
+
+fn shell_bulk_ls() -> i64 {
+  let m: i64 = bulk_mount();
+  if m != 0 { return shell_bulk_err(m); }
+  let s: i64 = bulk_next(0);
+  while s >= 0 {
+    let _ = uart_puts("  ");
+    let nl: i64 = bulk_entry_name_len(s);
+    let i: i64 = 0;
+    while i < nl { let _ = uart_putc(bulk_entry_name_byte(s, i) as i64); i = i + 1; }
+    if bulk_entry_damaged(s) {
+      let _ = uart_puts("  DAMAGED catalog entry (bulk rm removes it)\n");
+    } else {
+      let _ = uart_puts("  ");
+      let _ = uart_put_i64(bulk_entry_len(s));
+      let _ = uart_puts("  ");
+      let j: i64 = 0;
+      while j < 32 { let _ = shell_bulk_hex8(bulk_entry_sha_byte(s, j)); j = j + 1; }
+      let _ = uart_puts("  units ");
+      let _ = uart_put_i64(bk_rd(bulk_entry_addr(s) + BKE_EXT) as i64);
+      let _ = uart_puts(" extents ");
+      let _ = uart_put_i64(bulk_entry_extents(s));
+      let _ = uart_puts(" uid ");
+      let _ = uart_put_i64(bulk_entry_uid(s) as i64);
+      let _ = uart_puts("\n");
+    }
+    s = bulk_next(s + 1);
+  }
+  let _ = uart_puts("bulk: ");
+  let _ = uart_put_i64(bulk_files());
+  let _ = uart_puts(" files, ");
+  let _ = uart_put_i64(((bulk_units_total() - bulk_units_used()) * bulk_unit_bytes()) / 1048576);
+  let _ = uart_puts(" MB free\n");
+  return 0;
+}
+
+fn shell_cmd_bulk(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  if cmd_end >= line_len { return shell_bulk_info(); }
+  let a1: i64 = cmd_end + 1;
+  let a1e: i64 = shell_find_space(line_buf, a1, line_len);
+  let a2: i64 = a1e + 1;
+  let a2e: i64 = shell_find_space(line_buf, a2, line_len);
+  let a3: i64 = a2e + 1;
+  let a3e: i64 = shell_find_space(line_buf, a3, line_len);
+  let a4: i64 = a3e + 1;
+  let a4e: i64 = shell_find_space(line_buf, a4, line_len);
+  if shell_word_matches(line_buf, a1, a1e, "info") == 1 { return shell_bulk_info(); }
+  if shell_word_matches(line_buf, a1, a1e, "ls") == 1 { return shell_bulk_ls(); }
+  if shell_word_matches(line_buf, a1, a1e, "format") == 1 {
+    let r: i64 = bulk_format();
+    if r != 0 { return shell_bulk_err(r); }
+    let _ = uart_puts("bulk: formatted: ");
+    let _ = uart_put_i64(bulk_units_total());
+    let _ = uart_puts(" units, ");
+    let _ = uart_put_i64((bulk_units_total() * bulk_unit_bytes()) / 1048576);
+    let _ = uart_puts(" MB\nok\n");
+    return 0;
+  }
+  if a1e >= line_len {
+    let _ = uart_puts("usage: bulk [info] | bulk ls | bulk verify <name> [seed] | bulk rm <name> | bulk format | bulk fill <name> <bytes> [seed]\n");
+    return 0;
+  }
+  let nb: mut ref i64 = addr_ref(BULK_NAME);
+  let nl: i64 = a2e - a2;
+  if (nl <= 0) || (nl > 31) { return shell_bulk_err(0 - 3); }
+  let _ = shell_copy_range(line_buf, a2, a2e, nb);
+  let chunk: mut ref i64 = addr_ref(BULK_CHUNK);
+  if shell_word_matches(line_buf, a1, a1e, "rm") == 1 {
+    let r: i64 = bulk_remove(nb, nl);
+    if r != 0 { return shell_bulk_err(r); }
+    let _ = uart_puts("ok\n");
+    return 0;
+  }
+  if shell_word_matches(line_buf, a1, a1e, "fill") == 1 {
+    if CONFIG_TEST_CMDS == 0 { let _ = uart_puts("not available in this build (product profile)\n"); return 0; }
+    let total: i64 = if a2e < line_len { shell_parse_decimal(line_buf, a3, a3e) } else { 0 - 1 };
+    let seed: u32 = if a3e < line_len { shell_parse_decimal(line_buf, a4, a4e) as u32 } else { 0 as u32 };
+    if total < 0 { let _ = uart_puts("usage: bulk fill <name> <bytes> [seed]\n"); return 0; }
+    let h: i64 = bulk_open_write(nb, nl, total);
+    if h < 0 { return shell_bulk_err(h); }
+    let done: i64 = 0;
+    while done < total {
+      let n: i64 = if (total - done) < 8192 { total - done } else { 8192 };
+      let i: i64 = 0;
+      while i < n { let _ = buf_write_byte(chunk, i as u32, stream_pattern((done + i) as u32, seed)); i = i + 1; }
+      let off: i64 = 0;
+      while off < n {
+        let t: i64 = bulk_write(h, chunk, off, n - off);
+        if t < 0 { let _ = bulk_abort(h); return shell_bulk_err(t); }
+        off = off + t;
+        let _ = shell_fs_yield();
+      }
+      done = done + n;
+    }
+    let c: i64 = bulk_close(h);
+    if c != 0 { return shell_bulk_err(c); }
+    let _ = uart_puts("bulk: wrote ");
+    let _ = uart_put_i64(total);
+    let _ = uart_puts(" bytes (committed)\nok\n");
+    return 0;
+  }
+  if shell_word_matches(line_buf, a1, a1e, "verify") == 1 {
+    let check: bool = a2e < line_len;
+    let seed: u32 = if check { shell_parse_decimal(line_buf, a3, a3e) as u32 } else { 0 as u32 };
+    let h: i64 = bulk_open_read(nb, nl);
+    if h < 0 { return shell_bulk_err(h); }
+    let size: i64 = bulk_size(h);
+    let ctx: Sha256Ctx = sha256_init();
+    let got: i64 = 0;
+    let bad: i64 = 0 - 1;
+    let err: i64 = 0;
+    let more: bool = true;
+    while more {
+      let n: i64 = bulk_read(h, chunk, 0, 8192);
+      if n < 0 { err = n; more = false; }
+      if n == 0 { more = false; }
+      if n > 0 {
+        ctx = sha256_update_heap_off(ctx, chunk, 0, n);
+        if check && (bad < 0) {
+          let i: i64 = 0;
+          while i < n {
+            if (bad < 0) && (buf_read_byte(chunk, i as u32) != stream_pattern((got + i) as u32, seed)) { bad = got + i; }
+            i = i + 1;
+          }
+        }
+        got = got + n;
+      }
+      let _ = shell_fs_yield();
+    }
+    let _ = bulk_sha(h, addr_ref(BULK_SHA));
+    let _ = bulk_close_read(h);
+    let _ = uart_puts("bulk: ");
+    let ni: i64 = 0;
+    while ni < nl { let _ = uart_putc(buf_read_byte(nb, ni as u32) as i64); ni = ni + 1; }
+    let _ = uart_puts(" ");
+    let _ = uart_put_i64(got);
+    let _ = uart_puts(" of ");
+    let _ = uart_put_i64(size);
+    let _ = uart_puts(" bytes");
+    if err != 0 {
+      let _ = uart_puts(" -- stopped: ");
+      return shell_bulk_err(err);
+    }
+    let digest: [u8; 32] = sha256_finalize(ref ctx);
+    let same: bool = true;
+    let j: i64 = 0;
+    while j < 32 { if (digest[j] as u32) != buf_read_byte(addr_ref(BULK_SHA), j as u32) { same = false; } j = j + 1; }
+    let _ = uart_puts(", CRC ok, ");
+    let _ = uart_puts(if same { "SHA-256 ok" } else { "SHA-256 MISMATCH" });
+    if check { let _ = uart_puts(if bad < 0 { ", pattern ok" } else { ", pattern MISMATCH at " }); if bad >= 0 { let _ = uart_put_i64(bad); } }
+    let _ = uart_puts("\n");
+    return 0;
+  }
+  let _ = uart_puts("usage: bulk [info] | bulk ls | bulk verify <name> [seed] | bulk rm <name> | bulk format | bulk fill <name> <bytes> [seed]\n");
+  return 0;
+}
+
 fn shell_cmd_stream(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   if cmd_end >= line_len { return ds_print_counts(); }
   let a1: i64 = cmd_end + 1;
@@ -4706,6 +4941,9 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
   }
   if shell_cmd_is(line_buf, cmd_end, "stream") {
     return shell_cmd_stream(line_buf, cmd_end, line_len);
+  }
+  if shell_cmd_is(line_buf, cmd_end, "bulk") {
+    return shell_cmd_bulk(line_buf, cmd_end, line_len);
   }
   if shell_cmd_is(line_buf, cmd_end, "pmem") {
     return shell_cmd_pmem(line_buf, cmd_end, line_len);

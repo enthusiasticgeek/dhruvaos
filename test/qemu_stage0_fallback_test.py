@@ -16,6 +16,7 @@ import os
 import select
 import subprocess
 import sys
+import shutil
 import tempfile
 import time
 
@@ -67,8 +68,17 @@ def boot(stage0, img, secs):
 
 
 def main():
-    stage0, kernel = sys.argv[1], sys.argv[2]
+    # 2026-12-21: the temp dir (two 11-16 MB card images) was never removed:
+    # 148 runs had left 1.4 GB in /tmp (a RAM disk here) and filled it.
     tmp = tempfile.mkdtemp(prefix="s0fb_")
+    try:
+        return run(tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def run(tmp):
+    stage0, kernel = sys.argv[1], sys.argv[2]
     results = []
 
     img = os.path.join(tmp, "fb.img")

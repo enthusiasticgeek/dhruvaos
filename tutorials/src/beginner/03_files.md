@@ -88,7 +88,8 @@ versions; garbage collection reclaims them in the background.
 - One file: **20 KB**. Bigger data goes in a *stream*
   ([Large files](../intermediate/03_streams.md)).
 - The whole filesystem: about **3.3 MB** of data, whatever the card size.
-  It is meant for configuration, logs, keys and small data, not media —
-  see the [FAQ](../faq.md).
+  It is meant for configuration, logs, keys and small data. Media and
+  other large files go in the
+  [bulk store](../intermediate/03b_bulk.md).
 
 Next: [users and permissions](04_users_permissions.md).

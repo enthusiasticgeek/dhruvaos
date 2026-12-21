@@ -42,10 +42,12 @@ pc$ scp -O sensor.csv root@192.168.1.239:/data/sensor.csv     # upload
 pc$ scp -O root@192.168.1.239:/data/sensor.csv copy.csv       # download
 ```
 
-Uploads are stored as **streams** (any size up to the space available),
-written 4 KB at a time and replaced atomically when the last byte is in.
-Downloads read a stream, or an ordinary file of up to 20 KB. Paths for
-uploads are limited to 26 characters. Directories (`-r`) are not
+Uploads are stored in DharaFS as **streams**: up to 16 MB, written 4 KB at
+a time, and replaced atomically when the last byte is in. Downloads read a
+stream, or an ordinary file of up to 20 KB. Paths for uploads are limited
+to 26 characters. A path under `/bulk/` goes to the
+[bulk store](03b_bulk.md) instead, for files of any size up to the size of
+its partition. Directories (`-r`) are not
 supported, nor the SFTP protocol (`scp` without `-O`).
 
 File permissions apply exactly as for the logged-in user.

@@ -1,0 +1,993 @@
+// kernel/fs/bulk.vani -- the bulk store: files of megabytes to hundreds of
+// gigabytes in their own partition, catalogued in DharaFS (2026-12-21).
+// Design, format and power-loss argument: docs/BULK_STORE.md.
+//
+//   partition (MBR type 0xDA), 512-byte blocks:
+//     blocks 0, 1   superblock copies
+//     unit u >= 1   [64u, 64u+64): header block, then 63 data blocks
+//   catalog: DharaFS files /.bulk/c0 .. /.bulk/c15, 8 entries each
+//
+// A unit is written once and never rewritten; a file is committed by one
+// catalog-file write (atomic in DharaFS) after its last unit header; free
+// space is "every unit minus the committed extents", rebuilt at mount.
+//
+// Callers hold the DharaFS mutex for each call (the SD driver and DharaFS
+// both need it) and may release it between calls, as with fs/dstream.vani.
+// bulk_write / bulk_read move at most one batch (16 data blocks + one
+// header block) per call.
+//
+// Errors (negative returns): -1 no store / not mounted, -2 permission
+// denied, -3 bad name, -4 no space, -5 I/O error, -6 too fragmented,
+// -7 catalog full, -8 no memory, -9 damaged data, -10 wrong length,
+// -11 busy, -12 file system still scanning, -13 no such file,
+// -14 read-only (catalog inconsistency).
+
+const BK_UNIT_BLOCKS: i64 = 64;
+const BK_UDATA_BLOCKS: i64 = 63;
+const BK_UDATA: i64 = 32256;           // data bytes per unit
+const BK_FILES: i64 = 128;
+const BK_CATS: i64 = 16;
+const BK_PER_CAT: i64 = 8;
+const BK_E: i64 = 368;                 // catalog entry
+const BK_EXT_MAX: i64 = 32;            // extents per file
+const BK_EXT_CAP: i64 = 4160;          // used-extent table (128 x 32 + reservations)
+const BK_CAT_LEN: i64 = 2980;          // 32 header + 8 x 368 + CRC32
+const BK_H_MAX: i64 = 2;               // open handles
+const BK_HS: i64 = 9344;               // handle size
+const BK_BATCH: i64 = 16;
+const BK_MAGIC_SB: u32 = 0x534B4244;   // "DBKS"
+const BK_MAGIC_U: u32 = 0x554B4244;    // "DBKU"
+const BK_MAGIC_C: u32 = 0x434B4244;    // "DBKC"
+const BK_PART_TYPE: u32 = 0xDA;
+const BK_CAT_MODE: u32 = 0x180;        // 0600, root
+
+// arena layout (one allocation at first mount)
+const BKA_CAT: i64 = 0;                          // 128 x 368
+const BKA_EXT: i64 = 47104;                      // 4160 x 8
+const BKA_CBUF: i64 = 80384;                     // catalog file scratch (2984)
+const BKA_BACKUP: i64 = 83368;                   // one entry backup (368)
+const BKA_H: i64 = 83736;                        // handles, 2 x 9344
+const BKA_SIZE: i64 = 102424;
+
+// entry fields
+const BKE_STATE: i64 = 0;              // 0 free, 1 committed, 2 reserved (RAM only), 3 damaged
+const BKE_NLEN: i64 = 4;
+const BKE_NAME: i64 = 8;               // 32
+const BKE_UID: i64 = 40;
+const BKE_GID: i64 = 44;
+const BKE_MODE: i64 = 48;
+const BKE_FID: i64 = 52;               // 8
+const BKE_LEN: i64 = 60;               // 8
+const BKE_NEXT: i64 = 68;
+const BKE_MTIME: i64 = 72;
+const BKE_SHA: i64 = 76;               // 32
+const BKE_EXT: i64 = 108;              // 32 x (start, count)
+
+// handle fields
+const BKH_MODE: i64 = 0;               // 0 free, 1 write, 2 read
+const BKH_OWNER: i64 = 4;
+const BKH_SLOT: i64 = 8;
+const BKH_REPLACE: i64 = 12;
+const BKH_SIZE: i64 = 16;              // 8
+const BKH_POS: i64 = 24;               // 8
+const BKH_K: i64 = 32;                 // file unit index being written
+const BKH_PHYS: i64 = 36;              // its physical unit
+const BKH_D: i64 = 40;                 // data block within the unit (write: next to fill)
+const BKH_BN: i64 = 44;                // write: blocks staged; read: blocks buffered
+const BKH_FILL: i64 = 48;              // write: bytes in the current block
+const BKH_HDRK: i64 = 52;              // read: unit whose header is loaded (-1 none)
+const BKH_BUFK: i64 = 56;              // read: unit of the buffered blocks (-1 none)
+const BKH_BUFD: i64 = 60;              // read: first buffered data block
+const BKH_ENT: i64 = 128;              // 368: the entry being written / read
+const BKH_SHA: i64 = 496;              // 112: serialized SHA-256 context
+const BKH_HDR: i64 = 640;              // 512: unit header
+const BKH_STAGE: i64 = 1152;           // 8192: batch buffer
+
+// state: +0 state (0 unprobed, 1 no partition, 2 unformatted, 3 mounted,
+// 4 no memory) +4 arena +8 partition start +12 partition blocks +16 units
+// +20 store id (8) +28 units in use +32 extents in use +36 read-only
+// +40 probe reason +44 files +48 units written +52 units read +56 CRC errors
+static BK_ST: [u8; 64];
+static BK_CGEN: [u8; 64];              // catalog file generations
+static BK_BLK: [u8; 512];              // MBR / superblock scratch
+static BK_PATH: [u8; 16];              // "/.bulk/cNN"
+
+fn bk_r(o: i64) -> u32 { return mmio_read_u32(BK_ST + o); }
+fn bk_w(o: i64, v: u32) -> i64 { return mmio_write_u32(BK_ST + o, v); }
+fn bk_inc(o: i64) -> i64 { return bk_w(o, wrapping_add(bk_r(o), 1 as u32)); }
+fn bk_a() -> i64 { return bk_r(4) as i64; }
+fn bk_ent(slot: i64) -> i64 { return bk_a() + BKA_CAT + slot * BK_E; }
+fn bk_h(h: i64) -> i64 { return bk_a() + BKA_H + h * BK_HS; }
+fn bk_rd(a: i64) -> u32 { return mmio_read_u32(a); }
+fn bk_wr(a: i64, v: u32) -> i64 { return mmio_write_u32(a, v); }
+fn bk_rd64(a: i64) -> i64 { return ((bk_rd(a + 4) as i64) * 4294967296) + (bk_rd(a) as i64); }
+fn bk_wr64(a: i64, v: i64) -> i64 {
+  let _ = bk_wr(a, (v & 0xFFFFFFFF) as u32);
+  return bk_wr(a + 4, (v / 4294967296) as u32);
+}
+fn bk_zero(a: i64, n: i64) -> i64 {
+  let i: i64 = 0;
+  while i < n { let _ = bk_wr(a + i, 0 as u32); i = i + 4; }
+  return 0;
+}
+fn bk_copy(d: i64, s: i64, n: i64) -> i64 { return rt_copy(d as u32, s as u32, n as u32); }
+
+fn bulk_state() -> u32 { return bk_r(0); }
+fn bulk_stat(o: i64) -> u32 { return bk_r(o); }
+
+// CRC32 of n bytes at address a
+fn bk_crc(a: i64, n: i64) -> u32 {
+  let crc: u32 = 0xFFFFFFFF as u32;
+  let i: i64 = 0;
+  while i < n {
+    crc = crc32_byte(crc, mmio_read_u8(a + i) as u32);
+    i = i + 1;
+  }
+  return crc ^ (0xFFFFFFFF as u32);
+}
+
+// little-endian u32 at any alignment (MBR fields are 2-aligned)
+fn bk_le32(a: i64) -> u32 {
+  return (mmio_read_u8(a) as u32) | ((mmio_read_u8(a + 1) as u32) << (8 as u32)) | ((mmio_read_u8(a + 2) as u32) << (16 as u32)) | ((mmio_read_u8(a + 3) as u32) << (24 as u32));
+}
+
+fn bk_abs(pblock: i64) -> i64 { return (bk_r(8) as i64) + pblock; }
+fn bk_unit_base(u: i64) -> i64 { return bk_abs(u * BK_UNIT_BLOCKS); }
+fn bk_units_for(len: i64) -> i64 { return (len + BK_UDATA - 1) / BK_UDATA; }
+
+// ---------------------------------------------------------------------
+// Partition discovery and the superblock
+// ---------------------------------------------------------------------
+
+// Reads the MBR; sets +8/+12/+16 and returns 1 when exactly one valid 0xDA
+// partition exists, else 0 with the reason in +40.
+fn bk_probe_partition() -> i64 {
+  let b: i64 = BK_BLK;
+  if blockdev_read(0, addr_ref(b)) != 0 { let _ = bk_w(40, 1 as u32); return 0; }
+  if ((mmio_read_u8(b + 510) as u32) != (0x55 as u32)) || ((mmio_read_u8(b + 511) as u32) != (0xAA as u32)) { let _ = bk_w(40, 2 as u32); return 0; }
+  let found: i64 = 0;
+  let start: i64 = 0;
+  let cnt: i64 = 0;
+  let i: i64 = 0;
+  while i < 4 {
+    let e: i64 = b + 446 + i * 16;
+    if (mmio_read_u8(e + 4) as u32) == BK_PART_TYPE {
+      found = found + 1;
+      start = bk_le32(e + 8) as i64;
+      cnt = bk_le32(e + 12) as i64;
+    }
+    i = i + 1;
+  }
+  if found != 1 { let _ = bk_w(40, if found == 0 { 3 as u32 } else { 4 as u32 }); return 0; }
+  if (start < SDL_FIRST_PARTITION_BASE) || (cnt < 2 * BK_UNIT_BLOCKS) { let _ = bk_w(40, 5 as u32); return 0; }
+  // no overlap with any other partition
+  i = 0;
+  while i < 4 {
+    let e: i64 = b + 446 + i * 16;
+    let t: u32 = mmio_read_u8(e + 4) as u32;
+    if (t != (0 as u32)) && (t != BK_PART_TYPE) {
+      let os: i64 = bk_le32(e + 8) as i64;
+      let oc: i64 = bk_le32(e + 12) as i64;
+      if (os < start + cnt) && (start < os + oc) { let _ = bk_w(40, 6 as u32); return 0; }
+    }
+    i = i + 1;
+  }
+  // the last block must exist (a partition larger than the card fails here)
+  if blockdev_read(start + cnt - 1, addr_ref(b)) != 0 { let _ = bk_w(40, 7 as u32); return 0; }
+  let _ = bk_w(8, start as u32);
+  let _ = bk_w(12, cnt as u32);
+  let _ = bk_w(16, (cnt / BK_UNIT_BLOCKS) as u32);
+  return 1;
+}
+
+fn bk_sb_valid(b: i64) -> bool {
+  if bk_rd(b) != BK_MAGIC_SB { return false; }
+  if bk_crc(b, 508) != bk_rd(b + 508) { return false; }
+  return (bk_rd(b + 4) == (1 as u32)) && (bk_rd(b + 8) == (BK_UNIT_BLOCKS as u32)) && (bk_rd(b + 12) == bk_r(16)) && (bk_rd(b + 16) == bk_r(8)) && (bk_rd(b + 20) == bk_r(12));
+}
+
+// 1 when a superblock copy is valid (store id into +20)
+fn bk_read_superblock() -> i64 {
+  let b: i64 = BK_BLK;
+  let c: i64 = 0;
+  while c < 2 {
+    if (blockdev_read(bk_abs(c), addr_ref(b)) == 0) && bk_sb_valid(b) {
+      let _ = bk_w(20, bk_rd(b + 24));
+      let _ = bk_w(24, bk_rd(b + 28));
+      return 1;
+    }
+    c = c + 1;
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------------
+// The used-extent table: sorted by start, no overlaps
+// ---------------------------------------------------------------------
+
+fn bk_x(i: i64) -> i64 { return bk_a() + BKA_EXT + i * 8; }
+fn bk_xn() -> i64 { return bk_r(32) as i64; }
+
+// first index whose start is >= u
+fn bk_x_lower(u: i64) -> i64 {
+  let lo: i64 = 0;
+  let hi: i64 = bk_xn();
+  while lo < hi {
+    let mid: i64 = (lo + hi) / 2;
+    if (bk_rd(bk_x(mid)) as i64) < u { lo = mid + 1; } else { hi = mid; }
+  }
+  return lo;
+}
+
+// 0, or -1 when it overlaps / the table is full
+fn bk_x_insert(start: i64, cnt: i64) -> i64 {
+  let n: i64 = bk_xn();
+  if n >= BK_EXT_CAP { return 0 - 1; }
+  let p: i64 = bk_x_lower(start);
+  if p > 0 {
+    let pe: i64 = (bk_rd(bk_x(p - 1)) as i64) + (bk_rd(bk_x(p - 1) + 4) as i64);
+    if pe > start { return 0 - 1; }
+  }
+  if (p < n) && ((bk_rd(bk_x(p)) as i64) < start + cnt) { return 0 - 1; }
+  let i: i64 = n;
+  while i > p {
+    let _ = bk_wr(bk_x(i), bk_rd(bk_x(i - 1)));
+    let _ = bk_wr(bk_x(i) + 4, bk_rd(bk_x(i - 1) + 4));
+    i = i - 1;
+  }
+  let _ = bk_wr(bk_x(p), start as u32);
+  let _ = bk_wr(bk_x(p) + 4, cnt as u32);
+  let _ = bk_w(32, (n + 1) as u32);
+  return bk_w(28, wrapping_add(bk_r(28), cnt as u32));
+}
+
+fn bk_x_remove(start: i64, cnt: i64) -> i64 {
+  let n: i64 = bk_xn();
+  let p: i64 = bk_x_lower(start);
+  if (p >= n) || ((bk_rd(bk_x(p)) as i64) != start) || ((bk_rd(bk_x(p) + 4) as i64) != cnt) { return 0 - 1; }
+  let i: i64 = p;
+  while i + 1 < n {
+    let _ = bk_wr(bk_x(i), bk_rd(bk_x(i + 1)));
+    let _ = bk_wr(bk_x(i) + 4, bk_rd(bk_x(i + 1) + 4));
+    i = i + 1;
+  }
+  let _ = bk_w(32, (n - 1) as u32);
+  return bk_w(28, wrapping_sub(bk_r(28), cnt as u32));
+}
+
+// remove the first `upto` extents of an entry from the table
+fn bk_x_remove_entry(ent: i64, upto: i64) -> i64 {
+  let i: i64 = 0;
+  while i < upto {
+    let _ = bk_x_remove(bk_rd(ent + BKE_EXT + i * 8) as i64, bk_rd(ent + BKE_EXT + i * 8 + 4) as i64);
+    i = i + 1;
+  }
+  return 0;
+}
+
+// Reserve nunits for the entry at ent (its extent list is filled): best fit
+// when one free run holds them all, else the largest runs first.
+fn bk_alloc(ent: i64, nunits: i64) -> i64 {
+  let _ = bk_wr(ent + BKE_NEXT, 0 as u32);
+  let units: i64 = bk_r(16) as i64;
+  if nunits > (units - 1) - (bk_r(28) as i64) { return 0 - 4; }
+  let remaining: i64 = nunits;
+  let got: i64 = 0;
+  while remaining > 0 {
+    if (got >= BK_EXT_MAX) || (bk_xn() >= BK_EXT_CAP) { let _ = bk_x_remove_entry(ent, got); return 0 - 6; }
+    let bf_s: i64 = 0 - 1;
+    let bf_l: i64 = 0;
+    let lg_s: i64 = 0 - 1;
+    let lg_l: i64 = 0;
+    let prev_end: i64 = 1;
+    let n: i64 = bk_xn();
+    let i: i64 = 0;
+    while i <= n {
+      let ge: i64 = if i < n { bk_rd(bk_x(i)) as i64 } else { units };
+      if ge > prev_end {
+        let l: i64 = ge - prev_end;
+        if (l >= remaining) && ((bf_s < 0) || (l < bf_l)) { bf_s = prev_end; bf_l = l; }
+        if l > lg_l { lg_s = prev_end; lg_l = l; }
+      }
+      if i < n { prev_end = (bk_rd(bk_x(i)) as i64) + (bk_rd(bk_x(i) + 4) as i64); }
+      i = i + 1;
+    }
+    let s: i64 = if bf_s >= 0 { bf_s } else { lg_s };
+    let l: i64 = if bf_s >= 0 { remaining } else { lg_l };
+    if (s < 0) || (l <= 0) { let _ = bk_x_remove_entry(ent, got); return 0 - 4; }
+    if bk_x_insert(s, l) != 0 { let _ = bk_x_remove_entry(ent, got); return 0 - 6; }
+    let _ = bk_wr(ent + BKE_EXT + got * 8, s as u32);
+    let _ = bk_wr(ent + BKE_EXT + got * 8 + 4, l as u32);
+    got = got + 1;
+    let _ = bk_wr(ent + BKE_NEXT, got as u32);
+    remaining = remaining - l;
+  }
+  return 0;
+}
+
+// physical unit of file unit k, or -1
+fn bk_phys_unit(ent: i64, k: i64) -> i64 {
+  let n: i64 = bk_rd(ent + BKE_NEXT) as i64;
+  let base: i64 = 0;
+  let i: i64 = 0;
+  while (i < n) && (i < BK_EXT_MAX) {
+    let s: i64 = bk_rd(ent + BKE_EXT + i * 8) as i64;
+    let c: i64 = bk_rd(ent + BKE_EXT + i * 8 + 4) as i64;
+    if k < base + c { return s + (k - base); }
+    base = base + c;
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+// ---------------------------------------------------------------------
+// The catalog
+// ---------------------------------------------------------------------
+
+fn bk_cat_path(c: i64) -> i64 {
+  let p: i64 = BK_PATH;
+  let s: [u8; 8] = [47 as u8, 46 as u8, 98 as u8, 117 as u8, 108 as u8, 107 as u8, 47 as u8, 99 as u8];   // "/.bulk/c"
+  let i: i64 = 0;
+  while i < 8 { let _ = mmio_write_u8(p + i, s[i]); i = i + 1; }
+  if c < 10 {
+    let _ = mmio_write_u8(p + 8, (48 + c) as u8);
+    return 9;
+  }
+  let _ = mmio_write_u8(p + 8, 49 as u8);
+  let _ = mmio_write_u8(p + 9, (48 + (c - 10)) as u8);
+  return 10;
+}
+
+// a loaded committed entry is sane: name, extents inside the store, the
+// extent units exactly the length's
+fn bk_entry_sane(ent: i64) -> bool {
+  let nl: i64 = bk_rd(ent + BKE_NLEN) as i64;
+  if (nl < 1) || (nl > 31) { return false; }
+  let ne: i64 = bk_rd(ent + BKE_NEXT) as i64;
+  if (ne < 0) || (ne > BK_EXT_MAX) { return false; }
+  let len: i64 = bk_rd64(ent + BKE_LEN);
+  if len < 0 { return false; }
+  let units: i64 = bk_r(16) as i64;
+  let sum: i64 = 0;
+  let i: i64 = 0;
+  while i < ne {
+    let s: i64 = bk_rd(ent + BKE_EXT + i * 8) as i64;
+    let c: i64 = bk_rd(ent + BKE_EXT + i * 8 + 4) as i64;
+    if (s < 1) || (c < 1) || (s + c > units) { return false; }
+    sum = sum + c;
+    i = i + 1;
+  }
+  return sum == bk_units_for(len);
+}
+
+// load catalog file c into the cache and the extent table
+fn bk_cat_load(c: i64) -> i64 {
+  let cb: i64 = bk_a() + BKA_CBUF;
+  let pl: i64 = bk_cat_path(c);
+  let n: i64 = dharafs_read_raw_cap(addr_ref(BK_PATH), pl, addr_ref(cb), BK_CAT_LEN);
+  let ok: bool = (n == BK_CAT_LEN) && (bk_rd(cb) == BK_MAGIC_C) && (bk_rd(cb + 4) == (1 as u32));
+  ok = ok && (bk_crc(cb, BK_CAT_LEN - 4) == bk_rd(cb + BK_CAT_LEN - 4));
+  ok = ok && (bk_rd(cb + 8) == bk_r(20)) && (bk_rd(cb + 12) == bk_r(24)) && (bk_rd(cb + 16) == (c as u32));
+  let _ = bk_wr(BK_CGEN + c * 4, if ok { bk_rd(cb + 20) } else { 0 as u32 });
+  let s: i64 = 0;
+  while s < BK_PER_CAT {
+    let ent: i64 = bk_ent(c * BK_PER_CAT + s);
+    if ok { let _ = bk_copy(ent, cb + 32 + s * BK_E, BK_E); } else { let _ = bk_zero(ent, BK_E); }
+    let st: u32 = bk_rd(ent + BKE_STATE);
+    if st == (1 as u32) {
+      if !bk_entry_sane(ent) {
+        let _ = bk_wr(ent + BKE_STATE, 3 as u32);
+        let _ = bk_w(36, 1 as u32);
+      } else {
+        let ne: i64 = bk_rd(ent + BKE_NEXT) as i64;
+        let i: i64 = 0;
+        let bad: bool = false;
+        while (i < ne) && !bad {
+          if bk_x_insert(bk_rd(ent + BKE_EXT + i * 8) as i64, bk_rd(ent + BKE_EXT + i * 8 + 4) as i64) != 0 { bad = true; } else { i = i + 1; }
+        }
+        if bad {
+          // two files claim the same units: keep the first, refuse writes
+          let _ = bk_x_remove_entry(ent, i);
+          let _ = bk_wr(ent + BKE_STATE, 3 as u32);
+          let _ = bk_w(36, 1 as u32);
+        } else {
+          let _ = bk_inc(44);
+        }
+      }
+    } else if st != (3 as u32) {
+      let _ = bk_zero(ent, BK_E);
+    }
+    s = s + 1;
+  }
+  return 0;
+}
+
+// write catalog file c from the cache (reserved entries are written free)
+fn bk_cat_commit(c: i64) -> i64 {
+  let cb: i64 = bk_a() + BKA_CBUF;
+  let _ = bk_zero(cb, BK_CAT_LEN + 4);
+  let gen: u32 = wrapping_add(bk_rd(BK_CGEN + c * 4), 1 as u32);
+  let _ = bk_wr(cb, BK_MAGIC_C);
+  let _ = bk_wr(cb + 4, 1 as u32);
+  let _ = bk_wr(cb + 8, bk_r(20));
+  let _ = bk_wr(cb + 12, bk_r(24));
+  let _ = bk_wr(cb + 16, c as u32);
+  let _ = bk_wr(cb + 20, gen);
+  let s: i64 = 0;
+  while s < BK_PER_CAT {
+    let ent: i64 = bk_ent(c * BK_PER_CAT + s);
+    let st: u32 = bk_rd(ent + BKE_STATE);
+    if (st == (1 as u32)) || (st == (3 as u32)) { let _ = bk_copy(cb + 32 + s * BK_E, ent, BK_E); }
+    s = s + 1;
+  }
+  let _ = bk_wr(cb + BK_CAT_LEN - 4, bk_crc(cb, BK_CAT_LEN - 4));
+  let pl: i64 = bk_cat_path(c);
+  let r: i64 = dharafs_append_raw(addr_ref(BK_PATH), pl, addr_ref(cb), BK_CAT_LEN, 0 as u32, 0 as u32, BK_CAT_MODE);
+  if r != 0 {
+    let _ = dharafs_compact_drain_one_pass();
+    r = dharafs_append_raw(addr_ref(BK_PATH), pl, addr_ref(cb), BK_CAT_LEN, 0 as u32, 0 as u32, BK_CAT_MODE);
+  }
+  if r != 0 { return 0 - 5; }
+  return bk_wr(BK_CGEN + c * 4, gen);
+}
+
+fn bk_name_eq(ent: i64, name: mut ref i64, nl: i64) -> bool {
+  if (bk_rd(ent + BKE_NLEN) as i64) != nl { return false; }
+  let i: i64 = 0;
+  while i < nl {
+    if (mmio_read_u8(ent + BKE_NAME + i) as u32) != buf_read_byte(name, i as u32) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+// slot of the committed or damaged entry with this name, or -1
+fn bk_find(name: mut ref i64, nl: i64) -> i64 {
+  let s: i64 = 0;
+  while s < BK_FILES {
+    let ent: i64 = bk_ent(s);
+    let st: u32 = bk_rd(ent + BKE_STATE);
+    if ((st == (1 as u32)) || (st == (3 as u32))) && bk_name_eq(ent, name, nl) { return s; }
+    s = s + 1;
+  }
+  return 0 - 1;
+}
+
+fn bk_name_ok(name: mut ref i64, nl: i64) -> bool {
+  if (nl < 1) || (nl > 31) { return false; }
+  let i: i64 = 0;
+  while i < nl {
+    let c: u32 = buf_read_byte(name, i as u32);
+    if (c < (33 as u32)) || (c > (126 as u32)) || (c == (47 as u32)) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------
+// Mount
+// ---------------------------------------------------------------------
+
+// 0 when mounted. Re-probes until it succeeds (the partition can be added
+// and the store formatted without a reboot).
+fn bulk_mount() -> i64 {
+  if bk_r(0) == (3 as u32) { return 0; }
+  if bk_probe_partition() == 0 { let _ = bk_w(0, 1 as u32); return 0 - 1; }
+  if bk_r(4) == (0 as u32) {
+    let a: u32 = arena_alloc(ARENA_FS, BKA_SIZE);
+    if a == (0 as u32) { let _ = bk_w(0, 4 as u32); return 0 - 8; }
+    let _ = bk_w(4, a);
+  }
+  if bk_read_superblock() == 0 { let _ = bk_w(0, 2 as u32); return 0 - 1; }
+  if dharafs_recovery_active_get() == (1 as u32) { return 0 - 12; }
+  let _ = bk_zero(bk_a() + BKA_CAT, BK_FILES * BK_E);
+  let _ = bk_zero(bk_a() + BKA_H, BK_H_MAX * BK_HS);
+  let _ = bk_w(28, 0 as u32);
+  let _ = bk_w(32, 0 as u32);
+  let _ = bk_w(36, 0 as u32);
+  let _ = bk_w(44, 0 as u32);
+  let c: i64 = 0;
+  while c < BK_CATS { let _ = bk_cat_load(c); c = c + 1; }
+  return bk_w(0, 3 as u32);
+}
+
+fn bk_handles_open() -> bool {
+  if bk_r(4) == (0 as u32) { return false; }
+  let h: i64 = 0;
+  while h < BK_H_MAX {
+    if bk_rd(bk_h(h) + BKH_MODE) != (0 as u32) { return true; }
+    h = h + 1;
+  }
+  return false;
+}
+
+// Write a new superblock (new store id) and remove the catalog: every file
+// is gone, instantly, whatever the size. Root only.
+fn bulk_format() -> i64 {
+  if cred_current_uid() != (0 as u32) { return 0 - 2; }
+  if (bk_r(0) == (3 as u32)) && bk_handles_open() { return 0 - 11; }
+  let _ = bk_w(0, 0 as u32);
+  if bk_probe_partition() == 0 { let _ = bk_w(0, 1 as u32); return 0 - 1; }
+  if bk_r(4) == (0 as u32) {
+    let a: u32 = arena_alloc(ARENA_FS, BKA_SIZE);
+    if a == (0 as u32) { let _ = bk_w(0, 4 as u32); return 0 - 8; }
+    let _ = bk_w(4, a);
+  }
+  if dharafs_recovery_active_get() == (1 as u32) { return 0 - 12; }
+  let _ = csprng_init_once();
+  let b: i64 = BK_BLK;
+  let _ = bk_zero(b, 512);
+  let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), addr_ref(b + 24), 8);
+  let _ = bk_wr(b, BK_MAGIC_SB);
+  let _ = bk_wr(b + 4, 1 as u32);
+  let _ = bk_wr(b + 8, BK_UNIT_BLOCKS as u32);
+  let _ = bk_wr(b + 12, bk_r(16));
+  let _ = bk_wr(b + 16, bk_r(8));
+  let _ = bk_wr(b + 20, bk_r(12));
+  let _ = bk_wr(b + 508, bk_crc(b, 508));
+  if blockdev_write(bk_abs(0), addr_ref(b)) != 0 { return 0 - 5; }
+  if blockdev_write(bk_abs(1), addr_ref(b)) != 0 { return 0 - 5; }
+  let c: i64 = 0;
+  while c < BK_CATS {
+    let pl: i64 = bk_cat_path(c);
+    let _ = dharafs_delete_raw(addr_ref(BK_PATH), pl);
+    c = c + 1;
+  }
+  return bulk_mount();
+}
+
+// ---------------------------------------------------------------------
+// Handles
+// ---------------------------------------------------------------------
+
+fn bk_h_alloc(mode: u32) -> i64 {
+  let crit: u32 = dhruva_crit_enter();
+  let r: i64 = 0 - 1;
+  let h: i64 = 0;
+  while (h < BK_H_MAX) && (r < 0) {
+    if bk_rd(bk_h(h) + BKH_MODE) == (0 as u32) { r = h; let _ = bk_wr(bk_h(h) + BKH_MODE, mode); }
+    h = h + 1;
+  }
+  let _ = dhruva_crit_exit(crit);
+  if r >= 0 {
+    let hb: i64 = bk_h(r);
+    let _ = bk_zero(hb + 4, BKH_STAGE - 4);
+    let _ = bk_wr(hb + BKH_OWNER, current_task_get());
+    let _ = bk_wr(hb + BKH_HDRK, 0xFFFFFFFF as u32);
+    let _ = bk_wr(hb + BKH_BUFK, 0xFFFFFFFF as u32);
+  }
+  return r;
+}
+
+fn bk_mine(h: i64, mode: u32) -> bool {
+  if (bk_r(0) != (3 as u32)) || (h < 0) || (h >= BK_H_MAX) { return false; }
+  return (bk_rd(bk_h(h) + BKH_MODE) == mode) && (bk_rd(bk_h(h) + BKH_OWNER) == current_task_get());
+}
+
+// a write handle targets this slot
+fn bk_slot_busy(slot: i64) -> bool {
+  let h: i64 = 0;
+  while h < BK_H_MAX {
+    if (bk_rd(bk_h(h) + BKH_MODE) == (1 as u32)) && ((bk_rd(bk_h(h) + BKH_SLOT) as i64) == slot) { return true; }
+    h = h + 1;
+  }
+  return false;
+}
+
+// a write handle is creating this name (its slot is only reserved, so
+// bk_find does not see it): a second creator must not commit a duplicate
+fn bk_name_busy(name: mut ref i64, nl: i64) -> bool {
+  let h: i64 = 0;
+  while h < BK_H_MAX {
+    if (bk_rd(bk_h(h) + BKH_MODE) == (1 as u32)) && bk_name_eq(bk_h(h) + BKH_ENT, name, nl) { return true; }
+    h = h + 1;
+  }
+  return false;
+}
+
+fn bk_sha_store(hb: i64, ctx: ref Sha256Ctx) -> i64 {
+  let a: i64 = hb + BKH_SHA;
+  let i: i64 = 0;
+  while i < 8 { let _ = bk_wr(a + i * 4, ctx.h[i]); i = i + 1; }
+  let j: i64 = 0;
+  while j < 64 { let _ = mmio_write_u8(a + 32 + j, ctx.carry[j]); j = j + 1; }
+  let _ = bk_wr(a + 96, ctx.carry_len as u32);
+  let _ = bk_wr(a + 100, (ctx.total_len % (4294967296 as u64)) as u32);
+  return bk_wr(a + 104, (ctx.total_len / (4294967296 as u64)) as u32);
+}
+
+fn bk_sha_load(hb: i64) -> Sha256Ctx {
+  let a: i64 = hb + BKH_SHA;
+  let h: [u32; 8] = [0 as u32; 8];
+  let i: i64 = 0;
+  while i < 8 { h[i] = bk_rd(a + i * 4); i = i + 1; }
+  let carry: [u8; 64] = [0 as u8; 64];
+  let j: i64 = 0;
+  while j < 64 { carry[j] = mmio_read_u8(a + 32 + j); j = j + 1; }
+  let total: u64 = ((bk_rd(a + 104) as u64) * (4294967296 as u64)) + (bk_rd(a + 100) as u64);
+  return Sha256Ctx { h: h, carry: carry, carry_len: bk_rd(a + 96) as i64, total_len: total };
+}
+
+// ---------------------------------------------------------------------
+// Writing
+// ---------------------------------------------------------------------
+
+// Open name (bytes, no "/bulk/") for writing exactly size bytes. Replaces
+// an existing file when the last byte is committed (bulk_close).
+fn bulk_open_write(name: mut ref i64, nl: i64, size: i64) -> i64 {
+  let m: i64 = bulk_mount();
+  if m != 0 { return m; }
+  if !bk_name_ok(name, nl) { return 0 - 3; }
+  if size < 0 { return 0 - 10; }
+  if bk_r(36) != (0 as u32) { return 0 - 14; }
+  let uid: u32 = cred_current_uid();
+  let gid: u32 = cred_current_gid();
+  if bk_name_busy(name, nl) { return 0 - 11; }
+  let slot: i64 = bk_find(name, nl);
+  let replace: bool = slot >= 0;
+  if replace {
+    let old: i64 = bk_ent(slot);
+    if bk_slot_busy(slot) { return 0 - 11; }
+    if bk_rd(old + BKE_STATE) == (1 as u32) {
+      if dharafs_check_permission(bk_rd(old + BKE_UID), bk_rd(old + BKE_GID), bk_rd(old + BKE_MODE), uid, gid, 0, 1, 0) == 0 { return 0 - 2; }
+    } else if uid != (0 as u32) {
+      return 0 - 2;                                      // a damaged entry: root replaces it
+    }
+  } else {
+    let s: i64 = 0;
+    while (s < BK_FILES) && (slot < 0) {
+      if bk_rd(bk_ent(s) + BKE_STATE) == (0 as u32) { slot = s; }
+      s = s + 1;
+    }
+    if slot < 0 { return 0 - 7; }
+  }
+  let h: i64 = bk_h_alloc(1 as u32);
+  if h < 0 { return 0 - 11; }
+  let hb: i64 = bk_h(h);
+  let ent: i64 = hb + BKH_ENT;
+  let _ = bk_wr(ent + BKE_NLEN, nl as u32);
+  let i: i64 = 0;
+  while i < nl { let _ = mmio_write_u8(ent + BKE_NAME + i, buf_read_byte(name, i as u32) as u8); i = i + 1; }
+  if replace && (bk_rd(bk_ent(slot) + BKE_STATE) == (1 as u32)) {
+    let _ = bk_wr(ent + BKE_UID, bk_rd(bk_ent(slot) + BKE_UID));
+    let _ = bk_wr(ent + BKE_GID, bk_rd(bk_ent(slot) + BKE_GID));
+    let _ = bk_wr(ent + BKE_MODE, bk_rd(bk_ent(slot) + BKE_MODE));
+  } else {
+    let _ = bk_wr(ent + BKE_UID, uid);
+    let _ = bk_wr(ent + BKE_GID, gid);
+    let _ = bk_wr(ent + BKE_MODE, dharafs_default_mode());
+  }
+  let _ = csprng_init_once();
+  let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), addr_ref(ent + BKE_FID), 8);
+  let _ = bk_wr64(ent + BKE_LEN, size);
+  let a: i64 = bk_alloc(ent, bk_units_for(size));
+  if a != 0 { let _ = bk_wr(hb + BKH_MODE, 0 as u32); return a; }
+  if !replace { let _ = bk_wr(bk_ent(slot) + BKE_STATE, 2 as u32); }
+  let _ = bk_wr(hb + BKH_SLOT, slot as u32);
+  let _ = bk_wr(hb + BKH_REPLACE, if replace { 1 as u32 } else { 0 as u32 });
+  let _ = bk_wr64(hb + BKH_SIZE, size);
+  let _ = bk_wr(hb + BKH_PHYS, bk_phys_unit(ent, 0) as u32);
+  let ctx: Sha256Ctx = sha256_init();
+  let _ = bk_sha_store(hb, ref ctx);
+  return h;
+}
+
+// the unit header of the unit being written (d data blocks valid)
+fn bk_write_header(hb: i64) -> i64 {
+  let hdr: i64 = hb + BKH_HDR;
+  let ent: i64 = hb + BKH_ENT;
+  let _ = bk_wr(hdr, BK_MAGIC_U);
+  let _ = bk_wr(hdr + 4, 1 as u32);
+  let _ = bk_wr(hdr + 8, bk_r(20));
+  let _ = bk_wr(hdr + 12, bk_r(24));
+  let _ = bk_wr(hdr + 16, bk_rd(ent + BKE_FID));
+  let _ = bk_wr(hdr + 20, bk_rd(ent + BKE_FID + 4));
+  let _ = bk_wr(hdr + 24, bk_rd(hb + BKH_K));
+  let _ = bk_wr(hdr + 28, bk_rd(hb + BKH_D));
+  let _ = bk_wr(hdr + 508, bk_crc(hdr, 508));
+  let r: i64 = blockdev_write(bk_unit_base(bk_rd(hb + BKH_PHYS) as i64), addr_ref(hdr));
+  let _ = bk_zero(hdr, 512);
+  let _ = bk_inc(48);
+  return if r == 0 { 0 } else { 0 - 5 };
+}
+
+// write the staged blocks; at the end of a unit also its header, and move
+// to the next unit
+fn bk_flush(hb: i64) -> i64 {
+  let bn: i64 = bk_rd(hb + BKH_BN) as i64;
+  let d: i64 = bk_rd(hb + BKH_D) as i64;
+  if bn > 0 {
+    let i: i64 = 0;
+    while i < bn {
+      let _ = rt_copy(ptr_to_u32(sd_mb_block(i as u32)), (hb + BKH_STAGE + i * 512) as u32, 512 as u32);
+      i = i + 1;
+    }
+    let first: i64 = bk_unit_base(bk_rd(hb + BKH_PHYS) as i64) + 1 + (d - bn);
+    if blockdev_write_batch(first, bn) != 0 { return 0 - 5; }
+    let _ = bk_wr(hb + BKH_BN, 0 as u32);
+  }
+  if d == BK_UDATA_BLOCKS {
+    if bk_write_header(hb) != 0 { return 0 - 5; }
+    let k: i64 = (bk_rd(hb + BKH_K) as i64) + 1;
+    let _ = bk_wr(hb + BKH_K, k as u32);
+    let _ = bk_wr(hb + BKH_D, 0 as u32);
+    let _ = bk_wr(hb + BKH_PHYS, bk_phys_unit(hb + BKH_ENT, k) as u32);
+  }
+  return 0;
+}
+
+// a staged block is complete: its CRC into the header
+fn bk_block_done(hb: i64) -> i64 {
+  let bn: i64 = bk_rd(hb + BKH_BN) as i64;
+  let d: i64 = bk_rd(hb + BKH_D) as i64;
+  let _ = bk_wr(hb + BKH_HDR + 32 + d * 4, bk_crc(hb + BKH_STAGE + bn * 512, 512));
+  let _ = bk_wr(hb + BKH_BN, (bn + 1) as u32);
+  let _ = bk_wr(hb + BKH_D, (d + 1) as u32);
+  return bk_wr(hb + BKH_FILL, 0 as u32);
+}
+
+// Take up to n bytes of src[off..]; returns the bytes taken (stops after
+// one batch is written), or < 0.
+fn bulk_write(h: i64, src: mut ref i64, off: i64, n: i64) -> i64 {
+  if !bk_mine(h, 1 as u32) { return 0 - 1; }
+  let hb: i64 = bk_h(h);
+  let pos: i64 = bk_rd64(hb + BKH_POS);
+  if n > bk_rd64(hb + BKH_SIZE) - pos { return 0 - 10; }
+  let ctx: Sha256Ctx = bk_sha_load(hb);
+  let done: i64 = 0;
+  let stop: bool = false;
+  let err: i64 = 0;
+  while (done < n) && !stop {
+    let fill: i64 = bk_rd(hb + BKH_FILL) as i64;
+    let bn: i64 = bk_rd(hb + BKH_BN) as i64;
+    let take: i64 = if (n - done) < (512 - fill) { n - done } else { 512 - fill };
+    let _ = rt_copy((hb + BKH_STAGE + bn * 512 + fill) as u32, ptr_to_u32(src) + ((off + done) as u32), take as u32);
+    ctx = sha256_update_heap_off(ctx, src, off + done, take);
+    done = done + take;
+    let _ = bk_wr(hb + BKH_FILL, (fill + take) as u32);
+    if fill + take == 512 {
+      let _ = bk_block_done(hb);
+      if (bk_rd(hb + BKH_BN) as i64 == BK_BATCH) || (bk_rd(hb + BKH_D) as i64 == BK_UDATA_BLOCKS) {
+        err = bk_flush(hb);
+        stop = true;
+      }
+    }
+  }
+  let _ = bk_sha_store(hb, ref ctx);
+  let _ = bk_wr64(hb + BKH_POS, pos + done);
+  if err != 0 { return err; }
+  return done;
+}
+
+// release a write handle's reservation
+fn bk_write_drop(h: i64) -> i64 {
+  let hb: i64 = bk_h(h);
+  let ent: i64 = hb + BKH_ENT;
+  let _ = bk_x_remove_entry(ent, bk_rd(ent + BKE_NEXT) as i64);
+  let slot: i64 = bk_rd(hb + BKH_SLOT) as i64;
+  if (bk_rd(hb + BKH_REPLACE) == (0 as u32)) && (bk_rd(bk_ent(slot) + BKE_STATE) == (2 as u32)) { let _ = bk_zero(bk_ent(slot), BK_E); }
+  return bk_wr(hb + BKH_MODE, 0 as u32);
+}
+
+fn bulk_abort(h: i64) -> i64 {
+  if !bk_mine(h, 1 as u32) { return 0 - 1; }
+  return bk_write_drop(h);
+}
+
+// All size bytes are in: write the tail, then commit the catalog entry.
+// The handle is released whatever the result.
+fn bulk_close(h: i64) -> i64 {
+  if !bk_mine(h, 1 as u32) { return 0 - 1; }
+  let hb: i64 = bk_h(h);
+  if bk_rd64(hb + BKH_POS) != bk_rd64(hb + BKH_SIZE) { let _ = bk_write_drop(h); return 0 - 10; }
+  let fill: i64 = bk_rd(hb + BKH_FILL) as i64;
+  if fill > 0 {
+    let bn: i64 = bk_rd(hb + BKH_BN) as i64;
+    let _ = bk_zero_bytes(hb + BKH_STAGE + bn * 512 + fill, 512 - fill);
+    let _ = bk_block_done(hb);
+  }
+  if bk_flush(hb) != 0 { let _ = bk_write_drop(h); return 0 - 5; }
+  if (bk_rd(hb + BKH_D) as i64) > 0 {
+    if bk_write_header(hb) != 0 { let _ = bk_write_drop(h); return 0 - 5; }
+  }
+  let ctx: Sha256Ctx = bk_sha_load(hb);
+  let digest: [u8; 32] = sha256_finalize(ref ctx);
+  let ent: i64 = hb + BKH_ENT;
+  let i: i64 = 0;
+  while i < 32 { let _ = mmio_write_u8(ent + BKE_SHA + i, digest[i]); i = i + 1; }
+  let ws: i64 = wall_unix_s();
+  let _ = bk_wr(ent + BKE_MTIME, if ws > 0 { (ws & 0xFFFFFFFF) as u32 } else { 0 as u32 });
+  let _ = bk_wr(ent + BKE_STATE, 1 as u32);
+  // commit: the new entry replaces the slot in one catalog-file write
+  let slot: i64 = bk_rd(hb + BKH_SLOT) as i64;
+  let old: i64 = bk_ent(slot);
+  let bak: i64 = bk_a() + BKA_BACKUP;
+  let _ = bk_copy(bak, old, BK_E);
+  let _ = bk_copy(old, ent, BK_E);
+  if bk_cat_commit(slot / BK_PER_CAT) != 0 {
+    let _ = bk_copy(old, bak, BK_E);
+    let _ = bk_write_drop(h);
+    return 0 - 5;
+  }
+  let was: u32 = bk_rd(bak + BKE_STATE);
+  if was == (1 as u32) { let _ = bk_x_remove_entry(bak, bk_rd(bak + BKE_NEXT) as i64); }
+  if was != (1 as u32) { let _ = bk_inc(44); }
+  return bk_wr(hb + BKH_MODE, 0 as u32);
+}
+
+fn bk_zero_bytes(a: i64, n: i64) -> i64 {
+  let i: i64 = 0;
+  while i < n { let _ = mmio_write_u8(a + i, 0 as u8); i = i + 1; }
+  return 0;
+}
+
+// ---------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------
+
+fn bulk_open_read(name: mut ref i64, nl: i64) -> i64 {
+  let m: i64 = bulk_mount();
+  if m != 0 { return m; }
+  if !bk_name_ok(name, nl) { return 0 - 3; }
+  let slot: i64 = bk_find(name, nl);
+  if slot < 0 { return 0 - 13; }
+  let ent: i64 = bk_ent(slot);
+  if bk_rd(ent + BKE_STATE) != (1 as u32) { return 0 - 9; }
+  if dharafs_check_permission(bk_rd(ent + BKE_UID), bk_rd(ent + BKE_GID), bk_rd(ent + BKE_MODE), cred_current_uid(), cred_current_gid(), 1, 0, 0) == 0 { return 0 - 2; }
+  let h: i64 = bk_h_alloc(2 as u32);
+  if h < 0 { return 0 - 11; }
+  let _ = bk_copy(bk_h(h) + BKH_ENT, ent, BK_E);
+  return h;
+}
+
+fn bulk_size(h: i64) -> i64 {
+  if !bk_mine(h, 2 as u32) { return 0 - 1; }
+  return bk_rd64(bk_h(h) + BKH_ENT + BKE_LEN);
+}
+
+fn bulk_seek(h: i64, pos: i64) -> i64 {
+  if !bk_mine(h, 2 as u32) { return 0 - 1; }
+  if (pos < 0) || (pos > bulk_size(h)) { return 0 - 10; }
+  return bk_wr64(bk_h(h) + BKH_POS, pos);
+}
+
+fn bulk_close_read(h: i64) -> i64 {
+  if !bk_mine(h, 2 as u32) { return 0 - 1; }
+  return bk_wr(bk_h(h) + BKH_MODE, 0 as u32);
+}
+
+// the file's SHA-256 (32 bytes) into out
+fn bulk_sha(h: i64, out: mut ref i64) -> i64 {
+  if !bk_mine(h, 2 as u32) { return 0 - 1; }
+  return rt_copy(ptr_to_u32(out), (bk_h(h) + BKH_ENT + BKE_SHA) as u32, 32 as u32);
+}
+
+// load and check the header of file unit k
+fn bk_load_header(hb: i64, k: i64) -> i64 {
+  if (bk_rd(hb + BKH_HDRK) as i64) == k { return 0; }
+  let ent: i64 = hb + BKH_ENT;
+  let phys: i64 = bk_phys_unit(ent, k);
+  if phys < 1 { return 0 - 9; }
+  let hdr: i64 = hb + BKH_HDR;
+  let _ = bk_wr(hb + BKH_HDRK, 0xFFFFFFFF as u32);
+  if blockdev_read(bk_unit_base(phys), addr_ref(hdr)) != 0 { return 0 - 5; }
+  let ok: bool = (bk_rd(hdr) == BK_MAGIC_U) && (bk_crc(hdr, 508) == bk_rd(hdr + 508));
+  ok = ok && (bk_rd(hdr + 8) == bk_r(20)) && (bk_rd(hdr + 12) == bk_r(24));
+  ok = ok && (bk_rd(hdr + 16) == bk_rd(ent + BKE_FID)) && (bk_rd(hdr + 20) == bk_rd(ent + BKE_FID + 4));
+  ok = ok && ((bk_rd(hdr + 24) as i64) == k) && ((bk_rd(hdr + 28) as i64) <= BK_UDATA_BLOCKS);
+  if !ok { let _ = bk_inc(56); return 0 - 9; }
+  let _ = bk_wr(hb + BKH_PHYS, phys as u32);
+  return bk_wr(hb + BKH_HDRK, k as u32);
+}
+
+// Copy up to n bytes at the read position into out[off..]: the bytes
+// copied, 0 at the end, < 0 on error. At most one batch read per call.
+fn bulk_read(h: i64, out: mut ref i64, off: i64, n: i64) -> i64 {
+  if !bk_mine(h, 2 as u32) { return 0 - 1; }
+  let hb: i64 = bk_h(h);
+  let len: i64 = bk_rd64(hb + BKH_ENT + BKE_LEN);
+  let pos: i64 = bk_rd64(hb + BKH_POS);
+  if (pos >= len) || (n <= 0) { return 0; }
+  let k: i64 = pos / BK_UDATA;
+  let r: i64 = pos % BK_UDATA;
+  let d: i64 = r / 512;
+  let b: i64 = r % 512;
+  let bk: i64 = bk_rd(hb + BKH_BUFK) as i64;
+  let bd: i64 = bk_rd(hb + BKH_BUFD) as i64;
+  let bn: i64 = bk_rd(hb + BKH_BN) as i64;
+  if !((bk_rd(hb + BKH_BUFK) != (0xFFFFFFFF as u32)) && (bk == k) && (d >= bd) && (d < bd + bn)) {
+    let lh: i64 = bk_load_header(hb, k);
+    if lh != 0 { return lh; }
+    let hdr: i64 = hb + BKH_HDR;
+    let nvalid: i64 = bk_rd(hdr + 28) as i64;
+    if d >= nvalid { let _ = bk_inc(56); return 0 - 9; }
+    let need: i64 = (len - (pos - b) + 511) / 512;     // blocks to the end of the file
+    let nb: i64 = nvalid - d;
+    if nb > BK_BATCH { nb = BK_BATCH; }
+    if nb > need { nb = need; }
+    let _ = bk_wr(hb + BKH_BUFK, 0xFFFFFFFF as u32);
+    if blockdev_read_batch(bk_unit_base(bk_rd(hb + BKH_PHYS) as i64) + 1 + d, nb) != 0 { return 0 - 5; }
+    let i: i64 = 0;
+    while i < nb {
+      let src: u32 = ptr_to_u32(sd_mb_block(i as u32));
+      let _ = rt_copy((hb + BKH_STAGE + i * 512) as u32, src, 512 as u32);
+      if bk_crc(hb + BKH_STAGE + i * 512, 512) != bk_rd(hdr + 32 + (d + i) * 4) { let _ = bk_inc(56); return 0 - 9; }
+      i = i + 1;
+    }
+    let _ = bk_inc(52);
+    let _ = bk_wr(hb + BKH_BUFK, k as u32);
+    let _ = bk_wr(hb + BKH_BUFD, d as u32);
+    let _ = bk_wr(hb + BKH_BN, nb as u32);
+    bd = d;
+    bn = nb;
+  }
+  let avail: i64 = (bd + bn - d) * 512 - b;
+  let left: i64 = len - pos;
+  let take: i64 = n;
+  if take > avail { take = avail; }
+  if take > left { take = left; }
+  let _ = rt_copy(ptr_to_u32(out) + (off as u32), (hb + BKH_STAGE + (d - bd) * 512 + b) as u32, take as u32);
+  let _ = bk_wr64(hb + BKH_POS, pos + take);
+  return take;
+}
+
+// ---------------------------------------------------------------------
+// Remove, listing
+// ---------------------------------------------------------------------
+
+fn bulk_remove(name: mut ref i64, nl: i64) -> i64 {
+  let m: i64 = bulk_mount();
+  if m != 0 { return m; }
+  if !bk_name_ok(name, nl) { return 0 - 3; }
+  let slot: i64 = bk_find(name, nl);
+  if slot < 0 { return 0 - 13; }
+  if bk_slot_busy(slot) { return 0 - 11; }
+  let ent: i64 = bk_ent(slot);
+  let st: u32 = bk_rd(ent + BKE_STATE);
+  if st == (1 as u32) {
+    if dharafs_check_permission(bk_rd(ent + BKE_UID), bk_rd(ent + BKE_GID), bk_rd(ent + BKE_MODE), cred_current_uid(), cred_current_gid(), 0, 1, 0) == 0 { return 0 - 2; }
+  } else if cred_current_uid() != (0 as u32) {
+    return 0 - 2;
+  }
+  let bak: i64 = bk_a() + BKA_BACKUP;
+  let _ = bk_copy(bak, ent, BK_E);
+  let _ = bk_zero(ent, BK_E);
+  if bk_cat_commit(slot / BK_PER_CAT) != 0 { let _ = bk_copy(ent, bak, BK_E); return 0 - 5; }
+  if st == (1 as u32) {
+    let _ = bk_x_remove_entry(bak, bk_rd(bak + BKE_NEXT) as i64);
+    let _ = bk_w(44, wrapping_sub(bk_r(44), 1 as u32));
+  }
+  return 0;
+}
+
+// Iterate the catalog: the next slot >= from holding a committed or damaged
+// entry, or -1. bulk_entry_* read it.
+fn bulk_next(first: i64) -> i64 {
+  if bk_r(0) != (3 as u32) { return 0 - 1; }
+  let s: i64 = if first < 0 { 0 } else { first };
+  while s < BK_FILES {
+    let st: u32 = bk_rd(bk_ent(s) + BKE_STATE);
+    if (st == (1 as u32)) || (st == (3 as u32)) { return s; }
+    s = s + 1;
+  }
+  return 0 - 1;
+}
+fn bulk_entry_addr(slot: i64) -> i64 { return bk_ent(slot); }
+fn bulk_entry_damaged(slot: i64) -> bool { return bk_rd(bk_ent(slot) + BKE_STATE) == (3 as u32); }
+fn bulk_entry_len(slot: i64) -> i64 { return bk_rd64(bk_ent(slot) + BKE_LEN); }
+fn bulk_entry_name_len(slot: i64) -> i64 { return bk_rd(bk_ent(slot) + BKE_NLEN) as i64; }
+fn bulk_entry_name_byte(slot: i64, i: i64) -> u32 { return mmio_read_u8(bk_ent(slot) + BKE_NAME + i) as u32; }
+fn bulk_entry_sha_byte(slot: i64, i: i64) -> u32 { return mmio_read_u8(bk_ent(slot) + BKE_SHA + i) as u32; }
+fn bulk_entry_extents(slot: i64) -> i64 { return bk_rd(bk_ent(slot) + BKE_NEXT) as i64; }
+fn bulk_entry_uid(slot: i64) -> u32 { return bk_rd(bk_ent(slot) + BKE_UID); }
+fn bulk_entry_mode(slot: i64) -> u32 { return bk_rd(bk_ent(slot) + BKE_MODE); }
+
+// geometry for `bulk info`
+fn bulk_part_start() -> i64 { return bk_r(8) as i64; }
+fn bulk_part_blocks() -> i64 { return bk_r(12) as i64; }
+fn bulk_units_total() -> i64 { let u: i64 = bk_r(16) as i64; return if u > 0 { u - 1 } else { 0 }; }
+fn bulk_units_used() -> i64 { return bk_r(28) as i64; }
+fn bulk_unit_bytes() -> i64 { return BK_UDATA; }
+fn bulk_files() -> i64 { return bk_r(44) as i64; }
+fn bulk_read_only() -> bool { return bk_r(36) != (0 as u32); }
+fn bulk_probe_reason() -> u32 { return bk_r(40); }

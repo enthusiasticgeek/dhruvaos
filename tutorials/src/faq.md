@@ -14,12 +14,20 @@ beginner part works entirely in QEMU.
 
 ### How big can files be? Can I store videos or a music library?
 
-No. One ordinary file holds up to 20 KB; a stream up to about 1.5 MB in
-practice; the whole filesystem about 3.3 MB, whatever the card size.
-DharaFS keeps critical data crash-safe — configuration, keys, logs, small
-data — and is not built for media. Files of tens of MB to hundreds of GB
-need a separate bulk-data store on the rest of the card, which is on the
-roadmap.
+Yes, in the **bulk store**: a partition of its own on the card, up to
+2 TiB. Files go in and out with `scp -O ... board:/bulk/<name>`, and each
+can be as large as the partition. See
+[Very large files](intermediate/03b_bulk.md).
+
+DharaFS itself (configuration, keys, logs, small data) keeps up to 20 KB
+per file, about 1.5 MB per stream in practice, and about 3.3 MB in total.
+
+### Is the bulk store encrypted?
+
+No. It checks integrity (a CRC per block, a SHA-256 per file), but the data
+is stored in the clear, and a deleted file stays on the card until it is
+overwritten. Keep secrets in DharaFS. If the card can be taken, encrypt the
+files before copying them in.
 
 ### Will I lose data if I pull the power?
 

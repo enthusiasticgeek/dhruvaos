@@ -73,9 +73,15 @@ logs, crash records, small data files. It is not meant for large media.
   file data, whatever the card size. Replacing a stream needs room for both
   versions until it commits, so the largest stream you can replace is about
   half of the free space.
-- Files of tens of MB or more (video, audio libraries, datasets) do not fit
-  today. A larger region and a separate bulk-data store for the rest of the
-  card are on the roadmap ([docs/TODO.md](docs/TODO.md)).
+- Files of tens of MB or more (video, audio libraries, datasets, backups)
+  go in the **bulk store**: its own partition on the same card, up to 2 TiB
+  (the largest SDXC card). It is reached as `/bulk/<name>`:
+  `scp -O big.mp4 user@board:/bulk/big.mp4`, then `bulk ls` or `bulk verify`.
+  A file is written once and replaced whole. A power cut never leaves a
+  half-written file. Every block is CRC-checked on read, and `bulk ls` shows
+  each file's SHA-256. The limit is 128 files. Cards flashed before
+  2026-12-21 need the partition added once (`tools/sd_add_bulk_partition.sh`
+  on a PC). See [docs/BULK_STORE.md](docs/BULK_STORE.md).
 
 ## Quick start
 
