@@ -127,6 +127,11 @@ network, SSH / TLS / MQTT / NTP.
       counters: 1 timeout in 30 MB), byte-identical; kernel upload over
       WiFi verified on the new kernel. Open: TRIM on delete; resume of an
       interrupted upload; >2 TiB (SDUC + GPT) out of scope on the Pi 1.
+- [x] Watchdog health gate, real-hardware reset test (2026-12-21, user
+      present): `fault deadlock` -> "WATCHDOG: DEADLOCK: task 16 waiting for
+      task 16" -> the board reset itself 16 s later (no power cycle); next
+      boot printed "the previous boot was reset for DEADLOCK", refused Tier 1
+      (writes since the clean checkpoint), WiFi back.
 - [x] Audio out (2026-12-21, 18f42c6): `audio tone/play/vol`, PWM on the
       3.5 mm jack via a DMA ring. Board: heard by the user -- left-only,
       right-only, both tones in the right ears; 0 underruns. Open: A2DP
