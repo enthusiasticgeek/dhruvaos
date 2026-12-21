@@ -3949,7 +3949,7 @@ fn dharafs_write_bounded_self_test() -> i64 {
   }
 
   let read_buf: mut ref i64 = dhruva_alloc_bytes(64);
-  let read_len: i64 = dharafs_read(path, read_buf);
+  let read_len: i64 = dharafs_read_cap(path, read_buf, 64);
   let data_len: i64 = str_len_bytes(data);
   if read_len != data_len {
     ok = 0;
@@ -4017,6 +4017,27 @@ fn dharafs_read_raw_checked(path_buf: mut ref i64, path_len: i64, out_buf: mut r
     return 0 - 2;
   }
   return dharafs_read_raw(path_buf, path_len, out_buf);
+}
+
+// 2026-12-21 (security audit): the same permission-checked read for a
+// destination SMALLER than dharafs_file_max_len(). The stored length is
+// checked against out_cap before a single byte is copied; a longer record
+// is refused (-1) instead of overrunning the caller's buffer. dstream's
+// 32-byte manifest and 4 KB segment buffers used the plain read, so an
+// ordinary file at a stream's path (`scp -f <file>` tries the stream first)
+// or an oversized segment wrote up to 20 KB past them.
+fn dharafs_read_raw_checked_cap(path_buf: mut ref i64, path_len: i64, out_buf: mut ref i64, out_cap: i64, req_uid: u32, req_gid: u32) -> i64 {
+  let meta_buf: mut ref i64 = dharafs_stat_scratch_get();
+  if dharafs_stat_raw(path_buf, path_len, meta_buf) != 0 {
+    return 0 - 1;
+  }
+  let owner_uid: u32 = buf_read_u32(meta_buf, 0 as u32);
+  let owner_gid: u32 = buf_read_u32(meta_buf, 4 as u32);
+  let mode: u32 = buf_read_u32(meta_buf, 8 as u32);
+  if dharafs_check_permission(owner_uid, owner_gid, mode, req_uid, req_gid, 1, 0, 0) == 0 {
+    return 0 - 2;
+  }
+  return dharafs_read_raw_cap(path_buf, path_len, out_buf, out_cap);
 }
 
 // A brand-new path (dharafs_stat_raw returns "not found") is always
@@ -4915,7 +4936,12 @@ fn dharafs_gc_record_needed_by_live_snapshot(path_buf: mut ref i64, path_len: i6
 // already takes for the current-time case). A later write or delete
 // to `path` after the snapshot was taken never changes what this
 // returns -- that's the entire point.
+
 fn dharafs_snapshot_read_raw(path_buf: mut ref i64, path_len: i64, name_buf: mut ref i64, name_len: i64, out_buf: mut ref i64) -> i64 {
+  return dharafs_snapshot_read_raw_cap(path_buf, path_len, name_buf, name_len, out_buf, dharafs_file_max_len());
+}
+
+fn dharafs_snapshot_read_raw_cap(path_buf: mut ref i64, path_len: i64, name_buf: mut ref i64, name_len: i64, out_buf: mut ref i64, out_cap: i64) -> i64 {
   let slot: i64 = dharafs_snapshot_find_by_name_raw(name_buf, name_len);
   if slot < 0 {
     return 0 - 1;
@@ -4925,7 +4951,7 @@ fn dharafs_snapshot_read_raw(path_buf: mut ref i64, path_len: i64, name_buf: mut
   if blk < 0 {
     return 0 - 1;
   }
-  return dharafs_read_from_block_raw(blk, out_buf);
+  return dharafs_read_from_block_raw_cap(blk, out_buf, out_cap);
 }
 
 // Str convenience wrappers, same relationship to the _raw functions
@@ -6023,7 +6049,7 @@ fn dharafs_compact_resumable_self_test() -> i64 {
   // the whole point is bounding cost, never losing or corrupting data
   // along the way.
   let read_buf: mut ref i64 = dhruva_alloc_bytes(64);
-  let read_len: i64 = dharafs_read("/compacttest/file", read_buf);
+  let read_len: i64 = dharafs_read_cap("/compacttest/file", read_buf, 64);
   if read_len != 1 {
     ok = 0;
   } else {
@@ -6137,7 +6163,7 @@ fn dharafs_gc_snapshot_safety_self_test() -> i64 {
     pi = pi + 1;
   }
   let out_buf: mut ref i64 = dhruva_alloc_bytes(64);
-  let snap_read_len: i64 = dharafs_snapshot_read_raw(snap_path_buf, snap_path_len, name_buf, name_len, out_buf);
+  let snap_read_len: i64 = dharafs_snapshot_read_raw_cap(snap_path_buf, snap_path_len, name_buf, name_len, out_buf, 64);
   let expect_old: Str = "version-one";
   let expect_old_len: i64 = str_len_bytes(expect_old);
   if snap_read_len != expect_old_len {
@@ -6155,7 +6181,7 @@ fn dharafs_gc_snapshot_safety_self_test() -> i64 {
   // An ordinary (non-snapshot) read must still see the LATEST content,
   // completely unaffected by the snapshot pinning an older version.
   let cur_buf: mut ref i64 = dhruva_alloc_bytes(64);
-  let cur_len: i64 = dharafs_read("/snaptest/file", cur_buf);
+  let cur_len: i64 = dharafs_read_cap("/snaptest/file", cur_buf, 64);
   let expect_new: Str = "superseded";
   let expect_new_len: i64 = str_len_bytes(expect_new);
   if cur_len != expect_new_len {
@@ -6438,7 +6464,7 @@ fn nand_erase_unit_discipline_self_test() -> i64 {
 
   // The relocated live data must still be exactly correct.
   let alive_buf: mut ref i64 = dhruva_alloc_bytes(32);
-  let alive_len: i64 = dharafs_read("/nandtest/alive", alive_buf);
+  let alive_len: i64 = dharafs_read_cap("/nandtest/alive", alive_buf, 32);
   let expect_alive: Str = "keep-me";
   let expect_alive_len: i64 = str_len_bytes(expect_alive);
   if alive_len != expect_alive_len {
@@ -6454,7 +6480,7 @@ fn nand_erase_unit_discipline_self_test() -> i64 {
   }
 
   let churn_buf: mut ref i64 = dhruva_alloc_bytes(32);
-  let churn_len: i64 = dharafs_read("/nandtest/churn", churn_buf);
+  let churn_len: i64 = dharafs_read_cap("/nandtest/churn", churn_buf, 32);
   let expect_churn: Str = "v3";
   let expect_churn_len: i64 = str_len_bytes(expect_churn);
   if churn_len != expect_churn_len {
@@ -6481,7 +6507,7 @@ fn nand_erase_unit_discipline_self_test() -> i64 {
     cpi = cpi + 1;
   }
   let snap_out_buf: mut ref i64 = dhruva_alloc_bytes(32);
-  let snap_read_len: i64 = dharafs_snapshot_read_raw(churn_path_buf, churn_path_len, name_buf, name_len, snap_out_buf);
+  let snap_read_len: i64 = dharafs_snapshot_read_raw_cap(churn_path_buf, churn_path_len, name_buf, name_len, snap_out_buf, 32);
   let expect_v1: Str = "v1";
   let expect_v1_len: i64 = str_len_bytes(expect_v1);
   if snap_read_len != expect_v1_len {
@@ -6684,6 +6710,10 @@ fn dharafs_block_holds_path(blk: i64, path_buf: mut ref i64, path_len: i64) -> i
 }
 
 fn dharafs_read_raw(path_buf: mut ref i64, path_len: i64, out_buf: mut ref i64) -> i64 {
+  return dharafs_read_raw_cap(path_buf, path_len, out_buf, dharafs_file_max_len());
+}
+
+fn dharafs_read_raw_cap(path_buf: mut ref i64, path_len: i64, out_buf: mut ref i64, out_cap: i64) -> i64 {
   let blk: i64 = dharafs_find_latest_block_raw(path_buf, path_len);
   if blk < 0 {
     return 0 - 1;
@@ -6706,9 +6736,9 @@ fn dharafs_read_raw(path_buf: mut ref i64, path_len: i64, out_buf: mut ref i64) 
     }
     let _ = dharafs_dirindex_upsert_raw(path_buf, path_len, blk2);
     let _ = dharafs_stale_index_count_bump();
-    return dharafs_read_from_block_raw(blk2, out_buf);
+    return dharafs_read_from_block_raw_cap(blk2, out_buf, out_cap);
   }
-  return dharafs_read_from_block_raw(blk, out_buf);
+  return dharafs_read_from_block_raw_cap(blk, out_buf, out_cap);
 }
 
 // Extracted from dharafs_read_raw (round 66 follow-up, snapshots):
@@ -6721,6 +6751,11 @@ fn dharafs_read_raw(path_buf: mut ref i64, path_len: i64, out_buf: mut ref i64) 
 // it a HISTORICAL block found via dharafs_find_block_as_of_raw
 // instead of the current latest.
 fn dharafs_read_from_block_raw(blk: i64, out_buf: mut ref i64) -> i64 {
+  return dharafs_read_from_block_raw_cap(blk, out_buf, dharafs_file_max_len());
+}
+// 2026-12-21: out_cap = the caller's buffer size (<= dharafs_file_max_len);
+// a longer stored record is refused before anything is copied
+fn dharafs_read_from_block_raw_cap(blk: i64, out_buf: mut ref i64, out_cap: i64) -> i64 {
   let tmp: mut ref i64 = dharafs_sd_scratch_get();
   let rd_status: i64 = dharafs_block_read(blk, tmp);
   if rd_status != 0 {
@@ -6739,6 +6774,9 @@ fn dharafs_read_from_block_raw(blk: i64, out_buf: mut ref i64) -> i64 {
   // length as a copy-loop bound.
   if (total_len as i64) > dharafs_file_max_len() {
     return 0 - 1;
+  }
+  if (total_len as i64) > out_cap {
+    return 0 - 1;   // longer than the caller's buffer (the *_cap readers)
   }
   let cap: i64 = dharafs_block_payload_cap();
   let total_len_i: i64 = total_len as i64;
@@ -6823,6 +6861,28 @@ fn dharafs_read(path: Str, out_buf: mut ref i64) -> i64 {
     i = i + 1;
   }
   return dharafs_read_raw(path_buf, path_len, out_buf);
+}
+
+// 2026-12-21 (security audit): reads into a buffer SMALLER than
+// dharafs_file_max_len() (20480). The stored length is checked against
+// `cap` before anything is copied; a longer record reads as "not found"
+// (-1). Before this every reader trusted the 20 KB file limit, so a file
+// written larger than the caller's buffer (a tampered card, or anyone
+// allowed to write the path) overran it: 8-byte crash/log headers, a
+// 32-byte digest, 16-byte kernlog settings, the 16 KB WiFi firmware
+// buffer, a 4 KB paged-memory page, the 1 KB TLS certificate.
+fn dharafs_read_cap(path: Str, out_buf: mut ref i64, cap: i64) -> i64 {
+  let path_len: i64 = str_len_bytes(path);
+  if (path_len <= 0) || (path_len > 32) {
+    return 0 - 1;
+  }
+  let path_buf: mut ref i64 = dharafs_path_scratch_get();
+  let i: i64 = 0;
+  while i < path_len {
+    let _ = buf_write_byte(path_buf, i as u32, str_byte_at(path, i) as u32);
+    i = i + 1;
+  }
+  return dharafs_read_raw_cap(path_buf, path_len, out_buf, cap);
 }
 
 // dharafs_delete: appends a tombstone record for `path` -- a normal,
@@ -7461,7 +7521,7 @@ fn dharafs_read_verified_checked(path_buf: mut ref i64, path_len: i64, out_buf: 
   // different owner/mode than the file it protects (see dharafs_
   // write_verified_raw), so a separate permission grant on it would
   // only make verification silently fail closed for no real reason.
-  let digest_len: i64 = dharafs_read_raw(companion_buf, companion_len, stored_digest);
+  let digest_len: i64 = dharafs_read_raw_cap(companion_buf, companion_len, stored_digest, 32);
   if digest_len != 32 {
     return data_len; // no companion digest was ever written for this path
   }
@@ -7627,7 +7687,7 @@ fn dharafs_log_append_raw(name_buf: mut ref i64, name_len: i64, record_buf: mut 
     return 0 - 1; // log name too long
   }
   let header_data: mut ref i64 = dharafs_log_header_data_scratch_get();
-  let hdr_read_len: i64 = dharafs_read_raw(header_buf, header_len, header_data);
+  let hdr_read_len: i64 = dharafs_read_raw_cap(header_buf, header_len, header_data, 8);
   let current_index: u32 = if hdr_read_len == 8 { buf_read_u32(header_data, 0 as u32) } else { 0 as u32 };
   let current_size: i64 = if hdr_read_len == 8 { buf_read_u32(header_data, 4 as u32) as i64 } else { 0 };
 
@@ -7680,7 +7740,7 @@ fn dharafs_log_append_raw(name_buf: mut ref i64, name_len: i64, record_buf: mut 
     return 0 - 1;
   }
   let existing_data: mut ref i64 = dharafs_log_existing_scratch_get();
-  let existing_len_raw: i64 = dharafs_read_raw(log_path_buf, log_path_len, existing_data);
+  let existing_len_raw: i64 = dharafs_read_raw_cap(log_path_buf, log_path_len, existing_data, 4096);
   // Self-heals from an inconsistent header (e.g. the file it points at
   // is somehow missing/corrupt) by treating the existing content as
   // empty rather than failing the whole append -- the new record still
@@ -7766,7 +7826,7 @@ fn dharafs_multiblock_self_test() -> i64 {
   }
 
   let read_buf: mut ref i64 = dhruva_alloc_bytes(1000);
-  let read_len: i64 = dharafs_read_raw(path_buf, path_len, read_buf);
+  let read_len: i64 = dharafs_read_raw_cap(path_buf, path_len, read_buf, 1000);
   if read_len != file_len {
     ok = 0;
   }
@@ -7792,7 +7852,7 @@ fn dharafs_multiblock_self_test() -> i64 {
     ok = 0;
   }
   let read_buf2: mut ref i64 = dhruva_alloc_bytes(1000);
-  let read_len2: i64 = dharafs_read_raw(path_buf, path_len, read_buf2);
+  let read_len2: i64 = dharafs_read_raw_cap(path_buf, path_len, read_buf2, 1000);
   if read_len2 != file_len {
     ok = 0;
   }
@@ -7859,7 +7919,7 @@ fn dharafs_multiblock_crash_consistency_self_test() -> i64 {
   // header comment for why that omission IS the simulated crash.
 
   let out_buf: mut ref i64 = dhruva_alloc_bytes(32);
-  let read_len: i64 = dharafs_read(path, out_buf);
+  let read_len: i64 = dharafs_read_cap(path, out_buf, 32);
   let expected_len: i64 = str_len_bytes(old_value);
   if read_len != expected_len {
     ok = 0;
@@ -8690,7 +8750,7 @@ fn fsrepair_self_test() -> i64 {
     if dharafs_badblock_is_marked(blk) != 1 { ok = 0; }
     let _ = fsrepair_cmd(1);
     if dharafs_badblock_is_marked(blk) != 0 { ok = 0; }
-    let n: i64 = dharafs_read("/fsrepair_t", out);
+    let n: i64 = dharafs_read_cap("/fsrepair_t", out, 512);
     if n != 25 { ok = 0; }
     if (n == 25) && (buf_read_byte(out, 0 as u32) != (0x66 as u32)) { ok = 0; }
   }

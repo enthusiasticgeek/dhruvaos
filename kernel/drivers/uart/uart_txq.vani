@@ -19,13 +19,26 @@
 // interrupt / polling loop simply comes back for the rest. The bound is
 // what lets the WCET gate cost uart_txq_isr inside irq_dispatch.
 
-const TXQ_HEAD: i64 = 0x006E1F00;
-const TXQ_TAIL: i64 = 0x006E1F04;
-const TXQ_READY: i64 = 0x006E1F08;
-const TXQ_DROPS: i64 = 0x006E1F0C;
-const TXQ_HIGH: i64 = 0x006E1F10;
-const TXQ_KICKS: i64 = 0x006E1F14;
-const TXQ_BUF: i64 = 0x006E2000;
+// 2026-12-21: flight recorder. The ring and its indices moved from cached
+// RAM (0x006E1F00 / 0x006E2000) into the never-cached persistent section
+// (board memory_map MEM_PERSIST_*, shared with the BLACKBOX interrupt ring
+// at 0x009F0000..0x009F0440). A sent byte stays in the ring until 16 KB
+// later, so the ring always holds the last 16 KB of console output; never
+// cached, it is still in RAM after a watchdog reset. uart_txq_init copies
+// it to TXQ_PREV_BUF before this boot reuses the ring; `blackbox` and the
+// boot report after a watchdog/hang reset print its tail.
+const TXQ_HEAD: i64 = 0x009F1000;
+const TXQ_TAIL: i64 = 0x009F1004;
+const TXQ_READY: i64 = 0x009F1008;
+const TXQ_DROPS: i64 = 0x009F100C;
+const TXQ_HIGH: i64 = 0x009F1010;
+const TXQ_KICKS: i64 = 0x009F1014;
+const TXQ_FR_MAGIC: i64 = 0x009F1020;      // TXQ_FR_MAGIC_V: the ring holds a boot's output
+const TXQ_PREV_HEAD: i64 = 0x009F1024;     // previous boot's head at the copy
+const TXQ_PREV_VALID: i64 = 0x009F1028;
+const TXQ_FR_MAGIC_V: u32 = 0x434F4E53;    // "CONS"
+const TXQ_PREV_BUF: i64 = 0x009F8000;      // 16 KB copy of the previous boot's ring
+const TXQ_BUF: i64 = 0x009FC000;           // 16 KB ring, ends at MEM_PERSIST_END
 const TXQ_MASK: u32 = 0x3FFF;
 const TXQ_UART_DR: i64 = 0x20201000;
 const TXQ_UART_FR: i64 = 0x20201018;
@@ -329,6 +342,20 @@ fn uart_txq_flush_sync() -> i64 {
 }
 
 fn uart_txq_init() -> i64 {
+  // flight recorder: keep the previous boot's console ring (4096 word
+  // copies of uncached RAM, ~2 ms, once per boot) before reusing it
+  if mmio_read_u32(TXQ_FR_MAGIC) == TXQ_FR_MAGIC_V {
+    let w: i64 = 0;
+    while w < 4096 {
+      let _ = mmio_write_u32(TXQ_PREV_BUF + w * 4, mmio_read_u32(TXQ_BUF + w * 4));
+      w = w + 1;
+    }
+    let _ = mmio_write_u32(TXQ_PREV_HEAD, mmio_read_u32(TXQ_HEAD) & TXQ_MASK);
+    let _ = mmio_write_u32(TXQ_PREV_VALID, 1 as u32);
+  } else {
+    let _ = mmio_write_u32(TXQ_PREV_VALID, 0 as u32);
+  }
+  let _ = mmio_write_u32(TXQ_FR_MAGIC, TXQ_FR_MAGIC_V);
   let _ = mmio_write_u32(TXQ_HEAD, 0 as u32);
   let _ = mmio_write_u32(TXQ_TAIL, 0 as u32);
   let _ = mmio_write_u32(TXQ_READY, 0 as u32);
@@ -429,4 +456,29 @@ fn uart_tx_ring_drain_only() -> i64 {
 #[no_mangle]
 fn uart_tx_ring_is_empty() -> u32 {
   return if mmio_read_u32(TXQ_HEAD) == mmio_read_u32(TXQ_TAIL) { 1 as u32 } else { 0 as u32 };
+}
+
+// Flight recorder: the last `max` bytes of the previous boot's console
+// output (from its first complete line), as the board printed them. 0 if
+// there is no record (first power-on, or a build before 2026-12-21).
+fn uart_txq_prev_tail_print(max: i64) -> i64 {
+  if mmio_read_u32(TXQ_PREV_VALID) != (1 as u32) { return 0; }
+  let head: u32 = mmio_read_u32(TXQ_PREV_HEAD) & TXQ_MASK;
+  let n: i64 = if max > 16000 { 16000 } else { max };
+  let start: u32 = wrapping_sub(head, n as u32) & TXQ_MASK;
+  // skip to just after the first newline: whole lines only
+  let k: i64 = 0;
+  let found: bool = false;
+  while (k < n) && !found {
+    if mmio_read_u8(TXQ_PREV_BUF + ((wrapping_add(start, k as u32) & TXQ_MASK) as i64)) == (10 as u8) { found = true; }
+    k = k + 1;
+  }
+  if !found { k = 0; }
+  while k < n {
+    let c: u32 = mmio_read_u8(TXQ_PREV_BUF + ((wrapping_add(start, k as u32) & TXQ_MASK) as i64)) as u32;
+    // printable ASCII and newlines; CR and control bytes dropped
+    if (c == (10 as u32)) || ((c >= (32 as u32)) && (c < (127 as u32))) { let _ = uart_putc(c as i64); }
+    k = k + 1;
+  }
+  return 1;
 }

@@ -16,14 +16,17 @@
 | 0x006D8E00-0x006DFFFF | free | " |
 | 0x006E0000-0x006E13FF | USB split routes, split-control + HID poller state, DMA buffers, report ring (kernel/drivers/usb/hidq.vani; cleared by usb_hidq_init at boot) | " |
 | 0x006E1B00-0x006E1B7F | hrtimer deadlines / valid mask / stats (kernel/core/hrtimer.vani) | " |
-| 0x006E1F00-0x006E1F17 | UART TX queue head/tail/ready/drops/high-water/re-kicks (boot/uart_txq.S) | " |
+| 0x006E1F00-0x006E1F3F | free (the UART TX queue indices moved to 0x009F1000 on 2026-12-21) | " |
 | 0x006E1F40-0x006E1F4F | scheduler prelude sample counter / last tick, tick-cost sum / count (kernel_main.vani) | " |
 | 0x006E1F50-0x006E1F7F | tickless idle: on / active / skipped / skips / ended-early, then catch-up + worst-gap diagnostics TL_* (kernel_main.vani) | " |
-| 0x006E2000-0x006E5FFF | UART TX queue ring, 16 KB (boot/uart_txq.S) | " |
+| 0x006E2000-0x006E5FFF | free (the UART TX queue ring moved to 0x009FC000 on 2026-12-21) | " |
 | 0x006E1A00-0x006E1AFF | wake-up latency probe state (kernel/app/rtprobe.vani) | " |
 | 0x006F0000-0x006F0FFF | display/input UI state (kernel/app/ui/ui.vani; cleared by ui_init at boot) | " |
 | 0x00700000-0x009DFFFF | **optional-subsystem arena** (kernel/app/ui/ui.vani): terminal scrollback 256 KB + console mirror ring 32 KB, carved only when the display is first enabled | " |
-| 0x009F0000-0x009FFFFF | BLACKBOX interrupt ring (survives watchdog reset) | section 9: never cached (`MEM_PERSIST_*`) |
+| 0x009F0000-0x009F043F | BLACKBOX header + hang record + interrupt ring (survives watchdog reset) | section 9: never cached (`MEM_PERSIST_*`) |
+| 0x009F1000-0x009F102B | UART TX queue head/tail/ready/drops/high-water/re-kicks, flight-recorder magic / previous head / valid (kernel/drivers/uart/uart_txq.vani) | " |
+| 0x009F8000-0x009FBFFF | flight recorder: the previous boot's console ring, copied by uart_txq_init (`blackbox console`) | " |
+| 0x009FC000-0x009FFFFF | UART TX queue ring, 16 KB: the last 16 KB of console output, still in RAM after a watchdog reset | " |
 | 0x00A00000-0x018FFFFF | per-task stack domains, 1 MB each | sections 10-24 |
 | 0x01900000-0x019FFFFF | DMA pool (`MEM_DMA_POOL_*`, `dma_alloc_coherent`): USB DMA scratch + RX ring, HID poller DMA buffers, DMA-UART control block, mailbox bounce buffer | section 25, never cached |
 | 0x01A00000-0x01AFFFFF | **guard section** (unmapped): a run off the end of the DMA pool or before the heap faults | none |

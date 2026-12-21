@@ -98,6 +98,17 @@ def main():
         out = cmd("ls", b"zz", 6)
         check("orph~" not in out, "no orph~ segments left")
 
+        # 2026-12-21: an ordinary file at a stream's path (what `scp -f <file>`
+        # tries first) must be refused without reading it into the 32-byte
+        # manifest buffer (it used to overrun it -- the pool id next to it)
+        cmd("write /plain " + "p" * 200, b"ok", 30)
+        out = cmd("stream read /plain", b"not a stream", 30)
+        check("not a stream" in out, "an ordinary 200-byte file is not taken for a stream", out)
+        out = cmd("stream write /after 6000 21", b"ok\r\n", 120)
+        out2 = cmd("stream read /after 21", b"pattern ok", 60)
+        check("6000 of 6000 bytes" in out2 and "pattern ok" in out2, "streams still work after it (manifest neighbours intact)", out + out2)
+        cmd("stream rm /after", b"ok\r\n", 60)
+
         out = cmd("heap", b"gets on an empty pool", 20)
         pools = re.findall(r"pool (\d+) \((\w+)\): (\d+) of (\d+) x (\d+) bytes in use", out)
         fs_pool = [p for p in pools if p[1] == "fs" and p[4] == "4096"]
