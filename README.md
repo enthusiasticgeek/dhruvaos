@@ -61,6 +61,22 @@ move to newer boards later.
 Everything also runs under QEMU (`-M raspi1ap`), and the regression suite
 uses it.
 
+## Storage limits
+
+DharaFS, the filesystem, keeps critical data crash-safe: configuration, keys,
+logs, crash records, small data files. It is not meant for large media.
+
+- One ordinary file: **20 KB**. Bigger data goes in a *stream*
+  (`stream write`, SCP uploads): 4 KB segments behind a manifest, format
+  limit 16 MB.
+- The whole filesystem: a fixed region of 7,599 blocks, about **3.3 MB** of
+  file data, whatever the card size. Replacing a stream needs room for both
+  versions until it commits, so the largest stream you can replace is about
+  half of the free space.
+- Files of tens of MB or more (video, audio libraries, datasets) do not fit
+  today. A larger region and a separate bulk-data store for the rest of the
+  card are on the roadmap ([docs/TODO.md](docs/TODO.md)).
+
 ## Quick start
 
 ```sh
