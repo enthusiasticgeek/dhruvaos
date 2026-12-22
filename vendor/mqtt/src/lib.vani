@@ -1,4 +1,4 @@
-// mqtt v0.2.0 -- minimal MQTT v3.1.1 (OASIS mqtt-v3.1.1) build+parse,
+// mqtt v0.3.0 -- minimal MQTT v3.1.1 (OASIS mqtt-v3.1.1) build+parse,
 // pure vani, hardware-agnostic and heap-free.
 //
 // Scoped down deliberately, matching this project's own established
@@ -627,5 +627,101 @@ fn mqtt_self_test() -> i64 {
   if dec.value != 200 { ok = 0; }
   if dec.next_pos != 2 { ok = 0; }
 
+  return ok;
+}
+
+// ---- v0.3.0: topics / client IDs from a buffer --------------------------
+// The builders above take compile-time Str values. A device that reads its
+// topics from configuration or a command line needs them from a buffer:
+// these take `ref [u8; 128]` + length (1..128) and return -1 when the field
+// does not fit (a length outside 1..128, or the packet would not fit the
+// 512-byte buffer with `payload_len` more bytes). Same wire format.
+
+#[bounded_stack(bytes=160)]
+fn mqtt_write_field(buf: mut ref [u8; 512], pos: i64, src: ref [u8; 128], n: i64) -> i64 {
+  let next: i64 = mqtt_write_u16(buf, pos, n);
+  let i: i64 = 0;
+  while i < n {
+    buf[next + i] = src[i];
+    i = i + 1;
+  }
+  return next + n;
+}
+
+#[bounded_stack(bytes=1704)]
+fn mqtt_build_connect_b(buf: mut ref [u8; 512], client_id: ref [u8; 128], cid_len: i64, keep_alive: i64) -> i64 {
+  if (cid_len < 1) || (cid_len > 128) { return 0 - 1; }
+  let pos: i64 = 10 + 2 + cid_len;          // "MQTT" string (6) + level + flags + keep-alive (4) + client ID
+  buf[0] = ((mqtt_packet_type_connect() << 4) & 255) as u8;
+  let p: i64 = mqtt_encode_remaining_length(buf, 1, pos);
+  p = mqtt_write_string(buf, p, "MQTT");
+  buf[p] = 4 as u8;                          // protocol level: MQTT v3.1.1
+  buf[p + 1] = 0x02 as u8;                   // Clean Session
+  p = mqtt_write_u16(buf, p + 2, keep_alive);
+  return mqtt_write_field(buf, p, client_id, cid_len);
+}
+
+// as mqtt_build_publish; the caller appends payload_len bytes after the result
+#[bounded_stack(bytes=352)]
+fn mqtt_build_publish_b(buf: mut ref [u8; 512], topic: ref [u8; 128], topic_len: i64, qos: i64, packet_id: i64, dup_flag: i64, retain_flag: i64, payload_len: i64) -> i64 {
+  if (topic_len < 1) || (topic_len > 128) || (payload_len < 0) { return 0 - 1; }
+  let has_packet_id: i64 = if qos > 0 { 1 } else { 0 };
+  let remaining: i64 = 2 + topic_len + (has_packet_id * 2) + payload_len;
+  if (remaining + 5) > 512 { return 0 - 1; }
+  buf[0] = ((mqtt_packet_type_publish() << 4) | mqtt_publish_flags_byte(qos, dup_flag, retain_flag)) as u8;
+  let header_end: i64 = mqtt_encode_remaining_length(buf, 1, remaining);
+  let after_topic: i64 = mqtt_write_field(buf, header_end, topic, topic_len);
+  if has_packet_id == 1 {
+    return mqtt_write_u16(buf, after_topic, packet_id);
+  }
+  return after_topic;
+}
+
+#[bounded_stack(bytes=320)]
+fn mqtt_build_subscribe_b(buf: mut ref [u8; 512], packet_id: i64, topic_filter: ref [u8; 128], filter_len: i64, qos: i64) -> i64 {
+  if (filter_len < 1) || (filter_len > 128) { return 0 - 1; }
+  let remaining: i64 = 2 + 2 + filter_len + 1;
+  buf[0] = (((mqtt_packet_type_subscribe() << 4) | 2) & 255) as u8;
+  let header_end: i64 = mqtt_encode_remaining_length(buf, 1, remaining);
+  let pos: i64 = mqtt_write_u16(buf, header_end, packet_id);
+  let after_topic: i64 = mqtt_write_field(buf, pos, topic_filter, filter_len);
+  buf[after_topic] = qos as u8;
+  return after_topic + 1;
+}
+
+// the buffer builders produce exactly what the Str builders do
+#[bounded_stack(bytes=8192)]
+fn mqtt_buffer_builders_self_test() -> i64 {
+  let ok: i64 = 1;
+  let t: [u8; 128] = [0 as u8; 128];
+  let name: Str = "sensors/room-1";
+  let n: i64 = str_len_bytes(name);
+  let i: i64 = 0;
+  while i < n { t[i] = str_byte_at(name, i) as u8; i = i + 1; }
+  let a: [u8; 512] = mqtt_zero512_bytes();
+  let b: [u8; 512] = mqtt_zero512_bytes();
+  let la: i64 = mqtt_build_publish(mut ref a, "sensors/room-1", 1, 7, 0, 0, 5);
+  let lb: i64 = mqtt_build_publish_b(mut ref b, ref t, n, 1, 7, 0, 0, 5);
+  if la != lb { ok = 0; }
+  i = 0;
+  while i < la { if a[i] != b[i] { ok = 0; } i = i + 1; }
+  let c: [u8; 512] = mqtt_zero512_bytes();
+  let d: [u8; 512] = mqtt_zero512_bytes();
+  let lc: i64 = mqtt_build_subscribe(mut ref c, 3, "sensors/room-1", 1);
+  let ld: i64 = mqtt_build_subscribe_b(mut ref d, 3, ref t, n, 1);
+  if lc != ld { ok = 0; }
+  i = 0;
+  while i < lc { if c[i] != d[i] { ok = 0; } i = i + 1; }
+  let e: [u8; 512] = mqtt_zero512_bytes();
+  let f: [u8; 512] = mqtt_zero512_bytes();
+  let le: i64 = mqtt_build_connect(mut ref e, "sensors/room-1", 30);
+  let lf: i64 = mqtt_build_connect_b(mut ref f, ref t, n, 30);
+  if le != lf { ok = 0; }
+  i = 0;
+  while i < le { if e[i] != f[i] { ok = 0; } i = i + 1; }
+  // out of range: refused, not written past the buffer
+  if mqtt_build_publish_b(mut ref b, ref t, 0, 0, 0, 0, 0, 0) != (0 - 1) { ok = 0; }
+  if mqtt_build_publish_b(mut ref b, ref t, n, 0, 0, 0, 0, 500) != (0 - 1) { ok = 0; }
+  if mqtt_build_connect_b(mut ref f, ref t, 129, 30) != (0 - 1) { ok = 0; }
   return ok;
 }
