@@ -414,6 +414,32 @@ fn shell_dispatch_usbpowercycle() -> i64 {
 // VBUS), so this stays an operator-invoked, deliberate last resort --
 // same reasoning this project already applies to usbpowercycle itself
 // (never run silently from inside an ordinary retry loop).
+// 2026-12-22: `usbhubreset` -- reset the hub chip itself (Pi 1B: LAN_RUN,
+// board/rpi1/gpio_map.vani), then re-initialise and enumerate everything.
+// usbhubpowercycle only cuts the root port's VBUS, which never reaches the
+// LAN9512 or the devices behind it.
+fn shell_dispatch_usbhubreset() -> i64 {
+  let _ = dhruva_prio_lock(2);
+  let _ = uart_puts("usbhubreset: resetting the USB hub chip (LAN_RUN)...\n");
+  if usb_hub_hw_reset() < 0 {
+    let _ = dhruva_prio_unlock(3);
+    return uart_puts("usbhubreset: this board has no hub reset line\n");
+  }
+  let init_status: i64 = usb_host_init();
+  if init_status != 0 {
+    let _ = dhruva_prio_unlock(3);
+    return uart_puts("usbhubreset: no connected+enabled port after re-init\n");
+  }
+  let _ = delay(3300000);
+  let _ = usb_host_recover();
+  let probe_status: i64 = usb_probe_device0();
+  let _ = usb_probe0_pending_set(0 as u32);
+  let _ = dhruva_prio_unlock(3);
+  let _ = uart_puts("usbhubreset: probe status=");
+  let _ = uart_put_hex32(probe_status as u32);
+  return uart_puts("\n");
+}
+
 fn shell_dispatch_usbhubpowercycle() -> i64 {
   let _ = dhruva_prio_lock(2);
   let _ = uart_puts("usbhubpowercycle: cutting root-port VBUS (whole onboard hub + every downstream device)...\n");
@@ -3417,6 +3443,17 @@ fn shell_dispatch_fault(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i
     let _ = uart_puts("fault kprot: write SUCCEEDED -- protection is OFF\n");
     return 0;
   }
+  // 2026-12-22 (test): reproduce a reset with USB traffic in flight -- what
+  // a watchdog or crash reset does: radio power-off, then PHY reads
+  // through the hub with the watchdog armed, so the reset lands mid-transfer
+  if shell_word_matches(line_buf, sub_start, sub_end, "usbwedge") == 1 {
+    let _ = uart_puts("fault usbwedge: radio off, then a reset during USB traffic (no quiesce)\n");
+    let _ = wifi_radio_orderly_power_off();
+    let _ = uart_tx_wait_idle(50000 as u32);
+    let _ = watchdog_arm(20 as u32);
+    while true { let _ = usbnet_link(); }
+    return 0;
+  }
   if sub_end >= line_len {
     let _ = uart_puts(usage);
     return 0;
@@ -3733,7 +3770,7 @@ fn shell_dispatch_dhdl(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i6
       let id: u32 = dhdl_list_id_at(i as u32);
       let _ = uart_puts("  ");
       let _ = uart_puts(dhdl_name_for_id(id));
-      let _ = uart_puts("\n");
+      let _ = uart_puts(if dhdl_has_setter(id) { "  (settable: dhdl set)\n" } else { "\n" });
       i = i + 1;
     }
     return 0;
@@ -4268,7 +4305,7 @@ fn shell_cmd_is_test_only(line_buf: mut ref i64, cmd_end: i64, line_len: i64) ->
 fn shell_cmd_required_cap(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> u32 {
   let ro: bool = shell_sub_is_readonly(line_buf, cmd_end, line_len);
   if shell_cmd_is(line_buf, cmd_end, "reboot") || shell_cmd_is(line_buf, cmd_end, "shutdown") || shell_cmd_is(line_buf, cmd_end, "catchup")
-     || shell_cmd_is(line_buf, cmd_end, "usbpowercycle") || shell_cmd_is(line_buf, cmd_end, "usbhubpowercycle") || shell_cmd_is(line_buf, cmd_end, "fault")
+     || shell_cmd_is(line_buf, cmd_end, "usbpowercycle") || shell_cmd_is(line_buf, cmd_end, "usbhubpowercycle") || shell_cmd_is(line_buf, cmd_end, "usbhubreset") || shell_cmd_is(line_buf, cmd_end, "fault")
      || shell_cmd_is(line_buf, cmd_end, "eval") || shell_cmd_is(line_buf, cmd_end, "dhdl") || shell_cmd_is(line_buf, cmd_end, "sdmb") { return CAP_SYS; }
   if (shell_cmd_is(line_buf, cmd_end, "cachectl") || shell_cmd_is(line_buf, cmd_end, "latency") || shell_cmd_is(line_buf, cmd_end, "ui") || shell_cmd_is(line_buf, cmd_end, "memprot")) && (!ro) { return CAP_SYS; }
   if shell_cmd_is(line_buf, cmd_end, "budget") && (cmd_end < line_len) { return CAP_SYS; }
@@ -5116,6 +5153,7 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
   if shell_cmd_is(line_buf, cmd_end, "netlog") {      // 2026-12-22: net/netlog.vani
     return netlog_print();
   }
+  if shell_cmd_is(line_buf, cmd_end, "usbhubreset") { return shell_dispatch_usbhubreset(); }   // 2026-12-22
   if shell_cmd_is(line_buf, cmd_end, "app") {         // 2026-12-22: app/examples.vani
     return app_cmd(line_buf, cmd_end, line_len);
   }

@@ -128,6 +128,37 @@ def main():
         if m:
             print(f"  100 Hz loop lateness under QEMU: avg {m.group(2)} us, worst {m.group(3)} us")
 
+        # pipeline (3 tasks, 2 queues) and workers (2 clients, 1 server, reply queues)
+        out = cmd("app start pipeline", "app:", 15)
+        check("pipeline started" in out, "pipeline: sensor, filter, reporter started", out)
+        out = cmd("app start workers", "app:", 15)
+        check("workers started" in out, "workers: server + 2 clients started", out)
+        time.sleep(8)
+        out = cmd("app", "app workers", 10) + cmd("", "zz", 1)
+        m = re.search(r"reporter got (\d+) \(gaps (\d+)\), latency avg (\d+) us worst (\d+) us", out)
+        check(bool(m) and int(m.group(1)) >= 40 and m.group(2) == "0", f"pipeline: averages arrive in order, no gaps ({m.groups() if m else out})", out)
+        if m:
+            print(f"  pipeline latency (sensor -> reporter, through 2 queues): avg {m.group(3)} us, worst {m.group(4)} us")
+        m = re.search(r"client 0: (\d+), client 1: (\d+)\), served (\d+), answers right (\d+) wrong (\d+), timeouts (\d+)", out)
+        check(bool(m) and int(m.group(1)) > 20 and int(m.group(2)) > 20 and m.group(5) == "0" and m.group(6) == "0",
+              f"workers: both clients served, every answer right, no timeouts ({m.groups() if m else out})", out)
+        # DHDL: the new subsystems, live queries, settable policy values
+        out = cmd("dhdl list", "update", 10) + cmd("", "zz", 1)
+        check(all(n in out for n in ("net", "ipc", "audio", "power", "update")) and "net  (settable" in out and "audio  (settable" in out,
+              "dhdl list: net/ipc/audio/power/update registered, settable ones marked", out)
+        out = cmd("dhdl query net", "net:", 10) + cmd("", "zz", 1)
+        check("prefer=wifi" in out and "traffic=" in out and "internet=" in out, "dhdl query net: live network state (no network device in this test)", out)
+        out = cmd("dhdl query ipc", "queue", 10)
+        check("queue 0:" in out, "dhdl query ipc: the queues", out)
+        out = cmd("dhdl set audio 55", "\n", 10) + cmd("dhdl query audio", "volume=", 10) + cmd("", "zz", 1)
+        check("volume=55" in out, "dhdl set audio 55 -> volume 55", out)
+        out = cmd("dhdl set net 1", "preference", 15) + cmd("dhdl query net", "prefer=", 10) + cmd("", "zz", 1)
+        check("prefer=wired" in out, "dhdl set net 1 -> wired preferred (stored)", out)
+        out = cmd("dhdl set net 0", "preference", 15)
+        out = cmd("dhdl set update 700", "\n", 10) + cmd("dhdl query update", "trial_window_s=", 10) + cmd("", "zz", 1)
+        check("trial_window_s=600" in out or "trial_window_s=100" in out, "dhdl set update 700 refused (max 600)", out)
+        out = cmd("dhdl query power", "soc_temp", 10)
+        check("cpu_mhz=" in out and "soc_temp=" in out, "dhdl query power", out)
         out = cmd("app bootcount", "app:", 15)
         check("bootcount 1 " in out, "bootcount: 1", out)
         out = cmd("app bootcount", "app:", 15)

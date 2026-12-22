@@ -36,6 +36,7 @@
 - [Testing: QEMU suite, soak, real-hardware gate](advanced/05_testing.md)
 - [Your own commands and protocols](advanced/06_commands_protocols.md)
 - [Your own tasks: from source to a running RTOS task](advanced/07_tasks.md)
+- [Message queues and event flags: tasks working together](advanced/08_message_queues.md)
 
 ---
 

@@ -1,5 +1,32 @@
 # DHDL roadmap: from compile-time register tags to a queryable, file-configurable subsystem layer
 
+## Status 2026-12-22
+
+`dhdl list` has 16 subsystems (table raised to 24 slots): sd, gpio, display,
+dma, ram, usb, ethernet, wifi, ble, clock, loglevel, and -- added
+2026-12-22 under the "adopt the convention from the first commit" rule of
+phase 5 -- **net** (network watch: preference, traffic, address, internet
+reachability, wired link), **ipc** (message queues and event groups),
+**audio** (PWM output, volume, last playback), **power** (CPU clock,
+throttling flags, SoC temperature), **update** (running/active slot,
+attempts, trial window and state). Phase 3's follow-up is done for the
+USB-backed ones: `wifi` shows the link (joined/AP/down, BSSID, frame and MIC
+counters, automatic join), `ble` the connection count, `ethernet` the MAC
+and the link the network watch saw.
+
+Phase 4 (settable): the survey below found no driver-discovered value safe
+to set; the next candidates were software-only policy values. Four are
+settable now, each stored exactly as its own command stores it:
+`loglevel <mask>`, `net 0|1` (prefer WiFi / wired, kept), `audio <0..100>`
+(volume), `update <100..600>` (trial window in seconds, kept). `dhdl list`
+marks them. A describe function must not start USB transfers (a `/dev`
+read runs it at priority 0): `net` shows the cached link, not a PHY read.
+
+Survey corrections since October: audio has a driver (PWM jack), I2C and SPI
+exist as bit-banged buses (`busdemo`, gpio engine), the LAN9512 Ethernet ran
+on the real board (12-22), BLE is a full host. CAN, RS485 and LoRa still
+have nothing.
+
 ## Where DHDL actually is today
 
 "DHDL" (Dhruva Hardware Description Language) currently means exactly one

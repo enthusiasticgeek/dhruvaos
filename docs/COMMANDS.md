@@ -110,7 +110,7 @@ command prints its own `usage:` line when given wrong arguments.
 | `memprot on\|off` | Kernel memory protection (on by default). |
 | `cachectl data on\|off` | The CPU data cache. |
 | `pmem [test <pages> \| lockprobe]` | Pageable memory for best-effort tasks: status, a write/verify test, or a lock check. |
-| `dhdl list` / `dhdl query <name>` / `dhdl set <name> <value>` | Hardware description values for this board. |
+| `dhdl list` / `dhdl query <name>` / `dhdl set <name> <value>` | Live state of each subsystem (sd, gpio, display, dma, ram, usb, ethernet, wifi, ble, clock, net, ipc, audio, power, update, loglevel), also readable as `/dev/<name>`. Settable (software policy only): `loglevel <mask>`, `net 0\|1` (prefer WiFi / wired), `audio <0..100>` (volume), `update <100..600>` (trial window, s). |
 
 ## Power and reset
 
@@ -118,7 +118,8 @@ command prints its own `usage:` line when given wrong arguments.
 |---|---|
 | `reboot` | Flush the filesystem and restart. |
 | `shutdown` | Flush the filesystem and stop, so power can be removed safely. **Always use it before unplugging.** |
-| `usbpowercycle` / `usbhubpowercycle` | Reset the USB controller or the USB hub and enumerate again. |
+| `usbpowercycle` / `usbhubpowercycle` | Reset the USB controller, or cut the root port's VBUS, and enumerate again. |
+| `usbhubreset` | Reset the USB hub chip itself (Pi 1B: the LAN9512, via LAN_RUN) and enumerate everything again (root). |
 
 ## Kernel updates (A/B slots)
 
@@ -164,7 +165,7 @@ the running kernel can always be replaced over UART or the network.
 | `mqtt sub <broker-ip>[:port] plain\|tls\|mtls <topic> [seconds]` | Subscribe and print each message (`mqtt: <topic> <payload>`) for the given time (default 30 s). |
 | `mqtt ca <64-hex>` | The CA public key a TLS broker's certificate must be signed by (`test/tls_pki.py ca-pubkey`). Kept. |
 | `ipc` / `ipc selftest` | Message queues and event groups in use (depth, receiver, sent/received, full, timeouts); the self-test runs a producer task against the shell. |
-| `app` / `app start templog [s]` / `app start jitter` / `app bootcount` | The example applications of the tutorial "Your own tasks" (not in product builds). |
+| `app` / `app start templog [s]` / `app start jitter` / `app start pipeline` / `app start workers` / `app bootcount` | The example applications of the tutorial "Your own tasks" (not in product builds). |
 | `netstat` | ARP cache and TCP connections. |
 | `ping <a.b.c.d>` | ICMP echo. |
 | `nslookup <hostname> [server_ip]` | DNS lookup. |

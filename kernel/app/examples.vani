@@ -10,6 +10,10 @@
 //   app start jitter          a 100 Hz periodic task measures how late it
 //                             wakes; past a 2 ms budget it raises an event
 //                             flag a supervisor task waits on.
+//   app start pipeline        three tasks, two queues: a 50 Hz sensor -> a
+//                             moving-average filter -> a reporter
+//   app start workers         two client tasks send requests to one server
+//                             task, which answers on each client's own queue
 //   app bootcount             a counter in DharaFS (/data/boots) increased by
 //                             one each time it is run (run it once per boot
 //                             from a start-up script, or by hand)
@@ -202,6 +206,236 @@ fn ex_bootcount_locked() -> i64 {
   return uart_puts(" (kept in /data/boots)\n");
 }
 
+// ---- pipeline: sensor -> filter -> reporter, two queues ----------------------
+// Message (16 bytes): u32 sequence, u32 sensor time (us), i32 value, u32 spare.
+static EXP: [u8; 64];
+const EXP_ON: i64 = 0;
+const EXP_QA: i64 = 4;         // sensor -> filter
+const EXP_QB: i64 = 8;         // filter -> reporter
+const EXP_SENT: i64 = 12;      // samples the sensor queued
+const EXP_FULL_A: i64 = 16;    // samples dropped: queue A full (the filter fell behind)
+const EXP_FILT: i64 = 20;      // averages the filter queued
+const EXP_FULL_B: i64 = 24;
+const EXP_GOT: i64 = 28;       // averages the reporter received
+const EXP_GAP: i64 = 32;       // sequence gaps the reporter saw
+const EXP_LAST: i64 = 36;      // last average
+const EXP_LAT_SUM: i64 = 40;   // sensor -> reporter latency, us (sum, worst)
+const EXP_LAT_MAX: i64 = 44;
+static EXP_S: [u8; 16];
+static EXP_F: [u8; 16];
+static EXP_FO: [u8; 16];
+static EXP_R: [u8; 16];
+fn exp_get(o: i64) -> u32 { return mmio_read_u32(EXP + o); }
+fn exp_set(o: i64, v: u32) -> i64 { return mmio_write_u32(EXP + o, v); }
+fn exp_inc(o: i64) -> i64 { return exp_set(o, wrapping_add(exp_get(o), 1 as u32)); }
+
+// stage 1, priority 1: 50 samples a second, never waits on the others
+fn ex_pipe_sensor() -> i64 {
+  let q: i64 = exp_get(EXP_QA) as i64;
+  let b: mut ref i64 = addr_ref(EXP_S);
+  let seq: u32 = 0 as u32;
+  let next: u32 = timer_now_us();
+  while true {
+    // a made-up signal: a slow triangle wave (a real sensor read goes here)
+    let ph: u32 = seq % (200 as u32);
+    let v: u32 = if ph < (100 as u32) { ph } else { (200 as u32) - ph };
+    let _ = buf_write_u32_le(b, 0, seq);
+    let _ = buf_write_u32_le(b, 4, timer_now_us());
+    let _ = buf_write_u32_le(b, 8, v);
+    if msgq_send(q, b, 12) == MSGQ_OK { let _ = exp_inc(EXP_SENT); } else { let _ = exp_inc(EXP_FULL_A); }
+    seq = seq + (1 as u32);
+    next = wrapping_add(next, 20000 as u32);
+    let ahead: u32 = wrapping_sub(next, timer_now_us());
+    if ahead < (0x80000000 as u32) { let _ = task_sleep_ms(((ahead + (999 as u32)) / (1000 as u32)) as i64); } else { next = timer_now_us(); }
+  }
+  return 0;
+}
+
+// stage 2, priority 2: average of every 5 samples, passed on with the
+// first sample's sequence and time
+fn ex_pipe_filter() -> i64 {
+  let qa: i64 = exp_get(EXP_QA) as i64;
+  let qb: i64 = exp_get(EXP_QB) as i64;
+  let inb: mut ref i64 = addr_ref(EXP_F);
+  let outb: mut ref i64 = addr_ref(EXP_FO);
+  let n: u32 = 0 as u32;
+  let sum: u32 = 0 as u32;
+  let out_seq: u32 = 0 as u32;
+  while true {
+    let r: i64 = msgq_recv(qa, inb, 1000);
+    if r == 12 {
+      if n == (0 as u32) { let _ = buf_write_u32_le(outb, 4, buf_read_u32_le(inb, 4)); }   // the oldest sample's time
+      sum = sum + buf_read_u32_le(inb, 8);
+      n = n + (1 as u32);
+      if n == (5 as u32) {
+        let _ = buf_write_u32_le(outb, 0, out_seq);
+        let _ = buf_write_u32_le(outb, 8, sum / (5 as u32));
+        if msgq_send(qb, outb, 12) == MSGQ_OK { let _ = exp_inc(EXP_FILT); } else { let _ = exp_inc(EXP_FULL_B); }
+        out_seq = out_seq + (1 as u32);
+        n = 0 as u32;
+        sum = 0 as u32;
+      }
+    }
+  }
+  return 0;
+}
+
+// stage 3, priority 3: receives the averages, checks nothing went missing
+fn ex_pipe_reporter() -> i64 {
+  let qb: i64 = exp_get(EXP_QB) as i64;
+  let b: mut ref i64 = addr_ref(EXP_R);
+  let expect: u32 = 0 as u32;
+  while true {
+    let r: i64 = msgq_recv(qb, b, 2000);
+    if r == 12 {
+      let seq: u32 = buf_read_u32_le(b, 0);
+      if seq != expect { let _ = exp_inc(EXP_GAP); }
+      expect = seq + (1 as u32);
+      let lat: u32 = wrapping_sub(timer_now_us(), buf_read_u32_le(b, 4));
+      let _ = exp_set(EXP_LAT_SUM, wrapping_add(exp_get(EXP_LAT_SUM), lat));
+      if lat > exp_get(EXP_LAT_MAX) { let _ = exp_set(EXP_LAT_MAX, lat); }
+      let _ = exp_set(EXP_LAST, buf_read_u32_le(b, 8));
+      let _ = exp_inc(EXP_GOT);
+    }
+  }
+  return 0;
+}
+
+fn ex_pipeline_start() -> i64 {
+  if exp_get(EXP_ON) == (1 as u32) { return uart_puts("app: pipeline is already running\n"); }
+  let qa: i64 = msgq_create(16 as u32, 12 as u32);
+  let qb: i64 = msgq_create(8 as u32, 12 as u32);
+  if (qa < 0) || (qb < 0) { return uart_puts("app: no free message queue\n"); }
+  let _ = exp_set(EXP_QA, qa as u32);
+  let _ = exp_set(EXP_QB, qb as u32);
+  // the receivers first (each owns its queue), the source last
+  let rt: u32 = task_spawn_usr(ex_pipe_reporter, 2048 as u32, 4096 as u32, 3 as u32);
+  let ft: u32 = task_spawn_usr(ex_pipe_filter, 2048 as u32, 4096 as u32, 2 as u32);
+  let st: u32 = task_spawn_usr(ex_pipe_sensor, 2048 as u32, 4096 as u32, 1 as u32);
+  if (rt >= TASK_SLOTS_U) || (ft >= TASK_SLOTS_U) || (st >= TASK_SLOTS_U) { return uart_puts("app: no free task slot\n"); }
+  let _ = exp_set(EXP_ON, 1 as u32);
+  let _ = uart_puts("app: pipeline started -- sensor task ");
+  let _ = uart_put_i64(st as i64);
+  let _ = uart_puts(" -> queue ");
+  let _ = uart_put_i64(qa);
+  let _ = uart_puts(" -> filter task ");
+  let _ = uart_put_i64(ft as i64);
+  let _ = uart_puts(" -> queue ");
+  let _ = uart_put_i64(qb);
+  let _ = uart_puts(" -> reporter task ");
+  let _ = uart_put_i64(rt as i64);
+  return uart_puts("\n");
+}
+
+// ---- workers: two clients, one server, request + reply queues ------------------
+// Request (12 bytes): u32 client (0/1), u32 request id, u32 n. Reply (12 bytes):
+// u32 request id, u32 sum of squares 1..n, u32 spare.
+static EXW: [u8; 96];
+const EXW_ON: i64 = 0;
+const EXW_QREQ: i64 = 4;       // clients -> server
+const EXW_QREP: i64 = 8;       // server -> client 0 (+4: client 1)
+const EXW_SERVED: i64 = 16;
+const EXW_REPLY_FULL: i64 = 20;
+const EXW_SENT: i64 = 24;      // per client: +0 client 0, +4 client 1
+const EXW_OK: i64 = 32;
+const EXW_BAD: i64 = 40;       // wrong answers
+const EXW_TMO: i64 = 48;       // no reply in time
+const EXW_BUSY: i64 = 56;      // request queue full
+const EXW_RTT_MAX: i64 = 64;   // worst round trip, us
+static EXW_SB: [u8; 16];
+static EXW_SR: [u8; 16];
+static EXW_CB: [u8; 64];       // per client (32 each): request +0, reply +16
+fn exw_get(o: i64) -> u32 { return mmio_read_u32(EXW + o); }
+fn exw_set(o: i64, v: u32) -> i64 { return mmio_write_u32(EXW + o, v); }
+fn exw_inc(o: i64) -> i64 { return exw_set(o, wrapping_add(exw_get(o), 1 as u32)); }
+fn exw_sumsq(n: u32) -> u32 {
+  let s: u32 = 0 as u32;
+  let i: u32 = 1 as u32;
+  while i <= n { s = s + i * i; i = i + (1 as u32); }
+  return s;
+}
+
+// the server, priority 2: one request at a time, the reply to whoever asked
+fn ex_work_server() -> i64 {
+  let qreq: i64 = exw_get(EXW_QREQ) as i64;
+  let inb: mut ref i64 = addr_ref(EXW_SB);
+  let outb: mut ref i64 = addr_ref(EXW_SR);
+  while true {
+    let r: i64 = msgq_recv(qreq, inb, 5000);
+    if r == 12 {
+      let client: u32 = buf_read_u32_le(inb, 0) & (1 as u32);
+      let n: u32 = buf_read_u32_le(inb, 8);
+      let _ = buf_write_u32_le(outb, 0, buf_read_u32_le(inb, 4));
+      let _ = buf_write_u32_le(outb, 4, exw_sumsq(if n > (1000 as u32) { 1000 as u32 } else { n }));
+      let qrep: i64 = exw_get(EXW_QREP + (client as i64) * 4) as i64;
+      if msgq_send(qrep, outb, 12) == MSGQ_OK { let _ = exw_inc(EXW_SERVED); } else { let _ = exw_inc(EXW_REPLY_FULL); }
+    }
+  }
+  return 0;
+}
+
+// a client, priority 3: ask, wait (bounded) for the answer, check it
+fn ex_work_client(me: u32) -> i64 {
+  let qreq: i64 = exw_get(EXW_QREQ) as i64;
+  let qrep: i64 = exw_get(EXW_QREP + (me as i64) * 4) as i64;
+  let req: mut ref i64 = addr_ref(EXW_CB + (me as i64) * 32);
+  let rep: mut ref i64 = addr_ref(EXW_CB + (me as i64) * 32 + 16);
+  let id: u32 = 0 as u32;
+  while true {
+    let n: u32 = (10 as u32) + ((id * (7 as u32) + me * (3 as u32)) % (50 as u32));
+    let _ = buf_write_u32_le(req, 0, me);
+    let _ = buf_write_u32_le(req, 4, id);
+    let _ = buf_write_u32_le(req, 8, n);
+    let t0: u32 = timer_now_us();
+    if msgq_send(qreq, req, 12) != MSGQ_OK {
+      let _ = exw_inc(EXW_BUSY);   // the server is swamped: back off, try again
+    } else {
+      let _ = exw_inc(EXW_SENT + (me as i64) * 4);
+      let r: i64 = msgq_recv(qrep, rep, 500);
+      if r != 12 { let _ = exw_inc(EXW_TMO); }
+      else {
+        let rtt: u32 = wrapping_sub(timer_now_us(), t0);
+        if rtt > exw_get(EXW_RTT_MAX) { let _ = exw_set(EXW_RTT_MAX, rtt); }
+        if (buf_read_u32_le(rep, 0) == id) && (buf_read_u32_le(rep, 4) == exw_sumsq(n)) { let _ = exw_inc(EXW_OK); } else { let _ = exw_inc(EXW_BAD); }
+      }
+    }
+    id = id + (1 as u32);
+    let _ = task_sleep_ms(10 + (me as i64) * 7);
+  }
+  return 0;
+}
+fn ex_work_client0() -> i64 { return ex_work_client(0 as u32); }
+fn ex_work_client1() -> i64 { return ex_work_client(1 as u32); }
+
+fn ex_workers_start() -> i64 {
+  if exw_get(EXW_ON) == (1 as u32) { return uart_puts("app: workers is already running\n"); }
+  let qreq: i64 = msgq_create(8 as u32, 12 as u32);
+  let q0: i64 = msgq_create(2 as u32, 12 as u32);
+  let q1: i64 = msgq_create(2 as u32, 12 as u32);
+  if (qreq < 0) || (q0 < 0) || (q1 < 0) { return uart_puts("app: no free message queue\n"); }
+  let _ = exw_set(EXW_QREQ, qreq as u32);
+  let _ = exw_set(EXW_QREP, q0 as u32);
+  let _ = exw_set(EXW_QREP + 4, q1 as u32);
+  let sv: u32 = task_spawn_usr(ex_work_server, 2048 as u32, 4096 as u32, 2 as u32);
+  let c0: u32 = task_spawn_usr(ex_work_client0, 2048 as u32, 4096 as u32, 3 as u32);
+  let c1: u32 = task_spawn_usr(ex_work_client1, 2048 as u32, 4096 as u32, 3 as u32);
+  if (sv >= TASK_SLOTS_U) || (c0 >= TASK_SLOTS_U) || (c1 >= TASK_SLOTS_U) { return uart_puts("app: no free task slot\n"); }
+  let _ = exw_set(EXW_ON, 1 as u32);
+  let _ = uart_puts("app: workers started -- server task ");
+  let _ = uart_put_i64(sv as i64);
+  let _ = uart_puts(" (request queue ");
+  let _ = uart_put_i64(qreq);
+  let _ = uart_puts("), clients ");
+  let _ = uart_put_i64(c0 as i64);
+  let _ = uart_puts(" and ");
+  let _ = uart_put_i64(c1 as i64);
+  let _ = uart_puts(" (reply queues ");
+  let _ = uart_put_i64(q0);
+  let _ = uart_puts(", ");
+  let _ = uart_put_i64(q1);
+  return uart_puts(")\n");
+}
+
 fn ex_status() -> i64 {
   let _ = uart_puts("app templog: ");
   if ex_get(EX_T_ON) == (0 as u32) { let _ = uart_puts("not started\n"); } else {
@@ -219,6 +453,51 @@ fn ex_status() -> i64 {
     let _ = uart_puts(", last ");
     if t < 0 { let _ = uart_puts("?"); } else { let _ = uart_put_i64(t / 1000); let _ = uart_puts("."); let _ = uart_put_i64((t % 1000) / 100); }
     let _ = uart_puts(" C\n");
+  }
+  let _ = uart_puts("app pipeline: ");
+  if exp_get(EXP_ON) == (0 as u32) { let _ = uart_puts("not started\n"); } else {
+    let _ = uart_puts("sensor sent ");
+    let _ = uart_put_i64(exp_get(EXP_SENT) as i64);
+    let _ = uart_puts(" (dropped ");
+    let _ = uart_put_i64(exp_get(EXP_FULL_A) as i64);
+    let _ = uart_puts("), filter passed ");
+    let _ = uart_put_i64(exp_get(EXP_FILT) as i64);
+    let _ = uart_puts(" (dropped ");
+    let _ = uart_put_i64(exp_get(EXP_FULL_B) as i64);
+    let _ = uart_puts("), reporter got ");
+    let g: u32 = exp_get(EXP_GOT);
+    let _ = uart_put_i64(g as i64);
+    let _ = uart_puts(" (gaps ");
+    let _ = uart_put_i64(exp_get(EXP_GAP) as i64);
+    let _ = uart_puts("), latency avg ");
+    let _ = uart_put_i64(if g > (0 as u32) { (exp_get(EXP_LAT_SUM) / g) as i64 } else { 0 });
+    let _ = uart_puts(" us worst ");
+    let _ = uart_put_i64(exp_get(EXP_LAT_MAX) as i64);
+    let _ = uart_puts(" us, last average ");
+    let _ = uart_put_i64(exp_get(EXP_LAST) as i64);
+    let _ = uart_puts("\n");
+  }
+  let _ = uart_puts("app workers: ");
+  if exw_get(EXW_ON) == (0 as u32) { let _ = uart_puts("not started\n"); } else {
+    let _ = uart_puts("requests ");
+    let _ = uart_put_i64((exw_get(EXW_SENT) + exw_get(EXW_SENT + 4)) as i64);
+    let _ = uart_puts(" (client 0: ");
+    let _ = uart_put_i64(exw_get(EXW_SENT) as i64);
+    let _ = uart_puts(", client 1: ");
+    let _ = uart_put_i64(exw_get(EXW_SENT + 4) as i64);
+    let _ = uart_puts("), served ");
+    let _ = uart_put_i64(exw_get(EXW_SERVED) as i64);
+    let _ = uart_puts(", answers right ");
+    let _ = uart_put_i64(exw_get(EXW_OK) as i64);
+    let _ = uart_puts(" wrong ");
+    let _ = uart_put_i64(exw_get(EXW_BAD) as i64);
+    let _ = uart_puts(", timeouts ");
+    let _ = uart_put_i64(exw_get(EXW_TMO) as i64);
+    let _ = uart_puts(", server busy ");
+    let _ = uart_put_i64(exw_get(EXW_BUSY) as i64);
+    let _ = uart_puts(", worst round trip ");
+    let _ = uart_put_i64(exw_get(EXW_RTT_MAX) as i64);
+    let _ = uart_puts(" us\n");
   }
   let _ = uart_puts("app jitter: ");
   if ex_get(EX_J_ON) == (0 as u32) { return uart_puts("not started\n"); }
@@ -248,6 +527,8 @@ fn app_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
       return ex_templog_start(if (p >= 1) && (p <= 3600) { p } else { 10 });
     }
     if shell_word_matches(line_buf, s1, e1, "jitter") == 1 { return ex_jitter_start(); }
+    if shell_word_matches(line_buf, s1, e1, "pipeline") == 1 { return ex_pipeline_start(); }
+    if shell_word_matches(line_buf, s1, e1, "workers") == 1 { return ex_workers_start(); }
   }
-  return uart_puts("usage: app | app start templog [seconds] | app start jitter | app bootcount\n");
+  return uart_puts("usage: app | app start templog [seconds] | app start jitter | app start pipeline | app start workers | app bootcount\n");
 }

@@ -262,6 +262,8 @@ pc$ python3 test/realhw_deploy_ssh.py build/dhruva_real_hw.img
 - **Times wrap.** `timer_now_us()` wraps every 71 minutes; compare with
   `wrapping_sub` (as the examples do), never with `<`.
 
-Next: [Your own commands and protocols](06_commands_protocols.md), and
+Next: [Message queues and event flags](08_message_queues.md) -- pipelines,
+request/reply and alarms between tasks; [Your own commands and
+protocols](06_commands_protocols.md); and
 [Real-time: priorities, budgets, latency](02_realtime.md) for measuring a
 whole system.

@@ -76,8 +76,11 @@ fn nup_put_speed(r: i64) -> i64 {
 // it again, owner-checked). my_mac: task_e's DHCP address buffer.
 fn net_uplink_service(my_mac: mut ref i64) -> i64 {
   let wired_pref: bool = net_prefer_wired();
-  // 1. the wired port's link, every 2 s (three MII reads over USB)
-  if usbnet_present() == (1 as u32) {
+  // 1. the wired port's link, every 2 s (three MII reads over USB) -- only
+  // while the wired port is preferred (2026-12-22: fewer transfers through
+  // the LAN9512, which is also the board's USB hub; `net` and `router`
+  // read the link on demand otherwise)
+  if (usbnet_present() == (1 as u32)) && wired_pref {
     let now: u32 = uptime_ms() as u32;
     let lt: u32 = nup_get(NUP_POLL_T);
     if nup_get(NUP_FIRST_T) == (0 as u32) { let _ = nup_set(NUP_FIRST_T, now | (1 as u32)); }
@@ -348,6 +351,51 @@ fn hostname_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   return uart_puts("\n");
 }
 
+// store the preference (the DharaFS mutex is held: shell, `dhdl set`)
+fn net_prefer_store(wd: bool) -> i64 {
+  let v: mut ref i64 = addr_ref(NUP_CFG);
+  let _ = buf_write_byte(v, 0 as u32, 119 as u32);                              // w
+  let _ = buf_write_byte(v, 1 as u32, 105 as u32);                              // i
+  let _ = buf_write_byte(v, 2 as u32, if wd { 114 as u32 } else { 102 as u32 });   // r / f
+  let _ = buf_write_byte(v, 3 as u32, if wd { 101 as u32 } else { 105 as u32 });   // e / i
+  let _ = buf_write_byte(v, 4 as u32, 100 as u32);                              // d
+  if critical_config_write("net_prefer", v, if wd { 5 } else { 4 }, 0 as u32) != 0 { return 0 - 1; }
+  let _ = nup_set(NUP_PREF, if wd { 1 as u32 } else { 0 as u32 });
+  if wd { let _ = nup_set(NUP_EDGE, 1 as u32); }
+  let _ = netlog_begin(2);
+  let _ = uart_puts(if wd { "preference: wired port (WiFi as fallback)" } else { "preference: WiFi (wired port as fallback)" });
+  let _ = netlog_end(2);
+  return 0;
+}
+// `dhdl set net 0|1`
+fn net_prefer_set_value(v: u32) -> i64 {
+  if v > (1 as u32) { return 0 - 1; }
+  let _ = net_config_load();
+  return net_prefer_store(v == (1 as u32));
+}
+// `dhdl query net`: what the network watch knows (no USB transfer: a /dev
+// read runs this at the highest priority)
+fn net_describe() -> i64 {
+  let _ = uart_puts("net: host=");
+  let _ = net_hostname_print();
+  let _ = uart_puts(if net_prefer_wired() { " prefer=wired" } else { " prefer=wifi" });
+  let _ = uart_puts(" traffic=");
+  let k: u32 = net_uplink_kind();
+  let _ = uart_puts(if k == (3 as u32) { "ap" } else { if k == (2 as u32) { "wifi" } else { if k == (1 as u32) { "wired" } else { "none" } } });
+  let _ = uart_puts(" ip=");
+  let _ = uart_put_ip(dhcp_state_get_leased_ip());
+  let _ = uart_puts(" router=");
+  let _ = uart_put_ip(dhcp_router());
+  let _ = uart_puts(" dns=");
+  let _ = uart_put_ip(net_dns_server());
+  let _ = uart_puts(" internet=");
+  let st: u32 = net_inet_state();
+  let _ = uart_puts(if st == (1 as u32) { "yes" } else { if st == (2 as u32) { "no(local-only)" } else { if st == (3 as u32) { "local-ntp-only" } else { "unknown" } } });
+  let _ = uart_puts(" wired_link=");
+  let _ = uart_puts(if usbnet_present() != (1 as u32) { "absent" } else { if net_wired_link_up() { "up" } else { "down-or-unwatched" } });
+  return uart_puts("\n");
+}
+
 // `net` / `net prefer [wifi|wired]` / `net dns [auto | <ip> [<ip>]]`
 fn net_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   let _ = net_config_load();                                     // the shell holds the DharaFS mutex
@@ -396,20 +444,7 @@ fn net_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
       let wi: bool = shell_word_matches(line_buf, b0, b1, "wifi") == 1;
       let wd: bool = shell_word_matches(line_buf, b0, b1, "wired") == 1;
       if !(wi || wd) { return uart_puts("usage: net prefer wifi|wired\n"); }
-      let v: mut ref i64 = addr_ref(NUP_CFG);
-      let _ = buf_write_byte(v, 0 as u32, 119 as u32);                              // w
-      let _ = buf_write_byte(v, 1 as u32, 105 as u32);                              // i
-      let _ = buf_write_byte(v, 2 as u32, if wd { 114 as u32 } else { 102 as u32 });   // r / f
-      let _ = buf_write_byte(v, 3 as u32, if wd { 101 as u32 } else { 105 as u32 });   // e / i
-      let _ = buf_write_byte(v, 4 as u32, 100 as u32);                              // d
-      if critical_config_write("net_prefer", v, if wd { 5 } else { 4 }, 0 as u32) != 0 {
-        return uart_puts("net prefer: could not write the critical config store\n");
-      }
-      let _ = nup_set(NUP_PREF, if wd { 1 as u32 } else { 0 as u32 });
-      if wd { let _ = nup_set(NUP_EDGE, 1 as u32); }
-      let _ = netlog_begin(2);
-      let _ = uart_puts(if wd { "preference: wired port (WiFi as fallback)" } else { "preference: WiFi (wired port as fallback)" });
-      let _ = netlog_end(2);
+      if net_prefer_store(wd) != 0 { return uart_puts("net prefer: could not write the critical config store\n"); }
     }
   }
   let _ = uart_puts("net: ");
@@ -427,6 +462,12 @@ fn net_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   let _ = uart_put_ip(net_dns_server());
   if net_dns_server2() != (0 as u32) { let _ = uart_puts(", "); let _ = uart_put_ip(net_dns_server2()); }
   let _ = uart_puts(if nup2_get(NUP2_DNS1) != (0 as u32) { " (set with `net dns`)\n" } else { " (from DHCP)\n" });
+  if (usbnet_present() == (1 as u32)) && !net_prefer_wired() {
+    // not watched in the background while WiFi is preferred: read it now
+    let r: i64 = usbnet_link();
+    let _ = nup_set(NUP_LINK, if (r > 0) || (r == (0 - 10)) || (r == (0 - 100)) { 1 as u32 } else { 0 as u32 });
+    let _ = nup_set(NUP_SPEED, r as u32);
+  }
   if usbnet_present() == (1 as u32) {
     if net_wired_link_up() {
       let _ = uart_puts("net: wired link up, ");
