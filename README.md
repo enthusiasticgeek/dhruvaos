@@ -4,6 +4,8 @@
 
 # DhruvaOS
 
+**Tutorials:** [https://enthusiasticgeek.github.io/dhruvaos/](https://enthusiasticgeek.github.io/dhruvaos/) — step-by-step guides from beginner to advanced, with an FAQ.
+
 A small real-time operating system for the Raspberry Pi 1 Model B, written in
 [vāṇी](https://github.com/enthusiasticgeek/vani-compiler). It is a hobby
 project held to an RTOS bar: lost data, missed deadlines and remote lock-outs
@@ -100,7 +102,7 @@ connect a board, and `docs/PI1B_BOOT_SEQUENCE.md` for how it boots.
 
 | Document | Contents |
 |---|---|
-| [tutorials/](tutorials/README.md) | Step-by-step tutorials, beginner to advanced, and an FAQ (`mdbook serve` in `tutorials/`) |
+| [tutorials/](tutorials/README.md) | Step-by-step tutorials, beginner to advanced, and an FAQ — [read online](https://enthusiasticgeek.github.io/dhruvaos/) or `mdbook serve` in `tutorials/` |
 | [docs/COMMANDS.md](docs/COMMANDS.md) | Every shell command |
 | [docs/DHRUVAOS_MANUAL.md](docs/DHRUVAOS_MANUAL.md) | How the system works |
 | [docs/DHARAFS_MANUAL.md](docs/DHARAFS_MANUAL.md) | The filesystem |
