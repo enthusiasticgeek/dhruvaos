@@ -5,12 +5,13 @@
 // CCMP-encrypted per station (pairwise key from the 4-way handshake) or with
 // the group key for broadcast; frames from stations are decrypted, replay-
 // checked (packet number strictly increasing) and queued for the network
-// stack. No forwarding between stations and no internet (docs/TODO.md: the
-// router/NAT feature is future work).
+// stack. No forwarding between stations. Internet: net/router.vani forwards
+// stations' traffic to a wired uplink when `router on` (2026-12-22).
 //
 // DHCP server (RFC 2131, the minimum): DISCOVER -> OFFER, REQUEST -> ACK,
 // one fixed address per station slot (192.168.4.10 + slot), lease 1 h,
-// subnet mask, server identifier; no router or DNS option (no internet).
+// subnet mask, server identifier; router + DNS options only while the board
+// routes to an uplink (net/router.vani, `router on`).
 // Replies go to the client's hardware address over its pairwise key, to IP
 // 255.255.255.255 (accepted before the client has an address).
 
@@ -121,6 +122,7 @@ fn ap_data_rx(i: i64, f: mut ref i64, n: i64, qos: bool) -> i64 {
   let bcast: bool = (buf_read_byte(eth, 0 as u32) & (1 as u32)) != (0 as u32);
   if !(for_us || bcast) { return 0; }                                // no station-to-station forwarding
   if ap_dhcpd_frame(i, eth, elen) { return 0; }
+  if router_from_inside(eth, elen) { return 0; }                   // 2026-12-22: to the internet (net/router.vani)
   let _ = apd_inc(48);
   return apd_ring_put(eth, elen);
 }
@@ -138,8 +140,17 @@ fn apd_pn_next(base: mut ref i64, off: i64) -> i64 {
   return 0;
 }
 // network interface transmit path while the access point runs: unicast to a
-// connected station (its pairwise key) or broadcast/multicast (group key)
+// connected station (its pairwise key) or broadcast/multicast (group key).
+// 2026-12-22: serialised on the USB host lock for the whole frame: the
+// frame buffers below are shared, and task_wrx (DHCP replies, the router)
+// and the network tasks (sshd) send concurrently.
 fn wifi_ap_send_eth(eth: mut ref i64, eth_len: i64) -> i64 {
+  let took: bool = usb_hc_hold();
+  let r: i64 = apd_send_eth(eth, eth_len);
+  let _ = usb_hc_release(took);
+  return r;
+}
+fn apd_send_eth(eth: mut ref i64, eth_len: i64) -> i64 {
   if (eth_len < 14) || (eth_len > 1514) { return 0 - 1; }
   let bcast: bool = (buf_read_byte(eth, 0 as u32) & (1 as u32)) != (0 as u32);
   let si: i64 = if bcast { 0 - 1 } else { ap_sta_find(eth, 0) };
@@ -187,9 +198,7 @@ fn wifi_ap_send_eth(eth: mut ref i64, eth_len: i64) -> i64 {
   while k < 8 { let _ = buf_write_byte(f, (32 + blen + k) as u32, buf_read_byte(addr_ref(APD_TAG), k as u32)); k = k + 1; }
   let _ = apd_inc(20);
   if buf_read_u16_be(eth, 12) == (0x0806 as u32) { let _ = apd_inc(56); }
-  let took: bool = usb_hc_hold();
   let r: i64 = wifi_radio_tx_frame(ap_dev(), ap_mps_out(), f, 32 + blen + 8, if bcast { 1 } else { 0 }, sq);
-  let _ = usb_hc_release(took);
   if r != 0 { let _ = apd_inc(60); }
   return if r == 0 { 0 } else { 0 - 1 };
 }
@@ -240,6 +249,16 @@ fn ap_dhcpd_frame(i: i64, eth: mut ref i64, n: i64) -> bool {
   o = o + 6;
   let _ = buf_write_byte(p, o as u32, 1 as u32); let _ = buf_write_byte(p, (o + 1) as u32, 4 as u32); let _ = buf_write_u32_be(p, o + 2, AP_NET_MASK);
   o = o + 6;
+  // 2026-12-22: routing to the uplink (net/router.vani): the board is the
+  // stations' router, and their DNS server is the uplink's
+  if router_active() {
+    let _ = buf_write_byte(p, o as u32, 3 as u32); let _ = buf_write_byte(p, (o + 1) as u32, 4 as u32); let _ = buf_write_u32_be(p, o + 2, AP_IP);
+    o = o + 6;
+    if router_dns() != (0 as u32) {
+      let _ = buf_write_byte(p, o as u32, 6 as u32); let _ = buf_write_byte(p, (o + 1) as u32, 4 as u32); let _ = buf_write_u32_be(p, o + 2, router_dns());
+      o = o + 6;
+    }
+  }
   let _ = buf_write_byte(p, o as u32, 255 as u32);
   o = o + 1;
   let plen: i64 = 300;                                               // BOOTP minimum size

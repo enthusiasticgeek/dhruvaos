@@ -185,6 +185,9 @@ itself at boot, and joins again with backoff if the link drops.
 | `wifi ap config <ssid> <passphrase 8-63> [channel 1-11]` | Set up the access point (WPA2-PSK). Stored encrypted. |
 | `wifi ap test [seconds 10-600]` | Run the board as an access point (192.168.4.1, with DHCP) for a limited time, then return to the home network automatically. Never starts at boot. |
 | `wifi ap stop` / `wifi ap` | Stop the access point early / show its state and counters. |
+| `router on` / `router off` | Share the wired uplink (Ethernet port) with the access point's stations: IPv4 forwarding + NAT, from the next `wifi ap test` (RAM setting, default off). |
+| `router` | Router state, the Ethernet port's link (cable in? speed, MAC), counters and live connections. |
+| `router test <host-ip> <udp-port> <tcp-port> [dhcp]` | Self-test with a simulated station behind the router: UDP and TCP through the NAT to echo servers on `<host-ip>`, plus TTL/fragment/ICMP-error cases (QEMU: `10.0.2.2` is the PC). `dhcp`: the router fetches its own uplink address. |
 
 ## Bluetooth
 

@@ -2033,3 +2033,80 @@ fn netstack_dns_self_test() -> i64 {
 
   return ok;
 }
+
+// ---------------------------------------------------------------------
+// v0.8.0 (2026-12-22): incremental checksum update (RFC 1624), for
+// anything that rewrites a field of a packet it forwards -- NAT (address
+// and port translation), TTL decrement, MSS clamping -- without summing
+// the whole packet again. RFC 1624 equation 3:
+//     HC' = ~(~HC + ~m + m')
+// HC is the checksum as it sits in the header, m the old 16-bit field,
+// m' the new one. Equation 3 (not RFC 1141's ~(...) - ... form) never
+// produces the -0 (0x0000 from a 0xFFFF sum) problem RFC 1624 section 3
+// describes. A 32-bit field (an IPv4 address) is two 16-bit words.
+//
+// Scope: pure arithmetic on 16-bit values; the caller reads and writes its
+// own buffers. UDP's "0 = no checksum" rule is the caller's (see
+// netstack_csum_adjust_udp below).
+#[bounded_stack(bytes=64)]
+fn netstack_csum_adjust16(csum: u32, old16: u32, new16: u32) -> u32 {
+  let s: u32 = ((csum ^ (0xFFFF as u32)) & (0xFFFF as u32)) + ((old16 ^ (0xFFFF as u32)) & (0xFFFF as u32)) + (new16 & (0xFFFF as u32));
+  while (s >> (16 as u32)) != (0 as u32) {
+    s = (s & (0xFFFF as u32)) + (s >> (16 as u32));
+  }
+  return (s ^ (0xFFFF as u32)) & (0xFFFF as u32);
+}
+
+#[bounded_stack(bytes=128)]
+fn netstack_csum_adjust32(csum: u32, old32: u32, new32: u32) -> u32 {
+  let c: u32 = netstack_csum_adjust16(csum, old32 >> (16 as u32), new32 >> (16 as u32));
+  return netstack_csum_adjust16(c, old32 & (0xFFFF as u32), new32 & (0xFFFF as u32));
+}
+
+// UDP over IPv4: a checksum field of 0 means "not computed" and stays 0
+// (RFC 768); a computed result of 0 is sent as 0xFFFF.
+#[bounded_stack(bytes=192)]
+fn netstack_csum_adjust_udp32(csum: u32, old32: u32, new32: u32) -> u32 {
+  if csum == (0 as u32) { return 0 as u32; }
+  let c: u32 = netstack_csum_adjust32(csum, old32, new32);
+  return if c == (0 as u32) { 0xFFFF as u32 } else { c };
+}
+#[bounded_stack(bytes=128)]
+fn netstack_csum_adjust_udp16(csum: u32, old16: u32, new16: u32) -> u32 {
+  if csum == (0 as u32) { return 0 as u32; }
+  let c: u32 = netstack_csum_adjust16(csum, old16, new16);
+  return if c == (0 as u32) { 0xFFFF as u32 } else { c };
+}
+
+// Each rewrite checked against a full recompute of the IPv4 header
+// checksum: source address, destination address, TTL/protocol word, and
+// the RFC 1624 section 4 example (0xDD2F, field 0x5555 -> 0x3285).
+#[bounded_stack(bytes=400)]
+fn netstack_csum_adjust_self_test() -> i64 {
+  let ok: i64 = 1;
+  // RFC 1624 section 4: HC = 0xDD2F, m = 0x5555, m' = 0x3285 -> HC' = 0x0000
+  if netstack_csum_adjust16(0xDD2F as u32, 0x5555 as u32, 0x3285 as u32) != (0 as u32) { ok = 0; }
+  let ips: [u32; 4] = [0xC0A8040A as u32, 0x0A00020F as u32, 0xFFFFFFFF as u32, 0 as u32];
+  let k: i64 = 0;
+  while k < 4 {
+    let hdr: [u8; 20] = netstack_ipv4_build_header(60, 6 as u32, 0xC0A8040A as u32, 0x5DB8D822 as u32);
+    let c0: u32 = ((hdr[10] as u32) << (8 as u32)) | (hdr[11] as u32);
+    // source address -> ips[k]
+    let old_src: u32 = netstack_ipv4_get_src_ip(ref hdr);
+    let c1: u32 = netstack_csum_adjust32(c0, old_src, ips[k]);
+    let h2: [u8; 20] = netstack_ipv4_build_header(60, 6 as u32, ips[k], 0x5DB8D822 as u32);
+    let full1: u32 = ((h2[10] as u32) << (8 as u32)) | (h2[11] as u32);
+    if c1 != full1 { ok = 0; }
+    // TTL 64 -> 63 (the TTL/protocol word 0x4006 -> 0x3F06)
+    h2[8] = 63 as u8;
+    let c2: u32 = netstack_csum_adjust16(full1, 0x4006 as u32, 0x3F06 as u32);
+    h2[10] = ((c2 >> (8 as u32)) & (255 as u32)) as u8;
+    h2[11] = (c2 & (255 as u32)) as u8;
+    if netstack_ipv4_verify_checksum(ref h2) != 1 { ok = 0; }
+    k = k + 1;
+  }
+  // UDP: 0 stays 0 (no checksum), a computed 0 becomes 0xFFFF
+  if netstack_csum_adjust_udp32(0 as u32, 1 as u32, 2 as u32) != (0 as u32) { ok = 0; }
+  if netstack_csum_adjust_udp16(0xDD2F as u32, 0x5555 as u32, 0x3285 as u32) != (0xFFFF as u32) { ok = 0; }
+  return ok;
+}

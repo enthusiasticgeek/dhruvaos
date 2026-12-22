@@ -1,0 +1,935 @@
+// kernel/net/router.vani -- internet through the access point: IPv4
+// forwarding + NAT (2026-12-22)
+//
+// Two interfaces: INSIDE is the board's own network (the WiFi access point,
+// 192.168.4.0/24, the board 192.168.4.1 -- wifi/ap_data.vani) and OUTSIDE is
+// the uplink (wired Ethernet: the Pi 1 B's LAN9512, or a USB CDC-ECM
+// adapter -- drivers/net/usbnet.vani). Stations' packets to anywhere off
+// the inside network leave with the board's outside address (NAPT,
+// RFC 3022); replies come back through the connection table. Nothing from
+// outside reaches a station unless a station started that conversation
+// (inbound is denied, like the board's own firewall).
+//
+// Translated: TCP and UDP (address + port), ICMP echo (address +
+// identifier), and ICMP errors about a translated flow (destination
+// unreachable, time exceeded: the quoted header is translated back too, so
+// path-MTU discovery and traceroute work). Dropped and counted: IP
+// fragments (this stack does not reassemble), other protocols, TTL expiry.
+// Checksums are updated incrementally (RFC 1624, netstack_csum_adjust*).
+//
+// Mapping: per connection (protocol, station address/port, remote
+// address/port). A station's own source port is kept when it is free (its
+// randomness protects its DNS), otherwise one from ROUTER_PORT_LO..HI.
+// Timeouts: TCP 2 h established / 60 s opening / 2 min after a FIN / 10 s
+// after a RST,
+// UDP 60 s, ICMP 30 s; a full table first reuses an expired entry, then
+// the oldest entry that is not an established TCP connection.
+//
+// Stations get the board as their router and the uplink's DNS server in
+// their DHCP lease (ap_data.vani), so DNS is ordinary translated UDP.
+//
+// Where it runs: in AP mode (mode 1) everything runs in task_wrx, which
+// already owns the radio -- frames from stations arrive through
+// ap_data_rx, frames from the uplink are polled by router_service between
+// radio polls. The board's own services stay on the access point side
+// (SSH etc. to 192.168.4.1). The outside address comes from the router's
+// own DHCP client on the uplink, or from the board's lease when the board
+// itself is already on that uplink.
+// Test mode (mode 2, `router test`): the inside is a simulated station in
+// this file (rt_ts_*) and the board stays on the uplink -- the QEMU test
+// (test/qemu_router_test.py) drives real traffic through the translation
+// path to the PC over QEMU's usb-net.
+
+const ROUTER_CT_N: i64 = 64;
+const ROUTER_CT_SZ: i64 = 32;
+const ROUTER_PORT_LO: u32 = 40000;
+const ROUTER_PORT_HI: u32 = 40999;
+const RT_IN_NET: u32 = 0xC0A80400;     // 192.168.4.0/24 (ap_data.vani AP_IP / AP_NET_MASK)
+const RT_IN_MASK: u32 = 0xFFFFFF00;
+const RT_IN_IP: u32 = 0xC0A80401;      // the board on the inside
+
+// RT_ST offsets
+const RT_MODE: i64 = 0;        // 0 off, 1 access point inside, 2 test station inside
+const RT_ENABLED: i64 = 4;     // `router on`: route when the access point starts
+const RT_OUT_IP: i64 = 8;
+const RT_OUT_MASK: i64 = 12;
+const RT_GW: i64 = 16;
+const RT_DNS: i64 = 20;
+const RT_GW_OK: i64 = 24;      // 1 = RT_GWMAC holds the gateway's MAC
+const RT_SRC: i64 = 28;        // outside address from: 1 the board's lease, 2 the router's DHCP client
+const RT_NEXT_PORT: i64 = 32;
+const RT_FWD_OUT: i64 = 36;
+const RT_FWD_IN: i64 = 40;
+const RT_D_FULL: i64 = 44;     // connection table full
+const RT_D_TTL: i64 = 48;
+const RT_D_FRAG: i64 = 52;
+const RT_D_PROTO: i64 = 56;    // protocol not translated
+const RT_D_NOGW: i64 = 60;     // next hop's MAC not known yet (ARP sent)
+const RT_D_TX: i64 = 64;       // interface refused the frame
+const RT_ICMP_ERR: i64 = 68;   // ICMP errors translated back
+const RT_EVICT: i64 = 72;
+const RT_D_INB: i64 = 76;      // unsolicited inbound dropped (AP mode)
+const RT_LAST_EXP: i64 = 80;   // s, last expiry sweep
+const RT_ARP_T: i64 = 84;      // ms (low 32), last ARP request sent
+
+static RT_ST: [u8; 96];
+static RT_GWMAC: [u8; 8];
+static RT_CT: [u8; 2048];      // ROUTER_CT_N x ROUTER_CT_SZ
+// entry: +0 proto (0 free), +1 TCP state, +2 station port, +4 station ip,
+//        +8 remote ip, +12 remote port, +14 outside port, +16 last seen (s),
+//        +20 station MAC (6), +26 TCP FIN seen from station / remote bits
+const CT_PROTO: i64 = 0;
+const CT_TST: i64 = 1;
+const CT_IPORT: i64 = 2;
+const CT_IIP: i64 = 4;
+const CT_RIP: i64 = 8;
+const CT_RPORT: i64 = 12;
+const CT_NPORT: i64 = 14;
+const CT_SEEN: i64 = 16;
+const CT_MAC: i64 = 20;
+const TST_SYN: u32 = 1;
+const TST_EST: u32 = 2;
+const TST_FIN: u32 = 3;          // a FIN seen: 2 min (the other side may still send: half-close)
+const TST_RST: u32 = 4;          // reset: 10 s
+
+static RT_RX: [u8; 1600];      // a frame polled from the uplink (AP mode)
+static RT_TX: [u8; 600];       // ARP / DHCP frames the router builds
+static RT_MAC: [u8; 8];        // scratch MAC
+static RT_DP: [u8; 320];       // DHCP payload
+
+fn rt_get(o: i64) -> u32 { return mmio_read_u32(RT_ST + o); }
+fn rt_set(o: i64, v: u32) -> i64 { return mmio_write_u32(RT_ST + o, v); }
+fn rt_inc(o: i64) -> i64 { return rt_set(o, wrapping_add(rt_get(o), 1 as u32)); }
+fn rt_now_s() -> u32 { return (uptime_ms() / 1000) as u32; }
+fn router_active() -> bool { return rt_get(RT_MODE) != (0 as u32); }
+fn router_enabled() -> bool { return rt_get(RT_ENABLED) == (1 as u32); }
+fn router_dns() -> u32 { return rt_get(RT_DNS); }
+fn rt_ce(i: i64) -> mut ref i64 { return addr_ref(RT_CT + i * ROUTER_CT_SZ); }
+fn rt_in_net(ip: u32) -> bool { return (ip & RT_IN_MASK) == RT_IN_NET; }
+
+// the uplink's MAC (drivers/net/usbnet.vani)
+fn rt_out_mac(out: mut ref i64) -> i64 { return usbnet_mac(out); }
+// the board's MAC on the inside
+fn rt_in_mac(out: mut ref i64) -> i64 {
+  if rt_get(RT_MODE) == (1 as u32) { return buf_copy_bytes(out, 0 as u32, addr_ref(AP_OWN), 0 as u32, 6 as u32); }
+  let k: i64 = 0;
+  while k < 6 { let _ = buf_write_byte(out, k as u32, if k == 0 { 0x02 as u32 } else { if k == 4 { 0x44 as u32 } else { if k == 5 { 0x01 as u32 } else { 0 as u32 } } }); k = k + 1; }
+  return 0;
+}
+fn rt_mac_eq(a: mut ref i64, ao: i64, b: mut ref i64, bo: i64) -> bool {
+  let k: i64 = 0;
+  while k < 6 { if buf_read_byte(a, (ao + k) as u32) != buf_read_byte(b, (bo + k) as u32) { return false; } k = k + 1; }
+  return true;
+}
+
+fn rt_out_send(f: mut ref i64, n: i64) -> i64 {
+  if usbnet_present() != (1 as u32) { let _ = rt_inc(RT_D_TX); return 0 - 1; }
+  let took: bool = usb_hc_hold();
+  let r: i64 = usbnet_tx(f, n);
+  let _ = usb_hc_release(took);
+  if r != 0 { let _ = rt_inc(RT_D_TX); }
+  return r;
+}
+fn rt_in_send(f: mut ref i64, n: i64) -> i64 {
+  let r: i64 = if rt_get(RT_MODE) == (1 as u32) { wifi_ap_send_eth(f, n) } else { rt_ts_put(f, n) };
+  if r != 0 { let _ = rt_inc(RT_D_TX); }
+  return r;
+}
+
+// ---- connection table ----------------------------------------------------
+fn rt_timeout_s(i: i64) -> u32 {
+  let e: mut ref i64 = rt_ce(i);
+  let p: u32 = buf_read_byte(e, CT_PROTO as u32);
+  if p == (6 as u32) {
+    let st: u32 = buf_read_byte(e, CT_TST as u32);
+    return if st == TST_EST { 7200 as u32 } else { if st == TST_SYN { 60 as u32 } else { if st == TST_FIN { 120 as u32 } else { 10 as u32 } } };
+  }
+  return if p == (17 as u32) { 60 as u32 } else { 30 as u32 };
+}
+fn rt_expired(i: i64, now: u32) -> bool {
+  let e: mut ref i64 = rt_ce(i);
+  if buf_read_byte(e, CT_PROTO as u32) == (0 as u32) { return true; }
+  return wrapping_sub(now, buf_read_u32_be(e, CT_SEEN)) > rt_timeout_s(i);
+}
+fn rt_free(i: i64) -> i64 {
+  let k: i64 = 0;
+  while k < ROUTER_CT_SZ { let _ = buf_write_byte(rt_ce(i), k as u32, 0 as u32); k = k + 1; }
+  return 0;
+}
+fn rt_expire_sweep() -> i64 {
+  let now: u32 = rt_now_s();
+  if wrapping_sub(now, rt_get(RT_LAST_EXP)) < (5 as u32) { return 0; }
+  let _ = rt_set(RT_LAST_EXP, now);
+  let i: i64 = 0;
+  while i < ROUTER_CT_N {
+    if (buf_read_byte(rt_ce(i), CT_PROTO as u32) != (0 as u32)) && rt_expired(i, now) { let _ = rt_free(i); }
+    i = i + 1;
+  }
+  return 0;
+}
+// outbound lookup: the station side of a connection. An expired match is
+// freed, not revived: its outside port may belong to a newer entry by now.
+fn rt_find_out(proto: u32, iip: u32, iport: u32, rip: u32, rport: u32) -> i64 {
+  let now: u32 = rt_now_s();
+  let i: i64 = 0;
+  while i < ROUTER_CT_N {
+    let e: mut ref i64 = rt_ce(i);
+    if (buf_read_byte(e, CT_PROTO as u32) == proto) && (buf_read_u32_be(e, CT_IIP) == iip) && (buf_read_u16_be(e, CT_IPORT) == iport)
+       && (buf_read_u32_be(e, CT_RIP) == rip) && (buf_read_u16_be(e, CT_RPORT) == rport) {
+      if rt_expired(i, now) { let _ = rt_free(i); return 0 - 1; }
+      return i;
+    }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+// inbound lookup: the outside port and the remote end must both match
+// (address- and port-dependent filtering, RFC 4787)
+fn rt_find_in(proto: u32, nport: u32, rip: u32, rport: u32) -> i64 {
+  let now: u32 = rt_now_s();
+  let i: i64 = 0;
+  while i < ROUTER_CT_N {
+    let e: mut ref i64 = rt_ce(i);
+    if (buf_read_byte(e, CT_PROTO as u32) == proto) && (buf_read_u16_be(e, CT_NPORT) == nport)
+       && (buf_read_u32_be(e, CT_RIP) == rip) && (buf_read_u16_be(e, CT_RPORT) == rport) && !rt_expired(i, now) { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+fn rt_port_used(proto: u32, port: u32) -> bool {
+  let now: u32 = rt_now_s();
+  let i: i64 = 0;
+  while i < ROUTER_CT_N {
+    let e: mut ref i64 = rt_ce(i);
+    if (buf_read_byte(e, CT_PROTO as u32) == proto) && (buf_read_u16_be(e, CT_NPORT) == port) && !rt_expired(i, now) { return true; }
+    i = i + 1;
+  }
+  // the board's own bound endpoints when it shares the outside address
+  if rt_get(RT_MODE) == (2 as u32) {
+    if (proto == (17 as u32)) && (netep_find((NETEP_PROTO_UDP << (16 as u32)) | port) >= 0) { return true; }
+    if (proto == (6 as u32)) && tcp_port_in_use(port) { return true; }
+  }
+  return false;
+}
+fn rt_pick_port(proto: u32, want: u32) -> u32 {
+  if (want >= (1024 as u32)) && !rt_port_used(proto, want) { return want; }
+  let tries: u32 = 0 as u32;
+  let span: u32 = ROUTER_PORT_HI - ROUTER_PORT_LO + (1 as u32);
+  while tries < span {
+    let p: u32 = ROUTER_PORT_LO + ((rt_get(RT_NEXT_PORT) + tries) % span);
+    if !rt_port_used(proto, p) {
+      let _ = rt_set(RT_NEXT_PORT, (p - ROUTER_PORT_LO + (1 as u32)) % span);
+      return p;
+    }
+    tries = tries + (1 as u32);
+  }
+  return 0 as u32;
+}
+// a slot for a new connection: free/expired first, else the oldest one that
+// is not an established TCP connection; -1 when every slot is established TCP
+fn rt_slot_new() -> i64 {
+  let now: u32 = rt_now_s();
+  let i: i64 = 0;
+  while i < ROUTER_CT_N { if rt_expired(i, now) { let _ = rt_free(i); return i; } i = i + 1; }
+  let best: i64 = 0 - 1;
+  let best_age: u32 = 0 as u32;
+  i = 0;
+  while i < ROUTER_CT_N {
+    let e: mut ref i64 = rt_ce(i);
+    let est: bool = (buf_read_byte(e, CT_PROTO as u32) == (6 as u32)) && (buf_read_byte(e, CT_TST as u32) == TST_EST);
+    let age: u32 = wrapping_sub(now, buf_read_u32_be(e, CT_SEEN));
+    if !est && ((best < 0) || (age > best_age)) { best = i; best_age = age; }
+    i = i + 1;
+  }
+  if best >= 0 { let _ = rt_inc(RT_EVICT); let _ = rt_free(best); }
+  return best;
+}
+
+// TCP state from the flags of a segment (from_inside: the station sent it)
+fn rt_tcp_track(i: i64, flags: u32, from_inside: bool) -> i64 {
+  let e: mut ref i64 = rt_ce(i);
+  let st: u32 = buf_read_byte(e, CT_TST as u32);
+  if (flags & (0x04 as u32)) != (0 as u32) { return buf_write_byte(e, CT_TST as u32, TST_RST); }
+  if (flags & (0x01 as u32)) != (0 as u32) { return buf_write_byte(e, CT_TST as u32, TST_FIN); }
+  if (st == TST_SYN) && !from_inside && ((flags & (0x12 as u32)) == (0x12 as u32)) { return buf_write_byte(e, CT_TST as u32, TST_EST); }  // SYN-ACK back
+  return 0;
+}
+
+// ---- next hop on the uplink ----------------------------------------------
+fn rt_arp_request(ip: u32) -> i64 {
+  let now: u32 = uptime_ms() as u32;
+  if wrapping_sub(now, rt_get(RT_ARP_T)) < (500 as u32) { return 0; }
+  let _ = rt_set(RT_ARP_T, now);
+  let _ = arp_pending_add(ip);                     // the board's receive path caches the reply (test mode)
+  let _ = rt_out_mac(addr_ref(RT_MAC));
+  let n: i64 = arp_build_request(addr_ref(RT_TX), addr_ref(RT_MAC), rt_get(RT_OUT_IP), ip);
+  return rt_out_send(addr_ref(RT_TX), n);
+}
+// MAC of the next hop toward dst into out: true when known
+fn rt_next_hop(dst: u32, out: mut ref i64) -> bool {
+  let local: bool = (dst & rt_get(RT_OUT_MASK)) == (rt_get(RT_OUT_IP) & rt_get(RT_OUT_MASK));
+  let hop: u32 = if local { dst } else { rt_get(RT_GW) };
+  if (hop == rt_get(RT_GW)) && (rt_get(RT_GW_OK) == (1 as u32)) { return buf_copy_bytes(out, 0 as u32, addr_ref(RT_GWMAC), 0 as u32, 6 as u32) == 0; }
+  if arp_cache_lookup(hop, out) == 1 {
+    if hop == rt_get(RT_GW) { let _ = buf_copy_bytes(addr_ref(RT_GWMAC), 0 as u32, out, 0 as u32, 6 as u32); let _ = rt_set(RT_GW_OK, 1 as u32); }
+    return true;
+  }
+  let _ = rt_arp_request(hop);
+  return false;
+}
+
+// ---- forwarding ----------------------------------------------------------
+// rewrite the IPv4 header in place: one address (src or dst) and TTL-1
+fn rt_ip_rewrite(f: mut ref i64, ip: i64, src_side: bool, new_addr: u32) -> u32 {
+  let ao: i64 = ip + (if src_side { 12 } else { 16 });
+  let old_addr: u32 = buf_read_u32_be(f, ao);
+  let ttl: u32 = buf_read_byte(f, (ip + 8) as u32);
+  let pr: u32 = buf_read_byte(f, (ip + 9) as u32);
+  let c: u32 = buf_read_u16_be(f, ip + 10);
+  c = netstack_csum_adjust32(c, old_addr, new_addr);
+  c = netstack_csum_adjust16(c, (ttl << (8 as u32)) | pr, ((ttl - (1 as u32)) << (8 as u32)) | pr);
+  let _ = buf_write_u32_be(f, ao, new_addr);
+  let _ = buf_write_byte(f, (ip + 8) as u32, ttl - (1 as u32));
+  let _ = buf_write_u16_be(f, ip + 10, c);
+  return old_addr;
+}
+// L4 checksum update for one address change and one port/id change
+fn rt_l4_adjust(f: mut ref i64, l4: i64, proto: u32, old_addr: u32, new_addr: u32, port_off: i64, old_port: u32, new_port: u32) -> i64 {
+  if proto == (6 as u32) {
+    let c: u32 = buf_read_u16_be(f, l4 + 16);
+    c = netstack_csum_adjust32(c, old_addr, new_addr);
+    c = netstack_csum_adjust16(c, old_port, new_port);
+    let _ = buf_write_u16_be(f, l4 + 16, c);
+  }
+  if proto == (17 as u32) {
+    let c2: u32 = buf_read_u16_be(f, l4 + 6);
+    c2 = netstack_csum_adjust_udp32(c2, old_addr, new_addr);
+    c2 = netstack_csum_adjust_udp16(c2, old_port, new_port);
+    let _ = buf_write_u16_be(f, l4 + 6, c2);
+  }
+  if proto == (1 as u32) {
+    // ICMP: no pseudo-header, only the identifier changes
+    let c3: u32 = buf_read_u16_be(f, l4 + 2);
+    let _ = buf_write_u16_be(f, l4 + 2, netstack_csum_adjust16(c3, old_port, new_port));
+  }
+  return buf_write_u16_be(f, l4 + port_off, new_port);
+}
+
+// common IPv4 checks; the IP header length, or -1 to leave the frame alone
+fn rt_ipv4_hlen(f: mut ref i64, n: i64) -> i64 {
+  if n < 34 { return 0 - 1; }
+  if buf_read_u16_be(f, 12) != (0x0800 as u32) { return 0 - 1; }
+  let vihl: u32 = buf_read_byte(f, 14 as u32);
+  if (vihl >> (4 as u32)) != (4 as u32) { return 0 - 1; }
+  let hl: i64 = ((vihl & (0x0F as u32)) * (4 as u32)) as i64;
+  if (hl < 20) || ((14 + hl) > n) { return 0 - 1; }
+  let tl: i64 = buf_read_u16_be(f, 16) as i64;
+  if (tl < hl) || ((14 + tl) > n) { return 0 - 1; }
+  return hl;
+}
+
+// A frame from a station. true = the router took it (forwarded or
+// dropped and counted); false = not routed traffic (for the board itself,
+// broadcast, ARP, ...): deliver it as before.
+fn router_from_inside(f: mut ref i64, n: i64) -> bool {
+  if !router_active() { return false; }
+  let hl: i64 = rt_ipv4_hlen(f, n);
+  if hl < 0 { return false; }
+  if (buf_read_byte(f, 0 as u32) & (1 as u32)) != (0 as u32) { return false; }   // broadcast/multicast
+  let _ = rt_in_mac(addr_ref(RT_MAC));
+  if !rt_mac_eq(f, 0, addr_ref(RT_MAC), 0) { return false; }
+  let ip: i64 = 14;
+  let src: u32 = buf_read_u32_be(f, ip + 12);
+  let dst: u32 = buf_read_u32_be(f, ip + 16);
+  if rt_in_net(dst) || !rt_in_net(src) { return false; }                        // not routed
+  if (dst >> (28 as u32)) >= (14 as u32) { return false; }                      // multicast / class E / broadcast
+  if (dst == rt_get(RT_OUT_IP)) && (rt_get(RT_MODE) == (1 as u32)) { return false; }  // the board itself
+  let took: bool = usb_hc_hold();
+  let r: bool = rt_forward_out(f, n, hl);
+  let _ = usb_hc_release(took);
+  return r;
+}
+fn rt_forward_out(f: mut ref i64, _n: i64, hl: i64) -> bool {
+  let ip: i64 = 14;
+  let l4: i64 = ip + hl;
+  let tl: i64 = buf_read_u16_be(f, ip + 2) as i64;
+  if (buf_read_u16_be(f, ip + 6) & (0x3FFF as u32)) != (0 as u32) { let _ = rt_inc(RT_D_FRAG); return true; }
+  if buf_read_byte(f, (ip + 8) as u32) <= (1 as u32) { let _ = rt_inc(RT_D_TTL); return true; }
+  let proto: u32 = buf_read_byte(f, (ip + 9) as u32);
+  let l4len: i64 = tl - hl;
+  let port_off: i64 = if proto == (1 as u32) { 4 } else { 0 };
+  if proto == (6 as u32) { if l4len < 20 { let _ = rt_inc(RT_D_PROTO); return true; } }
+  else { if proto == (17 as u32) { if l4len < 8 { let _ = rt_inc(RT_D_PROTO); return true; } }
+  else { if (proto != (1 as u32)) || (l4len < 8) || (buf_read_byte(f, l4 as u32) != (8 as u32)) { let _ = rt_inc(RT_D_PROTO); return true; } } }
+  let src: u32 = buf_read_u32_be(f, ip + 12);
+  let dst: u32 = buf_read_u32_be(f, ip + 16);
+  let iport: u32 = buf_read_u16_be(f, l4 + port_off);
+  let rport: u32 = if proto == (1 as u32) { 0 as u32 } else { buf_read_u16_be(f, l4 + 2) };
+  let _ = rt_expire_sweep();
+  let ci: i64 = rt_find_out(proto, src, iport, dst, rport);
+  if ci < 0 {
+    // a new connection: TCP only from a SYN (no mid-stream pickup)
+    if (proto == (6 as u32)) && ((buf_read_byte(f, (l4 + 13) as u32) & (0x17 as u32)) != (0x02 as u32)) { let _ = rt_inc(RT_D_PROTO); return true; }
+    let np: u32 = rt_pick_port(proto, iport);
+    if np == (0 as u32) { let _ = rt_inc(RT_D_FULL); return true; }
+    ci = rt_slot_new();
+    if ci < 0 { let _ = rt_inc(RT_D_FULL); return true; }
+    let e: mut ref i64 = rt_ce(ci);
+    let _ = buf_write_byte(e, CT_PROTO as u32, proto);
+    let _ = buf_write_byte(e, CT_TST as u32, if proto == (6 as u32) { TST_SYN } else { 0 as u32 });
+    let _ = buf_write_u16_be(e, CT_IPORT, iport);
+    let _ = buf_write_u32_be(e, CT_IIP, src);
+    let _ = buf_write_u32_be(e, CT_RIP, dst);
+    let _ = buf_write_u16_be(e, CT_RPORT, rport);
+    let _ = buf_write_u16_be(e, CT_NPORT, np);
+    let _ = buf_copy_bytes(e, CT_MAC as u32, f, 6 as u32, 6 as u32);
+  }
+  let e2: mut ref i64 = rt_ce(ci);
+  if !rt_next_hop(dst, addr_ref(RT_MAC)) { let _ = rt_inc(RT_D_NOGW); return true; }   // the station retries
+  let _ = buf_write_u32_be(e2, CT_SEEN, rt_now_s());
+  if proto == (6 as u32) { let _ = rt_tcp_track(ci, buf_read_byte(f, (l4 + 13) as u32), true); }
+  let np2: u32 = buf_read_u16_be(e2, CT_NPORT);
+  let out_ip: u32 = rt_get(RT_OUT_IP);
+  let old: u32 = rt_ip_rewrite(f, ip, true, out_ip);
+  let _ = rt_l4_adjust(f, l4, proto, old, out_ip, port_off, iport, np2);
+  // Ethernet: to the next hop, from the uplink
+  let _ = buf_copy_bytes(f, 0 as u32, addr_ref(RT_MAC), 0 as u32, 6 as u32);
+  let _ = rt_out_mac(addr_ref(RT_MAC));
+  let _ = buf_copy_bytes(f, 6 as u32, addr_ref(RT_MAC), 0 as u32, 6 as u32);
+  if rt_out_send(f, 14 + tl) == 0 { let _ = rt_inc(RT_FWD_OUT); }
+  return true;
+}
+
+// A frame from the uplink. true = the router took it (translated to a
+// station, or -- in AP mode, where the board itself is not on the uplink --
+// handled or dropped); false = the board's own traffic (test mode).
+fn router_from_outside(f: mut ref i64, n: i64) -> bool {
+  if !router_active() { return false; }
+  let ap: bool = rt_get(RT_MODE) == (1 as u32);
+  if (n >= 42) && (buf_read_u16_be(f, 12) == (0x0806 as u32)) {
+    if !ap { return false; }
+    return rt_outside_arp(f, n);
+  }
+  let hl: i64 = rt_ipv4_hlen(f, n);
+  if hl < 0 { return ap; }
+  if buf_read_u32_be(f, 14 + 16) != rt_get(RT_OUT_IP) { return ap; }
+  let took: bool = usb_hc_hold();
+  let r: bool = rt_forward_in(f, n, hl);
+  let _ = usb_hc_release(took);
+  if !r && ap { let _ = rt_inc(RT_D_INB); return true; }
+  return r;
+}
+// AP mode: the router answers ARP for its outside address and learns replies
+fn rt_outside_arp(f: mut ref i64, _n: i64) -> bool {
+  let op: u32 = arp_get_operation(f);
+  if op == (2 as u32) {
+    let _ = arp_get_sender_mac(f, addr_ref(RT_MAC));
+    let _ = arp_cache_insert(arp_get_sender_ip(f), addr_ref(RT_MAC));
+    return true;
+  }
+  if (op == (1 as u32)) && (rt_get(RT_OUT_IP) != (0 as u32)) && (arp_get_target_ip(f) == rt_get(RT_OUT_IP)) {
+    let req_ip: u32 = arp_get_sender_ip(f);
+    let _ = arp_get_sender_mac(f, addr_ref(RT_MAC));
+    let _ = arp_cache_insert(req_ip, addr_ref(RT_MAC));
+    let _ = rt_out_mac(addr_ref(RT_DP));
+    let rn: i64 = arp_build_reply(addr_ref(RT_TX), addr_ref(RT_DP), rt_get(RT_OUT_IP), addr_ref(RT_MAC), req_ip);
+    let _ = rt_out_send(addr_ref(RT_TX), rn);
+  }
+  return true;
+}
+fn rt_forward_in(f: mut ref i64, n: i64, hl: i64) -> bool {
+  let ip: i64 = 14;
+  let l4: i64 = ip + hl;
+  let tl: i64 = buf_read_u16_be(f, ip + 2) as i64;
+  if (buf_read_u16_be(f, ip + 6) & (0x3FFF as u32)) != (0 as u32) { return false; }
+  let proto: u32 = buf_read_byte(f, (ip + 9) as u32);
+  let l4len: i64 = tl - hl;
+  let rip: u32 = buf_read_u32_be(f, ip + 12);
+  if proto == (1 as u32) {
+    if l4len < 8 { return false; }
+    let ty: u32 = buf_read_byte(f, l4 as u32);
+    if (ty == (3 as u32)) || (ty == (11 as u32)) { return rt_icmp_error_in(f, n, hl, tl); }
+    if ty != (0 as u32) { return false; }                                       // echo reply only
+  }
+  else { if proto == (6 as u32) { if l4len < 20 { return false; } }
+  else { if (proto != (17 as u32)) || (l4len < 8) { return false; } } }
+  let port_off: i64 = if proto == (1 as u32) { 4 } else { 2 };
+  let nport: u32 = buf_read_u16_be(f, l4 + port_off);
+  let rport: u32 = if proto == (1 as u32) { 0 as u32 } else { buf_read_u16_be(f, l4) };
+  let ci: i64 = rt_find_in(proto, nport, rip, rport);
+  if ci < 0 { return false; }
+  if buf_read_byte(f, (ip + 8) as u32) <= (1 as u32) { let _ = rt_inc(RT_D_TTL); return true; }
+  let e: mut ref i64 = rt_ce(ci);
+  let _ = buf_write_u32_be(e, CT_SEEN, rt_now_s());
+  if proto == (6 as u32) { let _ = rt_tcp_track(ci, buf_read_byte(f, (l4 + 13) as u32), false); }
+  let iip: u32 = buf_read_u32_be(e, CT_IIP);
+  let iport: u32 = buf_read_u16_be(e, CT_IPORT);
+  let old: u32 = rt_ip_rewrite(f, ip, false, iip);
+  let _ = rt_l4_adjust(f, l4, proto, old, iip, port_off, nport, iport);
+  let _ = buf_copy_bytes(f, 0 as u32, e, CT_MAC as u32, 6 as u32);
+  let _ = rt_in_mac(addr_ref(RT_MAC));
+  let _ = buf_copy_bytes(f, 6 as u32, addr_ref(RT_MAC), 0 as u32, 6 as u32);
+  if rt_in_send(f, 14 + tl) == 0 { let _ = rt_inc(RT_FWD_IN); }
+  return true;
+}
+// ICMP destination unreachable / time exceeded about a translated packet:
+// the quoted header (our outside address and port as its source) is
+// translated back, then the outer destination; the ICMP checksum is
+// recomputed over the message (it covers the quoted bytes). The quoted
+// TCP/UDP checksum is left as it is: the quote is usually truncated, and
+// receivers do not verify it (Linux neither).
+fn rt_icmp_error_in(f: mut ref i64, _n: i64, hl: i64, tl: i64) -> bool {
+  let ip: i64 = 14;
+  let l4: i64 = ip + hl;
+  let q: i64 = l4 + 8;                                     // quoted IPv4 header
+  if (q + 28) > (14 + tl) { return false; }
+  let qv: u32 = buf_read_byte(f, q as u32);
+  if (qv >> (4 as u32)) != (4 as u32) { return false; }
+  let qhl: i64 = ((qv & (0x0F as u32)) * (4 as u32)) as i64;
+  if (qhl < 20) || ((q + qhl + 8) > (14 + tl)) { return false; }
+  let qp: u32 = buf_read_byte(f, (q + 9) as u32);
+  if buf_read_u32_be(f, q + 12) != rt_get(RT_OUT_IP) { return false; }
+  let ql4: i64 = q + qhl;
+  let qrip: u32 = buf_read_u32_be(f, q + 16);
+  let ci: i64 = if qp == (1 as u32) { rt_find_in(1 as u32, buf_read_u16_be(f, ql4 + 4), qrip, 0 as u32) }
+                else { if (qp == (6 as u32)) || (qp == (17 as u32)) { rt_find_in(qp, buf_read_u16_be(f, ql4), qrip, buf_read_u16_be(f, ql4 + 2)) } else { 0 - 1 } };
+  if ci < 0 { return false; }
+  if buf_read_byte(f, (ip + 8) as u32) <= (1 as u32) { let _ = rt_inc(RT_D_TTL); return true; }
+  let e: mut ref i64 = rt_ce(ci);
+  let iip: u32 = buf_read_u32_be(e, CT_IIP);
+  let iport: u32 = buf_read_u16_be(e, CT_IPORT);
+  // quoted header: source address + its checksum, source port/id
+  let qc: u32 = buf_read_u16_be(f, q + 10);
+  let _ = buf_write_u16_be(f, q + 10, netstack_csum_adjust32(qc, rt_get(RT_OUT_IP), iip));
+  let _ = buf_write_u32_be(f, q + 12, iip);
+  let _ = buf_write_u16_be(f, ql4 + (if qp == (1 as u32) { 4 } else { 0 }), iport);
+  // outer header, then the ICMP checksum over the whole message
+  let _ = rt_ip_rewrite(f, ip, false, iip);
+  let _ = buf_write_u16_be(f, l4 + 2, 0 as u32);
+  let _ = buf_write_u16_be(f, l4 + 2, (icmp_checksum(f, l4, tl - hl) ^ (0xFFFF as u32)) & (0xFFFF as u32));
+  let _ = buf_copy_bytes(f, 0 as u32, e, CT_MAC as u32, 6 as u32);
+  let _ = rt_in_mac(addr_ref(RT_MAC));
+  let _ = buf_copy_bytes(f, 6 as u32, addr_ref(RT_MAC), 0 as u32, 6 as u32);
+  let _ = rt_inc(RT_ICMP_ERR);
+  if rt_in_send(f, 14 + tl) == 0 { let _ = rt_inc(RT_FWD_IN); }
+  return true;
+}
+
+// ---- the router's own DHCP client on the uplink (AP mode) ----------------
+// DISCOVER -> OFFER -> REQUEST -> ACK, ~4 s at most; fills RT_OUT_IP/MASK/GW/DNS.
+fn rt_dhcp_send(xid: u32, msgtype: u32, req_ip: u32, server: u32) -> i64 {
+  let _ = rt_out_mac(addr_ref(RT_MAC));
+  let p: mut ref i64 = addr_ref(RT_TX);
+  let z: i64 = 0;
+  while z < 600 { let _ = buf_write_byte(p, z as u32, 0 as u32); z = z + 1; }
+  let dl: i64 = if msgtype == dhcp_msgtype_discover() { dhcp_build_discover(addr_ref(RT_DP), 0, addr_ref(RT_MAC), xid) }
+                else { dhcp_build_request(addr_ref(RT_DP), 0, addr_ref(RT_MAC), xid, req_ip, server) };
+  let plen: i64 = if dl < 300 { 300 } else { dl };
+  let k: i64 = 0;
+  while k < 6 { let _ = buf_write_byte(p, k as u32, 0xFF as u32); k = k + 1; }
+  let _ = buf_copy_bytes(p, 6 as u32, addr_ref(RT_MAC), 0 as u32, 6 as u32);
+  let _ = buf_write_u16_be(p, 12, 0x0800 as u32);
+  let _ = ipv4_build_header(p, 14, 20 + 8 + plen, 17 as u32, 0 as u32, 0xFFFFFFFF as u32);
+  let _ = udp_build(p, 34, 68 as u32, 67 as u32, addr_ref(RT_DP), plen, 0 as u32, 0xFFFFFFFF as u32);
+  return rt_out_send(p, 14 + 20 + 8 + plen);
+}
+// wait up to ms for a DHCP reply of type want with our xid; its frame stays in RT_RX
+fn rt_dhcp_wait(xid: u32, want: u32, ms: u32) -> i64 {
+  let t0: u32 = uptime_ms() as u32;
+  while wrapping_sub(uptime_ms() as u32, t0) < ms {
+    let took: bool = usb_hc_hold();
+    let n: i64 = usbnet_rx(addr_ref(RT_RX), 1514);
+    let _ = usb_hc_release(took);
+    if n >= (42 + 240) {
+      let f: mut ref i64 = addr_ref(RT_RX);
+      if (buf_read_u16_be(f, 12) == (0x0800 as u32)) && (ipv4_get_protocol(f, 14) == (17 as u32)) && (udp_get_dst_port(f, 34) == (68 as u32))
+         && (dhcp_verify_magic_cookie(f, 42) == 1) && (dhcp_get_xid(f, 42) == xid)
+         && (dhcp_find_option_byte(f, 42, n - 42, 53 as u32) == (want as i64)) { return n; }
+    } else {
+      if n < 0 { let _ = task_sleep_ms(5); }
+    }
+  }
+  return 0 - 1;
+}
+fn rt_dhcp_acquire() -> i64 {
+  let xid: u32 = (uptime_ms() as u32) ^ (0x52545231 as u32);
+  let tries: i64 = 0;
+  while tries < 2 {
+    let _ = rt_dhcp_send(xid, dhcp_msgtype_discover(), 0 as u32, 0 as u32);
+    let n: i64 = rt_dhcp_wait(xid, dhcp_msgtype_offer(), 2000 as u32);
+    if n > 0 {
+      let f: mut ref i64 = addr_ref(RT_RX);
+      let yi: u32 = dhcp_get_yiaddr(f, 42);
+      let sid: u32 = dhcp_find_option_u32(f, 42, n - 42, 54 as u32);
+      let _ = rt_dhcp_send(xid, dhcp_msgtype_request(), yi, sid);
+      let a: i64 = rt_dhcp_wait(xid, dhcp_msgtype_ack(), 2000 as u32);
+      if a > 0 {
+        let _ = rt_set(RT_OUT_IP, dhcp_get_yiaddr(f, 42));
+        let _ = rt_set(RT_OUT_MASK, dhcp_find_option_u32(f, 42, a - 42, 1 as u32));
+        let _ = rt_set(RT_GW, dhcp_find_option_u32(f, 42, a - 42, 3 as u32));
+        let _ = rt_set(RT_DNS, dhcp_find_option_u32(f, 42, a - 42, 6 as u32));
+        let _ = rt_set(RT_SRC, 2 as u32);
+        return 0;
+      }
+    }
+    tries = tries + 1;
+  }
+  return 0 - 1;
+}
+
+// ---- start / stop / service ----------------------------------------------
+fn rt_reset_table() -> i64 {
+  let i: i64 = 0;
+  while i < ROUTER_CT_N { let _ = rt_free(i); i = i + 1; }
+  let o: i64 = RT_OUT_IP;
+  while o < 96 { let _ = rt_set(o, 0 as u32); o = o + 4; }
+  return 0;
+}
+// mode 1 (access point) or 2 (test station); own_dhcp: ask the uplink's
+// DHCP server even if the board has a lease there. 0 = routing.
+fn router_start(mode: u32, own_dhcp: bool) -> i64 {
+  let _ = rt_set(RT_MODE, 0 as u32);
+  let _ = rt_reset_table();
+  if usbnet_present() != (1 as u32) { let _ = uart_puts("router: no uplink (wired Ethernet / USB network adapter) -- stations get no internet\n"); return 0 - 1; }
+  // the board's own lease is on the uplink when no WiFi link or access point is up
+  let host_on_uplink: bool = (mode == (2 as u32)) && (wifi_link_is_up() != 1) && (dhcp_state_get_leased_ip() != (0 as u32));
+  if host_on_uplink && !own_dhcp {
+    let _ = rt_set(RT_OUT_IP, dhcp_state_get_leased_ip());
+    let _ = rt_set(RT_OUT_MASK, dhcp_subnet_mask());
+    let _ = rt_set(RT_GW, dhcp_router());
+    let _ = rt_set(RT_DNS, dhcp_state_get_dns_server());
+    let _ = rt_set(RT_SRC, 1 as u32);
+  } else {
+    if mode == (2 as u32) { let _ = netif_fg_session_set(1 as u32); }   // our DHCP replies are not drained by sshd meanwhile
+    let dr: i64 = rt_dhcp_acquire();
+    if mode == (2 as u32) { let _ = netif_fg_session_set(0 as u32); }
+    if dr != 0 { let _ = uart_puts("router: no DHCP lease on the uplink -- stations get no internet\n"); return 0 - 1; }
+  }
+  if (rt_get(RT_OUT_IP) == (0 as u32)) || (rt_get(RT_GW) == (0 as u32)) { let _ = uart_puts("router: the uplink lease has no address or router\n"); return 0 - 1; }
+  if rt_get(RT_OUT_MASK) == (0 as u32) { let _ = rt_set(RT_OUT_MASK, 0xFFFFFF00 as u32); }
+  let _ = rt_set(RT_MODE, mode);
+  let _ = rt_set(RT_LAST_EXP, rt_now_s());
+  let _ = rt_set(RT_ARP_T, (uptime_ms() as u32) - (1000 as u32));
+  let _ = rt_arp_request(rt_get(RT_GW));
+  let _ = uart_puts("router: up -- stations 192.168.4.0/24 -> uplink ");
+  let _ = uart_put_ip(rt_get(RT_OUT_IP));
+  let _ = uart_puts(" via ");
+  let _ = uart_put_ip(rt_get(RT_GW));
+  let _ = uart_puts(", DNS ");
+  let _ = uart_put_ip(rt_get(RT_DNS));
+  let _ = uart_puts(if rt_get(RT_SRC) == (1 as u32) { " (the board's lease)\n" } else { " (DHCP on the uplink)\n" });
+  return 0;
+}
+fn router_stop() -> i64 {
+  if !router_active() { return 0; }
+  let _ = rt_set(RT_MODE, 0 as u32);
+  let _ = rt_print_counters();
+  let i: i64 = 0;
+  while i < ROUTER_CT_N { let _ = rt_free(i); i = i + 1; }
+  return uart_puts("router: stopped\n");
+}
+// AP mode, task_wrx: one frame from the uplink, if any (bounded USB poll)
+fn router_service() -> i64 {
+  if rt_get(RT_MODE) != (1 as u32) { return 0; }
+  if usbnet_present() != (1 as u32) { return 0; }
+  let took: bool = usb_hc_hold();
+  let n: i64 = usbnet_rx(addr_ref(RT_RX), 1514);
+  let _ = usb_hc_release(took);
+  if n > 0 { let _ = router_from_outside(addr_ref(RT_RX), n); }
+  let _ = rt_expire_sweep();
+  return if n > 0 { 1 } else { 0 };
+}
+
+// ---- simulated station (test mode) ---------------------------------------
+// a station at 192.168.4.10, MAC 02:00:00:00:44:0a; the router delivers to
+// RT_TSQ, `router test` reads it
+static RT_TSQ: [u8; 3216];     // 2 x (u16 length + 1606)
+static RT_TSS: [u8; 16];       // +0 head, +4 tail
+static RT_TSF: [u8; 1600];     // frame the station builds / reads
+const RT_TS_IP: u32 = 0xC0A8040A;
+fn rt_ts_put(f: mut ref i64, n: i64) -> i64 {
+  let h: u32 = mmio_read_u32(RT_TSS);
+  let t: u32 = mmio_read_u32(RT_TSS + 4);
+  if (wrapping_sub(t, h) >= (2 as u32)) || (n > 1600) { return 0 - 1; }
+  let s: i64 = ((t % (2 as u32)) as i64) * 1608;
+  let _ = buf_write_u16_be(addr_ref(RT_TSQ), s, n as u32);
+  let _ = buf_copy_bytes(addr_ref(RT_TSQ), (s + 2) as u32, f, 0 as u32, n as u32);
+  return mmio_write_u32(RT_TSS + 4, wrapping_add(t, 1 as u32));
+}
+fn rt_ts_get(out: mut ref i64) -> i64 {
+  let h: u32 = mmio_read_u32(RT_TSS);
+  if h == mmio_read_u32(RT_TSS + 4) { return 0 - 1; }
+  let s: i64 = ((h % (2 as u32)) as i64) * 1608;
+  let n: i64 = buf_read_u16_be(addr_ref(RT_TSQ), s) as i64;
+  let _ = buf_copy_bytes(out, 0 as u32, addr_ref(RT_TSQ), (s + 2) as u32, n as u32);
+  let _ = mmio_write_u32(RT_TSS, wrapping_add(h, 1 as u32));
+  return n;
+}
+// the station's Ethernet + IPv4 header in RT_TSF for an l4len-byte payload
+fn rt_ts_hdr(proto: u32, dst: u32, l4len: i64) -> i64 {
+  let f: mut ref i64 = addr_ref(RT_TSF);
+  let _ = rt_in_mac(f);                                       // to the board
+  let k: i64 = 0;
+  while k < 6 { let _ = buf_write_byte(f, (6 + k) as u32, if k == 0 { 0x02 as u32 } else { if k == 4 { 0x44 as u32 } else { if k == 5 { 0x0A as u32 } else { 0 as u32 } } }); k = k + 1; }
+  let _ = buf_write_u16_be(f, 12, 0x0800 as u32);
+  return ipv4_build_header(f, 14, 20 + l4len, proto, RT_TS_IP, dst);
+}
+// change one byte of the station frame's IPv4 header, checksum kept valid
+fn rt_ts_set_ip_byte(off: i64, v: u32) -> i64 {
+  let f: mut ref i64 = addr_ref(RT_TSF);
+  let _ = buf_write_byte(f, (14 + off) as u32, v);
+  let _ = buf_write_u16_be(f, 24, 0 as u32);
+  return buf_write_u16_be(f, 24, (ipv4_checksum(f, 14) ^ (0xFFFF as u32)) & (0xFFFF as u32));
+}
+// wait for the router to hand the station a frame: its length, or -1. The
+// board's receive path (netif) runs the translation; this keeps it polled.
+fn rt_ts_wait(ms: u32) -> i64 {
+  let t0: u32 = uptime_ms() as u32;
+  let scratch: mut ref i64 = net_recv_scratch_get();
+  while wrapping_sub(uptime_ms() as u32, t0) < ms {
+    let n: i64 = rt_ts_get(addr_ref(RT_TSF));
+    if n > 0 { return n; }
+    let took: bool = usb_hc_hold();
+    let _ = netif_recv_frame(scratch, netif_frame_slot_size());
+    let _ = usb_hc_release(took);
+    let _ = task_sleep_ms(2);
+  }
+  return 0 - 1;
+}
+fn rt_ts_check(ok: bool, what: Str) -> i64 {
+  let _ = uart_puts(if ok { "router test: PASS " } else { "router test: FAIL " });
+  let _ = uart_puts(what);
+  let _ = uart_puts("\n");
+  return if ok { 0 } else { 1 };
+}
+// `router test <host-ip> <udp-echo-port> <tcp-echo-port> [dhcp]`
+fn rt_test(host: u32, uport: u32, tport: u32, own_dhcp: bool) -> i64 {
+  if wifi_ap_active() { return uart_puts("router test: not while the access point runs\n"); }
+  let _ = mmio_write_u32(RT_TSS, 0 as u32);
+  let _ = mmio_write_u32(RT_TSS + 4, 0 as u32);
+  if router_start(2 as u32, own_dhcp) != 0 { return uart_puts("router test: FAIL could not start\n"); }
+  let fails: i64 = 0;
+  let f: mut ref i64 = addr_ref(RT_TSF);
+  // 1. UDP: the station sends, the PC echoes, the reply comes back translated
+  let msg: [u8; 14] = [0x64 as u8, 0x68 as u8, 0x72 as u8, 0x75 as u8, 0x76 as u8, 0x61 as u8, 0x2D as u8, 0x6E as u8, 0x61 as u8, 0x74 as u8, 0x2D as u8, 0x75 as u8, 0x64 as u8, 0x70 as u8];  // "dhruva-nat-udp"
+  let k: i64 = 0;
+  while k < 14 { let _ = buf_write_byte(addr_ref(RT_DP), k as u32, msg[k] as u32); k = k + 1; }
+  let got: i64 = 0 - 1;
+  let attempt: i64 = 0;
+  while (got < 0) && (attempt < 3) {                           // the first may wait for ARP
+    let _ = rt_ts_hdr(17 as u32, host, 8 + 14);
+    let _ = udp_build(f, 34, 5353 as u32, uport, addr_ref(RT_DP), 14, RT_TS_IP, host);
+    let _ = router_from_inside(f, 14 + 20 + 8 + 14);
+    got = rt_ts_wait(1500 as u32);
+    attempt = attempt + 1;
+  }
+  let udp_ok: bool = (got >= 56) && (ipv4_get_dst_ip(f, 14) == RT_TS_IP) && (ipv4_get_src_ip(f, 14) == host)
+    && (udp_get_dst_port(f, 34) == (5353 as u32)) && (udp_get_src_port(f, 34) == uport)
+    && (ipv4_verify_checksum(f, 14) == 1) && (udp_verify_checksum(host, RT_TS_IP, f, 34, 8 + 14) == 1)
+    && (buf_read_byte(f, 42 as u32) == (0x64 as u32)) && (buf_read_byte(f, 55 as u32) == (0x70 as u32));
+  fails = fails + rt_ts_check(udp_ok, "UDP: station 192.168.4.10:5353 -> PC and back, addresses/port/checksums translated");
+  // 2. TCP: SYN -> SYN-ACK, ACK + data -> echoed data, RST
+  let iseq: u32 = 0x10203040 as u32;
+  // (TCP first: a SYN carries the MSS option, and the IP length covers it)
+  let syn_len: i64 = tcp_build_header(f, 34, 40123 as u32, tport, iseq, 0 as u32, 0x02 as u32, 8192 as u32, addr_ref(RT_DP), 0, RT_TS_IP, host);
+  let _ = rt_ts_hdr(6 as u32, host, syn_len);
+  let _ = router_from_inside(f, 14 + 20 + syn_len);
+  let sa: i64 = rt_ts_wait(2000 as u32);
+  let synack: bool = (sa >= 54) && (ipv4_get_protocol(f, 14) == (6 as u32)) && ((buf_read_byte(f, 47 as u32) & (0x12 as u32)) == (0x12 as u32))
+    && (buf_read_u32_be(f, 42) == wrapping_add(iseq, 1 as u32)) && (buf_read_u16_be(f, 36) == (40123 as u32))
+    && (tcp_verify_checksum(host, RT_TS_IP, f, 34, (ipv4_get_total_len(f, 14) as i64) - 20) == 1);
+  fails = fails + rt_ts_check(synack, "TCP: SYN out, SYN-ACK back to the station (port + checksum translated)");
+  if synack {
+    let rseq: u32 = wrapping_add(buf_read_u32_be(f, 38), 1 as u32);
+    let hello: [u8; 5] = [0x68 as u8, 0x65 as u8, 0x6C as u8, 0x6C as u8, 0x6F as u8];
+    k = 0;
+    while k < 5 { let _ = buf_write_byte(addr_ref(RT_DP), k as u32, hello[k] as u32); k = k + 1; }
+    let dl: i64 = tcp_build_header(f, 34, 40123 as u32, tport, wrapping_add(iseq, 1 as u32), rseq, 0x18 as u32, 8192 as u32, addr_ref(RT_DP), 5, RT_TS_IP, host);
+    let _ = rt_ts_hdr(6 as u32, host, dl);
+    let _ = router_from_inside(f, 14 + 20 + dl);
+    // the echo may come as a bare ACK first, then the data
+    let echoed: bool = false;
+    let tries: i64 = 0;
+    while !echoed && (tries < 4) {
+      let dn: i64 = rt_ts_wait(1500 as u32);
+      if dn > 0 {
+        let tl: i64 = ipv4_get_total_len(f, 14) as i64;
+        let doff: i64 = ((buf_read_byte(f, 46 as u32) >> (4 as u32)) * (4 as u32)) as i64;
+        let plen: i64 = tl - 20 - doff;
+        echoed = (plen == 5) && (buf_read_byte(f, (34 + doff) as u32) == (0x68 as u32)) && (buf_read_byte(f, (34 + doff + 4) as u32) == (0x6F as u32))
+          && (tcp_verify_checksum(host, RT_TS_IP, f, 34, tl - 20) == 1);
+      }
+      tries = tries + 1;
+    }
+    fails = fails + rt_ts_check(echoed, "TCP: data through the connection, echoed back by the PC");
+    let rl: i64 = tcp_build_header(f, 34, 40123 as u32, tport, wrapping_add(iseq, 6 as u32), 0 as u32, 0x04 as u32, 0 as u32, addr_ref(RT_DP), 0, RT_TS_IP, host);
+    let _ = rt_ts_hdr(6 as u32, host, rl);
+    let _ = router_from_inside(f, 14 + 20 + rl);
+  }
+  // 3. nothing unsolicited gets in: a datagram to an outside port with no
+  // connection is not handed to the station (it stays the board's)
+  let none_in: bool = rt_find_in(17 as u32, 40999 as u32, host, uport) < 0;
+  fails = fails + rt_ts_check(none_in, "no connection entry for a port nobody opened (inbound denied)");
+  // 4. what is not forwarded, each counted: TTL 1, a fragment, a TCP
+  // segment of no known connection, another protocol (GRE)
+  let d_ttl: u32 = rt_get(RT_D_TTL);
+  let _ = rt_ts_hdr(17 as u32, host, 8 + 14);
+  let _ = udp_build(f, 34, 5354 as u32, uport, addr_ref(RT_DP), 14, RT_TS_IP, host);
+  let _ = rt_ts_set_ip_byte(8, 1 as u32);                        // TTL 1
+  let _ = router_from_inside(f, 14 + 20 + 8 + 14);
+  fails = fails + rt_ts_check(rt_get(RT_D_TTL) == wrapping_add(d_ttl, 1 as u32), "TTL 1: not forwarded (counted)");
+  let d_fr: u32 = rt_get(RT_D_FRAG);
+  let _ = rt_ts_hdr(17 as u32, host, 8 + 14);
+  let _ = udp_build(f, 34, 5355 as u32, uport, addr_ref(RT_DP), 14, RT_TS_IP, host);
+  let _ = rt_ts_set_ip_byte(6, 0x20 as u32);                     // more fragments
+  let _ = router_from_inside(f, 14 + 20 + 8 + 14);
+  fails = fails + rt_ts_check(rt_get(RT_D_FRAG) == wrapping_add(d_fr, 1 as u32), "IP fragment: dropped (counted)");
+  let d_pr: u32 = rt_get(RT_D_PROTO);
+  let al: i64 = tcp_build_header(f, 34, 40200 as u32, tport, 1 as u32, 1 as u32, 0x10 as u32, 8192 as u32, addr_ref(RT_DP), 0, RT_TS_IP, host);
+  let _ = rt_ts_hdr(6 as u32, host, al);
+  let _ = router_from_inside(f, 14 + 20 + al);
+  let _ = rt_ts_hdr(47 as u32, host, 8);
+  let _ = router_from_inside(f, 14 + 20 + 8);
+  fails = fails + rt_ts_check(rt_get(RT_D_PROTO) == wrapping_add(d_pr, 2 as u32), "mid-stream TCP ACK with no connection, and GRE: dropped (counted)");
+  // 5. an ICMP port-unreachable from outside about the station's UDP flow
+  // (the PC's answer, as a router on the way would send it): the quoted
+  // header must come back to the station with ITS address and port
+  let ui: i64 = rt_find_out(17 as u32, RT_TS_IP, 5353 as u32, host, uport);
+  let icmp_ok: bool = false;
+  if ui >= 0 {
+    let np: u32 = buf_read_u16_be(rt_ce(ui), CT_NPORT);
+    let g: mut ref i64 = addr_ref(RT_RX);
+    let _ = rt_out_mac(g);
+    let _ = buf_copy_bytes(g, 6 as u32, addr_ref(RT_GWMAC), 0 as u32, 6 as u32);
+    let _ = buf_write_u16_be(g, 12, 0x0800 as u32);
+    // quoted: the datagram as it left (outside address and port)
+    let _ = ipv4_build_header(g, 42, 20 + 8 + 14, 17 as u32, rt_get(RT_OUT_IP), host);
+    let _ = udp_build(g, 62, np, uport, addr_ref(RT_DP), 14, rt_get(RT_OUT_IP), host);
+    let _ = buf_write_byte(g, 34 as u32, 3 as u32);              // type 3 destination unreachable
+    let _ = buf_write_byte(g, 35 as u32, 3 as u32);              // code 3 port unreachable
+    let _ = buf_write_u16_be(g, 36, 0 as u32);
+    let _ = buf_write_u32_be(g, 38, 0 as u32);
+    let ilen: i64 = 8 + 20 + 8 + 14;
+    let _ = buf_write_u16_be(g, 36, (icmp_checksum(g, 34, ilen) ^ (0xFFFF as u32)) & (0xFFFF as u32));
+    let _ = ipv4_build_header(g, 14, 20 + ilen, 1 as u32, host, rt_get(RT_OUT_IP));
+    let took: bool = usb_hc_hold();
+    let _ = router_from_outside(g, 14 + 20 + ilen);
+    let _ = usb_hc_release(took);
+    let en: i64 = rt_ts_get(f);
+    icmp_ok = (en == (14 + 20 + ilen)) && (ipv4_get_dst_ip(f, 14) == RT_TS_IP) && (buf_read_byte(f, 34 as u32) == (3 as u32))
+      && (buf_read_u32_be(f, 42 + 12) == RT_TS_IP) && (buf_read_u16_be(f, 62) == (5353 as u32))
+      && (ipv4_verify_checksum(f, 14) == 1) && (ipv4_verify_checksum(f, 42) == 1) && (icmp_verify_checksum(f, 34, ilen) == 1);
+  }
+  fails = fails + rt_ts_check(icmp_ok, "ICMP port unreachable from outside: translated back to the station (quoted header too)");
+  let _ = rt_print_counters();
+  let _ = router_stop();
+  let _ = uart_puts(if fails == 0 { "router test: all passed\n" } else { "router test: FAILED\n" });
+  return 0;
+}
+
+// ---- shell: `router [on|off|test ...]` -----------------------------------
+fn rt_print_counters() -> i64 {
+  let _ = uart_puts("router: forwarded out ");
+  let _ = uart_put_i64(rt_get(RT_FWD_OUT) as i64);
+  let _ = uart_puts(", in ");
+  let _ = uart_put_i64(rt_get(RT_FWD_IN) as i64);
+  let _ = uart_puts(" (ICMP errors ");
+  let _ = uart_put_i64(rt_get(RT_ICMP_ERR) as i64);
+  let _ = uart_puts("); dropped: table full ");
+  let _ = uart_put_i64(rt_get(RT_D_FULL) as i64);
+  let _ = uart_puts(", TTL ");
+  let _ = uart_put_i64(rt_get(RT_D_TTL) as i64);
+  let _ = uart_puts(", fragments ");
+  let _ = uart_put_i64(rt_get(RT_D_FRAG) as i64);
+  let _ = uart_puts(", protocol ");
+  let _ = uart_put_i64(rt_get(RT_D_PROTO) as i64);
+  let _ = uart_puts(", no next hop ");
+  let _ = uart_put_i64(rt_get(RT_D_NOGW) as i64);
+  let _ = uart_puts(", unsolicited ");
+  let _ = uart_put_i64(rt_get(RT_D_INB) as i64);
+  let _ = uart_puts(", send errors ");
+  let _ = uart_put_i64(rt_get(RT_D_TX) as i64);
+  let _ = uart_puts("; evictions ");
+  let _ = uart_put_i64(rt_get(RT_EVICT) as i64);
+  return uart_puts("\n");
+}
+fn rt_print_status() -> i64 {
+  let _ = uart_puts("router: ");
+  let _ = uart_puts(if router_enabled() { "on" } else { "off" });
+  let _ = uart_puts(if router_active() { " (routing" } else { " (idle" });
+  if router_active() {
+    let _ = uart_puts(", uplink ");
+    let _ = uart_put_ip(rt_get(RT_OUT_IP));
+    let _ = uart_puts(" via ");
+    let _ = uart_put_ip(rt_get(RT_GW));
+  }
+  let _ = uart_puts(")\n");
+  // the uplink: wired Ethernet's link state (PHY), or why there is none
+  let lk: i64 = usbnet_link();
+  let _ = uart_puts("router: uplink ");
+  let _ = uart_puts(if usb_net_get_kind() == (2 as u32) { "wired Ethernet (LAN9512) " } else { if usb_net_get_kind() == (1 as u32) { "USB network adapter (CDC-ECM) " } else { "none " } });
+  if lk < 0 { let _ = uart_puts(if usb_net_get_kind() == (0 as u32) { "-- no wired port / adapter\n" } else { "-- link state unknown\n" }); }
+  else { if lk == 0 { let _ = uart_puts("-- no link (cable unplugged?)\n"); }
+  else {
+    let _ = uart_puts("-- link up, ");
+    let _ = uart_put_i64(if lk < 0 { 0 - lk } else { lk });
+    let _ = uart_puts(if (lk == 10) || (lk == 100) { " Mbit/s full duplex, MAC " } else { " Mbit/s, MAC " });
+    let _ = usbnet_mac(addr_ref(RT_MAC));
+    let k: i64 = 0;
+    while k < 6 { if k > 0 { let _ = uart_puts(":"); } let _ = uart_put_hex_byte(buf_read_byte(addr_ref(RT_MAC), k as u32)); k = k + 1; }
+    let _ = uart_puts("\n");
+  } }
+  if !router_active() { return 0; }
+  let _ = rt_print_counters();
+  let now: u32 = rt_now_s();
+  let shown: i64 = 0;
+  let i: i64 = 0;
+  while i < ROUTER_CT_N {
+    let e: mut ref i64 = rt_ce(i);
+    let p: u32 = buf_read_byte(e, CT_PROTO as u32);
+    if (p != (0 as u32)) && !rt_expired(i, now) && (shown < 16) {
+      let _ = uart_puts(if p == (6 as u32) { "  tcp  " } else { if p == (17 as u32) { "  udp  " } else { "  icmp " } });
+      let _ = uart_put_ip(buf_read_u32_be(e, CT_IIP));
+      let _ = uart_puts(":");
+      let _ = uart_put_i64(buf_read_u16_be(e, CT_IPORT) as i64);
+      let _ = uart_puts(" -> ");
+      let _ = uart_put_ip(buf_read_u32_be(e, CT_RIP));
+      let _ = uart_puts(":");
+      let _ = uart_put_i64(buf_read_u16_be(e, CT_RPORT) as i64);
+      let _ = uart_puts(" as :");
+      let _ = uart_put_i64(buf_read_u16_be(e, CT_NPORT) as i64);
+      let _ = uart_puts(if (p == (6 as u32)) && (buf_read_byte(e, CT_TST as u32) == TST_EST) { " established\n" } else { "\n" });
+      shown = shown + 1;
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+fn router_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  if cmd_end >= line_len { return rt_print_status(); }
+  let a0: i64 = cmd_end + 1;
+  let a0e: i64 = shell_find_space(line_buf, a0, line_len);
+  if shell_word_matches(line_buf, a0, a0e, "on") == 1 {
+    let _ = rt_set(RT_ENABLED, 1 as u32);
+    return uart_puts("router: on -- the next `wifi ap test` shares the wired uplink with its stations\n");
+  }
+  if shell_word_matches(line_buf, a0, a0e, "off") == 1 {
+    let _ = rt_set(RT_ENABLED, 0 as u32);
+    return uart_puts("router: off -- the access point is a local network only (takes effect at the next start)\n");
+  }
+  if shell_word_matches(line_buf, a0, a0e, "test") == 1 {
+    // router test <host-ip> <udp-port> <tcp-port> [dhcp]
+    let h0: i64 = a0e + 1;
+    let h1: i64 = shell_find_space(line_buf, h0, line_len);
+    let u1: i64 = shell_find_space(line_buf, h1 + 1, line_len);
+    let t1: i64 = shell_find_space(line_buf, u1 + 1, line_len);
+    if (h0 >= line_len) || (h1 + 1 >= line_len) || (u1 + 1 >= line_len) { return uart_puts("usage: router test <host-ip> <udp-echo-port> <tcp-echo-port> [dhcp]\n"); }
+    let host: i64 = ip_parse_dotted_quad(line_buf, h0, h1);
+    let up: i64 = shell_parse_decimal(line_buf, h1 + 1, u1);
+    let tp: i64 = shell_parse_decimal(line_buf, u1 + 1, t1);
+    if (host <= 0) || (up < 1) || (up > 65535) || (tp < 1) || (tp > 65535) { return uart_puts("usage: router test <host-ip> <udp-echo-port> <tcp-echo-port> [dhcp]\n"); }
+    let dh: bool = (t1 + 1 < line_len) && (shell_word_matches(line_buf, t1 + 1, shell_find_space(line_buf, t1 + 1, line_len), "dhcp") == 1);
+    return rt_test(host as u32, up as u32, tp as u32, dh);
+  }
+  return uart_puts("usage: router [on | off | test <host-ip> <udp-port> <tcp-port> [dhcp]]\n");
+}

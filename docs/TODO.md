@@ -58,6 +58,29 @@ network, SSH / TLS / MQTT / NTP.
         is the client. `wifi reg|reg8` reads/writes chip registers live.
   - [ ] later: power-save buffering (TIM), group key rotation
 
+- [x] internet for the stations through a WIRED uplink (2026-12-22,
+      net/router.vani): IPv4 forwarding + NAPT (TCP/UDP/ICMP echo, ICMP
+      errors translated back incl. the quoted header), 64-entry connection
+      table with per-protocol timeouts, inbound only for replies, the
+      router's own DHCP client on the uplink, DHCP router/DNS options for
+      stations, `router on|off|test`. QEMU-verified end to end
+      (qemu_router_test: UDP + TCP to the PC through the NAT, with the
+      board's lease and with the router's own DHCP). Checksums updated
+      incrementally (netstack 0.8.0, RFC 1624).
+      Real board: needs an Ethernet cable in the Pi's port; untested there.
+      Found on the way: the LAN9512 (wired) path was never run on the board
+      and had heap overruns (64-byte chunk buffers receiving 512-byte USB
+      packets on every send/receive), dropped every frame over ~514 bytes,
+      sent no zero-length packet after a 512-multiple transfer, and was
+      programmed with the WiFi MAC if re-initialised while WiFi was up --
+      all fixed (board MAC from the firmware now). `router` shows the
+      Ethernet link state from the PHY.
+  - [ ] real-board test with a cable: `router` link line, then `router on`
+        + `wifi ap test`, a phone/laptop on the AP browsing
+  - [ ] WiFi uplink: station + access point on the one RTL8188CU (both
+        MAC ports, same channel) -- unproven on this chip; a second USB
+        WiFi dongle (the driver is single-instance today)
+
 **Future (documented, not started):**
 - Internet through the access point (travel-router): two network interfaces at
   once (inside = access point, outside = uplink) with a default route, IPv4

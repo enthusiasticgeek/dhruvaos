@@ -5,6 +5,73 @@
 // loopback queue. (Extracted 2026-12-02 from those two functions,
 // statements unchanged.)
 
+// 2026-12-22: the wired adapter's MAC address. A CDC-ECM adapter's own; for
+// the LAN9512 the Pi's board MAC (firmware property, what Raspberry Pi OS
+// uses), programmed into the chip at init; 02:00:00:00:00:01 when neither is
+// known. One function for the chip programming, the network interface and
+// the router (it used to be netif_get_mac at init time, which returned the
+// WiFi address whenever the LAN9512 was re-initialised while WiFi was up).
+static USBNET_MAC: [u8; 8];             // +0..5 LAN9512 address, +6 = 1 valid
+fn usbnet_mac(out: mut ref i64) -> i64 {
+  if usb_net_get_kind() == (1 as u32) {
+    let mp: mut ref i64 = usb_net_get_mac_scratch_ptr();
+    if ptr_to_u32(mp) != (0 as u32) { return buf_copy_bytes(out, 0 as u32, mp, 0 as u32, 6 as u32); }
+  }
+  if (usb_net_get_kind() == (2 as u32)) && (buf_read_byte(addr_ref(USBNET_MAC), 6 as u32) == (1 as u32)) {
+    return buf_copy_bytes(out, 0 as u32, addr_ref(USBNET_MAC), 0 as u32, 6 as u32);
+  }
+  let k: i64 = 0;
+  while k < 6 { let _ = buf_write_byte(out, k as u32, if k == 0 { 0x02 as u32 } else { if k == 5 { 0x01 as u32 } else { 0 as u32 } }); k = k + 1; }
+  return 0;
+}
+// the LAN9512's address, decided once (before it is programmed)
+fn usbnet_lan9512_mac_init() -> i64 {
+  if buf_read_byte(addr_ref(USBNET_MAC), 6 as u32) == (1 as u32) { return 0; }
+  if board_mac_read(addr_ref(USBNET_MAC)) == 0 { return buf_write_byte(addr_ref(USBNET_MAC), 6 as u32, 1 as u32); }
+  return 0;
+}
+
+// 2026-12-22: buffer sizes (kernel_main.vani allocates them). They were 520
+// and 64 bytes: the LAN9512 path dropped every frame over ~514 bytes and,
+// worse, copied whole 512-byte USB packets (high-speed bulk mps) into the
+// 64-byte chunk buffers -- a heap overrun on every wired send. Never seen:
+// the wired port was never used on the board (QEMU's CDC-ECM has mps 64).
+const USBNET_RAW_CAP: i64 = 1536;       // RX status 4 + pad 2 + 1514 + FCS 4; TX header 8 + 1514
+const USBNET_CHUNK_CAP: i64 = 512;      // one high-speed bulk packet
+
+// 2026-12-22: wired link state, read from the LAN9512's PHY over MII
+// (MII_ADDR 0x114 / MII_DATA 0x118, internal PHY address 1; Linux
+// smsc95xx_mdio_read). -1 = no LAN9512 / no answer, 0 = no link (no cable),
+// else 10 or 100 (Mbit/s), negative of that for half duplex.
+fn lan9512_mii_read(dev: u32, mps: u32, reg: u32) -> i64 {
+  let t: i64 = 0;
+  while (t < 50) && ((lan9512_reg_read(dev, mps, 0x114 as u32) & (1 as u32)) != (0 as u32)) { t = t + 1; }
+  if t >= 50 { return 0 - 1; }
+  let _ = lan9512_reg_write(dev, mps, 0x114 as u32, ((1 as u32) << (11 as u32)) | ((reg & (0x1F as u32)) << (6 as u32)) | (1 as u32));
+  t = 0;
+  while (t < 50) && ((lan9512_reg_read(dev, mps, 0x114 as u32) & (1 as u32)) != (0 as u32)) { t = t + 1; }
+  if t >= 50 { return 0 - 1; }
+  let v: u32 = lan9512_reg_read(dev, mps, 0x118 as u32);
+  if v == (0xFFFFFFFF as u32) { return 0 - 1; }
+  return (v & (0xFFFF as u32)) as i64;
+}
+fn usbnet_link() -> i64 {
+  if usb_net_get_kind() == (1 as u32) { return 100; }      // CDC-ECM: no PHY to ask (QEMU usb-net)
+  if usb_net_get_kind() != (2 as u32) { return 0 - 1; }
+  let took: bool = usb_hc_hold();
+  let dev: u32 = usb_net_get_devaddr();
+  let mps: u32 = 64 as u32;                                 // EP0 max packet (high-speed device)
+  let _ = lan9512_mii_read(dev, mps, 1 as u32);             // BMSR link bit latches low: read twice
+  let bmsr: i64 = lan9512_mii_read(dev, mps, 1 as u32);
+  let sp: i64 = lan9512_mii_read(dev, mps, 31 as u32);      // PHY special control/status: speed indication [4:2]
+  let _ = usb_hc_release(took);
+  if bmsr < 0 { return 0 - 1; }
+  if (bmsr & 4) == 0 { return 0; }
+  if sp < 0 { return 100; }
+  let ind: i64 = (sp >> 2) & 7;
+  return if ind == 1 { 0 - 10 } else { if ind == 5 { 10 } else { if ind == 2 { 0 - 100 } else { 100 } } };
+}
+
 // 1 if a wired USB NIC was enumerated
 fn usbnet_present() -> u32 {
   let k: u32 = usb_net_get_kind();
@@ -91,6 +158,11 @@ fn usbnet_tx(buf: mut ref i64, frame_len: i64) -> i64 {
       }
       sent2 = sent2 + chunk_len2;
     }
+    // 2026-12-22: a transfer that is an exact multiple of the packet size
+    // ends with a zero-length packet (Linux smsc95xx: FLAG_SEND_ZLP)
+    if ((total_len as u32) % mps2) == (0 as u32) {
+      let _ = usb_net_bulk_out(devaddr2, mps2, chunk_buf2, 0);
+    }
     return 0;
   }
   return 0 - 1;
@@ -172,7 +244,7 @@ fn usbnet_rx(out_buf: mut ref i64, max_len: i64) -> i64 {
         }
         done3 = 1;
       } else {
-        if (raw_total + got3) > (520 as i64) {
+        if (raw_total + got3) > USBNET_RAW_CAP {
           return 0 - 1;
         }
         let ci3: i64 = 0;

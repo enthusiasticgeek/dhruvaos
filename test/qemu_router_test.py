@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""QEMU test: internet through the board -- IPv4 forwarding + NAT
+(2026-12-22, kernel/net/router.vani; tutorial "Internet for your access
+point's stations").
+
+QEMU has no WiFi radio, so the inside is the router's simulated station
+(192.168.4.10) and the outside is QEMU's usb-net. Real traffic crosses the
+translation path to echo servers on the PC (10.0.2.2 in the guest is the
+PC's 127.0.0.1):
+  - UDP datagram out and its echo back: addresses, port and checksums
+    translated (both checksums verified by the station)
+  - TCP: SYN -> SYN-ACK, data -> echoed data, then RST
+  - nothing unsolicited gets in
+  - not forwarded (counted): TTL 1, IP fragments, mid-stream TCP, GRE
+  - an ICMP port-unreachable about the station's flow is translated back
+    to the station, the quoted header included
+  - the same again with the router's own DHCP client on the uplink (the
+    path the access point uses, where the board itself is not on the uplink)
+  - `router` status and on/off
+
+Usage: python3 test/qemu_router_test.py build/dhruva.elf
+"""
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, "test"))
+import phase4_milestone as p4  # noqa: E402
+import qemu_dharafs_index_eviction_test as ev  # noqa: E402  (cmd helper)
+
+
+def udp_echo(sock, seen):
+    while True:
+        try:
+            data, addr = sock.recvfrom(2048)
+        except OSError:
+            return
+        seen.append((data, addr))
+        sock.sendto(data, addr)
+
+
+def tcp_echo(srv, seen):
+    while True:
+        try:
+            c, addr = srv.accept()
+        except OSError:
+            return
+        seen.append(addr)
+        c.settimeout(10)
+        try:
+            while True:
+                d = c.recv(2048)
+                if not d:
+                    break
+                c.sendall(d)
+        except OSError:
+            pass
+        c.close()
+
+
+def main():
+    elf = sys.argv[1]
+    sd = os.path.join(tempfile.mkdtemp(prefix="router_"), "sd.img")
+    with open(sd, "wb") as f:
+        f.truncate(64 * 1024 * 1024)
+    ok = True
+
+    def check(cond, label, extra=""):
+        nonlocal ok
+        print(("[PASS] " if cond else "[FAIL] ") + label, flush=True)
+        if not cond and extra:
+            print("   ", extra.strip()[-900:].replace("\n", "\n    "), flush=True)
+        ok &= bool(cond)
+
+    us = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    us.bind(("127.0.0.1", 0))
+    ts = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    ts.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    ts.bind(("127.0.0.1", 0))
+    ts.listen(4)
+    useen, tseen = [], []
+    threading.Thread(target=udp_echo, args=(us, useen), daemon=True).start()
+    threading.Thread(target=tcp_echo, args=(ts, tseen), daemon=True).start()
+    uport, tport = us.getsockname()[1], ts.getsockname()[1]
+
+    q = subprocess.Popen([p4.QEMU_BIN, "-M", p4.MACHINE, "-nographic", "-kernel", elf,
+                          "-drive", f"file={sd},if=sd,format=raw,cache=writethrough",
+                          "-device", "usb-net,netdev=n0", "-netdev", "user,id=n0"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        buf = p4._wait_for_boot_ready(q, p4.BOOT_READY_TIMEOUT_S)
+        buf = p4._wait_for_recovery_complete(q, buf, p4.BOOT_READY_TIMEOUT_S)
+        st = {"buf": buf}
+        cmd = ev.make_cmd(q, st)
+        deadline = time.time() + 120
+        while time.time() < deadline and "BOUND" not in cmd("ifconfig", b"dhcp", 10):
+            time.sleep(2)
+
+        out = cmd("router", b"router: uplink", 10) + cmd("", b"zz", 1)
+        check("router: off (idle)" in out, "`router` status: off and idle by default", out)
+        check("router: uplink USB network adapter (CDC-ECM) -- link up" in out, "`router` names the uplink and its link state", out)
+
+        for label, extra in (("the board's lease", ""), ("DHCP on the uplink", " dhcp")):
+            out = cmd(f"router test 10.0.2.2 {uport} {tport}{extra}", b"router: stopped", 90) + cmd("", b"zz", 2)
+            check(f"({label})" in out, f"router up with the uplink address from {label}", out)
+            check("router: up -- stations 192.168.4.0/24 -> uplink 10.0.2.15 via 10.0.2.2, DNS 10.0.2.3" in out,
+                  f"[{label}] uplink 10.0.2.15, router 10.0.2.2, DNS 10.0.2.3", out)
+            check("PASS UDP" in out, f"[{label}] UDP out and back through the NAT", out)
+            check("PASS TCP: SYN out" in out, f"[{label}] TCP SYN / SYN-ACK through the NAT", out)
+            check("PASS TCP: data" in out, f"[{label}] TCP data echoed through the NAT", out)
+            check("PASS no connection entry" in out, f"[{label}] inbound denied without a connection", out)
+            check("PASS TTL 1" in out, f"[{label}] TTL 1 not forwarded", out)
+            check("PASS IP fragment" in out, f"[{label}] IP fragment dropped", out)
+            check("PASS mid-stream TCP ACK" in out, f"[{label}] mid-stream TCP and GRE dropped", out)
+            check("PASS ICMP port unreachable" in out, f"[{label}] ICMP error translated back, quoted header included", out)
+            check("router test: all passed" in out and "FAIL" not in out, f"[{label}] whole test passed", out)
+
+        # what the PC saw: the board's uplink address, never 192.168.4.10
+        # (QEMU's NAT shows guest traffic as coming from 127.0.0.1)
+        check(len(useen) >= 2 and all(d == b"dhruva-nat-udp" for d, _ in useen), f"PC got the station's datagrams ({len(useen)})")
+        check(len(tseen) >= 2, f"PC accepted the station's TCP connections ({len(tseen)})")
+
+        out = cmd("router on", b"router:", 10) + cmd("router", b"router:", 10) + cmd("", b"zz", 1)
+        check("router: on (idle)" in out, "`router on` arms it for the access point", out)
+        out = cmd("router off", b"router:", 10) + cmd("router", b"router:", 10) + cmd("", b"zz", 1)
+        check("router: off (idle)" in out, "`router off`", out)
+        out = cmd("echo alive", b"alive", 10)
+        check("alive" in out, "console usable afterwards")
+    finally:
+        q.kill()
+        q.wait()
+        us.close()
+        ts.close()
+    print("PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
