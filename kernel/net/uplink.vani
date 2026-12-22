@@ -1,0 +1,203 @@
+// net/uplink.vani -- which network the board's own traffic uses
+// (2026-12-22, `net prefer wifi|wired`).
+//
+// The board has one address at a time. netif sends and receives on the
+// first of: the access point, a joined WiFi link, the wired port. This
+// keeps that order and adds a preference on top:
+//   wifi  (default) -- as before; the wired port is the fallback when the
+//                      WiFi link is down.
+//   wired           -- when the wired port has link, the board leaves WiFi
+//                      and pauses the automatic join; when the link goes
+//                      away the automatic join brings WiFi back.
+// WiFi is a cold standby (not associated while wired): a second live
+// association would need its receive path drained for rekeys and
+// keepalives while netif reads the wire.
+//
+// Whenever the board's traffic moves to the wired port, the DHCP client
+// starts over there (the old lease belongs to the WiFi adapter's address;
+// before this, a WiFi drop left the board on the wire with that address).
+// A `wifi join` while wired is preferred is honoured until the cable is
+// replugged or `net prefer wired` is given again.
+//
+// The preference is stored in the critical config store ("net_prefer"),
+// readable before DharaFS finishes its recovery scan.
+
+static NUP: [u8; 40];
+const NUP_PREF: i64 = 0;       // 0 wifi, 1 wired
+const NUP_LOADED: i64 = 4;
+const NUP_LINK: i64 = 8;       // wired port link: 1 up
+const NUP_POLL_T: i64 = 12;    // last link poll (ms, |1; 0 = never)
+const NUP_LAST: i64 = 16;      // last uplink kind + 1 (0 = not yet seen)
+const NUP_HELD: i64 = 20;      // 1: we paused the automatic join
+const NUP_AJ_WAS: i64 = 24;    // its armed state before that
+const NUP_SPEED: i64 = 28;     // usbnet_link() result
+const NUP_EDGE: i64 = 32;      // 1: apply the preference once (link came up / pref set)
+const NUP_FIRST_T: i64 = 36;   // first link poll (ms, |1): the PHY may still be negotiating
+static NUP_CFG: [u8; 32];
+const NUP_LINK_POLL_MS: u32 = 2000;
+
+fn nup_get(off: i64) -> u32 { return mmio_read_u32(NUP + off); }
+fn nup_set(off: i64, v: u32) -> i64 { return mmio_write_u32(NUP + off, v); }
+
+// 0 none, 1 wired, 2 WiFi station, 3 access point (netif's order)
+fn net_uplink_kind() -> u32 {
+  if wifi_ap_active() { return 3 as u32; }
+  if wifi_link_is_up() == 1 { return 2 as u32; }
+  if usbnet_present() == (1 as u32) { return 1 as u32; }
+  return 0 as u32;
+}
+
+// reads the stored preference once; the caller holds the DharaFS mutex
+// (storage: task_e's boot prefetch, or the shell)
+fn net_prefer_load() -> i64 {
+  if nup_get(NUP_LOADED) != (0 as u32) { return 0; }
+  let b: mut ref i64 = addr_ref(NUP_CFG);
+  let n: i64 = critical_config_read("net_prefer", b);
+  // "wired"
+  let w: bool = (n == 5) && (buf_read_byte(b, 0 as u32) == (119 as u32)) && (buf_read_byte(b, 1 as u32) == (105 as u32))
+    && (buf_read_byte(b, 2 as u32) == (114 as u32)) && (buf_read_byte(b, 3 as u32) == (101 as u32)) && (buf_read_byte(b, 4 as u32) == (100 as u32));
+  let _ = nup_set(NUP_PREF, if w { 1 as u32 } else { 0 as u32 });
+  let _ = nup_set(NUP_LOADED, 1 as u32);
+  if w { let _ = nup_set(NUP_EDGE, 1 as u32); }
+  return 0;
+}
+
+// the cached preference (WiFi until loaded)
+fn net_prefer_wired() -> bool { return nup_get(NUP_PREF) == (1 as u32); }
+
+fn net_wired_link_up() -> bool { return nup_get(NUP_LINK) == (1 as u32); }
+
+fn nup_put_speed(r: i64) -> i64 {
+  if (r == 100) || (r == (0 - 100)) { let _ = uart_puts("100 Mbit/s"); } else { let _ = uart_puts("10 Mbit/s"); }
+  return uart_puts(if r > 0 { " full duplex" } else { " half duplex" });
+}
+
+// task_e, every poll, holding the USB host controller (usbnet_link takes
+// it again, owner-checked). my_mac: task_e's DHCP address buffer.
+fn net_uplink_service(my_mac: mut ref i64) -> i64 {
+  let wired_pref: bool = net_prefer_wired();
+  // 1. the wired port's link, every 2 s (three MII reads over USB)
+  if usbnet_present() == (1 as u32) {
+    let now: u32 = uptime_ms() as u32;
+    let lt: u32 = nup_get(NUP_POLL_T);
+    if nup_get(NUP_FIRST_T) == (0 as u32) { let _ = nup_set(NUP_FIRST_T, now | (1 as u32)); }
+    if (lt == (0 as u32)) || (wrapping_sub(now, lt) >= NUP_LINK_POLL_MS) {
+      let _ = nup_set(NUP_POLL_T, now | (1 as u32));
+      let r: i64 = usbnet_link();
+      let up: bool = (r > 0) || (r == (0 - 10)) || (r == (0 - 100));
+      let was: bool = net_wired_link_up();
+      if up != was {
+        let _ = nup_set(NUP_LINK, if up { 1 as u32 } else { 0 as u32 });
+        let _ = nup_set(NUP_SPEED, r as u32);
+        if up {
+          let _ = uart_puts("net: wired link up, ");
+          let _ = nup_put_speed(r);
+          let _ = uart_puts("\n");
+          let _ = nup_set(NUP_EDGE, 1 as u32);
+        } else {
+          let _ = uart_puts("net: wired link down\n");
+        }
+      }
+    }
+  } else {
+    let _ = nup_set(NUP_LINK, 0 as u32);
+  }
+  // 2. the preference (never while the access point runs: it owns the radio
+  // and restores the station state itself)
+  if !wifi_ap_active() {
+    // just after boot the PHY may still be negotiating (2-3 s): keep the
+    // automatic join paused for 8 s rather than join WiFi and leave it again
+    let ft: u32 = nup_get(NUP_FIRST_T);
+    let settling: bool = (usbnet_present() == (1 as u32)) && ((ft == (0 as u32)) || (wrapping_sub(uptime_ms() as u32, ft) < (8000 as u32)));
+    if wired_pref && (net_wired_link_up() || settling) {
+      if net_wired_link_up() {
+        let edge: bool = nup_get(NUP_EDGE) == (1 as u32);
+        let _ = nup_set(NUP_EDGE, 0 as u32);
+        if (wifi_link_is_up() == 1) && edge {
+          let _ = uart_puts("net: wired preferred and its link is up -- leaving WiFi\n");
+          let _ = wifi_rxq_release();
+          let _ = wifi_send_deauth_leaving();
+          let _ = wifi_link_down(6);
+        }
+      }
+      if (nup_get(NUP_HELD) == (0 as u32)) && (wifi_aj_want_get() == (1 as u32)) {
+        let _ = nup_set(NUP_HELD, 1 as u32);
+        let _ = nup_set(NUP_AJ_WAS, 1 as u32);
+        let _ = wifi_aj_want_set(0 as u32);
+        let _ = wifi_aj_due_set(0 as u32);
+        let _ = wifi_aj_next_set(0 as u32);
+        let _ = uart_puts("net: WiFi automatic join paused (wired preferred)\n");
+      }
+    } else {
+      if nup_get(NUP_HELD) == (1 as u32) {
+        let _ = nup_set(NUP_HELD, 0 as u32);
+        if nup_get(NUP_AJ_WAS) == (1 as u32) {
+          let _ = wifi_aj_backoff_set(5000000 as u32);
+          let _ = wifi_aj_next_set(0 as u32);
+          let _ = wifi_aj_want_set(1 as u32);
+        }
+        let _ = uart_puts(if wired_pref { "net: wired link down -- WiFi automatic join resumed\n" } else { "net: WiFi preferred -- automatic join resumed\n" });
+      }
+    }
+  }
+  // 3. the board's traffic moved to the wired port: DHCP starts over there
+  let k: u32 = net_uplink_kind();
+  let last: u32 = nup_get(NUP_LAST);
+  if last != k + (1 as u32) {
+    let _ = nup_set(NUP_LAST, k + (1 as u32));
+    if (last != (0 as u32)) && (k == (1 as u32)) {
+      let _ = netif_get_mac(my_mac);
+      let _ = uart_puts("net: traffic now on the wired port -- DHCP there\n");
+      let _ = dhcp_client_start(my_mac, scheduler_get_tick_count());
+    }
+  }
+  return 0;
+}
+
+// `net` / `net prefer [wifi|wired]`
+fn net_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  let a0: i64 = cmd_end + 1;
+  if a0 < line_len {
+    let a1: i64 = shell_find_space(line_buf, a0, line_len);
+    if shell_word_matches(line_buf, a0, a1, "prefer") != 1 { return uart_puts("usage: net [prefer wifi|wired]\n"); }
+    let b0: i64 = a1 + 1;
+    if b0 < line_len {
+      let b1: i64 = shell_find_space(line_buf, b0, line_len);
+      let wi: bool = shell_word_matches(line_buf, b0, b1, "wifi") == 1;
+      let wd: bool = shell_word_matches(line_buf, b0, b1, "wired") == 1;
+      if !(wi || wd) { return uart_puts("usage: net prefer wifi|wired\n"); }
+      let v: mut ref i64 = addr_ref(NUP_CFG);
+      let _ = buf_write_byte(v, 0 as u32, 119 as u32);                              // w
+      let _ = buf_write_byte(v, 1 as u32, 105 as u32);                              // i
+      let _ = buf_write_byte(v, 2 as u32, if wd { 114 as u32 } else { 102 as u32 });   // r / f
+      let _ = buf_write_byte(v, 3 as u32, if wd { 101 as u32 } else { 105 as u32 });   // e / i
+      let _ = buf_write_byte(v, 4 as u32, 100 as u32);                              // d
+      if critical_config_write("net_prefer", v, if wd { 5 } else { 4 }, 0 as u32) != 0 {
+        return uart_puts("net prefer: could not write the critical config store\n");
+      }
+      let _ = nup_set(NUP_PREF, if wd { 1 as u32 } else { 0 as u32 });
+      let _ = nup_set(NUP_LOADED, 1 as u32);
+      if wd { let _ = nup_set(NUP_EDGE, 1 as u32); }
+    }
+  }
+  let _ = net_prefer_load();                                     // the shell holds the DharaFS mutex
+  let _ = uart_puts(if net_prefer_wired() { "net: prefer wired" } else { "net: prefer wifi" });
+  let k2: u32 = net_uplink_kind();
+  let _ = uart_puts(if k2 == (3 as u32) { "; traffic on the access point" } else { if k2 == (2 as u32) { "; traffic on WiFi" } else { if k2 == (1 as u32) { "; traffic on the wired port" } else { "; no network" } } });
+  let _ = uart_puts(" (");
+  let _ = uart_put_ip(dhcp_state_get_leased_ip());
+  let _ = uart_puts(")\n");
+  if usbnet_present() == (1 as u32) {
+    if net_wired_link_up() {
+      let _ = uart_puts("net: wired link up, ");
+      let _ = nup_put_speed(nup_get(NUP_SPEED) as i64);
+      let _ = uart_puts("\n");
+    } else {
+      let _ = uart_puts("net: wired link down (no cable?)\n");
+    }
+  } else {
+    let _ = uart_puts("net: no wired port\n");
+  }
+  let _ = uart_puts(if wifi_link_is_up() == 1 { "net: WiFi joined" } else { "net: WiFi not joined" });
+  return uart_puts(if nup_get(NUP_HELD) == (1 as u32) { "; automatic join paused for the wired port\n" } else { "\n" });
+}

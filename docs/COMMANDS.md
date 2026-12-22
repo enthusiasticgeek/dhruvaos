@@ -152,6 +152,8 @@ the running kernel can always be replaced over UART or the network.
 | Command | What it does |
 |---|---|
 | `ifconfig` | Interfaces: MAC, IP address, DHCP state. |
+| `net` | Which network carries the board's traffic (WiFi or the Ethernet port), the cable's link and speed, the preference. |
+| `net prefer wifi\|wired` | Prefer WiFi (default; the cable is the fallback) or the Ethernet port whenever it has a link (WiFi is left and joins again when the cable goes). Kept across reboots. |
 | `netstat` | ARP cache and TCP connections. |
 | `ping <a.b.c.d>` | ICMP echo. |
 | `nslookup <hostname> [server_ip]` | DNS lookup. |

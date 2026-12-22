@@ -129,6 +129,17 @@ def main():
         check("router: on (idle)" in out, "`router on` arms it for the access point", out)
         out = cmd("router off", b"router:", 10) + cmd("router", b"router:", 10) + cmd("", b"zz", 1)
         check("router: off (idle)" in out, "`router off`", out)
+        # `net prefer` (net/uplink.vani): WiFi by default, stored setting,
+        # status names where the traffic goes and the wired link
+        out = cmd("net", b"net: WiFi", 10) + cmd("", b"zz", 1)
+        check("net: prefer wifi; traffic on the wired port (10.0.2.15)" in out, "`net`: WiFi preferred by default, traffic on the wired port", out)
+        check("net: wired link up, 100 Mbit/s full duplex" in out, "`net`: the wired link was seen by the 2 s link watch", out)
+        out = cmd("net prefer wired", b"net: WiFi", 15) + cmd("", b"zz", 1)
+        check("net: prefer wired; traffic on the wired port" in out, "`net prefer wired` stored and shown", out)
+        out = cmd("net prefer wifi", b"net: WiFi", 15) + cmd("net", b"net: WiFi", 10) + cmd("", b"zz", 1)
+        check(out.count("net: prefer wifi") >= 2, "`net prefer wifi` back to the default", out)
+        out = cmd("net prefer cable", b"wifi|wired", 10)
+        check("usage: net prefer wifi|wired" in out, "`net prefer` rejects an unknown network", out)
         out = cmd("echo alive", b"alive", 10)
         check("alive" in out, "console usable afterwards")
     finally:

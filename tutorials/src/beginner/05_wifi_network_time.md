@@ -34,6 +34,35 @@ $ ifconfig
 `ifconfig` shows the MAC address, the IP address from DHCP, the router, DNS
 and NTP servers.
 
+## WiFi or the Ethernet port
+
+The Pi 1B also has an Ethernet port. The board uses one network at a time:
+WiFi when it is joined, otherwise the Ethernet port. `net` shows which one
+carries the traffic and whether a cable is plugged in:
+
+```text
+$ net
+net: prefer wifi; traffic on WiFi (192.168.1.239)
+net: wired link up, 100 Mbit/s full duplex
+net: WiFi joined
+```
+
+If the WiFi link drops, the traffic moves to the cable (if one is plugged in)
+and the board asks for a new address there; the automatic join brings WiFi
+back later.
+
+To use the cable whenever it has a link, and WiFi only as the fallback:
+
+```text
+$ net prefer wired
+```
+
+With a cable link the board then leaves WiFi and pauses the automatic join;
+unplug the cable and the automatic join brings WiFi back within about half a
+minute. `net prefer wifi` (the default) goes back. The setting is kept across
+reboots. A `wifi join` typed while the cable is preferred still works, until
+the cable is plugged in again.
+
 ## Try the network
 
 ```text

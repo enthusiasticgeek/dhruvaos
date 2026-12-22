@@ -75,11 +75,25 @@ network, SSH / TLS / MQTT / NTP.
       programmed with the WiFi MAC if re-initialised while WiFi was up --
       all fixed (board MAC from the firmware now). `router` shows the
       Ethernet link state from the PHY.
-  - [ ] real-board test with a cable: `router` link line, then `router on`
-        + `wifi ap test`, a phone/laptop on the AP browsing
+  - [x] board, cable to a WiFi repeater's LAN port (2026-12-22): PHY link
+        up 100 Mbit/s full duplex; `router test ... dhcp` got a lease over
+        the cable. UDP/TCP checks failed then: test mode read replies via
+        netif, which reads only WiFi while WiFi is up -- fixed (84cfbfd),
+        board re-run pending
+  - [ ] `router on` + `wifi ap test`, a phone/laptop on the AP browsing
+  - [ ] wired clients through the board's WiFi (NAT, sides swapped):
+        Ethernet-only devices online, an isolated segment for untrusted
+        devices. Needs a wired device on the Pi's port to test.
   - [ ] WiFi uplink: station + access point on the one RTL8188CU (both
         MAC ports, same channel) -- unproven on this chip; a second USB
         WiFi dongle (the driver is single-instance today)
+
+- [x] `net prefer wifi|wired` (2026-12-22, net/uplink.vani): WiFi default;
+      wired = leave WiFi and pause its automatic join while the cable has
+      link, resume when it goes. Wired link watched every 2 s (PHY over
+      MII). DHCP restarts when the traffic moves to the wired port -- before
+      this, a WiFi drop left the board on the cable with the WiFi lease's
+      address. QEMU: qemu_router_test `net` checks. Board test pending.
 
 **Future (documented, not started):**
 - Internet through the access point (travel-router): two network interfaces at
