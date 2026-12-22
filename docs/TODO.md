@@ -134,9 +134,11 @@ network, SSH / TLS / MQTT / NTP.
       (writes since the clean checkpoint), WiFi back.
 - [x] Audio out (2026-12-21, 18f42c6): `audio tone/play/vol`, PWM on the
       3.5 mm jack via a DMA ring. Board: heard by the user -- left-only,
-      right-only, both tones in the right ears; 0 underruns. Open: A2DP
-      sink -> jack (needs the sink's ~24% packet loss fixed first);
-      microphone needs extra hardware (out of scope by the user's choice).
+      right-only, both tones in the right ears; 0 underruns. A2DP sink ->
+      jack: phone (S24) audio heard "perfectly" for > 1 min (2026-12-21).
+      Open: clock drift (no resampling: an hours-long stream may glitch
+      when the ~90 ms ring fills/empties); microphone needs extra hardware
+      (out of scope by the user's choice).
 - [x] Tier 1 boots never happened (found 2026-12-21): the dirindex snapshot
       header checksum covered its own field (buf_checksum(8, 504) = bytes
       [8, 512)), so no snapshot ever verified and every clean shutdown still

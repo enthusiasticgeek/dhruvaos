@@ -12,7 +12,8 @@
 // and keeps statistics: packets, frames, lost packets (RTP sequence
 // gaps), decode errors, ring overflows, peak level, the left channel's
 // frequency (zero crossings), an FNV-1a digest of the frame bytes.
-// No audio output yet (PWM on the Pi 1 jack is a later step).
+// 2026-12-21: the decoded sound also plays out of the board's audio output
+// (hal/audio.vani; Pi 1 B: the 3.5 mm jack) while a phone streams to us.
 //
 // Source (`bt play <addr> [secs] [hz]`): the service task connects,
 // pairs/encrypts, configures the peer's sink (bth_avdtp.vani), starts the
@@ -31,6 +32,30 @@
 // ===================================================================
 
 static A2D_ST: [u8; 160];
+// 2026-12-21: sink -> audio out. +0 on (this stream plays to the jack), +4
+// frames dropped (the output ring was full: the phone ran ahead)
+static A2_JK: [u8; 8];
+static A2_JBUF: [u8; 1024];      // one decoded block as stereo s16 (<= 256 frames)
+fn a2_jack_feed(out: ref [u8; 512], bytes: i64, nch: i64) -> i64 {
+  if mmio_read_u32(A2_JK) != (1 as u32) { return 0; }
+  let frames: i64 = bytes / (2 * nch);
+  if (frames <= 0) || (frames > 256) { return 0; }
+  let j: mut ref i64 = addr_ref(A2_JBUF);
+  let i: i64 = 0;
+  while i < frames {
+    let s: i64 = i * 2 * nch;
+    let _ = buf_write_byte(j, (i * 4) as u32, out[s] as u32);
+    let _ = buf_write_byte(j, (i * 4 + 1) as u32, out[s + 1] as u32);
+    let r0: i64 = if nch == 2 { s + 2 } else { s };
+    let _ = buf_write_byte(j, (i * 4 + 2) as u32, out[r0] as u32);
+    let _ = buf_write_byte(j, (i * 4 + 3) as u32, out[r0 + 1] as u32);
+    i = i + 1;
+  }
+  let _ = audio_out_service();
+  let w: i64 = audio_out_write(j, 0, frames);
+  if w < frames { let _ = mmio_write_u32(A2_JK + 4, wrapping_add(mmio_read_u32(A2_JK + 4), (frames - w) as u32)); }
+  return w;
+}
 const A2_WANT: i64 = 0;           // bit0 classic on, bit1 sink on
 const A2_APPLIED: i64 = 4;        // bit0 classic configured, bit1 sink configured
 const A2_RH: i64 = 8;             // ring head (next write)
@@ -298,6 +323,7 @@ fn a2_drain(dec: mut ref [i32; 2048], frame: mut ref [u8; 1024], out: mut ref [u
               let _ = a2_inc(A2_FRAMES, 1 as u32);
               let _ = a2_set(A2_FS, a2_fs((h1 >> 6) & 3) as u32);
               let _ = a2_pcm_stats(out, r, nch);
+              let _ = a2_jack_feed(out, r, nch);
             }
             o = o + flen;
             fi = fi + 1;
@@ -542,9 +568,26 @@ fn a2dp_service_pass() -> i64 {
     let _ = uart_puts("bt sink: stream started, SBC config 0x");
     let _ = uart_put_hex32(avdtp_cfg(0));
     let _ = uart_puts("\n");
+    // 2026-12-21: play it out of the audio output too, unless something else
+    // (`audio play`) has it
+    let jack: bool = (audio_out_rate() == (0 as u32)) && (audio_out_open(a2_fs(a2_cfg_fidx(avdtp_cfg(0))) as u32) == 0);
+    let _ = mmio_write_u32(A2_JK, if jack { 1 as u32 } else { 0 as u32 });
+    let _ = mmio_write_u32(A2_JK + 4, 0 as u32);
     let t0: u32 = timer_now_us();
     let _ = a2dp_session(1, 0, 0, 0);
     let ms: i64 = (wrapping_sub(timer_now_us(), t0) / (1000 as u32)) as i64;
+    if jack {
+      let _ = mmio_write_u32(A2_JK, 0 as u32);
+      let _ = audio_out_flush();
+      let _ = uart_puts("bt sink: audio out ");
+      let _ = uart_put_i64(audio_out_rate() as i64);
+      let _ = uart_puts(" Hz, underruns ");
+      let _ = uart_put_i64(audio_out_underruns() as i64);
+      let _ = uart_puts(", frames dropped (phone ahead) ");
+      let _ = uart_put_i64(mmio_read_u32(A2_JK + 4) as i64);
+      let _ = uart_puts("\n");
+      let _ = audio_out_close();
+    }
     let _ = uart_puts("bt sink: stream ended after ");
     let _ = uart_put_i64(ms);
     let _ = uart_puts(" ms: ");

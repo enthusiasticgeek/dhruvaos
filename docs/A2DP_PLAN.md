@@ -57,7 +57,7 @@ keyboard (`ble service`) and classic can be on together.
    board prints `bt sink: stream started, SBC config 0x...` and, when you
    pause/stop, `bt sink: stream ended after N ms: packets, frames, lost,
    errors, overflows, peak, ~Hz`. A tone app (e.g. 1 kHz) makes the Hz
-   figure meaningful. No sound comes out of the board (no audio output yet);
+   figure meaningful. Since 2026-12-21 the sound also plays out of the 3.5 mm jack;
    success = frames decoded, errors 0, lost/overflows small.
    `ble bonds persist on` keeps the link key across reboots.
 3. **Board -> classic speaker (board is the source):** put the speaker in

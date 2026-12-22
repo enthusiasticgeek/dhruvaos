@@ -55,7 +55,15 @@ audio: output PWM 3.5 mm jack, volume 50%; last playback 264600 frames at 44100 
   Over SSH the session waits until the sound ends.
 - **No microphone:** the Pi 1 B has no audio input.
 
-For Bluetooth speakers see [Bluetooth](05_bluetooth.md). How it works:
+## Sound from your phone
+
+With `bt on` and `bt sink on` (see [Bluetooth](05_bluetooth.md)), pair the
+phone with "DhruvaOS" and pick it as the audio output: what the phone plays
+comes out of the jack. While a phone is playing, `audio tone` and
+`audio play` say the output is busy. When the stream ends the board prints
+`bt sink: audio out ... underruns ..., frames dropped ...`.
+
+For Bluetooth speakers (the board as the source) see [Bluetooth](05_bluetooth.md). How it works:
 `kernel/drivers/audio/bcm2835_pwm.vani` (PWM + DMA ring) and
 `kernel/services/audio.vani` (tone, WAV).
 
