@@ -2215,7 +2215,7 @@ fn ksvn_raise_to_running() -> i64 {
 const BOOT_CONFIRM_US: u32 = 90000000;
 const KTRIAL_DEFAULT_S: u32 = 600;         // 10 min to reach the network
 const KTRIAL_MIN_S: u32 = 100;             // above the 90 s health window
-const KTRIAL_MAX_S: u32 = 3600;
+const KTRIAL_MAX_S: u32 = 600;             // 2026-12-22 (user): a network that needs longer is not acceptable
 static KTRIAL_WIN: [u8; 8];     // +0 loaded, +4 window (s); `kernelslot trialwindow`, "ku_trial_s"
 static BOOT_CONFIRM: [u8; 8];   // +0 armed-at us, +4 state (0 off, 1 armed, 2 confirmed, 3 reverting)
 static KTRIAL: [u8; 24];        // +0 loaded, +4 on trial (1), +8 previous slot, +12 network proven (1), +16 last ARP ask (us, |1)
@@ -2240,7 +2240,7 @@ fn ktrial_window_s() -> u32 {
 // `kernelslot trialwindow [seconds]` (root; FS lock held by the shell)
 fn ktrial_window_cmd(secs: i64) -> i64 {
   if secs >= 0 {
-    if (secs < (KTRIAL_MIN_S as i64)) || (secs > (KTRIAL_MAX_S as i64)) { return uart_puts("kernelslot trialwindow: 100..3600 seconds\n"); }
+    if (secs < (KTRIAL_MIN_S as i64)) || (secs > (KTRIAL_MAX_S as i64)) { return uart_puts("kernelslot trialwindow: 100..600 seconds\n"); }
     let b: mut ref i64 = addr_ref(KTRIAL_CFG);
     let _ = buf_write_u32_le(b, 0, secs as u32);
     if critical_config_write("ku_trial_s", b, 4, 0 as u32) != 0 { return uart_puts("kernelslot trialwindow: could not write the critical config store\n"); }
@@ -2279,21 +2279,24 @@ fn ktrial_load() -> i64 {
   if ts == boot {
     let _ = mmio_write_u32(KTRIAL + 4, 1 as u32);
     let _ = mmio_write_u32(KTRIAL + 8, ps);
+    let _ = netlog_begin(0);
     let _ = uart_puts("kernelslot: trial boot of slot ");
     let _ = uart_puts(ktrial_slot_name(ts));
     let _ = uart_puts(" -- confirmed once the network works (DHCP lease + router), else back to slot ");
     let _ = uart_puts(ktrial_slot_name(ps));
     let _ = uart_puts(" after ");
     let _ = uart_put_i64(ktrial_window_s() as i64);
-    let _ = uart_puts(" s\n");
+    let _ = uart_puts(" s");
+    let _ = netlog_end(0);
     return 0;
   }
   // stage0 already fell back (the trial kernel failed to boot)
+  let _ = netlog_begin(0);
   let _ = uart_puts("kernelslot: the trial kernel in slot ");
   let _ = uart_puts(ktrial_slot_name(ts));
   let _ = uart_puts(" did not boot -- running slot ");
   let _ = uart_puts(ktrial_slot_name(boot));
-  let _ = uart_puts("\n");
+  let _ = netlog_end(0);
   let _ = seclog_event(SEC_TRIAL_REVERT, ts, boot);
   return ktrial_clear();
 }
@@ -2319,11 +2322,14 @@ fn ktrial_net_proven() -> bool {
   if gw == (0 as u32) { return false; }
   if arp_cache_lookup(gw, addr_ref(KTRIAL_CFG)) != 1 { return false; }
   let _ = mmio_write_u32(KTRIAL + 12, 1 as u32);
+  let _ = netlog_begin(0);
   let _ = uart_puts("kernelslot: trial kernel reached the network (lease ");
   let _ = uart_put_ip(dhcp_state_get_leased_ip());
   let _ = uart_puts(", router ");
   let _ = uart_put_ip(gw);
-  let _ = uart_puts(" answered)\n");
+  let _ = uart_puts(" answered); ");
+  let _ = net_inet_print();
+  let _ = netlog_end(0);
   return true;
 }
 // the trial failed: the previous slot becomes active again (FS lock held)
@@ -2332,6 +2338,7 @@ fn ktrial_revert() -> i64 {
   let ts: u32 = boot_diag_get_boot_slot_index();
   let lookup: KernelSlotRecord = kernelslot_lookup();
   let ready: u8 = if prev == (0 as u32) { lookup.slot_a_ready } else { lookup.slot_b_ready };
+  let _ = netlog_begin(0);
   let _ = uart_puts("kernelslot: trial kernel (slot ");
   let _ = uart_puts(ktrial_slot_name(ts));
   let _ = uart_puts(") did not reach the network in ");
@@ -2341,7 +2348,8 @@ fn ktrial_revert() -> i64 {
     // nothing to go back to: keep this kernel (confirm it as before)
     let _ = uart_puts(" -- slot ");
     let _ = uart_puts(ktrial_slot_name(prev));
-    let _ = uart_puts(" is not a verified kernel, staying\n");
+    let _ = uart_puts(" is not a verified kernel, staying");
+    let _ = netlog_end(0);
     let _ = ktrial_clear();
     return 0 - 1;
   }
@@ -2362,14 +2370,17 @@ fn ktrial_revert() -> i64 {
     slot_b_sha256: lookup.slot_b_sha256,
   };
   if kernelslot_write_record(ref new_rec, stale) != 0 {
-    let _ = uart_puts(" -- could not write the slot record, staying\n");
+    let _ = uart_puts(" -- could not write the slot record, staying");
+    let _ = netlog_end(0);
     return 0 - 1;
   }
   let _ = ktrial_clear();
   let _ = seclog_event(SEC_TRIAL_REVERT, ts, prev);
   let _ = uart_puts(" -- slot ");
   let _ = uart_puts(ktrial_slot_name(prev));
-  let _ = uart_puts(" is active again, rebooting\n");
+  let _ = uart_puts(" is active again, rebooting");
+  let _ = netlog_end(0);
+  let _ = netlog_drain();            // FS lock held: the line is on the card before the reboot
   return 0;
 }
 
@@ -2405,12 +2416,17 @@ fn kernel_slot_confirm_poll() -> i64 {
   let _ = ksvn_raise_to_running();
   if trial && ktrial_on() {
     let _ = ktrial_clear();
+    let _ = netlog_begin(0);
     let _ = uart_puts("kernelslot: trial boot confirmed good: 90 s of multitasking and the network works (rc=");
+    let _ = uart_put_i64(r);
+    let _ = uart_puts("); ");
+    let _ = net_inet_print();
+    let _ = netlog_end(0);
   } else {
     let _ = uart_puts("kernelslot: boot confirmed good after 90 s of multitasking (rc=");
+    let _ = uart_put_i64(r);
+    let _ = uart_puts(")\n");
   }
-  let _ = uart_put_i64(r);
-  let _ = uart_puts(")\n");
   return 0;
 }
 

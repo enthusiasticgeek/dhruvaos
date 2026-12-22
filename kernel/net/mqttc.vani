@@ -1,0 +1,326 @@
+// net/mqttc.vani -- MQTT client to a real broker (2026-12-22)
+//
+//   mqtt pub <broker-ip>[:port] plain|tls|mtls <topic> <message...>
+//   mqtt sub <broker-ip>[:port] plain|tls|mtls <topic> [seconds]
+//   mqtt ca <64-hex>                 the CA key a TLS broker's certificate must be signed by
+//
+// plain: MQTT over TCP (port 1883). tls: over TLS 1.3, the broker's
+// certificate checked against the CA (8883). mtls: the same, and the board
+// proves itself with its own certificate (the broker requires it).
+// MQTT v3.1.1 packets from the `mqtt` package (vendor/mqtt, v0.3.0 buffer
+// builders). PUBLISH at QoS 1 (waits for PUBACK); SUBSCRIBE at QoS 1,
+// incoming QoS 1 messages acknowledged. Console command: it takes the
+// network for its run (as `tlsd serve`), so an SSH session refuses it.
+
+static MQ: [u8; 32];          // +0 mode (0 plain, 1 tls, 2 mtls), +4 rx bytes held, +8 next packet id
+static MQ_RX: [u8; 2048];     // received bytes not yet parsed
+static MQ_TX: [u8; 520];
+static MQ_FLD: [u8; 128];     // a topic or client ID in transit
+
+fn mq_get(o: i64) -> u32 { return mmio_read_u32(MQ + o); }
+fn mq_set(o: i64, v: u32) -> i64 { return mmio_write_u32(MQ + o, v); }
+
+// send a built packet (local buffer, n bytes)
+fn mq_send_local(my_mac: mut ref i64, local: ref [u8; 512], n: i64) -> i64 {
+  let tx: mut ref i64 = addr_ref(MQ_TX);
+  let _ = mqtt_copy_local_to_scratch(local, tx, n);
+  return mq_send_raw(my_mac, tx, n);
+}
+fn mq_send_raw(my_mac: mut ref i64, b: mut ref i64, n: i64) -> i64 {
+  if mq_get(0) == (0 as u32) { return stream_send(my_mac, b, 0, n); }
+  return tlsd_app_write(my_mac, b, 0, n);
+}
+
+// more bytes into MQ_RX; > 0 got some, 0 closed, < 0 timeout/error
+fn mq_fill(my_mac: mut ref i64, timeout_us: u32) -> i64 {
+  let have: i64 = mq_get(4) as i64;
+  let room: i64 = 2048 - have;
+  if room <= 0 { return 0 - 2; }
+  if mq_get(0) == (0 as u32) {
+    if stream_wait(my_mac, 1, timeout_us) == 0 { return if stream_closed() { 0 } else { 0 - 1 }; }
+    let n0: i64 = stream_avail();
+    let n: i64 = if n0 > room { room } else { n0 };
+    let _ = stream_take(addr_ref(MQ_RX), have, n);
+    let _ = mq_set(4, (have + n) as u32);
+    return n;
+  }
+  let r: i64 = tlsd_app_read(my_mac, timeout_us);
+  if r <= 0 { return r; }
+  if r > room { return 0 - 2; }
+  let _ = tlsd_copy(addr_ref(MQ_RX), have, tlsd_p(TLSD_REC_OFF), 0, r);
+  let _ = mq_set(4, (have + r) as u32);
+  return r;
+}
+
+// length of the complete packet at the front of MQ_RX, or 0
+fn mq_ready() -> i64 {
+  let have: i64 = mq_get(4) as i64;
+  if have < 2 { return 0; }
+  let rx: mut ref i64 = addr_ref(MQ_RX);
+  let v: i64 = 0;
+  let mul: i64 = 1;
+  let p: i64 = 1;
+  while p < 5 {
+    if p >= have { return 0; }
+    let b: i64 = buf_read_byte(rx, p as u32) as i64;
+    v = v + (b & 127) * mul;
+    mul = mul * 128;
+    p = p + 1;
+    if (b & 128) == 0 {
+      let total: i64 = p + v;
+      return if total <= have { total } else { 0 };
+    }
+  }
+  return 0 - 1;   // malformed length
+}
+// the packet at the front into a local buffer; drops it from MQ_RX
+fn mq_take(out: mut ref [u8; 512], n: i64) -> i64 {
+  let rx: mut ref i64 = addr_ref(MQ_RX);
+  let k: i64 = if n > 512 { 512 } else { n };
+  let _ = mqtt_copy_scratch_to_local(rx, out, k);
+  let have: i64 = mq_get(4) as i64;
+  let _ = tlsd_copy(rx, 0, rx, n, have - n);
+  return mq_set(4, (have - n) as u32);
+}
+// wait for one whole packet; its length, or <= 0
+fn mq_next(my_mac: mut ref i64, out: mut ref [u8; 512], timeout_us: u32) -> i64 {
+  let t0: u32 = timer_now_us();
+  while true {
+    let n: i64 = mq_ready();
+    if n < 0 { return 0 - 1; }
+    if n > 0 {
+      if n > 512 {   // larger than this client handles: skip it
+        let have: i64 = mq_get(4) as i64;
+        let _ = tlsd_copy(addr_ref(MQ_RX), 0, addr_ref(MQ_RX), n, have - n);
+        let _ = mq_set(4, (have - n) as u32);
+      } else {
+        let _ = mq_take(out, n);
+        return n;
+      }
+    }
+    let el: u32 = wrapping_sub(timer_now_us(), t0);
+    if el >= timeout_us { return 0 - 1; }
+    let r: i64 = mq_fill(my_mac, timeout_us - el);
+    if r == 0 { return 0; }
+    if r < 0 { return r; }
+  }
+  return 0 - 1;
+}
+
+// the field at line[s..e) into MQ_FLD as a [u8; 128]
+fn mq_field(line: mut ref i64, s: i64, e: i64) -> [u8; 128] {
+  let f: [u8; 128] = [0 as u8; 128];
+  let n: i64 = if (e - s) > 128 { 128 } else { e - s };
+  let i: i64 = 0;
+  while i < n { f[i] = buf_read_byte(line, (s + i) as u32) as u8; i = i + 1; }
+  return f;
+}
+
+// connect (TCP, TLS) and MQTT CONNECT/CONNACK. 0 ok.
+fn mq_open(my_mac: mut ref i64, ip: u32, port: u32, mode: u32) -> i64 {
+  let _ = mq_set(0, mode);
+  let _ = mq_set(4, 0 as u32);
+  let _ = tls_role_set_client(false);
+  let cr: i64 = stream_connect(my_mac, ip, port, 10000000 as u32);
+  if cr != 0 {
+    let _ = uart_puts("mqtt: TCP connect to ");
+    let _ = uart_put_ip(ip);
+    let _ = uart_puts(":");
+    let _ = uart_put_i64(port as i64);
+    let _ = uart_puts(if cr == (0 - 2) { " refused (nothing listening?)\n" } else { if cr == (0 - 3) { " failed: no route (ARP)\n" } else { " failed: no answer\n" } });
+    return 0 - 1;
+  }
+  if mode != (0 as u32) {
+    let t0: u32 = timer_now_us();
+    if tlsc_handshake(my_mac, mode == (2 as u32)) != 0 {
+      let _ = stream_close(my_mac);
+      return 0 - 1;
+    }
+    let _ = uart_puts("mqtt: TLS 1.3 up (");
+    let _ = uart_puts(if tlsc_group() == (0x11EC as u32) { "X25519MLKEM768 post-quantum hybrid" } else { "x25519" });
+    let _ = uart_puts(if mode == (2 as u32) { ", CHACHA20_POLY1305, broker certificate checked, board certificate sent) in " } else { ", CHACHA20_POLY1305, broker certificate checked) in " });
+    let _ = uart_put_i64((wrapping_sub(timer_now_us(), t0) / (1000 as u32)) as i64);
+    let _ = uart_puts(" ms\n");
+  }
+  // client ID: the host name
+  let cid: [u8; 128] = [0 as u8; 128];
+  let tmp: mut ref i64 = addr_ref(MQ_FLD);
+  let cl: i64 = net_hostname_copy(tmp, 0);
+  let i: i64 = 0;
+  while i < cl { cid[i] = buf_read_byte(tmp, i as u32) as u8; i = i + 1; }
+  let pkt: [u8; 512] = mqtt_zero512_bytes();
+  let n: i64 = mqtt_build_connect_b(mut ref pkt, ref cid, cl, 60);
+  if (n <= 0) || (mq_send_local(my_mac, ref pkt, n) != 0) { let _ = uart_puts("mqtt: could not send CONNECT\n"); return 0 - 1; }
+  let rn: i64 = mq_next(my_mac, mut ref pkt, 10000000 as u32);
+  if rn <= 0 { let _ = uart_puts("mqtt: no CONNACK from the broker\n"); return 0 - 1; }
+  let fh: MqttFixedHeader = mqtt_parse_fixed_header(ref pkt);
+  if fh.packet_type != mqtt_packet_type_connack() { let _ = uart_puts("mqtt: expected CONNACK\n"); return 0 - 1; }
+  let ca: MqttConnackResult = mqtt_parse_connack(ref pkt, fh.variable_header_start);
+  if ca.return_code != 0 {
+    let _ = uart_puts("mqtt: the broker refused the connection, code ");
+    let _ = uart_put_i64(ca.return_code);
+    let _ = uart_puts(" (2 client ID, 4 credentials, 5 not authorized)\n");
+    return 0 - 1;
+  }
+  return 0;
+}
+
+fn mq_close(my_mac: mut ref i64) -> i64 {
+  let pkt: [u8; 512] = mqtt_zero512_bytes();
+  let n: i64 = mqtt_build_disconnect(mut ref pkt);
+  let _ = mq_send_local(my_mac, ref pkt, n);
+  if mq_get(0) == (0 as u32) { return stream_close(my_mac); }
+  return tlsd_close(my_mac);
+}
+
+fn mq_next_id() -> i64 {
+  let v: u32 = mq_get(8);
+  let id: u32 = if (v == (0 as u32)) || (v >= (65535 as u32)) { 1 as u32 } else { v + (1 as u32) };
+  let _ = mq_set(8, id);
+  return id as i64;
+}
+
+// print one received PUBLISH ("mqtt: <topic> <payload>"); ack QoS 1
+fn mq_on_publish(my_mac: mut ref i64, pkt: ref [u8; 512], fh: MqttFixedHeader, n: i64) -> i64 {
+  let qos: i64 = mqtt_publish_qos_from_flags(fh.flags);
+  let pr: MqttPublishResult = mqtt_parse_publish(pkt, fh.variable_header_start, fh.remaining_length, fh.variable_header_start, qos);
+  let _ = uart_puts("mqtt: ");
+  let i: i64 = 0;
+  while (i < pr.topic.span_len) && ((pr.topic.start + i) < n) { let _ = uart_putc(pkt[pr.topic.start + i] as i64); i = i + 1; }
+  let _ = uart_puts(" ");
+  i = 0;
+  while (i < pr.payload_len) && ((pr.payload_start + i) < n) {
+    let c: i64 = pkt[pr.payload_start + i] as i64;
+    let _ = uart_putc(if (c >= 32) && (c < 127) { c } else { 46 });
+    i = i + 1;
+  }
+  let _ = uart_puts("\n");
+  if qos == 1 {
+    let ack: [u8; 512] = mqtt_zero512_bytes();
+    let an: i64 = mqtt_build_puback(mut ref ack, pr.packet_id);
+    let _ = mq_send_local(my_mac, ref ack, an);
+  }
+  return 0;
+}
+
+fn mq_usage() -> i64 {
+  return uart_puts("usage: mqtt pub <broker-ip>[:port] plain|tls|mtls <topic> <message> | mqtt sub <broker-ip>[:port] plain|tls|mtls <topic> [seconds] | mqtt ca <64-hex>\n");
+}
+
+fn mqtt_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  if cmd_end >= line_len { return mq_usage(); }
+  let s0: i64 = cmd_end + 1;
+  let e0: i64 = shell_find_space(line_buf, s0, line_len);
+  if shell_word_matches(line_buf, s0, e0, "ca") == 1 {
+    return tlsc_set_ca(line_buf, e0 + 1, shell_find_space(line_buf, e0 + 1, line_len));
+  }
+  let is_pub: bool = shell_word_matches(line_buf, s0, e0, "pub") == 1;
+  let is_sub: bool = shell_word_matches(line_buf, s0, e0, "sub") == 1;
+  if !(is_pub || is_sub) || (e0 >= line_len) { return mq_usage(); }
+  // broker[:port]
+  let s1: i64 = e0 + 1;
+  let e1: i64 = shell_find_space(line_buf, s1, line_len);
+  let colon: i64 = s1;
+  while (colon < e1) && (buf_read_byte(line_buf, colon as u32) != (58 as u32)) { colon = colon + 1; }
+  let ipv: i64 = ip_parse_dotted_quad(line_buf, s1, colon);
+  if (ipv <= 0) || (e1 >= line_len) { return mq_usage(); }
+  // mode
+  let s2: i64 = e1 + 1;
+  let e2: i64 = shell_find_space(line_buf, s2, line_len);
+  let mode: u32 = if shell_word_matches(line_buf, s2, e2, "plain") == 1 { 0 as u32 } else { if shell_word_matches(line_buf, s2, e2, "tls") == 1 { 1 as u32 } else { if shell_word_matches(line_buf, s2, e2, "mtls") == 1 { 2 as u32 } else { 9 as u32 } } };
+  if (mode == (9 as u32)) || (e2 >= line_len) { return mq_usage(); }
+  let port: i64 = if colon < e1 { shell_parse_decimal(line_buf, colon + 1, e1) } else { if mode == (0 as u32) { 1883 } else { 8883 } };
+  if (port <= 0) || (port > 65535) { return mq_usage(); }
+  // topic
+  let s3: i64 = e2 + 1;
+  let e3: i64 = shell_find_space(line_buf, s3, line_len);
+  let tlen: i64 = e3 - s3;
+  if (tlen < 1) || (tlen > 128) { return uart_puts("mqtt: topic 1..128 characters\n"); }
+  let topic: [u8; 128] = mq_field(line_buf, s3, e3);
+  let rest: i64 = e3 + 1;                    // message (pub) / seconds (sub)
+  if is_pub && (rest >= line_len) { return mq_usage(); }
+
+  let _ = netif_fg_session_set(1 as u32);
+  let my_mac: mut ref i64 = shell_my_mac_scratch_get();
+  let _ = netif_get_mac(my_mac);
+  let r: i64 = 0 - 1;
+  if mq_open(my_mac, ipv as u32, port as u32, mode) == 0 {
+    let pkt: [u8; 512] = mqtt_zero512_bytes();
+    if is_pub {
+      let plen: i64 = line_len - rest;
+      let pid: i64 = mq_next_id();
+      let hn: i64 = mqtt_build_publish_b(mut ref pkt, ref topic, tlen, 1, pid, 0, 0, plen);
+      if hn < 0 {
+        let _ = uart_puts("mqtt: message too long for one packet\n");
+      } else {
+        let i: i64 = 0;
+        while i < plen { pkt[hn + i] = buf_read_byte(line_buf, (rest + i) as u32) as u8; i = i + 1; }
+        let _ = mq_send_local(my_mac, ref pkt, hn + plen);
+        // PUBACK (other packets meanwhile are dropped)
+        let got: bool = false;
+        let t0: u32 = timer_now_us();
+        while (!got) && (wrapping_sub(timer_now_us(), t0) < (10000000 as u32)) {
+          let an: i64 = mq_next(my_mac, mut ref pkt, 10000000 as u32);
+          if an <= 0 { break; }
+          let fh: MqttFixedHeader = mqtt_parse_fixed_header(ref pkt);
+          if (fh.packet_type == mqtt_packet_type_puback()) && (mqtt_parse_puback(ref pkt, fh.variable_header_start) == pid) { got = true; }
+        }
+        if got {
+          let _ = uart_puts("mqtt: published ");
+          let _ = uart_put_i64(plen);
+          let _ = uart_puts(" bytes, acknowledged by the broker (QoS 1)\n");
+          r = 0;
+        } else {
+          let _ = uart_puts("mqtt: no PUBACK from the broker\n");
+        }
+      }
+    } else {
+      let secs: i64 = if rest < line_len { shell_parse_decimal(line_buf, rest, shell_find_space(line_buf, rest, line_len)) } else { 30 };
+      let dur: i64 = if (secs > 0) && (secs <= 3600) { secs } else { 30 };
+      let pid: i64 = mq_next_id();
+      let sn: i64 = mqtt_build_subscribe_b(mut ref pkt, pid, ref topic, tlen, 1);
+      let _ = mq_send_local(my_mac, ref pkt, sn);
+      let count: i64 = 0;
+      let subscribed: bool = false;
+      let t0: u32 = timer_now_us();
+      let last_tx: u32 = t0;
+      let dur_us: u32 = (dur * 1000000) as u32;
+      let alive: bool = true;
+      while alive && (wrapping_sub(timer_now_us(), t0) < dur_us) {
+        let left: u32 = dur_us - wrapping_sub(timer_now_us(), t0);
+        let an: i64 = mq_next(my_mac, mut ref pkt, if left > (1000000 as u32) { 1000000 as u32 } else { left });
+        if an == 0 { alive = false; }
+        if an > 0 {
+          let fh: MqttFixedHeader = mqtt_parse_fixed_header(ref pkt);
+          if fh.packet_type == mqtt_packet_type_suback() {
+            let sa: MqttSubackResult = mqtt_parse_suback(ref pkt, fh.variable_header_start);
+            if sa.granted_qos == 128 { let _ = uart_puts("mqtt: the broker refused the subscription\n"); alive = false; }
+            else {
+              subscribed = true;
+              let _ = uart_puts("mqtt: subscribed, waiting for messages\n");
+            }
+          }
+          if fh.packet_type == mqtt_packet_type_publish() {
+            let _ = mq_on_publish(my_mac, ref pkt, fh, an);
+            count = count + 1;
+          }
+        }
+        // keep-alive (60 s at CONNECT): a PINGREQ after 30 s without sending
+        if wrapping_sub(timer_now_us(), last_tx) > (30000000 as u32) {
+          let pn: i64 = mqtt_build_pingreq(mut ref pkt);
+          let _ = mq_send_local(my_mac, ref pkt, pn);
+          last_tx = timer_now_us();
+        }
+      }
+      let _ = uart_puts("mqtt: ");
+      let _ = uart_put_i64(count);
+      let _ = uart_puts(if subscribed { " message(s) received\n" } else { " message(s); no SUBACK\n" });
+      r = if subscribed { 0 } else { 0 - 1 };
+      if !alive { let _ = uart_puts("mqtt: the broker closed the connection\n"); }
+    }
+    let _ = mq_close(my_mac);
+  }
+  let _ = tls_role_set_client(false);
+  let _ = netif_fg_session_set(0 as u32);
+  return r;
+}

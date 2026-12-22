@@ -28,11 +28,20 @@ through power cuts, then fetch the log over the network.
 - Storage: DharaFS for small rolling logs (crash-safe, every write is
   whole or absent), the bulk store for months of data.
 - Fetch: `scp -O root@board:/bulk/log.csv .` from the PC.
+- Or publish each reading to an MQTT broker (Home Assistant, Node-RED, a
+  cloud service) over TLS with post-quantum key exchange:
+  [MQTT](intermediate/08_mqtt.md).
+- A complete sampler + logger in two tasks, ready to adapt:
+  [Your own tasks](advanced/07_tasks.md) (`app start templog`; it reads the
+  chip's own temperature, so it needs no sensor at all).
 - Needs: the sensor (a few dollars) on jumper wires.
 
 ## Remote switch or controller
 
 Turn relays, LEDs or motors on and off from a script on your PC, securely.
+
+- Or subscribe to commands from an MQTT broker (`mqtt sub ... mtls`): only
+  boards holding a certificate from your CA can connect.
 
 - `ssh root@board "gpio 17 write 1"` from any script -- see
   [Your own commands and protocols](advanced/06_commands_protocols.md).

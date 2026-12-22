@@ -88,6 +88,30 @@ network, SSH / TLS / MQTT / NTP.
         MAC ports, same channel) -- unproven on this chip; a second USB
         WiFi dongle (the driver is single-instance today)
 
+- [x] MQTT to a real broker (2026-12-22): `mqtt pub|sub|ca` (net/mqttc.vani)
+      over a new TLS 1.3 client (net/tlsc.vani: X25519MLKEM768 post-quantum
+      hybrid with x25519 fallback -- ML-KEM-768 keygen + decaps added,
+      round-trip self-test; broker certificate checked against `mqtt ca`;
+      mTLS with the board's tlsd certificate). vani-mqtt 0.3.0 buffer
+      builders. qemu_mqtt_test against Mosquitto (plain/TLS/mTLS, PQ group
+      negotiated with OpenSSL 3.5, foreign-CA and missing-client-cert
+      refusals, subscribe both ways). Board test pending (console only:
+      it takes the network).
+- [x] IPC (2026-12-22, core/msgq.vani, docs/IPC.md): message queues + event
+      flags, static, send never blocks, receive with timeout, IPC wake token
+      (no lost wake-up, sched_sleep_prepare). `ipc`, `ipc selftest`. The old
+      u32 mailbox (racy, unused) superseded.
+- [x] tutorial applications (2026-12-22, app/examples.vani): `app start
+      templog|jitter`, `app bootcount`; `/config/startup` (root-owned, run
+      once per boot by the shell); tutorial "Your own tasks"; MQTT tutorial;
+      manual sections 1/2/5 rewritten (were stale).
+- [x] DharaFS: raw appends refused during the boot recovery scan (both
+      repos); `tlsd certend` reported a refused write as saved.
+- [x] network log + settings (2026-12-22): `netlog` (net/netlog.vani: RAM
+      ring + rotating /logs/netlog-*.log, written on every change: network
+      used, address/router/DNS, wired link, internet reachable vs local
+      network only (NTP from beyond the subnet), trial boots); `net dns
+      auto|<ip> [<ip>]`; `hostname` (DHCP option 12); trial window <= 600 s.
 - [x] kernel update with no serial console (2026-12-22): `kernelupload net
       [port] [reboot]` from an SSH session (root + CAP_UPDATE; the session
       ends, sshd's task runs the upload); upload window grows with progress

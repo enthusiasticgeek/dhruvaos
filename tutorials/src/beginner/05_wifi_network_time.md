@@ -63,6 +63,53 @@ minute. `net prefer wifi` (the default) goes back. The setting is kept across
 reboots. A `wifi join` typed while the cable is preferred still works, until
 the cable is plugged in again.
 
+## Internet or only the local network?
+
+The board works fine on a local network with no internet: SSH, kernel
+updates, MQTT to a local broker. `net` says which one you have:
+
+```text
+$ net
+net: dhruvaos, prefer wifi; traffic on WiFi (192.168.1.239)
+net: internet reachable (NTP server 162.159.200.1 answered)
+net: DNS 192.168.1.1 (from DHCP)
+...
+```
+
+"local network only" means the board has an address and a router, but no
+time server beyond the local network answered. Every change of the
+connection is written to the network log, kept across reboots:
+
+```text
+$ netlog
+2026-12-22T14:03:05Z address 192.168.1.239 on WiFi, router 192.168.1.1, DNS 192.168.1.1
+2026-12-22T14:03:06Z internet reachable (NTP server 162.159.200.1 answered)
+2026-12-22T15:10:42Z no address (lease lost or being renewed)
+...
+```
+
+The files are `/logs/netlog-0000.log` and older ones (`cat` them); the log
+rotates at 4 KB and keeps four files.
+
+## Name servers and the board's name
+
+DNS servers come from DHCP. To use others (the second one is tried when the
+first does not answer):
+
+```text
+$ net dns 1.1.1.1 9.9.9.9
+$ net dns auto              # back to the ones DHCP gives
+```
+
+The board tells the router its name with every DHCP request, so the router's
+client list shows it by name:
+
+```text
+$ hostname garden-pi
+```
+
+Both are kept across reboots.
+
 ## Try the network
 
 ```text

@@ -1,0 +1,375 @@
+// core/msgq.vani -- message queues and event flags between tasks
+// (2026-12-22; design and rules: docs/IPC.md)
+//
+//   msgq_create(depth 1..16, msg_size 1..64) -> id 0..7, or -1   (start-up)
+//   msgq_send(id, src, n)            -> MSGQ_OK / MSGQ_FULL / MSGQ_TOO_BIG / MSGQ_BAD   never blocks
+//   msgq_recv(id, out, timeout_ms)   -> length, or -1 timeout, -3 bad id, -4 not the owner
+//   evt_create() -> id 0..7, or -1
+//   evt_set(id, bits) / evt_clear(id, bits)
+//   evt_wait(id, mask, all, clear, timeout_ms) -> the matched bits, or -1 timeout
+//
+// Static pools, bounded copies under short critical sections, no lock held
+// while waiting (a timed sleep, ended early by dhruva_ipc_wake), one
+// receiver per queue (the first task that receives owns it).
+
+const MSGQ_OK: i64 = 0;
+const MSGQ_FULL: i64 = 1;
+const MSGQ_TOO_BIG: i64 = 2;
+const MSGQ_BAD: i64 = 3;
+const MQ_N: i64 = 8;
+const MQ_DEPTH_MAX: i64 = 16;
+const MQ_MSG_MAX: i64 = 64;
+const MQ_ENTRY: i64 = 68;                  // u32 length + 64
+const MQ_HS: i64 = 48;                     // header bytes per queue
+// header fields
+const MQH_USED: i64 = 0;
+const MQH_DEPTH: i64 = 4;
+const MQH_SIZE: i64 = 8;
+const MQH_HEAD: i64 = 12;
+const MQH_COUNT: i64 = 16;
+const MQH_OWNER: i64 = 20;                 // receiving task, 0xFF = none yet
+const MQH_WAIT: i64 = 24;                  // 1 while the owner waits
+const MQH_FULL: i64 = 28;                  // sends refused (full)
+const MQH_HWM: i64 = 32;                   // most messages queued at once
+const MQH_SENT: i64 = 36;
+const MQH_RECV: i64 = 40;
+const MQH_TMO: i64 = 44;                   // receives that timed out
+static MQ_HDR: [u8; 384];                  // MQ_N x MQ_HS
+static MQ_POOL: [u8; 8704];                // MQ_N x MQ_DEPTH_MAX x MQ_ENTRY
+const EV_N: i64 = 8;
+const EV_HS: i64 = 16;                     // +0 used, +4 bits, +8 waiters (tasks 0-31), +12 waiters (32-63)
+static EV_HDR: [u8; 128];
+
+fn mqh(id: i64, f: i64) -> i64 { return MQ_HDR + id * MQ_HS + f; }
+fn mqh_get(id: i64, f: i64) -> u32 { return mmio_read_u32(mqh(id, f)); }
+fn mqh_set(id: i64, f: i64, v: u32) -> i64 { return mmio_write_u32(mqh(id, f), v); }
+fn mq_valid(id: i64) -> bool { return (id >= 0) && (id < MQ_N) && (mqh_get(id, MQH_USED) == (1 as u32)); }
+
+fn msgq_create(depth: u32, msg_size: u32) -> i64 {
+  if (depth < (1 as u32)) || (depth > (MQ_DEPTH_MAX as u32)) || (msg_size < (1 as u32)) || (msg_size > (MQ_MSG_MAX as u32)) { return 0 - 1; }
+  let tok: u32 = dhruva_crit_enter();
+  let id: i64 = 0;
+  while (id < MQ_N) && (mqh_get(id, MQH_USED) == (1 as u32)) { id = id + 1; }
+  if id >= MQ_N { let _ = dhruva_crit_exit(tok); return 0 - 1; }
+  let f: i64 = 0;
+  while f < MQ_HS { let _ = mmio_write_u32(mqh(id, f), 0 as u32); f = f + 4; }
+  let _ = mqh_set(id, MQH_DEPTH, depth);
+  let _ = mqh_set(id, MQH_SIZE, msg_size);
+  let _ = mqh_set(id, MQH_OWNER, 0xFF as u32);
+  let _ = mqh_set(id, MQH_USED, 1 as u32);
+  let _ = dhruva_crit_exit(tok);
+  return id;
+}
+
+fn msgq_send(id: i64, src: mut ref i64, n: i64) -> i64 {
+  if !mq_valid(id) { return MSGQ_BAD; }
+  if (n < 1) || (n > (mqh_get(id, MQH_SIZE) as i64)) { return MSGQ_TOO_BIG; }
+  let tok: u32 = dhruva_crit_enter();
+  let depth: u32 = mqh_get(id, MQH_DEPTH);
+  let count: u32 = mqh_get(id, MQH_COUNT);
+  if count >= depth {
+    let _ = mqh_set(id, MQH_FULL, wrapping_add(mqh_get(id, MQH_FULL), 1 as u32));
+    let _ = dhruva_crit_exit(tok);
+    return MSGQ_FULL;
+  }
+  let slot: u32 = (mqh_get(id, MQH_HEAD) + count) % depth;
+  let e: i64 = MQ_POOL + (id * MQ_DEPTH_MAX + (slot as i64)) * MQ_ENTRY;
+  let _ = mmio_write_u32(e, n as u32);
+  let k: i64 = 0;
+  while k < n { let _ = mmio_write_u8(e + 4 + k, buf_read_byte(src, k as u32) as u8); k = k + 1; }
+  let c2: u32 = count + (1 as u32);
+  let _ = mqh_set(id, MQH_COUNT, c2);
+  let _ = mqh_set(id, MQH_SENT, wrapping_add(mqh_get(id, MQH_SENT), 1 as u32));
+  if c2 > mqh_get(id, MQH_HWM) { let _ = mqh_set(id, MQH_HWM, c2); }
+  let owner: u32 = mqh_get(id, MQH_OWNER);
+  let waiting: bool = mqh_get(id, MQH_WAIT) == (1 as u32);
+  let _ = dhruva_crit_exit(tok);
+  if waiting && (owner < TASK_SLOTS_U) { let _ = dhruva_ipc_wake(owner); }
+  return MSGQ_OK;
+}
+
+fn msgq_recv(id: i64, out: mut ref i64, timeout_ms: i64) -> i64 {
+  if !mq_valid(id) { return 0 - 3; }
+  let me: u32 = current_task_get() & TASK_IDX_MASK;
+  let tok0: u32 = dhruva_crit_enter();
+  if mqh_get(id, MQH_OWNER) == (0xFF as u32) { let _ = mqh_set(id, MQH_OWNER, me); }
+  let mine: bool = mqh_get(id, MQH_OWNER) == me;
+  let _ = dhruva_crit_exit(tok0);
+  if !mine { return 0 - 4; }
+  let t0: i64 = uptime_ms();
+  while true {
+    let tok: u32 = dhruva_crit_enter();
+    let count: u32 = mqh_get(id, MQH_COUNT);
+    if count > (0 as u32) {
+      let depth: u32 = mqh_get(id, MQH_DEPTH);
+      let head: u32 = mqh_get(id, MQH_HEAD);
+      let e: i64 = MQ_POOL + (id * MQ_DEPTH_MAX + (head as i64)) * MQ_ENTRY;
+      let n: i64 = mmio_read_u32(e) as i64;
+      let k: i64 = 0;
+      while k < n { let _ = buf_write_byte(out, k as u32, mmio_read_u8(e + 4 + k) as u32); k = k + 1; }
+      let _ = mqh_set(id, MQH_HEAD, (head + (1 as u32)) % depth);
+      let _ = mqh_set(id, MQH_COUNT, count - (1 as u32));
+      let _ = mqh_set(id, MQH_RECV, wrapping_add(mqh_get(id, MQH_RECV), 1 as u32));
+      let _ = mqh_set(id, MQH_WAIT, 0 as u32);
+      let _ = dhruva_crit_exit(tok);
+      return n;
+    }
+    let _ = mqh_set(id, MQH_WAIT, 1 as u32);
+    let _ = dhruva_crit_exit(tok);
+    let left: i64 = timeout_ms - (uptime_ms() - t0);
+    if (left <= 0) || !task_can_sleep() {
+      let _ = mqh_set(id, MQH_WAIT, 0 as u32);
+      let _ = mqh_set(id, MQH_TMO, wrapping_add(mqh_get(id, MQH_TMO), 1 as u32));
+      return 0 - 1;
+    }
+    let _ = task_sleep_ms(left);   // a send ends it early (dhruva_ipc_wake)
+  }
+  return 0 - 1;
+}
+
+fn msgq_count(id: i64) -> i64 { return if mq_valid(id) { mqh_get(id, MQH_COUNT) as i64 } else { 0 - 1 }; }
+
+// ---- event flags ---------------------------------------------------------------
+fn evh(id: i64, f: i64) -> i64 { return EV_HDR + id * EV_HS + f; }
+fn ev_valid(id: i64) -> bool { return (id >= 0) && (id < EV_N) && (mmio_read_u32(evh(id, 0)) == (1 as u32)); }
+
+fn evt_create() -> i64 {
+  let tok: u32 = dhruva_crit_enter();
+  let id: i64 = 0;
+  while (id < EV_N) && (mmio_read_u32(evh(id, 0)) == (1 as u32)) { id = id + 1; }
+  if id >= EV_N { let _ = dhruva_crit_exit(tok); return 0 - 1; }
+  let _ = mmio_write_u32(evh(id, 4), 0 as u32);
+  let _ = mmio_write_u32(evh(id, 8), 0 as u32);
+  let _ = mmio_write_u32(evh(id, 12), 0 as u32);
+  let _ = mmio_write_u32(evh(id, 0), 1 as u32);
+  let _ = dhruva_crit_exit(tok);
+  return id;
+}
+
+fn evt_set(id: i64, bits: u32) -> i64 {
+  if !ev_valid(id) { return MSGQ_BAD; }
+  let tok: u32 = dhruva_crit_enter();
+  let _ = mmio_write_u32(evh(id, 4), mmio_read_u32(evh(id, 4)) | bits);
+  let w0: u32 = mmio_read_u32(evh(id, 8));
+  let w1: u32 = mmio_read_u32(evh(id, 12));
+  let _ = dhruva_crit_exit(tok);
+  // every waiter re-checks its own mask (bounded: at most TASK_SLOTS wakes)
+  let t: u32 = 0 as u32;
+  while t < (32 as u32) {
+    if ((w0 >> t) & (1 as u32)) != (0 as u32) { let _ = dhruva_ipc_wake(t); }
+    if ((w1 >> t) & (1 as u32)) != (0 as u32) { let _ = dhruva_ipc_wake(t + (32 as u32)); }
+    t = t + (1 as u32);
+  }
+  return MSGQ_OK;
+}
+
+fn evt_clear(id: i64, bits: u32) -> i64 {
+  if !ev_valid(id) { return MSGQ_BAD; }
+  let tok: u32 = dhruva_crit_enter();
+  let _ = mmio_write_u32(evh(id, 4), mmio_read_u32(evh(id, 4)) & (bits ^ (0xFFFFFFFF as u32)));
+  let _ = dhruva_crit_exit(tok);
+  return MSGQ_OK;
+}
+
+fn ev_waiter(id: i64, me: u32, on: bool) -> i64 {
+  let a: i64 = if me < (32 as u32) { evh(id, 8) } else { evh(id, 12) };
+  let bit: u32 = (1 as u32) << (me & (31 as u32));
+  return mmio_write_u32(a, if on { mmio_read_u32(a) | bit } else { mmio_read_u32(a) & (bit ^ (0xFFFFFFFF as u32)) });
+}
+
+// all: every bit of mask, else any; clear: take the matched bits off
+fn evt_wait(id: i64, mask: u32, all: bool, clear: bool, timeout_ms: i64) -> i64 {
+  if !ev_valid(id) || (mask == (0 as u32)) { return 0 - 3; }
+  let me: u32 = current_task_get() & TASK_IDX_MASK;
+  let t0: i64 = uptime_ms();
+  while true {
+    let tok: u32 = dhruva_crit_enter();
+    let cur: u32 = mmio_read_u32(evh(id, 4)) & mask;
+    let hit: bool = if all { cur == mask } else { cur != (0 as u32) };
+    if hit {
+      if clear { let _ = mmio_write_u32(evh(id, 4), mmio_read_u32(evh(id, 4)) & (cur ^ (0xFFFFFFFF as u32))); }
+      let _ = ev_waiter(id, me, false);
+      let _ = dhruva_crit_exit(tok);
+      return cur as i64;
+    }
+    let _ = ev_waiter(id, me, true);
+    let _ = dhruva_crit_exit(tok);
+    let left: i64 = timeout_ms - (uptime_ms() - t0);
+    if (left <= 0) || !task_can_sleep() {
+      let tok2: u32 = dhruva_crit_enter();
+      let _ = ev_waiter(id, me, false);
+      let _ = dhruva_crit_exit(tok2);
+      return 0 - 1;
+    }
+    let _ = task_sleep_ms(left);
+  }
+  return 0 - 1;
+}
+
+// ---- `ipc`: the queues and groups in use ----------------------------------------
+fn ipc_status_print() -> i64 {
+  let any: bool = false;
+  let id: i64 = 0;
+  while id < MQ_N {
+    if mq_valid(id) {
+      any = true;
+      let _ = uart_puts("queue ");
+      let _ = uart_put_i64(id);
+      let _ = uart_puts(": ");
+      let _ = uart_put_i64(mqh_get(id, MQH_COUNT) as i64);
+      let _ = uart_puts("/");
+      let _ = uart_put_i64(mqh_get(id, MQH_DEPTH) as i64);
+      let _ = uart_puts(" x ");
+      let _ = uart_put_i64(mqh_get(id, MQH_SIZE) as i64);
+      let _ = uart_puts(" B, receiver task ");
+      let ow: u32 = mqh_get(id, MQH_OWNER);
+      if ow == (0xFF as u32) { let _ = uart_puts("-"); } else { let _ = uart_put_i64(ow as i64); }
+      let _ = uart_puts(if mqh_get(id, MQH_WAIT) == (1 as u32) { " (waiting)" } else { "" });
+      let _ = uart_puts(", sent ");
+      let _ = uart_put_i64(mqh_get(id, MQH_SENT) as i64);
+      let _ = uart_puts(", received ");
+      let _ = uart_put_i64(mqh_get(id, MQH_RECV) as i64);
+      let _ = uart_puts(", most queued ");
+      let _ = uart_put_i64(mqh_get(id, MQH_HWM) as i64);
+      let _ = uart_puts(", full ");
+      let _ = uart_put_i64(mqh_get(id, MQH_FULL) as i64);
+      let _ = uart_puts(", timeouts ");
+      let _ = uart_put_i64(mqh_get(id, MQH_TMO) as i64);
+      let _ = uart_puts("\n");
+    }
+    id = id + 1;
+  }
+  id = 0;
+  while id < EV_N {
+    if ev_valid(id) {
+      any = true;
+      let _ = uart_puts("event group ");
+      let _ = uart_put_i64(id);
+      let _ = uart_puts(": bits 0x");
+      let _ = uart_put_hex32(mmio_read_u32(evh(id, 4)));
+      let _ = uart_puts(", waiters 0x");
+      let _ = uart_put_hex32(mmio_read_u32(evh(id, 12)));
+      let _ = uart_put_hex32(mmio_read_u32(evh(id, 8)));
+      let _ = uart_puts("\n");
+    }
+    id = id + 1;
+  }
+  if !any { let _ = uart_puts("ipc: no queues or event groups yet\n"); }
+  return 0;
+}
+
+// ---- `ipc selftest`: a producer task, the shell as the receiver ------------------
+// The producer (spawned once, reused) waits for "go" on an event group, then
+// sends IPC_ST_N numbered messages carrying their send time; the shell
+// receives them: order, no loss, latency. Then: a full queue refuses, a
+// receive on an empty queue times out on time, another task cannot receive.
+const IPC_ST_N: i64 = 200;
+static IPC_ST: [u8; 32];     // +0 set up, +4 queue, +8 group, +12 producer task, +16 producer's not-owner result
+static IPC_ST_BUF: [u8; 64];
+static IPC_ST_PBUF: [u8; 64];
+
+fn ipc_selftest_producer() -> i64 {
+  let q: i64 = mmio_read_u32(IPC_ST + 4) as i64;
+  let g: i64 = mmio_read_u32(IPC_ST + 8) as i64;
+  let b: mut ref i64 = addr_ref(IPC_ST_PBUF);
+  while true {
+    let r: i64 = evt_wait(g, 1 as u32, false, true, 3600000);
+    if r > 0 {
+      // a receive on someone else's queue must be refused
+      let _ = mmio_write_u32(IPC_ST + 16, msgq_recv(q, b, 0) as u32);
+      let k: i64 = 0;
+      while k < IPC_ST_N {
+        let _ = buf_write_u32_le(b, 0, k as u32);
+        let _ = buf_write_u32_le(b, 4, timer_now_us());
+        // the queue holds 8: when it is full, wait for the receiver (the
+        // sender's choice -- send itself never blocks)
+        while msgq_send(q, b, 8) == MSGQ_FULL { let _ = task_sleep_ms(1); }
+        k = k + 1;
+      }
+      let _ = evt_set(g, 2 as u32);   // done
+    }
+  }
+  return 0;
+}
+
+fn ipc_selftest() -> i64 {
+  if mmio_read_u32(IPC_ST) == (0 as u32) {
+    let q: i64 = msgq_create(8 as u32, 8 as u32);
+    let g: i64 = evt_create();
+    if (q < 0) || (g < 0) { return uart_puts("ipc selftest: FAIL no free queue or event group\n"); }
+    let _ = mmio_write_u32(IPC_ST + 4, q as u32);
+    let _ = mmio_write_u32(IPC_ST + 8, g as u32);
+    let tid: u32 = task_spawn_usr(ipc_selftest_producer, 2048 as u32, 4096 as u32, 2 as u32);
+    if tid >= TASK_SLOTS_U { return uart_puts("ipc selftest: FAIL no free task slot\n"); }
+    let _ = mmio_write_u32(IPC_ST + 12, tid);
+    let _ = mmio_write_u32(IPC_ST, 1 as u32);
+  }
+  let q: i64 = mmio_read_u32(IPC_ST + 4) as i64;
+  let g: i64 = mmio_read_u32(IPC_ST + 8) as i64;
+  let b: mut ref i64 = addr_ref(IPC_ST_BUF);
+  // drain leftovers; this task becomes (or already is) the receiver
+  while msgq_recv(q, b, 0) > 0 { }
+  let _ = evt_clear(g, 3 as u32);
+  let fails: i64 = 0;
+  let _ = evt_set(g, 1 as u32);
+  let expect: u32 = 0 as u32;
+  let worst: u32 = 0 as u32;
+  let total: u32 = 0 as u32;
+  let got: i64 = 0;
+  while got < IPC_ST_N {
+    let n: i64 = msgq_recv(q, b, 2000);
+    if n != 8 { break; }
+    let seq: u32 = buf_read_u32_le(b, 0);
+    let lat: u32 = wrapping_sub(timer_now_us(), buf_read_u32_le(b, 4));
+    if seq != expect { fails = fails + 1; }
+    expect = seq + (1 as u32);
+    if lat > worst { worst = lat; }
+    total = wrapping_add(total, lat);
+    got = got + 1;
+  }
+  let _ = uart_puts(if (got == IPC_ST_N) && (fails == 0) { "ipc selftest: PASS " } else { "ipc selftest: FAIL " });
+  let _ = uart_put_i64(got);
+  let _ = uart_puts(" messages in order from task ");
+  let _ = uart_put_i64(mmio_read_u32(IPC_ST + 12) as i64);
+  let _ = uart_puts(" (latency avg ");
+  let _ = uart_put_i64(if got > 0 { ((total as i64) / got) } else { 0 });
+  let _ = uart_puts(" us, worst ");
+  let _ = uart_put_i64(worst as i64);
+  let _ = uart_puts(" us)\n");
+  if (got != IPC_ST_N) || (fails != 0) { fails = fails + 1; }
+  let d: i64 = evt_wait(g, 2 as u32, true, true, 2000);
+  let ok_ev: bool = d == 2;
+  let _ = uart_puts(if ok_ev { "ipc selftest: PASS event flag \"done\" seen\n" } else { "ipc selftest: FAIL no \"done\" event\n" });
+  if !ok_ev { fails = fails + 1; }
+  let nr: i64 = mmio_read_u32(IPC_ST + 16) as i32 as i64;
+  let _ = uart_puts(if nr == (0 - 4) { "ipc selftest: PASS another task cannot receive from this queue\n" } else { "ipc selftest: FAIL another task received from this queue\n" });
+  if nr != (0 - 4) { fails = fails + 1; }
+  // full: 8 fit, the 9th is refused
+  let k: i64 = 0;
+  let ok_full: bool = true;
+  while k < 8 { if msgq_send(q, b, 8) != MSGQ_OK { ok_full = false; } k = k + 1; }
+  if msgq_send(q, b, 8) != MSGQ_FULL { ok_full = false; }
+  if msgq_send(q, b, 9) != MSGQ_TOO_BIG { ok_full = false; }
+  while msgq_recv(q, b, 0) > 0 { }
+  let _ = uart_puts(if ok_full { "ipc selftest: PASS a full queue refuses (send never blocks); an oversize message is refused\n" } else { "ipc selftest: FAIL full / oversize handling\n" });
+  if !ok_full { fails = fails + 1; }
+  // empty: a 50 ms receive times out after ~50 ms
+  let t0: u32 = timer_now_us();
+  let tr: i64 = msgq_recv(q, b, 50);
+  let el: u32 = wrapping_sub(timer_now_us(), t0) / (1000 as u32);
+  let ok_t: bool = (tr == (0 - 1)) && (el >= (45 as u32)) && (el <= (120 as u32));
+  let _ = uart_puts(if ok_t { "ipc selftest: PASS an empty queue times out on time (" } else { "ipc selftest: FAIL timeout (" });
+  let _ = uart_put_i64(el as i64);
+  let _ = uart_puts(" ms for 50)\n");
+  if !ok_t { fails = fails + 1; }
+  return uart_puts(if fails == 0 { "ipc selftest: all passed\n" } else { "ipc selftest: FAILED\n" });
+}
+
+fn ipc_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  if cmd_end < line_len {
+    let s: i64 = cmd_end + 1;
+    if shell_word_matches(line_buf, s, shell_find_space(line_buf, s, line_len), "selftest") == 1 { return ipc_selftest(); }
+    return uart_puts("usage: ipc [selftest]\n");
+  }
+  return ipc_status_print();
+}

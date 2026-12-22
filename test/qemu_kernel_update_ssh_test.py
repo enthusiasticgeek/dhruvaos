@@ -153,6 +153,7 @@ def run(tmp, stage0, kimg):
         m0 = 0
         check(wait_for(m0, "active_slot=A", 120) is not None, "stage0 boots slot A")
         check(wait_for(m0, "background device0 probe complete", 180) is not None, "kernel up")
+        check(wait_for(m0, "recovery scan complete", 180) is not None, "file system ready (provisioning writes files)")
         deadline = time.time() + 120
         while time.time() < deadline and "BOUND" not in cmd("ifconfig", "dhcp", 10):
             time.sleep(2)
@@ -166,9 +167,11 @@ def run(tmp, stage0, kimg):
         cmd("tlsd keygen", "tlsd pubkey ", 60)
         time.sleep(2)
         board_pub = re.findall(r"tlsd pubkey ([0-9A-Fa-f]{64})", since(0))[-1].lower()
+        prov = ""
         for line in run_(*py, f"{REPO}/test/tls_pki.py", "board", board_pub, "--dir", pki).splitlines():
             if line.startswith("tlsd "):
-                cmd(line, "ok, " if not line.endswith("certend") else "certificate", 30)
+                prov += cmd(line, "ok, " if not line.endswith("certend") else "certificate", 30)
+        check("certificate stored" in prov or "saved" in prov, "board certificate provisioned (tlsd certend)", prov[-600:])
         cmd(f"tlsd client {client_pub}", "ok, authorized", 30)
         out = cmd(f"kernelsig setkey {ksig_pub}", "trusted kernel-signing key set", 30)
         check("trusted kernel-signing key set" in out, "kernel-signing key provisioned")
@@ -229,6 +232,10 @@ def run(tmp, stage0, kimg):
         check("lock assert" not in full, "no SD transfer without the DharaFS mutex")
     finally:
         stop()
+        if not ok:   # the whole console, for diagnosis
+            with open(os.path.join(REPO, "build", "kussh_guest.log"), "wb") as f:
+                f.write(state["buf"])
+            print("guest console saved to build/kussh_guest.log")
 
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1

@@ -67,6 +67,8 @@ TESTS = [
     ("qemu_protodemo_test", [], 0.6),      # 2026-12-21: `protodemo` -- the custom TCP protocol template the tutorial walks through
     ("qemu_busdemo_test", [], 0.6),        # 2026-12-21: SPI / I2C by bit-banging (`busdemo`, float/low), the tutorial's shell + vani forms
     ("qemu_kernel_update_ssh_test", [], 8.0),   # 2026-12-22: update with no serial: SSH-started upload, window, trial boot confirm + revert
+    ("qemu_mqtt_test", [], 2.0),           # 2026-12-22: MQTT to a real broker (Mosquitto on the PC): plain, TLS 1.3, mTLS; SKIP without mosquitto
+    ("qemu_tasks_test", [], 3.0),          # 2026-12-22: message queues + event flags (ipc selftest), the tutorial's apps, /config/startup
     ("qemu_router_test", [], 0.6),         # 2026-12-22: internet through the board: forwarding + NAT (`router test`), UDP/TCP to the PC
     ("qemu_pagetables_test", [], 1.5),
     ("qemu_console_line_test", [], 0.8),

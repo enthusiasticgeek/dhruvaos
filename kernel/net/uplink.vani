@@ -89,14 +89,15 @@ fn net_uplink_service(my_mac: mut ref i64) -> i64 {
       if up != was {
         let _ = nup_set(NUP_LINK, if up { 1 as u32 } else { 0 as u32 });
         let _ = nup_set(NUP_SPEED, r as u32);
+        let _ = netlog_begin(0);
         if up {
-          let _ = uart_puts("net: wired link up, ");
+          let _ = uart_puts("wired link up, ");
           let _ = nup_put_speed(r);
-          let _ = uart_puts("\n");
           let _ = nup_set(NUP_EDGE, 1 as u32);
         } else {
-          let _ = uart_puts("net: wired link down\n");
+          let _ = uart_puts("wired link down");
         }
+        let _ = netlog_end(0);
       }
     }
   } else {
@@ -114,7 +115,9 @@ fn net_uplink_service(my_mac: mut ref i64) -> i64 {
         let edge: bool = nup_get(NUP_EDGE) == (1 as u32);
         let _ = nup_set(NUP_EDGE, 0 as u32);
         if (wifi_link_is_up() == 1) && edge {
-          let _ = uart_puts("net: wired preferred and its link is up -- leaving WiFi\n");
+          let _ = netlog_begin(0);
+          let _ = uart_puts("wired preferred and its link is up -- leaving WiFi");
+          let _ = netlog_end(0);
           let _ = wifi_rxq_release();
           let _ = wifi_send_deauth_leaving();
           let _ = wifi_link_down(6);
@@ -126,7 +129,9 @@ fn net_uplink_service(my_mac: mut ref i64) -> i64 {
         let _ = wifi_aj_want_set(0 as u32);
         let _ = wifi_aj_due_set(0 as u32);
         let _ = wifi_aj_next_set(0 as u32);
-        let _ = uart_puts("net: WiFi automatic join paused (wired preferred)\n");
+        let _ = netlog_begin(0);
+        let _ = uart_puts("WiFi automatic join paused (wired preferred)");
+        let _ = netlog_end(0);
       }
     } else {
       if nup_get(NUP_HELD) == (1 as u32) {
@@ -136,32 +141,257 @@ fn net_uplink_service(my_mac: mut ref i64) -> i64 {
           let _ = wifi_aj_next_set(0 as u32);
           let _ = wifi_aj_want_set(1 as u32);
         }
-        let _ = uart_puts(if wired_pref { "net: wired link down -- WiFi automatic join resumed\n" } else { "net: WiFi preferred -- automatic join resumed\n" });
+        let _ = netlog_begin(0);
+        let _ = uart_puts(if wired_pref { "wired link down -- WiFi automatic join resumed" } else { "WiFi preferred -- automatic join resumed" });
+        let _ = netlog_end(0);
       }
     }
   }
-  // 3. the board's traffic moved to the wired port: DHCP starts over there
+  // 3. the board's traffic moved: log it; on the wired port DHCP starts over
   let k: u32 = net_uplink_kind();
   let last: u32 = nup_get(NUP_LAST);
   if last != k + (1 as u32) {
     let _ = nup_set(NUP_LAST, k + (1 as u32));
+    let _ = netlog_begin(0);
+    let _ = uart_puts("traffic now on ");
+    let _ = uart_puts(net_kind_name(k));
+    if (last != (0 as u32)) && (k == (1 as u32)) { let _ = uart_puts(" -- asking for an address there (DHCP)"); }
+    let _ = netlog_end(0);
     if (last != (0 as u32)) && (k == (1 as u32)) {
       let _ = netif_get_mac(my_mac);
-      let _ = uart_puts("net: traffic now on the wired port -- DHCP there\n");
       let _ = dhcp_client_start(my_mac, scheduler_get_tick_count());
     }
+  }
+  // 4. the lease: got, changed, lost
+  let ip: u32 = dhcp_state_get_leased_ip();
+  let bound: bool = dhcp_state_get_client_state() == dhcp_state_bound();
+  let shown: u32 = if bound { ip } else { 0 as u32 };
+  if shown != nup2_get(NUP2_IP) {
+    let _ = nup2_set(NUP2_IP, shown);
+    let _ = netlog_begin(0);
+    if shown == (0 as u32) {
+      let _ = uart_puts("no address (lease lost or being renewed)");
+    } else {
+      let _ = uart_puts("address ");
+      let _ = uart_put_ip(shown);
+      let _ = uart_puts(" on ");
+      let _ = uart_puts(net_kind_name(k));
+      let _ = uart_puts(", router ");
+      let _ = uart_put_ip(dhcp_router());
+      let _ = uart_puts(", DNS ");
+      let _ = uart_put_ip(net_dns_server());
+      if nup2_get(NUP2_DNS1) != (0 as u32) { let _ = uart_puts(" (net dns)"); }
+    }
+    let _ = netlog_end(0);
   }
   return 0;
 }
 
-// `net` / `net prefer [wifi|wired]`
-fn net_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+fn net_kind_name(k: u32) -> Str {
+  if k == (3 as u32) { return "the access point"; }
+  if k == (2 as u32) { return "WiFi"; }
+  if k == (1 as u32) { return "the wired port"; }
+  return "no network";
+}
+
+// ---- connection state, DNS servers, host name (2026-12-22) ----------------
+static NUP2: [u8; 96];
+const NUP2_IP: i64 = 0;        // last logged address (0 = none)
+const NUP2_INET: i64 = 4;      // 0 not checked, 1 internet answered, 2 no answer (local network only), 3 only a local server answered
+const NUP2_INET_T: i64 = 8;    // when (uptime s)
+const NUP2_INET_SRV: i64 = 12; // who
+const NUP2_DNS1: i64 = 16;     // DNS servers set with `net dns` (0 = from DHCP)
+const NUP2_DNS2: i64 = 20;
+const NUP2_HLEN: i64 = 24;     // host name length (0 = not loaded: default)
+const NUP2_HOST: i64 = 28;     // host name, up to 32 bytes
+const NUP_HOST_MAX: i64 = 32;
+fn nup2_get(off: i64) -> u32 { return mmio_read_u32(NUP2 + off); }
+fn nup2_set(off: i64, v: u32) -> i64 { return mmio_write_u32(NUP2 + off, v); }
+
+// boot (task_e prefetch) and the shell, DharaFS mutex held: the stored
+// network settings -- preference, DNS servers, host name
+fn net_config_load() -> i64 {
+  if nup_get(NUP_LOADED) != (0 as u32) { return 0; }
+  let _ = net_prefer_load();
+  let b: mut ref i64 = addr_ref(NUP_CFG);
+  if critical_config_read("net_dns", b) == 8 {
+    let _ = nup2_set(NUP2_DNS1, buf_read_u32_be(b, 0));
+    let _ = nup2_set(NUP2_DNS2, buf_read_u32_be(b, 4));
+  }
+  let n: i64 = critical_config_read("hostname", b);
+  if (n > 0) && (n <= NUP_HOST_MAX) && net_hostname_valid(b, 0, n) {
+    let k: i64 = 0;
+    while k < n { let _ = mmio_write_u8(NUP2 + NUP2_HOST + k, buf_read_byte(b, k as u32) as u8); k = k + 1; }
+    let _ = nup2_set(NUP2_HLEN, n as u32);
+  }
+  return 0;
+}
+
+// -- the internet: answered by the NTP client (net/ntp.vani) -----------------
+// ok: a reply came from `server`; local: that server is on our own subnet
+// (a router answering NTP proves the local network, not the internet)
+fn net_inet_report(ok: bool, server: u32) -> i64 {
+  let ip: u32 = dhcp_state_get_leased_ip();
+  let mask: u32 = dhcp_subnet_mask();
+  let local: bool = ok && (mask != (0 as u32)) && ((server & mask) == (ip & mask));
+  let st: u32 = if !ok { 2 as u32 } else { if local { 3 as u32 } else { 1 as u32 } };
+  let was: u32 = nup2_get(NUP2_INET);
+  let _ = nup2_set(NUP2_INET_T, (uptime_ms() / 1000) as u32);
+  if ok { let _ = nup2_set(NUP2_INET_SRV, server); }
+  if st == was { return 0; }
+  let _ = nup2_set(NUP2_INET, st);
+  let _ = netlog_begin(1);
+  let _ = net_inet_print();
+  return netlog_end(1);
+}
+fn net_inet_state() -> u32 { return nup2_get(NUP2_INET); }
+fn net_inet_print() -> i64 {
+  let st: u32 = nup2_get(NUP2_INET);
+  if st == (1 as u32) {
+    let _ = uart_puts("internet reachable (NTP server ");
+    let _ = uart_put_ip(nup2_get(NUP2_INET_SRV));
+    return uart_puts(" answered)");
+  }
+  if st == (3 as u32) {
+    let _ = uart_puts("local network only: a local NTP server (");
+    let _ = uart_put_ip(nup2_get(NUP2_INET_SRV));
+    return uart_puts(") answered, nothing beyond it yet");
+  }
+  if st == (2 as u32) { return uart_puts("internet not reached -- local network only (no NTP server answered)"); }
+  return uart_puts("internet not checked yet (NTP runs once there is an address)");
+}
+
+// -- DNS servers --------------------------------------------------------------
+fn net_dns_server() -> u32 {
+  let d: u32 = nup2_get(NUP2_DNS1);
+  return if d != (0 as u32) { d } else { dhcp_state_get_dns_server() };
+}
+fn net_dns_server2() -> u32 { return nup2_get(NUP2_DNS2); }
+// resolve with the first DNS server, then the second one (if set)
+fn net_dns_resolve(my_mac: mut ref i64, my_ip: u32, name: mut ref i64, name_len: i64) -> u32 {
+  let d1: u32 = net_dns_server();
+  let r: u32 = if d1 != (0 as u32) { dns_resolve(my_mac, my_ip, d1, name, name_len) } else { 0 as u32 };
+  if (r != (0 as u32)) || (net_dns_server2() == (0 as u32)) { return r; }
+  return dns_resolve(my_mac, my_ip, net_dns_server2(), name, name_len);
+}
+
+// -- host name ---------------------------------------------------------------
+// letters, digits, '-' inside (RFC 1123 label), 1..32
+fn net_hostname_valid(b: mut ref i64, off: i64, n: i64) -> bool {
+  if (n < 1) || (n > NUP_HOST_MAX) { return false; }
+  let k: i64 = 0;
+  while k < n {
+    let c: u32 = buf_read_byte(b, (off + k) as u32);
+    let alnum: bool = ((c >= (48 as u32)) && (c <= (57 as u32))) || ((c >= (65 as u32)) && (c <= (90 as u32))) || ((c >= (97 as u32)) && (c <= (122 as u32)));
+    let dash_ok: bool = (c == (45 as u32)) && (k > 0) && (k < n - 1);
+    if !(alnum || dash_ok) { return false; }
+    k = k + 1;
+  }
+  return true;
+}
+// the host name into out at off; its length ("dhruvaos" until one is set)
+fn net_hostname_copy(out: mut ref i64, off: i64) -> i64 {
+  let n: i64 = nup2_get(NUP2_HLEN) as i64;
+  if n == 0 {
+    let d: Str = "dhruvaos";
+    let k0: i64 = 0;
+    while k0 < 8 { let _ = buf_write_byte(out, (off + k0) as u32, str_byte_at(d, k0) as u32); k0 = k0 + 1; }
+    return 8;
+  }
+  let k: i64 = 0;
+  while k < n { let _ = buf_write_byte(out, (off + k) as u32, mmio_read_u8(NUP2 + NUP2_HOST + k) as u32); k = k + 1; }
+  return n;
+}
+fn net_hostname_print() -> i64 {
+  let n: i64 = nup2_get(NUP2_HLEN) as i64;
+  if n == 0 { return uart_puts("dhruvaos"); }
+  let k: i64 = 0;
+  while k < n { let _ = uart_putc(mmio_read_u8(NUP2 + NUP2_HOST + k) as i64); k = k + 1; }
+  return 0;
+}
+// DHCP option 12 (host name) in a client message of msg_len bytes at off,
+// whose last byte is the End option: the name goes in its place, End after
+// it. Returns the new length. (Routers list the board under this name.)
+fn dhcp_append_hostname(buf: mut ref i64, off: i64, msg_len: i64) -> i64 {
+  if buf_read_byte(buf, (off + msg_len - 1) as u32) != (255 as u32) { return msg_len; }
+  let p: i64 = off + msg_len - 1;
+  let _ = buf_write_byte(buf, p as u32, 12 as u32);
+  let n: i64 = net_hostname_copy(buf, p + 2);
+  let _ = buf_write_byte(buf, (p + 1) as u32, n as u32);
+  let _ = buf_write_byte(buf, (p + 2 + n) as u32, 255 as u32);
+  return msg_len + 2 + n;
+}
+
+// `hostname [name]` (setting it: CAP_NET_ADMIN; the shell holds the DharaFS mutex)
+fn hostname_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  let _ = net_config_load();
   let a0: i64 = cmd_end + 1;
   if a0 < line_len {
     let a1: i64 = shell_find_space(line_buf, a0, line_len);
-    if shell_word_matches(line_buf, a0, a1, "prefer") != 1 { return uart_puts("usage: net [prefer wifi|wired]\n"); }
+    let n: i64 = a1 - a0;
+    if !net_hostname_valid(line_buf, a0, n) { return uart_puts("hostname: 1..32 letters, digits and '-' (not first or last)\n"); }
+    let v: mut ref i64 = addr_ref(NUP_CFG);
+    let k: i64 = 0;
+    while k < n { let _ = buf_write_byte(v, k as u32, buf_read_byte(line_buf, (a0 + k) as u32)); k = k + 1; }
+    if critical_config_write("hostname", v, n, 0 as u32) != 0 { return uart_puts("hostname: could not write the critical config store\n"); }
+    k = 0;
+    while k < n { let _ = mmio_write_u8(NUP2 + NUP2_HOST + k, buf_read_byte(line_buf, (a0 + k) as u32) as u8); k = k + 1; }
+    let _ = nup2_set(NUP2_HLEN, n as u32);
+    let _ = netlog_begin(2);
+    let _ = uart_puts("host name set to ");
+    let _ = net_hostname_print();
+    let _ = uart_puts(" (sent to the router with the next DHCP request)");
+    let _ = netlog_end(2);
+    return 0;
+  }
+  let _ = net_hostname_print();
+  return uart_puts("\n");
+}
+
+// `net` / `net prefer [wifi|wired]` / `net dns [auto | <ip> [<ip>]]`
+fn net_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  let _ = net_config_load();                                     // the shell holds the DharaFS mutex
+  let a0: i64 = cmd_end + 1;
+  if a0 < line_len {
+    let a1: i64 = shell_find_space(line_buf, a0, line_len);
+    let is_pref: bool = shell_word_matches(line_buf, a0, a1, "prefer") == 1;
+    let is_dns: bool = shell_word_matches(line_buf, a0, a1, "dns") == 1;
+    if !(is_pref || is_dns) { return uart_puts("usage: net [prefer wifi|wired] [dns auto|<ip> [<ip>]]\n"); }
     let b0: i64 = a1 + 1;
-    if b0 < line_len {
+    if is_dns && (b0 < line_len) {
+      let b1: i64 = shell_find_space(line_buf, b0, line_len);
+      let d1: u32 = 0 as u32;
+      let d2: u32 = 0 as u32;
+      if shell_word_matches(line_buf, b0, b1, "auto") != 1 {
+        let p1: i64 = ip_parse_dotted_quad(line_buf, b0, b1);
+        if (p1 <= 0) { return uart_puts("usage: net dns auto | <ip> [<ip>]\n"); }
+        d1 = p1 as u32;
+        if b1 < line_len {
+          let c1: i64 = shell_find_space(line_buf, b1 + 1, line_len);
+          let p2: i64 = ip_parse_dotted_quad(line_buf, b1 + 1, c1);
+          if p2 <= 0 { return uart_puts("usage: net dns auto | <ip> [<ip>]\n"); }
+          d2 = p2 as u32;
+        }
+      }
+      let v: mut ref i64 = addr_ref(NUP_CFG);
+      let _ = buf_write_u32_be(v, 0, d1);
+      let _ = buf_write_u32_be(v, 4, d2);
+      if critical_config_write("net_dns", v, 8, 0 as u32) != 0 { return uart_puts("net dns: could not write the critical config store\n"); }
+      let _ = nup2_set(NUP2_DNS1, d1);
+      let _ = nup2_set(NUP2_DNS2, d2);
+      let _ = netlog_begin(2);
+      if d1 == (0 as u32) {
+        let _ = uart_puts("DNS servers: from DHCP (");
+        let _ = uart_put_ip(dhcp_state_get_dns_server());
+        let _ = uart_puts(")");
+      } else {
+        let _ = uart_puts("DNS servers set: ");
+        let _ = uart_put_ip(d1);
+        if d2 != (0 as u32) { let _ = uart_puts(", "); let _ = uart_put_ip(d2); }
+      }
+      let _ = netlog_end(2);
+    }
+    if is_pref && (b0 < line_len) {
       let b1: i64 = shell_find_space(line_buf, b0, line_len);
       let wi: bool = shell_word_matches(line_buf, b0, b1, "wifi") == 1;
       let wd: bool = shell_word_matches(line_buf, b0, b1, "wired") == 1;
@@ -176,17 +406,27 @@ fn net_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
         return uart_puts("net prefer: could not write the critical config store\n");
       }
       let _ = nup_set(NUP_PREF, if wd { 1 as u32 } else { 0 as u32 });
-      let _ = nup_set(NUP_LOADED, 1 as u32);
       if wd { let _ = nup_set(NUP_EDGE, 1 as u32); }
+      let _ = netlog_begin(2);
+      let _ = uart_puts(if wd { "preference: wired port (WiFi as fallback)" } else { "preference: WiFi (wired port as fallback)" });
+      let _ = netlog_end(2);
     }
   }
-  let _ = net_prefer_load();                                     // the shell holds the DharaFS mutex
-  let _ = uart_puts(if net_prefer_wired() { "net: prefer wired" } else { "net: prefer wifi" });
+  let _ = uart_puts("net: ");
+  let _ = net_hostname_print();
+  let _ = uart_puts(if net_prefer_wired() { ", prefer wired" } else { ", prefer wifi" });
   let k2: u32 = net_uplink_kind();
-  let _ = uart_puts(if k2 == (3 as u32) { "; traffic on the access point" } else { if k2 == (2 as u32) { "; traffic on WiFi" } else { if k2 == (1 as u32) { "; traffic on the wired port" } else { "; no network" } } });
+  let _ = uart_puts("; traffic on ");
+  let _ = uart_puts(net_kind_name(k2));
   let _ = uart_puts(" (");
   let _ = uart_put_ip(dhcp_state_get_leased_ip());
   let _ = uart_puts(")\n");
+  let _ = uart_puts("net: ");
+  let _ = net_inet_print();
+  let _ = uart_puts("\nnet: DNS ");
+  let _ = uart_put_ip(net_dns_server());
+  if net_dns_server2() != (0 as u32) { let _ = uart_puts(", "); let _ = uart_put_ip(net_dns_server2()); }
+  let _ = uart_puts(if nup2_get(NUP2_DNS1) != (0 as u32) { " (set with `net dns`)\n" } else { " (from DHCP)\n" });
   if usbnet_present() == (1 as u32) {
     if net_wired_link_up() {
       let _ = uart_puts("net: wired link up, ");

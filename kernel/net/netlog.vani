@@ -1,0 +1,100 @@
+// net/netlog.vani -- the network log (2026-12-22)
+//
+// One line per change of the board's network state, so a user can see
+// afterwards what the connection did: which network carried the traffic,
+// leases got and lost, the wired link, whether the internet answered (or
+// only the local network), DNS settings, kernel trial boots. Kept in RAM
+// (the last NL_SLOTS lines, `netlog`) and saved by task_e to the rotating
+// DharaFS log /logs/netlog-NNNN.log (4 KB per file, 3 older files kept).
+//
+// A line is written with the ordinary console printers between
+// netlog_begin(slot) and netlog_end(slot); it is also printed to the
+// console. `slot` is the writer's line buffer: 0 task_e (net/uplink.vani,
+// services/update.vani), 1 the NTP client, 2 shell commands -- so two
+// writers never share one.
+
+const NL_SLOTS: u32 = 16;
+const NL_LINE: i64 = 192;                 // +0 length, +4 text + newline
+const NL_TEXT_MAX: u32 = 186;
+static NL_HDR: [u8; 16];                  // +0 written (seq), +4 saved (seq), +8 lines not saved (ring overrun)
+static NL_RING: [u8; 3072];               // NL_SLOTS x NL_LINE
+static NL_BUF: [u8; 576];                 // 3 writer slots x NL_LINE
+static NL_NAME: [u8; 8];
+const NL_MAXSIZE: i64 = 4096;
+const NL_BACKUPS: i64 = 3;
+
+fn netlog_begin(slot: i64) -> i64 {
+  let _ = uart_capture_begin(addr_ref(NL_BUF + slot * NL_LINE), NL_TEXT_MAX);
+  let _ = clock_print_stamp();
+  return uart_puts(" ");
+}
+
+fn netlog_end(slot: i64) -> i64 {
+  let n0: i64 = uart_capture_end();
+  let n: i64 = if n0 > (NL_TEXT_MAX as i64) { NL_TEXT_MAX as i64 } else { n0 };
+  let src: i64 = NL_BUF + slot * NL_LINE;
+  let tok: u32 = dhruva_crit_enter();
+  let w: u32 = mmio_read_u32(NL_HDR);
+  if wrapping_sub(w, mmio_read_u32(NL_HDR + 4)) >= NL_SLOTS {
+    // the oldest unsaved line is overwritten (the RAM view keeps the newest)
+    let _ = mmio_write_u32(NL_HDR + 4, wrapping_add(mmio_read_u32(NL_HDR + 4), 1 as u32));
+    let _ = mmio_write_u32(NL_HDR + 8, wrapping_add(mmio_read_u32(NL_HDR + 8), 1 as u32));
+  }
+  let e: i64 = NL_RING + ((w % NL_SLOTS) as i64) * NL_LINE;
+  let k: i64 = 0;
+  while k < n { let _ = mmio_write_u8(e + 4 + k, mmio_read_u8(src + k)); k = k + 1; }
+  let _ = mmio_write_u8(e + 4 + n, 10 as u8);
+  let _ = mmio_write_u32(e, (n + 1) as u32);
+  let _ = mmio_write_u32(NL_HDR, wrapping_add(w, 1 as u32));
+  let _ = dhruva_crit_exit(tok);
+  // and on the console (or the SSH session that ran the command)
+  let _ = uart_puts("netlog: ");
+  k = 0;
+  while k < n { let _ = uart_putc(mmio_read_u8(src + k) as i64); k = k + 1; }
+  return uart_puts("\n");
+}
+
+// task_e, FS lock held: save the lines not saved yet
+fn netlog_drain() -> i64 {
+  if dharafs_recovery_active_get() != (0 as u32) { return 0; }
+  let nb: mut ref i64 = addr_ref(NL_NAME);
+  let _ = buf_write_byte(nb, 0 as u32, 110 as u32);   // "netlog"
+  let _ = buf_write_byte(nb, 1 as u32, 101 as u32);
+  let _ = buf_write_byte(nb, 2 as u32, 116 as u32);
+  let _ = buf_write_byte(nb, 3 as u32, 108 as u32);
+  let _ = buf_write_byte(nb, 4 as u32, 111 as u32);
+  let _ = buf_write_byte(nb, 5 as u32, 103 as u32);
+  let done: u32 = 0 as u32;
+  while (mmio_read_u32(NL_HDR + 4) != mmio_read_u32(NL_HDR)) && (done < NL_SLOTS) {
+    let r: u32 = mmio_read_u32(NL_HDR + 4);
+    let e: i64 = NL_RING + ((r % NL_SLOTS) as i64) * NL_LINE;
+    let _ = mmio_write_u32(NL_HDR + 4, wrapping_add(r, 1 as u32));   // a line the card refuses is not retried forever
+    let _ = dharafs_log_append_raw(nb, 6, addr_ref(e + 4), mmio_read_u32(e) as i64, 0 as u32, 0 as u32, dharafs_default_mode(), NL_MAXSIZE, NL_BACKUPS);
+    done = done + (1 as u32);
+  }
+  return done as i64;
+}
+
+// `netlog`: the lines in RAM, oldest first
+fn netlog_print() -> i64 {
+  let w: u32 = mmio_read_u32(NL_HDR);
+  let first: u32 = if w > NL_SLOTS { w - NL_SLOTS } else { 0 as u32 };
+  let s: u32 = first;
+  while s != w {
+    let e: i64 = NL_RING + ((s % NL_SLOTS) as i64) * NL_LINE;
+    let n: i64 = mmio_read_u32(e) as i64;
+    let k: i64 = 0;
+    while k < n { let _ = uart_putc(mmio_read_u8(e + 4 + k) as i64); k = k + 1; }
+    s = wrapping_add(s, 1 as u32);
+  }
+  if w == (0 as u32) { let _ = uart_puts("netlog: nothing yet\n"); }
+  let _ = uart_puts("netlog: the last ");
+  let _ = uart_put_i64(NL_SLOTS as i64);
+  let _ = uart_puts(" lines; all of them in /logs/netlog-*.log (rotating, 4 KB x 4)");
+  if mmio_read_u32(NL_HDR + 8) != (0 as u32) {
+    let _ = uart_puts("; ");
+    let _ = uart_put_i64(mmio_read_u32(NL_HDR + 8) as i64);
+    let _ = uart_puts(" not saved (the card was busy)");
+  }
+  return uart_puts("\n");
+}

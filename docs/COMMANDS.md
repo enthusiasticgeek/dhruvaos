@@ -131,7 +131,7 @@ the running kernel can always be replaced over UART or the network.
 | `kernelslot status` / `version` | Active slot, each slot's version and signature state. |
 | `kernelslot activate <a\|b>` | Boot that slot next. A slot that fails to boot is rolled back. |
 | `kernelslot allowdowngrade` | Allow the next activation to go to an older version. |
-| `kernelslot trialwindow [seconds]` | How long a newly activated kernel has to reach the network (DHCP + router) before the board goes back to the previous slot (default 600, 100..3600; kept). `kernelslot status` shows the trial. |
+| `kernelslot trialwindow [seconds]` | How long a newly activated kernel has to reach the network (DHCP + router) before the board goes back to the previous slot (default and maximum 600, at least 100; kept). `kernelslot status` and `netlog` show the trial. |
 | `kernelupload net [port]` | Receive a signed kernel over TLS (default port 4433) into the inactive slot. Dropped connections resume. Use `test/kernel_upload_net.py` on the PC. |
 | `kernelupload netresume [on\|off]` | Resume support for `kernelupload net` (default on). |
 | `kernelupload net [port] [reboot]` (over SSH) | The same from an SSH session, for a board with no console (root + CAP_UPDATE): the session ends, the board waits for the uploader; `reboot` starts the new kernel once it is verified and activated. `test/realhw_deploy_ssh.py`. |
@@ -155,8 +155,16 @@ the running kernel can always be replaced over UART or the network.
 | Command | What it does |
 |---|---|
 | `ifconfig` | Interfaces: MAC, IP address, DHCP state. |
-| `net` | Which network carries the board's traffic (WiFi or the Ethernet port), the cable's link and speed, the preference. |
+| `net` | Host name, preference, which network carries the traffic and the address, whether the internet answered (or only the local network), DNS servers, the cable's link, WiFi. |
 | `net prefer wifi\|wired` | Prefer WiFi (default; the cable is the fallback) or the Ethernet port whenever it has a link (WiFi is left and joins again when the cable goes). Kept across reboots. |
+| `net dns auto\|<ip> [<ip>]` | DNS servers: from DHCP (`auto`, default) or the ones given (the second is tried when the first does not answer). Kept across reboots. |
+| `hostname [name]` | The board's name (default `dhruvaos`; letters, digits, `-`): sent to the router with DHCP so it lists the board by name. Kept across reboots. |
+| `netlog` | The network log: every change of the connection (network used, address, router, DNS, wired link, internet reachable or local network only, kernel trial boots). The last 16 lines; all of them in `/logs/netlog-*.log` (rotating, 4 KB x 4). |
+| `mqtt pub <broker-ip>[:port] plain\|tls\|mtls <topic> <message>` | Publish (QoS 1) to an MQTT broker: plain TCP (1883), TLS 1.3 with the broker's certificate checked against the trusted CA, or mutual TLS with the board's certificate (8883). Console only (takes the network). |
+| `mqtt sub <broker-ip>[:port] plain\|tls\|mtls <topic> [seconds]` | Subscribe and print each message (`mqtt: <topic> <payload>`) for the given time (default 30 s). |
+| `mqtt ca <64-hex>` | The CA public key a TLS broker's certificate must be signed by (`test/tls_pki.py ca-pubkey`). Kept. |
+| `ipc` / `ipc selftest` | Message queues and event groups in use (depth, receiver, sent/received, full, timeouts); the self-test runs a producer task against the shell. |
+| `app` / `app start templog [s]` / `app start jitter` / `app bootcount` | The example applications of the tutorial "Your own tasks" (not in product builds). |
 | `netstat` | ARP cache and TCP connections. |
 | `ping <a.b.c.d>` | ICMP echo. |
 | `nslookup <hostname> [server_ip]` | DNS lookup. |

@@ -26,6 +26,21 @@
 - `seclog` records logins, refusals and updates; `incident` summarises what
   changed or was refused.
 
+## The device key
+
+Secrets (passwords, WiFi credentials, SSH keys) are sealed with a key burned
+once into the chip's one-time-programmable memory from your PC
+(`test/devkey_provision.py`). `devkey status` says whether the board has it;
+`devkey migrate` re-seals secrets stored before the key existed. Burning is
+permanent -- keep the PC-side copy of the secret safe and private.
+
+## Memory protection
+
+On by default: `memprot` (kernel memory), `pagetables` (a page table per
+task from the next boot), guard pages under every task stack. A task that
+touches memory it may not use is stopped and logged; the rest of the system
+keeps running. Turning these off is for diagnosis only.
+
 ## Audits
 
 `docs/SECURITY_AUDIT.md` lists the published attacks checked against each

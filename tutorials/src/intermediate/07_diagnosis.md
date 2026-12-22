@@ -52,6 +52,37 @@ $ netstat        # ARP cache and TCP connections
 $ fw status      # the firewall's drop counters
 ```
 
+`net` tells you which network carries the traffic and whether the internet
+answers or only the local network; `netlog` shows every change of the
+connection since boot (and earlier ones in `/logs/netlog-*.log`).
+
+## File system trouble
+
+```text
+$ fsstat               # space, log position, garbage collection
+$ fsrepair             # check and repair (root); run it after an unclean power cut if files look wrong
+$ catchup              # a garbage-collection pass now
+$ sdckpt               # crash checkpoints an earlier failure saved on the card
+```
+
+Right after a boot, writes may be refused for a few seconds ("recovery scan
+still in progress"): the file system is finding the end of its log. Wait and
+retry; nothing was written.
+
+## USB trouble (WiFi dongle, Bluetooth, keyboard)
+
+```text
+$ usbstat              # controller state
+$ usbhubpowercycle     # power the USB hub off and on: every device enumerates again
+$ wificreds            # do the stored WiFi credentials decrypt? (hashes only, never the secret)
+```
+
+## Seeing more at boot
+
+`bootlog verbose` shows the full boot diagnostics on the console (kept
+across reboots; `bootlog quiet` again). `bootdebug on` runs about 90
+early-boot self-tests at the next boots -- slow, for diagnosis only.
+
 ## Latency trouble
 
 ```text

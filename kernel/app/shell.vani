@@ -4249,6 +4249,7 @@ fn shell_sub_is_readonly(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> 
 fn shell_cmd_is(line_buf: mut ref i64, cmd_end: i64, name: Str) -> bool { return shell_word_matches(line_buf, 0, cmd_end, name) == 1; }
 // Test, demo and fault-injection commands (left out of a product build)
 fn shell_cmd_is_test_only(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> bool {
+  if shell_cmd_is(line_buf, cmd_end, "app") { return true; }   // 2026-12-22: the tutorial's examples
   if shell_cmd_is(line_buf, cmd_end, "fault") || shell_cmd_is(line_buf, cmd_end, "demo") || shell_cmd_is(line_buf, cmd_end, "bench")
      || shell_cmd_is(line_buf, cmd_end, "sdmb") || shell_cmd_is(line_buf, cmd_end, "tcpecho") || shell_cmd_is(line_buf, cmd_end, "udpecho")
      || shell_cmd_is(line_buf, cmd_end, "tcprtx") || shell_cmd_is(line_buf, cmd_end, "tlsecho") || shell_cmd_is(line_buf, cmd_end, "httpecho")
@@ -4282,8 +4283,9 @@ fn shell_cmd_required_cap(line_buf: mut ref i64, cmd_end: i64, line_len: i64) ->
      || shell_cmd_is(line_buf, cmd_end, "tcpecho") || shell_cmd_is(line_buf, cmd_end, "tlsecho") || shell_cmd_is(line_buf, cmd_end, "httpecho")
      || shell_cmd_is(line_buf, cmd_end, "mqttecho") || shell_cmd_is(line_buf, cmd_end, "udpecho") || shell_cmd_is(line_buf, cmd_end, "tcprtx")
      || shell_cmd_is(line_buf, cmd_end, "protodemo") { return CAP_NET_ADMIN; }
-  if (shell_cmd_is(line_buf, cmd_end, "fw") || shell_cmd_is(line_buf, cmd_end, "wifi") || shell_cmd_is(line_buf, cmd_end, "ble") || shell_cmd_is(line_buf, cmd_end, "bt") || shell_cmd_is(line_buf, cmd_end, "router") || shell_cmd_is(line_buf, cmd_end, "net")) && (!ro) { return CAP_NET_ADMIN; }
+  if (shell_cmd_is(line_buf, cmd_end, "fw") || shell_cmd_is(line_buf, cmd_end, "wifi") || shell_cmd_is(line_buf, cmd_end, "ble") || shell_cmd_is(line_buf, cmd_end, "bt") || shell_cmd_is(line_buf, cmd_end, "router") || shell_cmd_is(line_buf, cmd_end, "net") || shell_cmd_is(line_buf, cmd_end, "hostname") || shell_cmd_is(line_buf, cmd_end, "mqtt")) && (!ro) { return CAP_NET_ADMIN; }
   if shell_cmd_is(line_buf, cmd_end, "busdemo") { return CAP_GPIO; }   // 2026-12-21: drives header pins
+  if (shell_cmd_is(line_buf, cmd_end, "app") || shell_cmd_is(line_buf, cmd_end, "ipc")) && (cmd_end < line_len) { return CAP_SYS; }   // 2026-12-22: start tasks
   if shell_cmd_is(line_buf, cmd_end, "fsrepair") || shell_cmd_is(line_buf, cmd_end, "chown") || shell_cmd_is(line_buf, cmd_end, "sdcheck") { return CAP_FS_ADMIN; }
   if shell_cmd_is(line_buf, cmd_end, "seclog") || shell_cmd_is(line_buf, cmd_end, "crashlog") || shell_cmd_is(line_buf, cmd_end, "blackbox") || shell_cmd_is(line_buf, cmd_end, "incident") { return CAP_AUDIT; }
   return 0 as u32;
@@ -4328,6 +4330,9 @@ fn shell_cmd_fs_free(line_buf: mut ref i64, ce: i64, line_len: i64) -> bool {
      || (shell_word_matches(line_buf, 0, ce, "protodemo") == 1)   // 2026-12-21: network only
      || (shell_word_matches(line_buf, 0, ce, "busdemo") == 1)     // 2026-12-21: GPIO only
      || (shell_word_matches(line_buf, 0, ce, "router") == 1)      // 2026-12-22: network only
+     || (shell_word_matches(line_buf, 0, ce, "netlog") == 1)      // 2026-12-22: RAM only
+     || (shell_word_matches(line_buf, 0, ce, "ipc") == 1)         // 2026-12-22: RAM only; the self-test waits on a queue
+     || (shell_word_matches(line_buf, 0, ce, "app") == 1)         // 2026-12-22: starts tasks; bootcount takes the DharaFS lock itself
      || (shell_word_matches(line_buf, 0, ce, "pmem") == 1) {   // 2026-12-07: pmem takes the DharaFS mutex itself, refuses lock holders
     // (not `eval`: it borrows DharaFS's shared scratch buffers)
     return mmio_read_u32(SHELL_FS_WIDE) == (0 as u32);
@@ -4840,6 +4845,57 @@ fn shell_lock_retake(dropped: bool) -> i64 {
   }
   return 0;
 }
+// 2026-12-22: /config/startup -- shell commands run once per boot by the
+// shell task, after the DharaFS recovery scan, as root (e.g. `app start
+// templog 60`, `mqtt ...` is not suitable: it holds the network). One
+// command per line, '#' starts a comment, at most 16 lines of 120
+// characters. Only a root-owned file that others cannot write is used.
+static STARTUP: [u8; 8];          // +0 done
+static STARTUP_BUF: [u8; 2048];
+static STARTUP_LINE: [u8; 128];
+static STARTUP_PATH: [u8; 16];
+fn shell_startup_pending() -> bool { return mmio_read_u32(STARTUP) == (0 as u32); }
+fn shell_startup_run() -> i64 {
+  let _ = mmio_write_u32(STARTUP, 1 as u32);
+  let pb: mut ref i64 = addr_ref(STARTUP_PATH);
+  let _ = str_copy_to_buf("/config/startup", pb);
+  let meta: mut ref i64 = dharafs_stat_scratch_get();
+  if dharafs_stat_raw(pb, 15, meta) != 0 { return 0; }        // no start-up file
+  let uid: u32 = buf_read_u32(meta, 0 as u32);
+  let mode: u32 = buf_read_u32(meta, 8 as u32);
+  if (uid != (0 as u32)) || ((mode & (0x12 as u32)) != (0 as u32)) {
+    return uart_puts("startup: /config/startup ignored -- it must belong to root and not be writable by others\n");
+  }
+  let b: mut ref i64 = addr_ref(STARTUP_BUF);
+  let n: i64 = dharafs_read_cap("/config/startup", b, 2048);
+  if n <= 0 { return 0; }
+  let raised: bool = cred_su_push(0 as u32, 0 as u32) == 0;
+  let lb: mut ref i64 = addr_ref(STARTUP_LINE);
+  let p: i64 = 0;
+  let lines: i64 = 0;
+  while (p < n) && (lines < 16) {
+    let e: i64 = p;
+    while (e < n) && (buf_read_byte(b, e as u32) != (10 as u32)) { e = e + 1; }
+    let l0: i64 = p;
+    while (l0 < e) && (buf_read_byte(b, l0 as u32) == (32 as u32)) { l0 = l0 + 1; }
+    let l1: i64 = e;
+    while (l1 > l0) && ((buf_read_byte(b, (l1 - 1) as u32) == (32 as u32)) || (buf_read_byte(b, (l1 - 1) as u32) == (13 as u32))) { l1 = l1 - 1; }
+    if (l1 > l0) && (buf_read_byte(b, l0 as u32) != (35 as u32)) && ((l1 - l0) <= 120) {
+      let k: i64 = 0;
+      while k < (l1 - l0) { let _ = buf_write_byte(lb, k as u32, buf_read_byte(b, (l0 + k) as u32)); k = k + 1; }
+      let _ = uart_puts("startup: ");
+      k = 0;
+      while k < (l1 - l0) { let _ = uart_putc(buf_read_byte(lb, k as u32) as i64); k = k + 1; }
+      let _ = uart_puts("\n");
+      let _ = shell_exec_line(lb, l1 - l0);
+      lines = lines + 1;
+    }
+    p = e + 1;
+  }
+  if raised { let _ = cred_su_exit(); }
+  return 0;
+}
+
 // `reboot`, also called by the kernel itself (2026-12-22: the network
 // kernel update's automatic reboot, a trial kernel's revert). Safe with the
 // DharaFS mutex and priority ceiling 2 already held (sshd runs `reboot`
@@ -5050,6 +5106,22 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
   }
   if shell_cmd_is(line_buf, cmd_end, "net") {         // 2026-12-22: net/uplink.vani
     return net_cmd(line_buf, cmd_end, line_len);
+  }
+  if shell_cmd_is(line_buf, cmd_end, "hostname") {    // 2026-12-22: net/uplink.vani
+    return hostname_cmd(line_buf, cmd_end, line_len);
+  }
+  if shell_cmd_is(line_buf, cmd_end, "netlog") {      // 2026-12-22: net/netlog.vani
+    return netlog_print();
+  }
+  if shell_cmd_is(line_buf, cmd_end, "app") {         // 2026-12-22: app/examples.vani
+    return app_cmd(line_buf, cmd_end, line_len);
+  }
+  if shell_cmd_is(line_buf, cmd_end, "ipc") {         // 2026-12-22: core/msgq.vani
+    return ipc_cmd(line_buf, cmd_end, line_len);
+  }
+  if shell_cmd_is(line_buf, cmd_end, "mqtt") {        // 2026-12-22: net/mqttc.vani
+    if CONFIG_TLS == 0 { return shell_feature_off("mqtt", "CONFIG_TLS"); }
+    return mqtt_cmd(line_buf, cmd_end, line_len);
   }
   if shell_cmd_is(line_buf, cmd_end, "router") {      // 2026-12-22: net/router.vani
     return router_cmd(line_buf, cmd_end, line_len);
@@ -5494,6 +5566,7 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
       let _ = keccak_self_test();
       let _ = mlkem_self_test();
       let _ = mlkem768_self_test();
+      let _ = uart_puts(if mlkem768_roundtrip_self_test() == 1 { "ML-KEM-768 keygen/encaps/decaps round trip (PASS)\n" } else { "ML-KEM-768 keygen/encaps/decaps round trip (FAIL)\n" });
       let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
       return 0;
     }
@@ -6671,7 +6744,7 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
       // rather than guessing at a server.
       let hostname_buf: mut ref i64 = shell_hostname_scratch_get();
       let _ = shell_copy_range(line_buf, ip_start, ip_end, hostname_buf);
-      let dns_server_ip: u32 = dhcp_state_get_dns_server();
+      let dns_server_ip: u32 = net_dns_server();   // 2026-12-22: `net dns` servers first (net/uplink.vani)
       // Phase-scoped lock (see this command's own entry-point comment
       // above): dns_resolve's own poll loop calls netif_recv_frame
       // directly, needing the SAME DWC2-channel-0 mutual exclusion
@@ -6682,7 +6755,7 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
       // so an unrelated kernelupload SD write is never blocked by
       // however long this phase takes.
       // 2026-12-06: dns_resolve takes USB_HC_MUTEX_ID per step itself
-      let resolved_ip: u32 = dns_resolve(my_mac, my_ip, dns_server_ip, hostname_buf, ip_len);
+      let resolved_ip: u32 = if dns_server_ip == (0 as u32) { 0 as u32 } else { net_dns_resolve(my_mac, my_ip, hostname_buf, ip_len) };
       if resolved_ip == (0 as u32) {
         let _ = uart_puts("ping: invalid IP address or could not resolve hostname\n");
         return 0;
@@ -6843,7 +6916,7 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
       }
     }
     if dns_server_ip == (0 as u32) {
-      dns_server_ip = dhcp_state_get_dns_server();
+      dns_server_ip = net_dns_server();
     }
     let hostname_buf: mut ref i64 = shell_hostname_scratch_get();
     let _ = shell_copy_range(line_buf, host_start, host_end, hostname_buf);
@@ -6913,7 +6986,7 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
     let _ = uart_puts(" router=");
     let _ = uart_put_ip(dhcp_router());
     let _ = uart_puts(" dns=");
-    let _ = uart_put_ip(dhcp_state_get_dns_server());
+    let _ = uart_put_ip(net_dns_server());
     let _ = uart_puts(" ntp=");
     let _ = uart_put_ip(dhcp_ntp_server());
     let _ = uart_puts("\n");
@@ -8687,8 +8760,10 @@ fn shell_dispatch_tlsd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i6
     let pl: i64 = str_len_bytes(pth);
     let pi: i64 = 0;
     while pi < pl { let _ = buf_write_byte(pathb, pi as u32, str_byte_at(pth, pi) as u32); pi = pi + 1; }
-    if dharafs_append_raw(pathb, pl, tlsd_p(TLSD_CERT_OFF), cur2, 0 as u32, 0 as u32, 0x1a4 as u32) < 0 {
-      let _ = uart_puts("tlsd: failed to write /config/tlsd.crt\n");
+    // 2026-12-22: append_raw reports a refusal as 1 (never < 0): checked
+    // `< 0` here, a refused write (recovery scan running) said "saved"
+    if dharafs_append_raw(pathb, pl, tlsd_p(TLSD_CERT_OFF), cur2, 0 as u32, 0 as u32, 0x1a4 as u32) != 0 {
+      let _ = uart_puts(if dharafs_recovery_active_get() == (1 as u32) { "tlsd: not saved -- the file system is still scanning after boot; run certbegin..certend again in a moment\n" } else { "tlsd: failed to write /config/tlsd.crt\n" });
       return 0;
     }
     let _ = uart_puts("ok, certificate saved (");

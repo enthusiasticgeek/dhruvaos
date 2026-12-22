@@ -15,6 +15,8 @@ Usage:
   python3 test/tls_pki.py init                       # CA + client key/cert (once)
   python3 test/tls_pki.py board <64-hex board pubkey> # issue board cert, print provisioning lines
   python3 test/tls_pki.py client-pubkey              # hex for `tlsd client`
+  python3 test/tls_pki.py ca-pubkey                  # hex for the board's `mqtt ca` (it checks brokers with it)
+  python3 test/tls_pki.py server <name>              # a broker key + certificate (server_<name>_key/cert.pem)
 """
 import argparse
 import datetime
@@ -55,7 +57,7 @@ def raw_pub(k):
     return k.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
 
 
-def issue(subject_cn, pub, ca_key, ca_cert, is_ca=False):
+def issue(subject_cn, pub, ca_key, ca_cert, is_ca=False, san=None):
     b = (x509.CertificateBuilder()
          .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, subject_cn)]))
          .issuer_name(ca_cert.subject if ca_cert else x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, subject_cn)]))
@@ -67,12 +69,19 @@ def issue(subject_cn, pub, ca_key, ca_cert, is_ca=False):
          .add_extension(x509.KeyUsage(digital_signature=not is_ca, content_commitment=False, key_encipherment=False,
                                       data_encipherment=False, key_agreement=False, key_cert_sign=is_ca,
                                       crl_sign=is_ca, encipher_only=False, decipher_only=False), critical=True))
+    if san:   # 2026-12-22: clients match the name they connect to against this
+        import ipaddress
+        try:
+            gn = x509.IPAddress(ipaddress.ip_address(san))
+        except ValueError:
+            gn = x509.DNSName(san)
+        b = b.add_extension(x509.SubjectAlternativeName([gn]), critical=False)
     return b.sign(ca_key, None)   # Ed25519: algorithm must be None
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["init", "board", "client-pubkey"])
+    ap.add_argument("cmd", choices=["init", "board", "client-pubkey", "ca-pubkey", "server"])
     ap.add_argument("arg", nargs="?")
     ap.add_argument("--dir", default=DEFAULT_DIR)
     a = ap.parse_args()
@@ -94,6 +103,25 @@ def main():
         return 0
     if a.cmd == "client-pubkey":
         print(raw_pub(load_private(p(d, "client_key.pem")).public_key()).hex())
+        return 0
+    if a.cmd == "ca-pubkey":
+        ca_cert = x509.load_pem_x509_certificate(open(p(d, "ca_cert.pem"), "rb").read())
+        print(raw_pub(ca_cert.public_key()).hex())
+        return 0
+    if a.cmd == "server":
+        # 2026-12-22: a TLS server the board connects to (an MQTT broker):
+        # Ed25519 key + certificate from this CA (the board's `mqtt ca` key)
+        name = a.arg or "broker"
+        if not all(c.isalnum() or c in "-." for c in name):
+            sys.exit("server name: letters, digits, '-' and '.'")
+        ca_key = load_private(p(d, "ca_key.pem"))
+        ca_cert = x509.load_pem_x509_certificate(open(p(d, "ca_cert.pem"), "rb").read())
+        sk = Ed25519PrivateKey.generate()
+        cert = issue(name, sk.public_key(), ca_key, ca_cert, san=name)
+        write_private(p(d, f"server_{name}_key.pem"), sk)
+        open(p(d, f"server_{name}_cert.pem"), "wb").write(cert.public_bytes(serialization.Encoding.PEM))
+        print(p(d, f"server_{name}_cert.pem"))
+        print(p(d, f"server_{name}_key.pem"))
         return 0
     # board
     if not a.arg or len(a.arg) != 64:

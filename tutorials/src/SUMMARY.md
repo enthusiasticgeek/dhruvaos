@@ -24,6 +24,7 @@
 - [Sound out of the headphone jack](intermediate/04b_audio.md)
 - [Bluetooth: keyboard, phone setup, audio](intermediate/05_bluetooth.md)
 - [The board as a WiFi access point](intermediate/06_access_point.md)
+- [MQTT: publish and subscribe with a broker](intermediate/08_mqtt.md)
 - [When something goes wrong: diagnosis](intermediate/07_diagnosis.md)
 
 # Advanced
@@ -34,6 +35,7 @@
 - [Adding a shell command](advanced/04_add_command.md)
 - [Testing: QEMU suite, soak, real-hardware gate](advanced/05_testing.md)
 - [Your own commands and protocols](advanced/06_commands_protocols.md)
+- [Your own tasks: from source to a running RTOS task](advanced/07_tasks.md)
 
 ---
 

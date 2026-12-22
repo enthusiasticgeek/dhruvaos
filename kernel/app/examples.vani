@@ -1,0 +1,253 @@
+// app/examples.vani -- example applications (2026-12-22), the code the
+// tutorial "Your own tasks" walks through. No extra hardware needed.
+//
+//   app                       what is running, with its numbers
+//   app start templog [s]     a sampler task reads the SoC temperature every s
+//                             seconds (default 10) and hands each reading
+//                             through a message queue to a logger task, which
+//                             appends a CSV line to the rotating DharaFS log
+//                             /logs/templog-*.log. A missed sample is counted.
+//   app start jitter          a 100 Hz periodic task measures how late it
+//                             wakes; past a 2 ms budget it raises an event
+//                             flag a supervisor task waits on.
+//   app bootcount             a counter in DharaFS (/data/boots) increased by
+//                             one each time it is run (run it once per boot
+//                             from a start-up script, or by hand)
+// Tasks run for the rest of the boot (DhruvaOS has no task exit): `app
+// start` refuses to start an application twice.
+
+static EX: [u8; 96];
+const EX_T_ON: i64 = 0;        // templog: started
+const EX_T_Q: i64 = 4;         //   queue
+const EX_T_PERIOD: i64 = 8;    //   period (ms)
+const EX_T_SENT: i64 = 12;     //   samples handed to the logger
+const EX_T_DROP: i64 = 16;     //   samples dropped: queue full (the logger fell behind)
+const EX_T_LOGGED: i64 = 20;   //   lines written
+const EX_T_MISSED: i64 = 24;   //   samples the logger waited for in vain
+const EX_T_LAST: i64 = 28;     //   last temperature (m deg C)
+const EX_T_FAIL: i64 = 32;     //   lines the file system refused
+const EX_J_ON: i64 = 40;       // jitter: started
+const EX_J_G: i64 = 44;        //   event group
+const EX_J_N: i64 = 48;        //   periods run
+const EX_J_WORST: i64 = 52;    //   worst lateness (us)
+const EX_J_SUM: i64 = 56;      //   sum of lateness (us, for the average)
+const EX_J_OVER: i64 = 60;     //   periods over budget
+const EX_J_SEEN: i64 = 64;     //   over-budget events the supervisor handled
+static EX_SB: [u8; 16];        // sampler's message
+static EX_RB: [u8; 16];        // logger's message
+static EX_LINE: [u8; 96];
+static EX_NAME: [u8; 8];
+static EX_PATH: [u8; 32];
+static EX_DATA: [u8; 32];
+const EX_JITTER_PERIOD_US: u32 = 10000;
+const EX_JITTER_BUDGET_US: u32 = 2000;
+
+fn ex_get(o: i64) -> u32 { return mmio_read_u32(EX + o); }
+fn ex_set(o: i64, v: u32) -> i64 { return mmio_write_u32(EX + o, v); }
+fn ex_inc(o: i64) -> i64 { return ex_set(o, wrapping_add(ex_get(o), 1 as u32)); }
+
+// ---- templog --------------------------------------------------------------------
+// the sampler: a fixed schedule (absolute deadlines, so it does not drift)
+fn ex_templog_sampler() -> i64 {
+  let q: i64 = ex_get(EX_T_Q) as i64;
+  let period: i64 = ex_get(EX_T_PERIOD) as i64;
+  let sb: mut ref i64 = addr_ref(EX_SB);
+  let seq: u32 = 0 as u32;
+  let next: i64 = uptime_ms();
+  while true {
+    let t: i64 = soc_temp_millic();
+    let _ = ex_set(EX_T_LAST, t as u32);
+    let _ = buf_write_u32_le(sb, 0, seq);
+    let _ = buf_write_u32_le(sb, 4, (uptime_ms() / 1000) as u32);
+    let _ = buf_write_u32_le(sb, 8, t as u32);
+    // never blocks: a full queue means the logger is behind -- count it
+    if msgq_send(q, sb, 12) == MSGQ_OK { let _ = ex_inc(EX_T_SENT); } else { let _ = ex_inc(EX_T_DROP); }
+    seq = seq + (1 as u32);
+    next = next + period;
+    let wait: i64 = next - uptime_ms();
+    if wait > 0 { let _ = task_sleep_ms(wait); } else { next = uptime_ms(); }   // overran: start a fresh schedule
+  }
+  return 0;
+}
+
+// the logger: waits at most two periods; a CSV line per reading
+fn ex_templog_logger() -> i64 {
+  let q: i64 = ex_get(EX_T_Q) as i64;
+  let period: i64 = ex_get(EX_T_PERIOD) as i64;
+  let rb: mut ref i64 = addr_ref(EX_RB);
+  let nb: mut ref i64 = addr_ref(EX_NAME);
+  let _ = str_copy_to_buf("templog", nb);
+  while true {
+    let n: i64 = msgq_recv(q, rb, period * 2 + 500);
+    if n < 0 {
+      let _ = ex_inc(EX_T_MISSED);   // no reading within two periods
+    } else {
+      // "seq,uptime_s,temp_C" -- printed into a buffer with the console printers
+      let line: mut ref i64 = addr_ref(EX_LINE);
+      let _ = uart_capture_begin(line, 90 as u32);
+      let _ = uart_put_i64(buf_read_u32_le(rb, 0) as i64);
+      let _ = uart_puts(",");
+      let _ = uart_put_i64(buf_read_u32_le(rb, 4) as i64);
+      let _ = uart_puts(",");
+      let t: i64 = (buf_read_u32_le(rb, 8) as i32) as i64;
+      if t < 0 { let _ = uart_puts("?"); } else {
+        let _ = uart_put_i64(t / 1000);
+        let _ = uart_puts(".");
+        let f: i64 = t % 1000;
+        if f < 100 { let _ = uart_puts("0"); }
+        if f < 10 { let _ = uart_puts("0"); }
+        let _ = uart_put_i64(f);
+      }
+      let _ = uart_puts("\n");
+      let len: i64 = uart_capture_end();
+      // the file system is shared: hold its lock only for the append
+      let _ = fs_lock();
+      let r: i64 = dharafs_log_append_raw(nb, 7, line, len, 0 as u32, 0 as u32, dharafs_default_mode(), 4096, 3);
+      let _ = fs_unlock();
+      if r == 0 { let _ = ex_inc(EX_T_LOGGED); } else { let _ = ex_inc(EX_T_FAIL); }
+    }
+  }
+  return 0;
+}
+
+fn ex_templog_start(period_s: i64) -> i64 {
+  if ex_get(EX_T_ON) == (1 as u32) { return uart_puts("app: templog is already running\n"); }
+  let q: i64 = msgq_create(8 as u32, 12 as u32);
+  if q < 0 { return uart_puts("app: no free message queue\n"); }
+  let _ = ex_set(EX_T_Q, q as u32);
+  let _ = ex_set(EX_T_PERIOD, (period_s * 1000) as u32);
+  // the logger first (it must own the queue before samples arrive), at a
+  // lower priority than the sampler: sampling stays on time when the card is slow
+  let lt: u32 = task_spawn_usr(ex_templog_logger, 2048 as u32, 8192 as u32, 3 as u32);
+  let st: u32 = task_spawn_usr(ex_templog_sampler, 2048 as u32, 4096 as u32, 2 as u32);
+  if (lt >= TASK_SLOTS_U) || (st >= TASK_SLOTS_U) { return uart_puts("app: no free task slot\n"); }
+  let _ = ex_set(EX_T_ON, 1 as u32);
+  let _ = uart_puts("app: templog started -- sampler task ");
+  let _ = uart_put_i64(st as i64);
+  let _ = uart_puts(", logger task ");
+  let _ = uart_put_i64(lt as i64);
+  let _ = uart_puts(", queue ");
+  let _ = uart_put_i64(q);
+  let _ = uart_puts(", every ");
+  let _ = uart_put_i64(period_s);
+  return uart_puts(" s -> /logs/templog-*.log\n");
+}
+
+// ---- jitter ---------------------------------------------------------------------
+fn ex_jitter_task() -> i64 {
+  let g: i64 = ex_get(EX_J_G) as i64;
+  let next: u32 = timer_now_us();
+  while true {
+    next = wrapping_add(next, EX_JITTER_PERIOD_US);
+    let ahead: u32 = wrapping_sub(next, timer_now_us());
+    if ahead < (0x80000000 as u32) { let _ = task_sleep_ms(((ahead + (999 as u32)) / (1000 as u32)) as i64); }
+    let late: u32 = wrapping_sub(timer_now_us(), next);
+    let lv: u32 = if late >= (0x80000000 as u32) { 0 as u32 } else { late };   // woke early: on time
+    let _ = ex_inc(EX_J_N);
+    let _ = ex_set(EX_J_SUM, wrapping_add(ex_get(EX_J_SUM), lv));
+    if lv > ex_get(EX_J_WORST) { let _ = ex_set(EX_J_WORST, lv); }
+    if lv > EX_JITTER_BUDGET_US {
+      let _ = ex_inc(EX_J_OVER);
+      let _ = evt_set(g, 1 as u32);   // tell the supervisor; never wait here
+      next = timer_now_us();          // re-anchor: do not try to catch up
+    }
+  }
+  return 0;
+}
+
+fn ex_jitter_supervisor() -> i64 {
+  let g: i64 = ex_get(EX_J_G) as i64;
+  while true {
+    let r: i64 = evt_wait(g, 1 as u32, false, true, 60000);
+    if r > 0 { let _ = ex_inc(EX_J_SEEN); }
+  }
+  return 0;
+}
+
+fn ex_jitter_start() -> i64 {
+  if ex_get(EX_J_ON) == (1 as u32) { return uart_puts("app: jitter is already running\n"); }
+  let g: i64 = evt_create();
+  if g < 0 { return uart_puts("app: no free event group\n"); }
+  let _ = ex_set(EX_J_G, g as u32);
+  let sv: u32 = task_spawn_usr(ex_jitter_supervisor, 2048 as u32, 4096 as u32, 3 as u32);
+  let jt: u32 = task_spawn_usr(ex_jitter_task, 2048 as u32, 4096 as u32, 1 as u32);
+  if (sv >= TASK_SLOTS_U) || (jt >= TASK_SLOTS_U) { return uart_puts("app: no free task slot\n"); }
+  let _ = ex_set(EX_J_ON, 1 as u32);
+  let _ = uart_puts("app: jitter started -- 100 Hz task ");
+  let _ = uart_put_i64(jt as i64);
+  let _ = uart_puts(" (priority 1), supervisor task ");
+  let _ = uart_put_i64(sv as i64);
+  return uart_puts(", budget 2 ms\n");
+}
+
+// ---- bootcount (runs in the shell; takes the DharaFS lock for its read + write) ---
+fn ex_bootcount() -> i64 {
+  let _ = fs_lock();
+  let r: i64 = ex_bootcount_locked();
+  let _ = fs_unlock();
+  return r;
+}
+fn ex_bootcount_locked() -> i64 {
+  let d: mut ref i64 = addr_ref(EX_DATA);
+  let n: i64 = dharafs_read("/data/boots", d);
+  let v: u32 = if n == 4 { buf_read_u32_le(d, 0) } else { 0 as u32 };
+  let _ = buf_write_u32_le(d, 0, v + (1 as u32));
+  let p: mut ref i64 = addr_ref(EX_PATH);
+  let _ = str_copy_to_buf("/data/boots", p);
+  if dharafs_append_raw(p, 11, d, 4, 0 as u32, 0 as u32, 0x1A4 as u32) != 0 {
+    return uart_puts("app: bootcount not saved (file system busy: still scanning after boot?) -- try again\n");
+  }
+  let _ = uart_puts("app: bootcount ");
+  let _ = uart_put_i64((v + (1 as u32)) as i64);
+  return uart_puts(" (kept in /data/boots)\n");
+}
+
+fn ex_status() -> i64 {
+  let _ = uart_puts("app templog: ");
+  if ex_get(EX_T_ON) == (0 as u32) { let _ = uart_puts("not started\n"); } else {
+    let _ = uart_puts("sent ");
+    let _ = uart_put_i64(ex_get(EX_T_SENT) as i64);
+    let _ = uart_puts(", logged ");
+    let _ = uart_put_i64(ex_get(EX_T_LOGGED) as i64);
+    let _ = uart_puts(", dropped ");
+    let _ = uart_put_i64(ex_get(EX_T_DROP) as i64);
+    let _ = uart_puts(", missed ");
+    let _ = uart_put_i64(ex_get(EX_T_MISSED) as i64);
+    let _ = uart_puts(", refused by the file system ");
+    let _ = uart_put_i64(ex_get(EX_T_FAIL) as i64);
+    let t: i64 = (ex_get(EX_T_LAST) as i32) as i64;
+    let _ = uart_puts(", last ");
+    if t < 0 { let _ = uart_puts("?"); } else { let _ = uart_put_i64(t / 1000); let _ = uart_puts("."); let _ = uart_put_i64((t % 1000) / 100); }
+    let _ = uart_puts(" C\n");
+  }
+  let _ = uart_puts("app jitter: ");
+  if ex_get(EX_J_ON) == (0 as u32) { return uart_puts("not started\n"); }
+  let n: u32 = ex_get(EX_J_N);
+  let _ = uart_put_i64(n as i64);
+  let _ = uart_puts(" periods, late avg ");
+  let _ = uart_put_i64(if n > (0 as u32) { (ex_get(EX_J_SUM) / n) as i64 } else { 0 });
+  let _ = uart_puts(" us, worst ");
+  let _ = uart_put_i64(ex_get(EX_J_WORST) as i64);
+  let _ = uart_puts(" us, over budget ");
+  let _ = uart_put_i64(ex_get(EX_J_OVER) as i64);
+  let _ = uart_puts(" (supervisor saw ");
+  let _ = uart_put_i64(ex_get(EX_J_SEEN) as i64);
+  return uart_puts(")\n");
+}
+
+fn app_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  if cmd_end >= line_len { return ex_status(); }
+  let s0: i64 = cmd_end + 1;
+  let e0: i64 = shell_find_space(line_buf, s0, line_len);
+  if shell_word_matches(line_buf, s0, e0, "bootcount") == 1 { return ex_bootcount(); }
+  if (shell_word_matches(line_buf, s0, e0, "start") == 1) && (e0 < line_len) {
+    let s1: i64 = e0 + 1;
+    let e1: i64 = shell_find_space(line_buf, s1, line_len);
+    if shell_word_matches(line_buf, s1, e1, "templog") == 1 {
+      let p: i64 = if e1 < line_len { shell_parse_decimal(line_buf, e1 + 1, shell_find_space(line_buf, e1 + 1, line_len)) } else { 10 };
+      return ex_templog_start(if (p >= 1) && (p <= 3600) { p } else { 10 });
+    }
+    if shell_word_matches(line_buf, s1, e1, "jitter") == 1 { return ex_jitter_start(); }
+  }
+  return uart_puts("usage: app | app start templog [seconds] | app start jitter | app bootcount\n");
+}

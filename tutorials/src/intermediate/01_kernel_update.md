@@ -92,7 +92,7 @@ What keeps the board reachable:
   known-slow link (until the next boot).
 - **The new kernel boots on trial.** It must reach the network -- a DHCP
   lease and an answer from the router -- within the trial window (10 minutes;
-  `kernelslot trialwindow <seconds>` changes it, kept across reboots). If it
+  `kernelslot trialwindow <seconds>` shortens it, 100 to 600, kept across reboots). If it
   does not, the board makes the previous slot active again and reboots into
   it by itself. A kernel that crashes is caught by stage0 (three failed boots
   and it falls back). `kernelslot status` shows the trial:
@@ -106,6 +106,11 @@ boot: trial, network reached -- confirms at 90 s
 
 Ordinary boots (not the first one of a new kernel) keep the plain 90-second
 rule, so a network outage never flips the board between kernels.
+
+The trial is written to the network log (`netlog`): when it started, when
+the network was reached -- and whether that was the internet or only the
+local network (a board on a local network without internet passes its
+trial) -- and the outcome.
 
 ## Update over the serial line
 

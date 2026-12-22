@@ -4255,8 +4255,12 @@ fn mlkem768_encaps(ek: mut ref i64, m: mut ref i64, out_k: mut ref i64, out_c: m
   let _ = mlkem_buf_copy(h, 0, cat, 32, 32);
   let r: mut ref i64 = mlkem_rprime_buf_get();
   let _ = mlkem_g(cat, 64, out_k, r);
+  return mlkem768_pke_encrypt(ek, m, r, out_c);
+}
 
-  // K-PKE.Encrypt(ek, m, r)
+// FIPS 203 Algorithm 14 (K-PKE.Encrypt), k=3. ek 1184, m and r 32 bytes,
+// out_c 1088. (2026-12-22: factored out of mlkem768_encaps for decaps.)
+fn mlkem768_pke_encrypt(ek: mut ref i64, m: mut ref i64, r: mut ref i64, out_c: mut ref i64) -> i64 {
   let rho: mut ref i64 = mlkem_rho_get();
   let _ = mlkem_buf_copy(ek, 384 * MLKEM3_K, rho, 0, 32);
   let i: i64 = 0;
@@ -4336,6 +4340,159 @@ fn mlkem768_encaps(ek: mut ref i64, m: mut ref i64, out_k: mut ref i64, out_c: m
   let _ = mlkem_compress_poly(v, 4, w);
   let _ = mlkem_byte_encode(w, 4, 16 as u32, out_c, 320 * MLKEM3_K);
   return 0;
+}
+
+// ---- ML-KEM-768 key generation and decapsulation (2026-12-22) ------------------
+// For the board as a TLS CLIENT offering X25519MLKEM768 (net/tlsc.vani):
+// the client generates the key pair and decapsulates the server's
+// ciphertext. FIPS 203 Algorithms 13/16 (keygen) and 15/18 (decaps, with
+// the implicit-rejection substitution), k = 3, eta1 = eta2 = 2.
+const MLKEM3_DK_LEN: i64 = 2400;           // dk_pke 1152 || ek 1184 || H(ek) 32 || z 32
+static MLKEM3_TMPB: [u8; 1152];            // z || c (1120) and d || k (33)
+static MLKEM3_EKB: [u8; 1184];
+static MLKEM3_CPB: [u8; 1088];             // the re-encrypted ciphertext
+
+// d, z: 32 random bytes each; out_ek 1184, out_dk 2400
+fn mlkem768_keygen(d: mut ref i64, z: mut ref i64, out_ek: mut ref i64, out_dk: mut ref i64) -> i64 {
+  let tmp: mut ref i64 = addr_ref(MLKEM3_TMPB);
+  let _ = mlkem_buf_copy(d, 0, tmp, 0, 32);
+  let _ = buf_write_byte(tmp, 32 as u32, MLKEM3_K as u32);      // G(d || k)
+  let rho: mut ref i64 = mlkem_rho_get();
+  let sigma: mut ref i64 = mlkem_sigma_get();
+  let _ = mlkem_g(tmp, 33, rho, sigma);
+  let xo: mut ref i64 = mlkem_xof_out_get();
+  let i: i64 = 0;
+  while i < MLKEM3_K {
+    let j: i64 = 0;
+    while j < MLKEM3_K {
+      let _ = mlkem_xof(rho, j as u32, i as u32, xo);           // A[i][j] = SampleNTT(rho||j||i)
+      let _ = mlkem_sample_ntt(xo, mlkem3_p(MLKEM3_A + 3 * i + j));
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  let prf_out: mut ref i64 = mlkem_prf_out_get();
+  let n: i64 = 0;
+  i = 0;
+  while i < MLKEM3_K {                                          // s (in the R slots)
+    let _ = mlkem_prf(2, sigma, n as u32, prf_out);
+    let _ = mlkem_sample_poly_cbd(prf_out, 2, mlkem3_p(MLKEM3_R + i));
+    n = n + 1;
+    i = i + 1;
+  }
+  i = 0;
+  while i < MLKEM3_K {                                          // e (in the E1 slots)
+    let _ = mlkem_prf(2, sigma, n as u32, prf_out);
+    let _ = mlkem_sample_poly_cbd(prf_out, 2, mlkem3_p(MLKEM3_E1 + i));
+    n = n + 1;
+    i = i + 1;
+  }
+  i = 0;
+  while i < MLKEM3_K {
+    let _ = mlkem_ntt(mlkem3_p(MLKEM3_R + i));
+    let _ = mlkem_ntt(mlkem3_p(MLKEM3_E1 + i));
+    i = i + 1;
+  }
+  let acc: mut ref i64 = mlkem3_p(MLKEM3_ACC);
+  let w: mut ref i64 = mlkem3_p(MLKEM3_W);
+  i = 0;
+  while i < MLKEM3_K {                                          // t_i = sum_j A[i][j] s_j + e_i
+    let _ = mlkem_multiply_ntts(mlkem3_p(MLKEM3_A + 3 * i), mlkem3_p(MLKEM3_R + 0), acc);
+    let j: i64 = 1;
+    while j < MLKEM3_K {
+      let _ = mlkem_multiply_ntts(mlkem3_p(MLKEM3_A + 3 * i + j), mlkem3_p(MLKEM3_R + j), w);
+      let _ = mlkem_poly_add(acc, w, acc);
+      j = j + 1;
+    }
+    let _ = mlkem_poly_add(acc, mlkem3_p(MLKEM3_E1 + i), mlkem3_p(MLKEM3_T + i));
+    i = i + 1;
+  }
+  i = 0;
+  while i < MLKEM3_K {
+    let _ = mlkem_byte_encode(mlkem3_p(MLKEM3_T + i), 12, 3329 as u32, out_ek, 384 * i);
+    let _ = mlkem_byte_encode(mlkem3_p(MLKEM3_R + i), 12, 3329 as u32, out_dk, 384 * i);
+    i = i + 1;
+  }
+  let _ = mlkem_buf_copy(rho, 0, out_ek, 384 * MLKEM3_K, 32);
+  let _ = mlkem_buf_copy(out_ek, 0, out_dk, 1152, MLKEM3_EK_LEN);
+  let h: mut ref i64 = mlkem_h_buf_get();
+  let _ = mlkem_h(out_ek, MLKEM3_EK_LEN, h);
+  let _ = mlkem_buf_copy(h, 0, out_dk, 1152 + MLKEM3_EK_LEN, 32);
+  let _ = mlkem_buf_copy(z, 0, out_dk, 1152 + MLKEM3_EK_LEN + 32, 32);
+  return 0;
+}
+
+// dk 2400, c 1088 -> the 32-byte shared secret (J(z||c) if c does not
+// re-encrypt: implicit rejection, never an error the peer could probe)
+fn mlkem768_decaps(dk: mut ref i64, c: mut ref i64, out_k: mut ref i64) -> i64 {
+  let w: mut ref i64 = mlkem3_p(MLKEM3_W);
+  let i: i64 = 0;
+  while i < MLKEM3_K {
+    let _ = mlkem_byte_decode(c, 320 * i, 10, 1024 as u32, w);
+    let _ = mlkem_decompress_poly(w, 10, mlkem3_p(MLKEM3_U + i));
+    let _ = mlkem_byte_decode(dk, 384 * i, 12, 3329 as u32, mlkem3_p(MLKEM3_R + i));   // s_hat
+    let _ = mlkem_ntt(mlkem3_p(MLKEM3_U + i));
+    i = i + 1;
+  }
+  let v: mut ref i64 = mlkem3_p(MLKEM3_V);
+  let _ = mlkem_byte_decode(c, 320 * MLKEM3_K, 4, 16 as u32, w);
+  let _ = mlkem_decompress_poly(w, 4, v);
+  let acc: mut ref i64 = mlkem3_p(MLKEM3_ACC);
+  let _ = mlkem_multiply_ntts(mlkem3_p(MLKEM3_R + 0), mlkem3_p(MLKEM3_U + 0), acc);
+  i = 1;
+  while i < MLKEM3_K {
+    let _ = mlkem_multiply_ntts(mlkem3_p(MLKEM3_R + i), mlkem3_p(MLKEM3_U + i), w);
+    let _ = mlkem_poly_add(acc, w, acc);
+    i = i + 1;
+  }
+  let _ = mlkem_ntt_inv(acc);
+  let wf: mut ref i64 = mlkem3_p(MLKEM3_E2);
+  let _ = mlkem_poly_sub(v, acc, wf);
+  let m_prime: mut ref i64 = mlkem_mprime_buf_get();
+  let _ = mlkem_poly_to_msg(wf, m_prime);
+  // (K', r') = G(m' || h)
+  let cat: mut ref i64 = mlkem_tmp1_get();
+  let _ = mlkem_buf_copy(m_prime, 0, cat, 0, 32);
+  let _ = mlkem_buf_copy(dk, 1152 + MLKEM3_EK_LEN, cat, 32, 32);
+  let k_prime: mut ref i64 = mlkem_kprime_buf_get();
+  let r_prime: mut ref i64 = mlkem_rprime_buf_get();
+  let _ = mlkem_g(cat, 64, k_prime, r_prime);
+  // K_bar = J(z || c)
+  let tmp: mut ref i64 = addr_ref(MLKEM3_TMPB);
+  let _ = mlkem_buf_copy(dk, 1152 + MLKEM3_EK_LEN + 32, tmp, 0, 32);
+  let _ = mlkem_buf_copy(c, 0, tmp, 32, MLKEM3_CT_LEN);
+  let k_bar: mut ref i64 = mlkem_kbar_buf_get();
+  let _ = mlkem_j(tmp, 32 + MLKEM3_CT_LEN, k_bar);
+  // re-encrypt and compare
+  let ekb: mut ref i64 = addr_ref(MLKEM3_EKB);
+  let _ = mlkem_buf_copy(dk, 1152, ekb, 0, MLKEM3_EK_LEN);
+  let cp: mut ref i64 = addr_ref(MLKEM3_CPB);
+  let _ = mlkem768_pke_encrypt(ekb, m_prime, r_prime, cp);
+  let eq: i64 = keccak_bytes_equal(c, cp, MLKEM3_CT_LEN);
+  if eq == 1 { let _ = mlkem_buf_copy(k_prime, 0, out_k, 0, 32); } else { let _ = mlkem_buf_copy(k_bar, 0, out_k, 0, 32); }
+  return 0;
+}
+
+// round trip: keygen -> encaps (the OpenSSL-checked code) -> decaps gives
+// the same secret; a flipped ciphertext bit gives a different one
+static MLKEM3_ST: [u8; 4864];
+fn mlkem768_roundtrip_self_test() -> i64 {
+  let _ = mlkem_init();
+  let d: mut ref i64 = addr_ref(MLKEM3_ST);                    // 0: d, 32: z, 64: m, 96: K1, 128: K2
+  let k: i64 = 0;
+  while k < 96 { let _ = buf_write_byte(d, k as u32, ((k * 37 + 11) & 255) as u32); k = k + 1; }
+  let ek: mut ref i64 = addr_ref(MLKEM3_ST + 160);              // 1184
+  let dk: mut ref i64 = addr_ref(MLKEM3_ST + 1344);             // 2400
+  let ct: mut ref i64 = addr_ref(MLKEM3_ST + 3744);             // 1088 (to 4832)
+  let _ = mlkem768_keygen(addr_ref(MLKEM3_ST), addr_ref(MLKEM3_ST + 32), ek, dk);
+  let ok: i64 = 1;
+  if mlkem768_encaps(ek, addr_ref(MLKEM3_ST + 64), addr_ref(MLKEM3_ST + 96), ct) != 0 { ok = 0; }
+  let _ = mlkem768_decaps(dk, ct, addr_ref(MLKEM3_ST + 128));
+  if keccak_bytes_equal(addr_ref(MLKEM3_ST + 96), addr_ref(MLKEM3_ST + 128), 32) != 1 { ok = 0; }
+  let _ = buf_write_byte(ct, 5 as u32, buf_read_byte(ct, 5 as u32) ^ (1 as u32));
+  let _ = mlkem768_decaps(dk, ct, addr_ref(MLKEM3_ST + 128));
+  if keccak_bytes_equal(addr_ref(MLKEM3_ST + 96), addr_ref(MLKEM3_ST + 128), 32) == 1 { ok = 0; }
+  return ok;
 }
 
 // Known answer: ek = an OpenSSL 3.5 ML-KEM-768 public key, m = 00..1f.

@@ -35,6 +35,9 @@ ok, uid 0
 Alice has no capabilities (`caps=0x00000000`): she can work with her own
 files but cannot reboot, change the network or update the kernel.
 
+`userdel alice` removes the name again; `logout` ends a console session
+(when console login is on, the next user must log in).
+
 ## File permissions
 
 Files carry an owner, a group and a mode. `chmod` takes the mode in
