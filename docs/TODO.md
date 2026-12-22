@@ -69,8 +69,14 @@ network, SSH / TLS / MQTT / NTP.
   one dongle as station + access point on one channel (unproven on the
   RTL8188CU), a serial modem with PPP (needs the mini UART; testable in QEMU
   with pppd on the PC). Expect ~1-2 Mbit/s on the Pi 1B (software CCMP).
-- WiFi setup over Bluetooth: retest with the phone -- refusal now prints which
-  link check failed (a fresh pairing came out legacy, not Secure Connections).
+- WiFi setup over Bluetooth with an Android phone needs a Bluetooth 4.2+ USB
+  dongle (2026-12-21, root-caused on the board): the Galaxy S24 sends a
+  LEGACY pairing request (AuthReq 0x05, SC bit clear) because Android clears
+  SC for peers whose controller is older than 4.2, and the board's dongle is
+  4.0 (LMP 6). Legacy keys can be recovered from a recording, so the setup
+  service rightly refuses them. Hardware item (same as BIAS/BLUFFS below);
+  the WiFi access point is the setup path without one. `ble sc only|any` and
+  the per-pairing log line (peer AuthReq, our choice) came out of this.
 - [x] Security audit of the rest (2026-12-21, d9b7d75): tlsd, MQTT, SCP, USB
       descriptors, DharaFS metadata. Fixed: dstream read its 32-byte manifest
       and 4 KB segments with the 20 KB read (`scp -f <ordinary file>`

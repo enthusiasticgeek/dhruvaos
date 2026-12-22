@@ -14,6 +14,13 @@ SSID and passphrase to the setup service. The board only accepts them over
 a **bonded, encrypted** link, stores them sealed with the device key, and
 joins. If it refuses, the console says which link check failed.
 
+> **Which dongle:** Android phones only use LE Secure Connections with a
+> Bluetooth **4.2 or newer** controller. With an older (4.0) USB dongle the
+> phone pairs the weaker legacy way, and the board refuses to take WiFi
+> credentials over it (`ble: pairing request ... sc 0` on the console). Use
+> a 4.2+ dongle for this, or set up WiFi through the board's own access
+> point instead.
+
 ## The board as a Bluetooth keyboard
 
 ```text
