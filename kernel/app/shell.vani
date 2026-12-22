@@ -2124,6 +2124,13 @@ fn shell_dispatch_kernelupload(line_buf: mut ref i64, cmd_end: i64, line_len: i6
     if (ns < line_len) && (shell_word_matches(line_buf, ns, shell_find_space(line_buf, ns, line_len), "on") == 1) { return kunet_resume_set(true); }
     return uart_puts(if kunet_resume_enabled() { "kernelupload netresume: ON\n" } else { "kernelupload netresume: OFF\n" });
   }
+  if shell_word_matches(line_buf, sub_start, sub_end, "netwindow") == 1 {   // 2026-12-22 (services/update.vani)
+    if sub_end >= line_len { return kunet_window_cmd(0 - 1, 0); }
+    let w0: i64 = sub_end + 1;
+    let w1: i64 = shell_find_space(line_buf, w0, line_len);
+    if w1 >= line_len { return uart_puts("usage: kernelupload netwindow [start_s floor_bytes_per_s]\n"); }
+    return kunet_window_cmd(shell_parse_decimal(line_buf, w0, w1), shell_parse_decimal(line_buf, w1 + 1, shell_find_space(line_buf, w1 + 1, line_len)));
+  }
   if shell_word_matches(line_buf, sub_start, sub_end, "net") == 1 {
     if CONFIG_TLS == 0 {
       return shell_feature_off("kernelupload net", "CONFIG_TLS");
@@ -2723,7 +2730,7 @@ fn shell_dispatch_kernelupload(line_buf: mut ref i64, cmd_end: i64, line_len: i6
 // effect on the next reboot.
 fn shell_dispatch_kernelslot(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   if cmd_end >= line_len {
-    let _ = uart_puts("usage: kernelslot status | version | activate <a|b> | allowdowngrade\n");
+    let _ = uart_puts("usage: kernelslot status | version | activate <a|b> | allowdowngrade | trialwindow [seconds]\n");
     return 0;
   }
   let sub_start: i64 = cmd_end + 1;
@@ -2774,9 +2781,19 @@ fn shell_dispatch_kernelslot(line_buf: mut ref i64, cmd_end: i64, line_len: i64)
     let _ = uart_puts(" len=");
     let _ = uart_put_i64(lookup.slot_b_len as i64);
     let _ = uart_puts("\n");
+    // 2026-12-22: trial boot (services/update.vani)
+    let _ = uart_puts(kernel_slot_trial_line());
     return 0;
   }
 
+  // 2026-12-22: how long a new kernel has to reach the network (services/update.vani)
+  if shell_word_matches(line_buf, sub_start, sub_end, "trialwindow") == 1 {
+    if sub_end < line_len {
+      if dharafs_user_get_uid() != (0 as u32) { return uart_puts("kernelslot: permission denied (root only)\n"); }
+      return ktrial_window_cmd(shell_parse_decimal(line_buf, sub_end + 1, shell_find_space(line_buf, sub_end + 1, line_len)));
+    }
+    return ktrial_window_cmd(0 - 1);
+  }
   if shell_word_matches(line_buf, sub_start, sub_end, "activate") == 1 {
     if dharafs_user_get_uid() != (0 as u32) {
       let _ = uart_puts("kernelslot: permission denied (root only)\n");
@@ -2827,13 +2844,17 @@ fn shell_dispatch_kernelslot(line_buf: mut ref i64, cmd_end: i64, line_len: i64)
       return 0;
     }
     let _ = seclog_event(SEC_SLOT_ACTIVATE, if want_a == 1 { 0 as u32 } else { 1 as u32 }, 0 as u32);
+    // 2026-12-22: another slot than the running one boots on trial (it must
+    // reach the network, else the board comes back here -- services/update.vani)
+    let run_slot: u32 = boot_diag_get_boot_slot_index();
+    if (new_active as u32) != run_slot { let _ = ktrial_mark(new_active as u32, run_slot); } else { let _ = ktrial_clear(); }
     let _ = uart_puts("ok, slot ");
     let _ = uart_puts(if want_a == 1 { "A" } else { "B" });
     let _ = uart_puts(" is now active (lasting choice, takes effect next reboot)\n");
     return 0;
   }
 
-  let _ = uart_puts("usage: kernelslot status | version | activate <a|b> | allowdowngrade\n");
+  let _ = uart_puts("usage: kernelslot status | version | activate <a|b> | allowdowngrade | trialwindow [seconds]\n");
   return 0;
 }
 
@@ -4819,6 +4840,95 @@ fn shell_lock_retake(dropped: bool) -> i64 {
   }
   return 0;
 }
+// `reboot`, also called by the kernel itself (2026-12-22: the network
+// kernel update's automatic reboot, a trial kernel's revert). Safe with the
+// DharaFS mutex and priority ceiling 2 already held (sshd runs `reboot`
+// that way). Does not return on real hardware.
+fn system_reboot() -> i64 {
+  // 2026-11-27: radio power-off FIRST, before the priority ceiling
+  // below -- it takes the DWC2 mutex, and blocking under a ceiling lock
+  // is the known-open ceiling-across-sleep bug: real HW deadlocked
+  // here until the watchdog reset the board ("rebooting..." never
+  // printed; chip left running on 4/6 soak reboots).
+  let _ = wifi_radio_orderly_power_off();
+  // ROOT-CAUSE FIX (2026-10-24, real-HW cross-reboot DharaFS
+  // persistence investigation): this command used to arm the
+  // watchdog with NO guarantee that task_e's own periodic GC/
+  // DharaFS-compact critical section (dhruva_prio_lock(2), wakes
+  // every 20 ticks) wasn't genuinely mid-write at that exact
+  // instant -- a write torn by the hard PM_RSTC reset firing a
+  // fixed 1 tick later. Live-confirmed as the real mechanism: an
+  // immediate read-back of block 1 right after writing it was
+  // byte-perfect every time (checksum match, clean seq), but the
+  // VERY NEXT boot's own recovery scan found that same block
+  // checksum-invalid 100% of the time -- not a write-path bug, a
+  // reboot-timing one. `/config/mode` (GC's own most frequently
+  // rewritten path, "post-compact-1"/"post-compact-2" every 20-tick
+  // wake) is exactly the record most likely to be mid-flight at any
+  // given instant, explaining why recovery NEVER found it. Taking
+  // the SAME ceiling task_e's own critical section already uses
+  // guarantees mutual exclusion the way `shutdown`'s own "no further
+  // writes will occur" guarantee gets for the operator-driven power-
+  // off path above -- if task_e is already inside its critical
+  // section, this blocks here until it genuinely finishes (flushing
+  // the write) before the record below is even read, let alone the
+  // watchdog armed; if task_e wakes AFTER this point, scheduler_
+  // pick_next's own existing ceiling gate keeps it off the CPU until
+  // this command returns (which never releases the lock -- the
+  // reset fires before that would ever matter). maintenance_mode
+  // alone (kernelupload/wifikey's own mechanism) is NOT equivalent
+  // here: it only stops a NEW pass from starting, never waits out
+  // one already in progress, exactly the risk window this closes.
+  let _ = dhruva_prio_lock(2);
+  // Task #308 follow-up ("I need unattended debugging"/"reset
+  // reason"): record that this reset was deliberate BEFORE arming
+  // the watchdog -- watchdog_arm's own first write (PM_WDOG) is
+  // harmless, but its SECOND write (PM_RSTC) resets the real board
+  // immediately once the 1-tick timeout elapses, so this has to
+  // happen first or never. Best-effort: a missing/invalid record
+  // (A/B feature never seeded) doesn't block the reboot itself --
+  // see kernel_slot_mark_boot_good's own identical "don't guess"
+  // reasoning for not forcing a record into existence here either.
+  let reboot_lookup: KernelSlotRecord = kernelslot_lookup();
+  if reboot_lookup.valid == 1 {
+    let reboot_stale: i64 = kernelslot_stale_block(ref reboot_lookup);
+    let reboot_new_rec: KernelSlotRecord = KernelSlotRecord {
+      valid: 1, chosen_block: reboot_lookup.chosen_block,
+      generation: reboot_lookup.generation + 1,
+      active_slot: reboot_lookup.active_slot,
+      preferred_slot: reboot_lookup.preferred_slot,
+      last_reset_reason: 1 as u8,
+      attempt_count: reboot_lookup.attempt_count,
+      bootlimit: reboot_lookup.bootlimit,
+      slot_a_ready: reboot_lookup.slot_a_ready,
+      slot_b_ready: reboot_lookup.slot_b_ready,
+      slot_a_len: reboot_lookup.slot_a_len,
+      slot_b_len: reboot_lookup.slot_b_len,
+      slot_a_sha256: reboot_lookup.slot_a_sha256,
+      slot_b_sha256: reboot_lookup.slot_b_sha256,
+    };
+    let _ = kernelslot_write_record(ref reboot_new_rec, reboot_stale);
+  }
+  // ROOT-CAUSE FIX (2026-10-30, same finding as dharafs_compact's own
+  // matching comment): flush any badblock-bitmap clears a write made
+  // since the last periodic compact pass -- this command already
+  // holds the ceiling lock above, so no concurrent writer can dirty
+  // it again before the reset fires. A no-op if nothing's dirty.
+  // Metadata flush + a fresh clean_shutdown checkpoint (Tier 1: the next
+  // boot skips the recovery scan), under the ceiling lock held above;
+  // clean only if the dirindex snapshot committed. One call since
+  // 2026-12-21 (fs/dharafs.vani dharafs_shutdown, shared with `shutdown`).
+  let _ = dharafs_shutdown();
+  let _ = uart_puts("rebooting...\n");
+  // 2026-11-27: the last <=16 bytes sit in the PL011 FIFO when
+  // uart_puts returns, and watchdog_arm(1) resets within microseconds
+  // -- nothing printed after `reboot` ever reached the host. Wait for
+  // FR.BUSY (bit 3) to clear, bounded at 50 ms.
+  let _ = uart_tx_wait_idle(50000 as u32);
+  let _ = watchdog_arm(1 as u32);
+  return 0;
+}
+
 fn shell_exec_line(line_buf: mut ref i64, line_len: i64) -> i64 {
   let ce: i64 = shell_find_space(line_buf, 0, line_len);
   let drop_fs: bool = if shell_cmd_fs_free(line_buf, ce, line_len) { shell_lock_drop() } else { false };
@@ -5142,88 +5252,7 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
   // requested reboot the way watchdog_init/_kick's own 2-second
   // supervision timeout needs to.
   if shell_word_matches(line_buf, 0, cmd_end, "reboot") == 1 {
-    // 2026-11-27: radio power-off FIRST, before the priority ceiling
-    // below -- it takes the DWC2 mutex, and blocking under a ceiling lock
-    // is the known-open ceiling-across-sleep bug: real HW deadlocked
-    // here until the watchdog reset the board ("rebooting..." never
-    // printed; chip left running on 4/6 soak reboots).
-    let _ = wifi_radio_orderly_power_off();
-    // ROOT-CAUSE FIX (2026-10-24, real-HW cross-reboot DharaFS
-    // persistence investigation): this command used to arm the
-    // watchdog with NO guarantee that task_e's own periodic GC/
-    // DharaFS-compact critical section (dhruva_prio_lock(2), wakes
-    // every 20 ticks) wasn't genuinely mid-write at that exact
-    // instant -- a write torn by the hard PM_RSTC reset firing a
-    // fixed 1 tick later. Live-confirmed as the real mechanism: an
-    // immediate read-back of block 1 right after writing it was
-    // byte-perfect every time (checksum match, clean seq), but the
-    // VERY NEXT boot's own recovery scan found that same block
-    // checksum-invalid 100% of the time -- not a write-path bug, a
-    // reboot-timing one. `/config/mode` (GC's own most frequently
-    // rewritten path, "post-compact-1"/"post-compact-2" every 20-tick
-    // wake) is exactly the record most likely to be mid-flight at any
-    // given instant, explaining why recovery NEVER found it. Taking
-    // the SAME ceiling task_e's own critical section already uses
-    // guarantees mutual exclusion the way `shutdown`'s own "no further
-    // writes will occur" guarantee gets for the operator-driven power-
-    // off path above -- if task_e is already inside its critical
-    // section, this blocks here until it genuinely finishes (flushing
-    // the write) before the record below is even read, let alone the
-    // watchdog armed; if task_e wakes AFTER this point, scheduler_
-    // pick_next's own existing ceiling gate keeps it off the CPU until
-    // this command returns (which never releases the lock -- the
-    // reset fires before that would ever matter). maintenance_mode
-    // alone (kernelupload/wifikey's own mechanism) is NOT equivalent
-    // here: it only stops a NEW pass from starting, never waits out
-    // one already in progress, exactly the risk window this closes.
-    let _ = dhruva_prio_lock(2);
-    // Task #308 follow-up ("I need unattended debugging"/"reset
-    // reason"): record that this reset was deliberate BEFORE arming
-    // the watchdog -- watchdog_arm's own first write (PM_WDOG) is
-    // harmless, but its SECOND write (PM_RSTC) resets the real board
-    // immediately once the 1-tick timeout elapses, so this has to
-    // happen first or never. Best-effort: a missing/invalid record
-    // (A/B feature never seeded) doesn't block the reboot itself --
-    // see kernel_slot_mark_boot_good's own identical "don't guess"
-    // reasoning for not forcing a record into existence here either.
-    let reboot_lookup: KernelSlotRecord = kernelslot_lookup();
-    if reboot_lookup.valid == 1 {
-      let reboot_stale: i64 = kernelslot_stale_block(ref reboot_lookup);
-      let reboot_new_rec: KernelSlotRecord = KernelSlotRecord {
-        valid: 1, chosen_block: reboot_lookup.chosen_block,
-        generation: reboot_lookup.generation + 1,
-        active_slot: reboot_lookup.active_slot,
-        preferred_slot: reboot_lookup.preferred_slot,
-        last_reset_reason: 1 as u8,
-        attempt_count: reboot_lookup.attempt_count,
-        bootlimit: reboot_lookup.bootlimit,
-        slot_a_ready: reboot_lookup.slot_a_ready,
-        slot_b_ready: reboot_lookup.slot_b_ready,
-        slot_a_len: reboot_lookup.slot_a_len,
-        slot_b_len: reboot_lookup.slot_b_len,
-        slot_a_sha256: reboot_lookup.slot_a_sha256,
-        slot_b_sha256: reboot_lookup.slot_b_sha256,
-      };
-      let _ = kernelslot_write_record(ref reboot_new_rec, reboot_stale);
-    }
-    // ROOT-CAUSE FIX (2026-10-30, same finding as dharafs_compact's own
-    // matching comment): flush any badblock-bitmap clears a write made
-    // since the last periodic compact pass -- this command already
-    // holds the ceiling lock above, so no concurrent writer can dirty
-    // it again before the reset fires. A no-op if nothing's dirty.
-    // Metadata flush + a fresh clean_shutdown checkpoint (Tier 1: the next
-    // boot skips the recovery scan), under the ceiling lock held above;
-    // clean only if the dirindex snapshot committed. One call since
-    // 2026-12-21 (fs/dharafs.vani dharafs_shutdown, shared with `shutdown`).
-    let _ = dharafs_shutdown();
-    let _ = uart_puts("rebooting...\n");
-    // 2026-11-27: the last <=16 bytes sit in the PL011 FIFO when
-    // uart_puts returns, and watchdog_arm(1) resets within microseconds
-    // -- nothing printed after `reboot` ever reached the host. Wait for
-    // FR.BUSY (bit 3) to clear, bounded at 50 ms.
-    let _ = uart_tx_wait_idle(50000 as u32);
-    let _ = watchdog_arm(1 as u32);
-    return 0;
+    return system_reboot();
   }
 
   // Task #308 follow-up ("I need unattended debugging"/"reset

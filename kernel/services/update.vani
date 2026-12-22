@@ -1408,6 +1408,68 @@ fn kunet_rs_match(total: i64, target: u32, digest: mut ref i64, digest_off: i64)
   return got;
 }
 
+// 2026-12-22: the upload's time window grows with its progress. It opens
+// at KUNET_WIN_START_MS when the uploader connects (again: each resume) and
+// every byte received adds KUNET_MS_PER_KB per KiB (= a 512 B/s floor), with
+// at most KUNET_WIN_BANK_MS banked ahead. A slow but steady upload over a
+// weak link goes on; a connection trickling bytes cannot hold the board (and
+// its network -- sshd is shut out meanwhile) for long. Past the window the
+// upload stops as a drop does (resumable). KUNET_HARD_MS caps the whole
+// upload, resumes included. 30 s without any byte still ends it sooner.
+// A failed upload never touches the running slot: the target is the
+// inactive one, and it is activated only after the signature and digest
+// check out.
+const KUNET_WIN_START_MS: u32 = 120000;
+const KUNET_MS_PER_KB: u32 = 2000;
+const KUNET_WIN_BANK_MS: u32 = 300000;
+const KUNET_HARD_MS: u32 = 7200000;
+static KUNET_WIN: [u8; 24];    // +0 deadline (ms), +4 upload started (ms), +8 bytes not yet credited, +12 start (ms, 0 = default), +16 ms per KiB (0 = default)
+fn kunet_win_start_ms() -> u32 { let v: u32 = mmio_read_u32(KUNET_WIN + 12); return if v == (0 as u32) { KUNET_WIN_START_MS } else { v }; }
+fn kunet_ms_per_kb() -> u32 { let v: u32 = mmio_read_u32(KUNET_WIN + 16); return if v == (0 as u32) { KUNET_MS_PER_KB } else { v }; }
+// `kernelupload netwindow [start_s floor_bytes_per_s]` (RAM; for a known-slow
+// link, and the tests): the window at connect and the slowest steady rate
+fn kunet_window_cmd(start_s: i64, floor_bps: i64) -> i64 {
+  if start_s >= 0 {
+    if (start_s < 10) || (start_s > 1800) || (floor_bps < 64) || (floor_bps > 1048576) { return uart_puts("kernelupload netwindow: start 10..1800 s, floor 64..1048576 B/s\n"); }
+    let _ = mmio_write_u32(KUNET_WIN + 12, (start_s * 1000) as u32);
+    let _ = mmio_write_u32(KUNET_WIN + 16, ((1024000 / floor_bps) as u32) | (1 as u32));
+  }
+  let _ = uart_puts("kernelupload netwindow: ");
+  let _ = uart_put_i64((kunet_win_start_ms() / (1000 as u32)) as i64);
+  let _ = uart_puts(" s at connect, then at least ");
+  let _ = uart_put_i64((1024000 / (kunet_ms_per_kb() as i64)));
+  let _ = uart_puts(" B/s on average (up to 300 s banked, 2 h per upload)\n");
+  return 0;
+}
+fn kunet_win_open(first: bool) -> i64 {
+  let now: u32 = uptime_ms() as u32;
+  if first { let _ = mmio_write_u32(KUNET_WIN + 4, now); }
+  let _ = mmio_write_u32(KUNET_WIN + 8, 0 as u32);
+  let dl: u32 = mmio_read_u32(KUNET_WIN);
+  let fresh: u32 = wrapping_add(now, kunet_win_start_ms());
+  // never shorter than a fresh start on (re)connect
+  if first || (wrapping_sub(fresh, dl) < (0x80000000 as u32)) { let _ = mmio_write_u32(KUNET_WIN, fresh); }
+  return 0;
+}
+// n bytes arrived: 0 = go on, 1 = the window closed (too slow), 2 = the hard cap
+fn kunet_win_credit(n: i64) -> i64 {
+  let now: u32 = uptime_ms() as u32;
+  if wrapping_sub(now, mmio_read_u32(KUNET_WIN + 4)) >= KUNET_HARD_MS { return 2; }
+  let acc: u32 = mmio_read_u32(KUNET_WIN + 8) + (n as u32);
+  let kb: u32 = acc / (1024 as u32);
+  let _ = mmio_write_u32(KUNET_WIN + 8, acc % (1024 as u32));
+  let dl0: u32 = mmio_read_u32(KUNET_WIN);
+  if wrapping_sub(now, dl0) < (0x80000000 as u32) { return 1; }      // already past it
+  let dl: u32 = wrapping_add(dl0, kb * kunet_ms_per_kb());
+  let cap: u32 = wrapping_add(now, KUNET_WIN_BANK_MS);
+  let _ = mmio_write_u32(KUNET_WIN, if wrapping_sub(dl, cap) < (0x80000000 as u32) { cap } else { dl });
+  return 0;
+}
+fn kunet_win_left_s() -> i64 {
+  let left: u32 = wrapping_sub(mmio_read_u32(KUNET_WIN), uptime_ms() as u32);
+  return if left >= (0x80000000 as u32) { 0 } else { (left / (1000 as u32)) as i64 };
+}
+
 fn kernelupload_net_cmd(line_buf: mut ref i64, port: u32) -> i64 {
   let _ = netif_fg_session_set(1 as u32);
   let r: i64 = kernelupload_net_inner(line_buf, port, 300000000 as u32);
@@ -1470,6 +1532,7 @@ fn kernelupload_net_inner(line_buf: mut ref i64, port: u32, accept_us: u32) -> i
   let _ = uart_puts(if target == (0 as u32) { "A" } else { "B" });
   let _ = uart_puts(")\n");
   if tlsd_accept(my_mac, port, accept_us) != 0 { return 0 - 1; }
+  let _ = kunet_win_open(accept_us > (90000000 as u32));   // first connection (300 s accept) vs a resume (90 s)
   // ---- header ----
   let rec: mut ref i64 = tlsd_p(TLSD_REC_OFF);
   let have: i64 = 0;
@@ -1632,12 +1695,30 @@ fn kernelupload_net_inner(line_buf: mut ref i64, port: u32, accept_us: u32) -> i
     acc_us = wrapping_add(acc_us, wrapping_sub(timer_now_us(), r1));
     received = received + n;
     records = records + 1;
+    let wv: i64 = kunet_win_credit(n);
+    if (wv != 0) && (received < total) {
+      let _ = uart_puts(if wv == 2 { "kernelupload net: the 2 h limit for one upload passed after " } else { "kernelupload net: too slow (under the `kernelupload netwindow` floor for too long) after " });
+      let _ = uart_put_i64(received);
+      let _ = uart_puts(" bytes -- stopping; the running kernel is untouched\n");
+      let _ = kunet_reply(my_mac, if wv == 2 { "FAIL upload took longer than 2 h\n" } else { "FAIL too slow: the time window closed (resume to go on)\n" });
+      let _ = tlsd_close(my_mac);
+      let _ = kunet_pump_set(0 as u32);
+      if (wv == 1) && resumable_peer && kunet_resume_enabled() {
+        let _ = kunet_rs_save(total, target, received, line_buf, 12);
+        return KUNET_RESUMABLE;
+      }
+      let _ = kunet_rs_clear();
+      let _ = kernelupload_active_set(0 as u32);
+      return 0 - 1;
+    }
     if received >= next_report {
       let _ = uart_puts("kernelupload net: ");
       let _ = uart_put_i64(received);
       let _ = uart_puts(" / ");
       let _ = uart_put_i64(total);
-      let _ = uart_puts("\n");
+      let _ = uart_puts(" (window ");
+      let _ = uart_put_i64(kunet_win_left_s());
+      let _ = uart_puts(" s ahead)\n");
       next_report = next_report + 262144;
     }
   }
@@ -2118,25 +2199,219 @@ fn ksvn_raise_to_running() -> i64 {
 // end of boot; task_e polls it and confirms once the system has run
 // multitasking for BOOT_CONFIRM_US without a fatal error (a fatal error
 // halts or resets, so reaching the deadline at all is the health proof).
+//
+// 2026-12-22: TRIAL boots. A board in the field has only its network: a
+// new kernel that runs fine but cannot reach the network would confirm
+// after 90 s and the board would be lost. `kernelslot activate` of another
+// slot (and so every kernel update) marks that slot as on trial
+// ("ku_trial" in the critical config store: trial slot, previous slot).
+// A trial boot confirms only once it has ALSO reached the network (a DHCP
+// lease and an ARP answer from the router, asked for by task_e). If that
+// has not happened within the trial window after boot (10 min by default,
+// `kernelslot trialwindow`), the board activates the previous
+// slot again and reboots. A trial kernel that crashes is covered by
+// stage0's boot limit (3 failed boots -> the other slot). Ordinary boots
+// keep the 90 s rule, so a network outage never flips kernels back and forth.
 const BOOT_CONFIRM_US: u32 = 90000000;
-static BOOT_CONFIRM: [u8; 8];   // +0 armed-at us, +4 state (0 off, 1 armed, 2 confirmed)
+const KTRIAL_DEFAULT_S: u32 = 600;         // 10 min to reach the network
+const KTRIAL_MIN_S: u32 = 100;             // above the 90 s health window
+const KTRIAL_MAX_S: u32 = 3600;
+static KTRIAL_WIN: [u8; 8];     // +0 loaded, +4 window (s); `kernelslot trialwindow`, "ku_trial_s"
+static BOOT_CONFIRM: [u8; 8];   // +0 armed-at us, +4 state (0 off, 1 armed, 2 confirmed, 3 reverting)
+static KTRIAL: [u8; 24];        // +0 loaded, +4 on trial (1), +8 previous slot, +12 network proven (1), +16 last ARP ask (us, |1)
+static KTRIAL_CFG: [u8; 8];
 fn kernel_slot_confirm_arm() -> i64 {
   let _ = mmio_write_u32(BOOT_CONFIRM, timer_now_us());
   return mmio_write_u32(BOOT_CONFIRM + 4, 1 as u32);
 }
 fn kernel_slot_confirm_state() -> u32 { return mmio_read_u32(BOOT_CONFIRM + 4); }
-// call with the FS lock + priority ceiling held (it writes the SD card)
+
+// the trial window in seconds (FS lock held on first use: reads the store)
+fn ktrial_window_s() -> u32 {
+  if mmio_read_u32(KTRIAL_WIN) == (0 as u32) {
+    let _ = mmio_write_u32(KTRIAL_WIN, 1 as u32);
+    let b: mut ref i64 = addr_ref(KTRIAL_CFG);
+    let n: i64 = critical_config_read("ku_trial_s", b);
+    let v: u32 = if n == 4 { buf_read_u32_le(b, 0) } else { KTRIAL_DEFAULT_S };
+    let _ = mmio_write_u32(KTRIAL_WIN + 4, if (v >= KTRIAL_MIN_S) && (v <= KTRIAL_MAX_S) { v } else { KTRIAL_DEFAULT_S });
+  }
+  return mmio_read_u32(KTRIAL_WIN + 4);
+}
+// `kernelslot trialwindow [seconds]` (root; FS lock held by the shell)
+fn ktrial_window_cmd(secs: i64) -> i64 {
+  if secs >= 0 {
+    if (secs < (KTRIAL_MIN_S as i64)) || (secs > (KTRIAL_MAX_S as i64)) { return uart_puts("kernelslot trialwindow: 100..3600 seconds\n"); }
+    let b: mut ref i64 = addr_ref(KTRIAL_CFG);
+    let _ = buf_write_u32_le(b, 0, secs as u32);
+    if critical_config_write("ku_trial_s", b, 4, 0 as u32) != 0 { return uart_puts("kernelslot trialwindow: could not write the critical config store\n"); }
+    let _ = mmio_write_u32(KTRIAL_WIN, 1 as u32);
+    let _ = mmio_write_u32(KTRIAL_WIN + 4, secs as u32);
+  }
+  let _ = uart_puts("kernelslot: a new kernel has ");
+  let _ = uart_put_i64(ktrial_window_s() as i64);
+  return uart_puts(" s after boot to reach the network, else the previous slot comes back\n");
+}
+
+// mark `trial_slot` as on trial, `prev_slot` to go back to (FS lock held)
+fn ktrial_mark(trial_slot: u32, prev_slot: u32) -> i64 {
+  let b: mut ref i64 = addr_ref(KTRIAL_CFG);
+  let _ = buf_write_byte(b, 0 as u32, trial_slot);
+  let _ = buf_write_byte(b, 1 as u32, prev_slot);
+  return critical_config_write("ku_trial", b, 2, 0 as u32);
+}
+fn ktrial_clear() -> i64 {
+  let _ = mmio_write_u32(KTRIAL + 4, 0 as u32);
+  return critical_config_write("ku_trial", addr_ref(KTRIAL_CFG), 0, 0 as u32);
+}
+fn ktrial_on() -> bool { return mmio_read_u32(KTRIAL + 4) == (1 as u32); }
+fn ktrial_prev() -> u32 { return mmio_read_u32(KTRIAL + 8); }
+fn ktrial_slot_name(s: u32) -> Str { return if s == (0 as u32) { "A" } else { "B" }; }
+// once per boot, FS lock held
+fn ktrial_load() -> i64 {
+  if mmio_read_u32(KTRIAL) != (0 as u32) { return 0; }
+  let _ = mmio_write_u32(KTRIAL, 1 as u32);
+  let b: mut ref i64 = addr_ref(KTRIAL_CFG);
+  let n: i64 = critical_config_read("ku_trial", b);
+  if n != 2 { return 0; }
+  let ts: u32 = buf_read_byte(b, 0 as u32);
+  let ps: u32 = buf_read_byte(b, 1 as u32);
+  let boot: u32 = boot_diag_get_boot_slot_index();
+  if ts == boot {
+    let _ = mmio_write_u32(KTRIAL + 4, 1 as u32);
+    let _ = mmio_write_u32(KTRIAL + 8, ps);
+    let _ = uart_puts("kernelslot: trial boot of slot ");
+    let _ = uart_puts(ktrial_slot_name(ts));
+    let _ = uart_puts(" -- confirmed once the network works (DHCP lease + router), else back to slot ");
+    let _ = uart_puts(ktrial_slot_name(ps));
+    let _ = uart_puts(" after ");
+    let _ = uart_put_i64(ktrial_window_s() as i64);
+    let _ = uart_puts(" s\n");
+    return 0;
+  }
+  // stage0 already fell back (the trial kernel failed to boot)
+  let _ = uart_puts("kernelslot: the trial kernel in slot ");
+  let _ = uart_puts(ktrial_slot_name(ts));
+  let _ = uart_puts(" did not boot -- running slot ");
+  let _ = uart_puts(ktrial_slot_name(boot));
+  let _ = uart_puts("\n");
+  let _ = seclog_event(SEC_TRIAL_REVERT, ts, boot);
+  return ktrial_clear();
+}
+// task_e (USB section): while a trial waits for its proof, ask the router
+// for its address every 5 s once there is a lease; the receive path caches
+// the answer
+fn ktrial_net_service(my_mac: mut ref i64) -> i64 {
+  if !ktrial_on() || (mmio_read_u32(KTRIAL + 12) == (1 as u32)) { return 0; }
+  let ip: u32 = dhcp_state_get_leased_ip();
+  let gw: u32 = dhcp_router();
+  if (ip == (0 as u32)) || (gw == (0 as u32)) { return 0; }
+  let now: u32 = timer_now_us();
+  let last: u32 = mmio_read_u32(KTRIAL + 16);
+  if (last != (0 as u32)) && (wrapping_sub(now, last) < (5000000 as u32)) { return 0; }
+  let _ = mmio_write_u32(KTRIAL + 16, now | (1 as u32));
+  let _ = netif_get_mac(my_mac);
+  return arp_resolve_start(my_mac, ip, gw);
+}
+fn ktrial_net_proven() -> bool {
+  if mmio_read_u32(KTRIAL + 12) == (1 as u32) { return true; }
+  if dhcp_state_get_client_state() != dhcp_state_bound() { return false; }
+  let gw: u32 = dhcp_router();
+  if gw == (0 as u32) { return false; }
+  if arp_cache_lookup(gw, addr_ref(KTRIAL_CFG)) != 1 { return false; }
+  let _ = mmio_write_u32(KTRIAL + 12, 1 as u32);
+  let _ = uart_puts("kernelslot: trial kernel reached the network (lease ");
+  let _ = uart_put_ip(dhcp_state_get_leased_ip());
+  let _ = uart_puts(", router ");
+  let _ = uart_put_ip(gw);
+  let _ = uart_puts(" answered)\n");
+  return true;
+}
+// the trial failed: the previous slot becomes active again (FS lock held)
+fn ktrial_revert() -> i64 {
+  let prev: u32 = ktrial_prev();
+  let ts: u32 = boot_diag_get_boot_slot_index();
+  let lookup: KernelSlotRecord = kernelslot_lookup();
+  let ready: u8 = if prev == (0 as u32) { lookup.slot_a_ready } else { lookup.slot_b_ready };
+  let _ = uart_puts("kernelslot: trial kernel (slot ");
+  let _ = uart_puts(ktrial_slot_name(ts));
+  let _ = uart_puts(") did not reach the network in ");
+  let _ = uart_put_i64(ktrial_window_s() as i64);
+  let _ = uart_puts(" s");
+  if (lookup.valid != 1) || (ready != (1 as u8)) {
+    // nothing to go back to: keep this kernel (confirm it as before)
+    let _ = uart_puts(" -- slot ");
+    let _ = uart_puts(ktrial_slot_name(prev));
+    let _ = uart_puts(" is not a verified kernel, staying\n");
+    let _ = ktrial_clear();
+    return 0 - 1;
+  }
+  let stale: i64 = kernelslot_stale_block(ref lookup);
+  let new_rec: KernelSlotRecord = KernelSlotRecord {
+    valid: 1, chosen_block: lookup.chosen_block,
+    generation: lookup.generation + 1,
+    active_slot: prev as u8,
+    preferred_slot: prev as u8,
+    last_reset_reason: lookup.last_reset_reason,
+    attempt_count: 0 as u32,
+    bootlimit: lookup.bootlimit,
+    slot_a_ready: lookup.slot_a_ready,
+    slot_b_ready: lookup.slot_b_ready,
+    slot_a_len: lookup.slot_a_len,
+    slot_b_len: lookup.slot_b_len,
+    slot_a_sha256: lookup.slot_a_sha256,
+    slot_b_sha256: lookup.slot_b_sha256,
+  };
+  if kernelslot_write_record(ref new_rec, stale) != 0 {
+    let _ = uart_puts(" -- could not write the slot record, staying\n");
+    return 0 - 1;
+  }
+  let _ = ktrial_clear();
+  let _ = seclog_event(SEC_TRIAL_REVERT, ts, prev);
+  let _ = uart_puts(" -- slot ");
+  let _ = uart_puts(ktrial_slot_name(prev));
+  let _ = uart_puts(" is active again, rebooting\n");
+  return 0;
+}
+
+// for `kernelslot status`
+fn kernel_slot_trial_line() -> Str {
+  let st: u32 = mmio_read_u32(BOOT_CONFIRM + 4);
+  if st == (3 as u32) { return "boot: trial failed (no network) -- reverting\n"; }
+  if ktrial_on() {
+    return if mmio_read_u32(KTRIAL + 12) == (1 as u32) { "boot: trial, network reached -- confirms at 90 s\n" } else { "boot: trial, waiting for the network (else back to the previous slot -- `kernelslot trialwindow`)\n" };
+  }
+  if st == (2 as u32) { return "boot: confirmed\n"; }
+  return "boot: not confirmed yet (90 s)\n";
+}
+
+// call with the FS lock + priority ceiling held (it writes the SD card).
+// Returns 2 when the board must reboot now (a failed trial was reverted).
 fn kernel_slot_confirm_poll() -> i64 {
   if mmio_read_u32(BOOT_CONFIRM + 4) != (1 as u32) { return 0; }
-  if wrapping_sub(timer_now_us(), mmio_read_u32(BOOT_CONFIRM)) < BOOT_CONFIRM_US { return 0; }
+  let _ = ktrial_load();                       // first poll: is this a trial boot?
+  let el: u32 = wrapping_sub(timer_now_us(), mmio_read_u32(BOOT_CONFIRM));
+  if el < BOOT_CONFIRM_US { return 0; }
+  let trial: bool = ktrial_on();
+  if trial && !ktrial_net_proven() {
+    if el < (ktrial_window_s() * (1000000 as u32)) { return 0; }
+    if ktrial_revert() == 0 {
+      let _ = mmio_write_u32(BOOT_CONFIRM + 4, 3 as u32);
+      return 2;
+    }
+  }
   let r: i64 = kernel_slot_mark_boot_good();
   let _ = mmio_write_u32(BOOT_CONFIRM + 4, 2 as u32);
   let _ = seclog_event(SEC_BOOT_CONFIRMED, boot_diag_get_boot_slot_index(), KERNEL_SECURITY_VERSION as u32);
   let _ = ksvn_raise_to_running();
-  let _ = uart_puts("kernelslot: boot confirmed good after 90 s of multitasking (rc=");
+  if trial && ktrial_on() {
+    let _ = ktrial_clear();
+    let _ = uart_puts("kernelslot: trial boot confirmed good: 90 s of multitasking and the network works (rc=");
+  } else {
+    let _ = uart_puts("kernelslot: boot confirmed good after 90 s of multitasking (rc=");
+  }
   let _ = uart_put_i64(r);
   let _ = uart_puts(")\n");
-  return r;
+  return 0;
 }
 
 fn kernel_slot_mark_boot_good() -> i64 {

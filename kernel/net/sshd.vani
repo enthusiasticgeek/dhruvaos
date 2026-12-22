@@ -661,8 +661,74 @@ fn sshd_cmd_refused(line: mut ref i64, len: i64) -> bool {
 
 // run one command line from SM_LINE (len n) as the session's user; send its
 // output (CRLF when a pty was requested); returns 0
+// 2026-12-22: `kernelupload net [port] [reboot]` from a session -- the
+// kernel update a board in the field needs, with no serial console. The
+// upload needs the network the session runs on, so the session ends first
+// and this task (which owns the network) then waits for the uploader.
+// root with CAP_UPDATE only (as `kernelslot activate`). `reboot`: once the
+// new kernel is verified and activated, reboot into it; it boots on trial
+// and comes back to the current kernel by itself if it cannot reach the
+// network (services/update.vani, KTRIAL).
+static SSHD_KU: [u8; 12];      // +0 pending, +4 port, +8 reboot
+fn sshd_ku_request(my_mac: mut ref i64, n: i64) -> bool {
+  let line: mut ref i64 = smp(SM_LINE);
+  let ce: i64 = shell_find_space(line, 0, n);
+  if !sshd_is(line, ce, "kernelupload") || (ce >= n) { return false; }
+  let a0: i64 = ce + 1;
+  let a1: i64 = shell_find_space(line, a0, n);
+  if shell_word_matches(line, a0, a1, "net") != 1 { return false; }
+  if (sv(SV_UID) != 0) || (!cred_has_cap(CAP_UPDATE)) {
+    let _ = sshd_say(my_mac, "sshd: kernelupload net needs root with CAP_UPDATE\r\n");
+    return true;
+  }
+  let port: i64 = 4433;
+  let reboot: bool = false;
+  let w0: i64 = a1 + 1;
+  while w0 < n {
+    let w1: i64 = shell_find_space(line, w0, n);
+    if shell_word_matches(line, w0, w1, "reboot") == 1 { reboot = true; }
+    else {
+      let p: i64 = shell_parse_decimal(line, w0, w1);
+      if (p <= 0) || (p >= 65536) {
+        let _ = sshd_say(my_mac, "usage: kernelupload net [port] [reboot]\r\n");
+        return true;
+      }
+      port = p;
+    }
+    w0 = w1 + 1;
+  }
+  let _ = mmio_write_u32(SSHD_KU + 4, port as u32);
+  let _ = mmio_write_u32(SSHD_KU + 8, if reboot { 1 as u32 } else { 0 as u32 });
+  let _ = mmio_write_u32(SSHD_KU, 1 as u32);
+  let _ = sshd_say(my_mac, "sshd: kernelupload net: this session ends now; the board waits up to 5 min for the uploader");
+  let _ = sshd_say(my_mac, if reboot { ", then reboots into the new kernel once it is verified (trial boot: back to this kernel if the new one cannot reach the network in 10 min)\r\n" } else { "; reconnect afterwards and `reboot` to start the new kernel\r\n" });
+  let _ = sv_set(SV_DONE, 1);
+  return true;
+}
+// after the session that asked has ended (this task owns the network)
+fn sshd_ku_run() -> i64 {
+  if mmio_read_u32(SSHD_KU) != (1 as u32) { return 0; }
+  let _ = mmio_write_u32(SSHD_KU, 0 as u32);
+  let reboot: bool = mmio_read_u32(SSHD_KU + 8) == (1 as u32);
+  let _ = uart_puts("sshd: kernelupload net asked over SSH -- waiting for the uploader\n");
+  let _ = fs_lock();                         // as the console runs it
+  let _ = dhruva_prio_lock(2);
+  let r: i64 = kernelupload_net_cmd(smp(SM_CAP), mmio_read_u32(SSHD_KU + 4));
+  let after: KernelSlotRecord = kernelslot_lookup();
+  let activated: bool = (r == 0) && (after.valid == 1) && ((after.preferred_slot as u32) != boot_diag_get_boot_slot_index());
+  if activated && reboot {
+    let _ = uart_puts("sshd: new kernel verified and activated -- rebooting into it (trial boot)\n");
+    let _ = system_reboot();
+  }
+  let _ = dhruva_prio_unlock(3);
+  let _ = fs_unlock();
+  let _ = uart_puts(if r == 0 { "sshd: kernelupload net done\n" } else { "sshd: kernelupload net failed -- the running kernel is unchanged\n" });
+  return r;
+}
+
 fn sshd_run(my_mac: mut ref i64, n: i64) -> i64 {
   if n <= 0 { return 0; }
+  if sshd_ku_request(my_mac, n) { return 0; }
   if sshd_cmd_refused(smp(SM_LINE), n) {
     return sshd_say(my_mac, "sshd: that command takes over the network -- run it from the console\r\n");
   }
@@ -1045,6 +1111,7 @@ fn sshd_listen_once(my_mac: mut ref i64) -> i64 {
       let _ = cred_set_current(0 as u32, 0 as u32);
       let _ = cred_drop_caps(CAP_ALL);
       let _ = uart_puts("sshd: session ended\n");
+      if mmio_read_u32(SSHD_KU) == (1 as u32) { let _ = sshd_ku_run(); }
     }
   }
   let _ = netep_release(ep);

@@ -131,8 +131,11 @@ the running kernel can always be replaced over UART or the network.
 | `kernelslot status` / `version` | Active slot, each slot's version and signature state. |
 | `kernelslot activate <a\|b>` | Boot that slot next. A slot that fails to boot is rolled back. |
 | `kernelslot allowdowngrade` | Allow the next activation to go to an older version. |
+| `kernelslot trialwindow [seconds]` | How long a newly activated kernel has to reach the network (DHCP + router) before the board goes back to the previous slot (default 600, 100..3600; kept). `kernelslot status` shows the trial. |
 | `kernelupload net [port]` | Receive a signed kernel over TLS (default port 4433) into the inactive slot. Dropped connections resume. Use `test/kernel_upload_net.py` on the PC. |
 | `kernelupload netresume [on\|off]` | Resume support for `kernelupload net` (default on). |
+| `kernelupload net [port] [reboot]` (over SSH) | The same from an SSH session, for a board with no console (root + CAP_UPDATE): the session ends, the board waits for the uploader; `reboot` starts the new kernel once it is verified and activated. `test/realhw_deploy_ssh.py`. |
+| `kernelupload netwindow [start_s floor_B_per_s]` | The upload's time window: open at start (default 120 s), extended by every byte received at the floor rate (default 512 B/s), up to 300 s banked, 2 h per upload. RAM setting. |
 | `kernelupload stream <len>` / `commit <len> <sha256>` / `sig1\|sig2 <hex>` / `abort` | Upload over the UART. Used by `test/realhw_deploy*.py`. |
 | `kernelupload resumebegin\|resumechunk\|resumeverify\|resumestatus\|resumeabort ...` | Chunked, resumable upload over the UART. |
 | `kernelsig status` / `setkey <hex64>` / `setslh <hex64>` / `authorize <len> <sha256>` | Kernel-signing public keys (Ed25519, plus SLH-DSA as a post-quantum second signature). |

@@ -88,6 +88,15 @@ network, SSH / TLS / MQTT / NTP.
         MAC ports, same channel) -- unproven on this chip; a second USB
         WiFi dongle (the driver is single-instance today)
 
+- [x] kernel update with no serial console (2026-12-22): `kernelupload net
+      [port] [reboot]` from an SSH session (root + CAP_UPDATE; the session
+      ends, sshd's task runs the upload); upload window grows with progress
+      (`kernelupload netwindow`, 512 B/s floor, 2 h cap); TRIAL boot of a new
+      kernel: confirms only after reaching the network (DHCP + router ARP),
+      else back to the previous slot after `kernelslot trialwindow` (600 s)
+      and a reboot. test/realhw_deploy_ssh.py. QEMU: qemu_kernel_update_ssh_test
+      (stage0 + real kernel image: slow upload stopped, update + automatic
+      reboot + trial confirm, trial without network reverted). Board pending.
 - [x] `net prefer wifi|wired` (2026-12-22, net/uplink.vani): WiFi default;
       wired = leave WiFi and pause its automatic join while the cable has
       link, resume when it goes. Wired link watched every 2 s (PHY over

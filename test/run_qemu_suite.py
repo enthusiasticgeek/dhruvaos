@@ -66,6 +66,7 @@ TESTS = [
     ("qemu_audio_test", [], 1.5),          # 2026-12-21: `audio` tone / WAV from /bulk (QEMU: clock-paced stand-in for the PWM)
     ("qemu_protodemo_test", [], 0.6),      # 2026-12-21: `protodemo` -- the custom TCP protocol template the tutorial walks through
     ("qemu_busdemo_test", [], 0.6),        # 2026-12-21: SPI / I2C by bit-banging (`busdemo`, float/low), the tutorial's shell + vani forms
+    ("qemu_kernel_update_ssh_test", [], 8.0),   # 2026-12-22: update with no serial: SSH-started upload, window, trial boot confirm + revert
     ("qemu_router_test", [], 0.6),         # 2026-12-22: internet through the board: forwarding + NAT (`router test`), UDP/TCP to the PC
     ("qemu_pagetables_test", [], 1.5),
     ("qemu_console_line_test", [], 0.8),
@@ -86,7 +87,7 @@ QUICK = {"phase4_milestone", "qemu_shell_input_queue_test", "qemu_boot_count_tes
 
 
 # per-test time limits beyond --timeout (minutes)
-LONG_TIMEOUT = {"qemu_heap_soak_test": 40}
+LONG_TIMEOUT = {"qemu_heap_soak_test": 40, "qemu_kernel_update_ssh_test": 30}
 
 
 RUNNING = set()   # process-group ids of tests in flight
@@ -106,7 +107,7 @@ def _stop_all(signum, frame):
 
 def run_one(name, extra, elf, logdir, timeout_s):
     timeout_s = max(timeout_s, LONG_TIMEOUT.get(name, 0) * 60)
-    if name == "qemu_stage0_fallback_test":
+    if name in ("qemu_stage0_fallback_test", "qemu_kernel_update_ssh_test"):
         argv = ["build/stage0.elf", "build/dhruva_real_hw.img"]
     else:
         argv = [elf] + extra

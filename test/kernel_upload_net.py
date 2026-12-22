@@ -60,6 +60,7 @@ def main() -> int:
     ap.add_argument("--stall", type=float, default=45.0, help="seconds without progress before a connection counts as dropped")
     ap.add_argument("--no-resume", action="store_true", help="old protocol: no AT reply, no resume (pre-2026-12-11 boards)")
     ap.add_argument("--drop-after", type=int, default=0, help=argparse.SUPPRESS)   # test aid: cut the first connection after N image bytes
+    ap.add_argument("--rate", type=int, default=0, help=argparse.SUPPRESS)          # test aid: send at most N image bytes/s (a slow link)
     a = ap.parse_args()
 
     image = open(a.image, "rb").read()
@@ -152,6 +153,8 @@ def finish(a, ctx, header, image, t1) -> int:
             raise ConnectionResetError("test drop")
         for i in range(off, end, a.record):           # one TLS record per a.record bytes
             s.sendall(image[i:min(i + a.record, end)])
+            if a.rate:
+                time.sleep((min(i + a.record, end) - i) / a.rate)
         off = end
         el = time.time() - t1
         print(f"\r  sent {off}/{len(image)} bytes  {off / el / 1024 if el > 0 else 0:.1f} KiB/s", end="", flush=True)
