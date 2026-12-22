@@ -4800,6 +4800,32 @@ fn dwc2_wifi_bulk_in(devaddr: u32, mps: u32, out_buf: mut ref i64, want_len: i64
 // device kind, not a shared/parameterized one).
 // 2026-12-18 (docs/USB_NET_ARCHITECTURE.md): the USB host mutex for one
 // channel-0 transfer, unless the caller already holds it (true = taken here)
+// 2026-12-22: before a reboot's reset, no USB transaction may be in flight.
+// Real HW: the WiFi dongle failed to enumerate after ~1 in 4 software
+// reboots (needs a power cut) once other tasks could still use the bus
+// between the radio power-off and the watchdog reset (the network watch's
+// DHCP restart and PHY reads through the LAN9512 hub). The caller keeps
+// the USB host mutex until the reset; the interrupt-driven poller
+// (Bluetooth / HID, which does not take the mutex) is stopped.
+fn usb_quiesce_for_reset() -> i64 {
+  let me: u32 = current_task_get();
+  let t0: u32 = timer_now_us();
+  while (mutex_owner_get_at(USB_HC_MUTEX_ID) != (255 as u32)) && (mutex_owner_get_at(USB_HC_MUTEX_ID) != me) && (wrapping_sub(timer_now_us(), t0) < (3000000 as u32)) {
+    let _ = task_sleep_ms(10);
+  }
+  let o: u32 = mutex_owner_get_at(USB_HC_MUTEX_ID);
+  if o == (255 as u32) { let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID); }   // kept until the reset
+  else if o != me {
+    let _ = uart_puts("USB: host controller held by task ");
+    let _ = uart_put_i64(o as i64);
+    let _ = uart_puts(" -- resetting anyway\n");
+  }
+  let _ = usb_bt_stream_stop();
+  let _ = usb_hq_enable(0 as u32);
+  let _ = delay_us_wallclock(2000 as u32);   // the last frame on the wire
+  return uart_puts("USB: quiet for the reset\n");
+}
+
 fn usb_hc_hold() -> bool {
   if mutex_owner_get_at(USB_HC_MUTEX_ID) == current_task_get() { return false; }
   let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);

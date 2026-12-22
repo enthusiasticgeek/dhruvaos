@@ -88,6 +88,17 @@ network, SSH / TLS / MQTT / NTP.
         MAC ports, same channel) -- unproven on this chip; a second USB
         WiFi dongle (the driver is single-instance today)
 
+- [x] WiFi dongle failed to enumerate after ~1 in 4 software reboots with
+      the 12-22 kernel (needs a power cut: the Pi 1B's hub ports are not
+      power-switched, usbhubpowercycle does not reach the dongle). Fix:
+      system_reboot quiesces USB after the radio power-off
+      (usb_quiesce_for_reset: the USB host mutex kept until the reset, the
+      interrupt poller stopped) -- the new network watch could still use the
+      bus (DHCP restart + PHY reads through the LAN9512) when the reset hit.
+      Board: 12/12 console reboots + an SSH-started field update (138 s,
+      trial confirmed), dongle up every time. Open: PHY polling only when
+      the wired port is preferred (fewer transfers; untested on the board);
+      unplanned resets (watchdog, fatal) cannot quiesce.
 - [x] MQTT to a real broker (2026-12-22): `mqtt pub|sub|ca` (net/mqttc.vani)
       over a new TLS 1.3 client (net/tlsc.vani: X25519MLKEM768 post-quantum
       hybrid with x25519 fallback -- ML-KEM-768 keygen + decaps added,

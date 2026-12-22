@@ -144,7 +144,7 @@ def main():
         stop()
         boot()
         # after a clean shutdown the boot is Tier 1 (no recovery scan line)
-        check(wait_for(0, "background device0 probe complete", 180), "third boot up")
+        check(wait_for(0, "boot: kernel ready", 180), "third boot up")
         check(wait_for(0, "startup: /config/startup ignored", 30) and "bootcount 4" not in since(0),
               "a start-up file others can write is ignored", since(0)[-600:])
         out = cmd("tasks", "mutex 3", 20)
