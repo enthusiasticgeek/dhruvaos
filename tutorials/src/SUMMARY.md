@@ -20,6 +20,7 @@
 - [Large files: streams](intermediate/03_streams.md)
 - [Very large files: the bulk store](intermediate/03b_bulk.md)
 - [GPIO and bit-banged protocols](intermediate/04_gpio.md)
+- [I2C and SPI on any pins](intermediate/04c_i2c_spi.md)
 - [Sound out of the headphone jack](intermediate/04b_audio.md)
 - [Bluetooth: keyboard, phone setup, audio](intermediate/05_bluetooth.md)
 - [The board as a WiFi access point](intermediate/06_access_point.md)

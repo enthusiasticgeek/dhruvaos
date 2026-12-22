@@ -65,6 +65,7 @@ TESTS = [
     ("qemu_dharafs_tier1_test", [], 2.0),  # 2026-12-21: clean shutdown -> Tier 1 boot; power cut after it -> not Tier 1, nothing lost
     ("qemu_audio_test", [], 1.5),          # 2026-12-21: `audio` tone / WAV from /bulk (QEMU: clock-paced stand-in for the PWM)
     ("qemu_protodemo_test", [], 0.6),      # 2026-12-21: `protodemo` -- the custom TCP protocol template the tutorial walks through
+    ("qemu_busdemo_test", [], 0.6),        # 2026-12-21: SPI / I2C by bit-banging (`busdemo`, float/low), the tutorial's shell + vani forms
     ("qemu_pagetables_test", [], 1.5),
     ("qemu_console_line_test", [], 0.8),
     ("qemu_kernel_upload_resumable_test", [], 1.0),

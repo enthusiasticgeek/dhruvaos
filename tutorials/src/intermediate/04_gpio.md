@@ -40,6 +40,7 @@ the Pi 1 B).
 | Statement | Meaning |
 |---|---|
 | `set 17,18` / `clr 17` | drive pins high / low in one register write |
+| `low 2` / `float 2,3` | open drain (I2C): drive low / release to the pull-up |
 | `delay 2us` | wait (ns, us, ms), measured on a timeline: no drift |
 | `sample 4` | record pin levels (up to 128 samples) |
 | `wait 4 high 1ms` | wait for a level, fail after the timeout |
@@ -67,4 +68,4 @@ gpio bb: ok, 0 sample(s), 160 us
 
 `docs/GPIO.md` has the measured timings.
 
-Next: [sound out of the headphone jack](04b_audio.md).
+Next: [I2C and SPI on any pins](04c_i2c_spi.md).

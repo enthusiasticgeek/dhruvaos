@@ -66,6 +66,7 @@ command prints its own `usage:` line when given wrong arguments.
 | `bulk` / `bulk info` / `bulk ls` / `bulk verify <name> [seed]` / `bulk rm <name>` / `bulk format` / `bulk fill <name> <bytes> [seed]` | The bulk store for files of megabytes to hundreds of gigabytes, in its own partition (docs/BULK_STORE.md). `ls` shows each file's size and SHA-256. `verify` reads the whole file and checks every block's CRC and the SHA-256. `format` (root) starts an empty store in milliseconds. `fill` (test builds only) writes a pattern file. Over SSH: `scp -O file user@board:/bulk/name`. |
 | `audio` / `audio tone <hz> [ms]` / `audio play </bulk/name \| stream>` / `audio vol <0..100>` | Sound out of the 3.5 mm jack (PWM + DMA, services/audio.vani). `tone` plays a sine; `play` a PCM WAV (8/16-bit, mono/stereo, 8000..48000 Hz) from the bulk store or a stream at its own rate. Any console key stops playback. Prints frames played and underruns. |
 | `protodemo [port]` | Test builds: a template for your own TCP protocol (app/protodemo.vani). Answers PING, UPTIME, ECHO <text>, QUIT on one connection (default port 7000); see the tutorial "Your own commands and protocols". |
+| `busdemo spi <byte>...` / `busdemo i2c scan` / `busdemo i2c write <addr> <byte>... [pp]` | Test builds, needs CAP_GPIO: SPI (mode 0, CE0 8 / MISO 9 / MOSI 10 / SCLK 11) and I2C (SDA 2 / SCL 3, open drain, bus check first) by bit-banging, ~100 kHz (app/busdemo.vani; tutorial "I2C and SPI on any pins"). `pp` = push-pull test mode for emulators without pull-ups. |
 | `fsstat` | Space used, free and reclaimable on the card. |
 | `catchup` | Run a filesystem garbage-collection pass now (root). |
 | `fsrepair [selftest]` | Check and repair the filesystem (root). |
@@ -215,7 +216,7 @@ itself at boot, and joins again with backoff if the link drops.
 | `hid poll\|status` | USB keyboard/mouse. |
 | `gpio` / `gpio <pin> in\|out\|read\|write <0\|1>\|pull none\|up\|down` | GPIO pins 0-53. |
 | `gpio claim\|release <pin>` | Reserve a pin for a task. |
-| `gpio bb [precise] <program>` / `gpio run [precise] <file>` | Bit-bang a timed pin program, inline or from a file. |
+| `gpio bb [precise] <program>` / `gpio run [precise] <file>` | Bit-bang a timed pin program, inline or from a file: `set` / `clr` / `low` / `float` (open drain) / `sample` / `delay` / `wait` / `loop ... end`. |
 
 ## Developer and test commands
 

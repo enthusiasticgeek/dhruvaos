@@ -1,0 +1,302 @@
+// kernel/app/busdemo.vani -- SPI and I2C by bit-banging GPIO (2026-12-21;
+// walked through in the tutorial "I2C and SPI on any pins"). Test builds.
+//
+// Both are built on the GPIO bit-bang engine (services/gpio.vani): each
+// function writes a small pin program (set / clr / float / low / delay /
+// sample) into a word buffer and runs it with gpio_bb_run -- interrupts off
+// for the few hundred microseconds it takes, the same as `gpio bb` typed
+// at the shell. One program per byte keeps each under the engine's 500 us
+// cap and 256 words.
+//
+// SPI, mode 0 (clock idles low, data sampled on the rising edge), MSB
+// first, ~100 kHz, on the Pi's SPI0 header pins: CE0 = GPIO 8, MISO = 9,
+// MOSI = 10, SCLK = 11. Chip select stays low across the bytes of one
+// transfer. Every rising edge samples MISO *and* MOSI: the MOSI read-back
+// shows the waveform went out (QEMU reads outputs back; its inputs read 0).
+//
+// I2C, ~100 kHz, SDA = GPIO 2, SCL = GPIO 3 (the Pi 1 B has 1.8 kOhm
+// pull-ups on both): open drain -- `low` pulls a line down, `float`
+// releases it and the pull-up raises it. Before anything else the bus is
+// checked: both lines must read high while released (else: no pull-ups,
+// or a device holding the bus). No clock stretching. `pp` (test only)
+// drives the lines push-pull so an emulator without pull-ups can read the
+// waveform back -- never on a real bus.
+
+static BD_PROG: [u8; 1024];      // 256 program words
+static BD_ST: [u8; 16];          // +0 words used, +4 overflow
+
+const BD_SPI_CS: i64 = 8;
+const BD_SPI_MISO: i64 = 9;
+const BD_SPI_MOSI: i64 = 10;
+const BD_SPI_SCLK: i64 = 11;
+const BD_SDA: i64 = 2;
+const BD_SCL: i64 = 3;
+const BD_HALF_NS: u32 = 5000;    // half a clock period: 100 kHz
+
+fn bd_reset() -> i64 { let _ = mmio_write_u32(BD_ST, 0 as u32); return mmio_write_u32(BD_ST + 4, 0 as u32); }
+fn bd_w(v: u32) -> i64 {
+  let n: u32 = mmio_read_u32(BD_ST);
+  if n >= (256 as u32) { return mmio_write_u32(BD_ST + 4, 1 as u32); }
+  let _ = buf_write_u32(addr_ref(BD_PROG), n * (4 as u32), v);
+  return mmio_write_u32(BD_ST, n + (1 as u32));
+}
+// statements, as in the text form
+fn bd_op(op: u32, pin: i64) -> i64 { let _ = bd_w(op << (24 as u32)); return bd_w((1 as u32) << (pin as u32)); }
+fn bd_sample2(a: i64, b: i64) -> i64 { let _ = bd_w(GBB_SAMPLE << (24 as u32)); return bd_w(((1 as u32) << (a as u32)) | ((1 as u32) << (b as u32))); }
+fn bd_delay(ns: u32) -> i64 { return bd_w((GBB_DELAY << (24 as u32)) | ns); }
+fn bd_run() -> i64 {
+  if mmio_read_u32(BD_ST + 4) != (0 as u32) { return 0 - 1; }
+  return gpio_bb_run(addr_ref(BD_PROG), mmio_read_u32(BD_ST) as i64, false);
+}
+fn bd_bit(s: u32, pin: i64) -> u32 { return (s >> (pin as u32)) & (1 as u32); }
+fn bd_hex(v: i64) -> i64 { let _ = uart_puts("0x"); return uart_put_hex_byte((v & 255) as u32); }
+
+// ---- SPI ------------------------------------------------------------------
+
+// One byte, MSB first. first/last: chip select goes low before / high after.
+// Returns the byte read on MISO, or < 0 (engine error); *mosi_back = what
+// the MOSI line read at each rising edge.
+fn bd_spi_byte(out: i64, first: bool, last: bool) -> i64 {
+  let _ = bd_reset();
+  if first {
+    let _ = bd_op(GBB_CLR, BD_SPI_SCLK);
+    let _ = bd_op(GBB_CLR, BD_SPI_CS);
+    let _ = bd_delay(BD_HALF_NS);
+  }
+  let k: i64 = 7;
+  while k >= 0 {
+    let _ = bd_op(if ((out >> k) & 1) == 1 { GBB_SET } else { GBB_CLR }, BD_SPI_MOSI);
+    let _ = bd_delay(BD_HALF_NS);
+    let _ = bd_op(GBB_SET, BD_SPI_SCLK);                   // rising edge: both sides sample
+    let _ = bd_sample2(BD_SPI_MISO, BD_SPI_MOSI);
+    let _ = bd_delay(BD_HALF_NS);
+    let _ = bd_op(GBB_CLR, BD_SPI_SCLK);
+    k = k - 1;
+  }
+  if last { let _ = bd_delay(BD_HALF_NS); let _ = bd_op(GBB_SET, BD_SPI_CS); }
+  let r: i64 = bd_run();
+  if r < 8 { return if r < 0 { r } else { 0 - 7 }; }
+  let inb: i64 = 0;
+  let back: i64 = 0;
+  let i: i64 = 0;
+  while i < 8 {
+    let s: u32 = gpio_bb_sample(i);
+    inb = (inb << 1) | (bd_bit(s, BD_SPI_MISO) as i64);
+    back = (back << 1) | (bd_bit(s, BD_SPI_MOSI) as i64);
+    i = i + 1;
+  }
+  let _ = mmio_write_u32(BD_ST + 8, back as u32);
+  return inb;
+}
+
+fn bd_spi_setup() -> i64 {
+  let _ = gpio_set_function(BD_SPI_CS, 1 as u32);
+  let _ = gpio_bank_set(0 as u32, (1 as u32) << (BD_SPI_CS as u32));   // CS idles high
+  let _ = gpio_set_function(BD_SPI_SCLK, 1 as u32);
+  let _ = gpio_set_function(BD_SPI_MOSI, 1 as u32);
+  return gpio_set_function(BD_SPI_MISO, 0 as u32);
+}
+
+// ---- I2C ------------------------------------------------------------------
+
+// release / pull down one line (pp: drive it high / low instead)
+fn bd_hi(pin: i64, pp: bool) -> i64 { return bd_op(if pp { GBB_SET } else { GBB_FLOAT }, pin); }
+fn bd_lo(pin: i64, pp: bool) -> i64 { return bd_op(if pp { GBB_CLR } else { GBB_LOW }, pin); }
+
+// One byte with its ACK slot; start: a START condition first; stop: a STOP
+// after. Samples SDA while SCL is high in each of the 9 clocks. Returns the
+// 9 sampled bits (bit 0 = the ACK slot: 0 = acknowledged), or < 0.
+fn bd_i2c_byte(v: i64, start: bool, stop: bool, pp: bool) -> i64 {
+  let _ = bd_reset();
+  if start {
+    let _ = bd_hi(BD_SDA, pp);
+    let _ = bd_hi(BD_SCL, pp);
+    let _ = bd_delay(BD_HALF_NS);
+    let _ = bd_lo(BD_SDA, pp);                              // START: SDA falls while SCL is high
+    let _ = bd_delay(BD_HALF_NS);
+    let _ = bd_lo(BD_SCL, pp);
+  }
+  let k: i64 = 8;
+  while k >= 0 {
+    // bits 7..0 of v, then the ACK slot (released: the device pulls it low)
+    let one: bool = if k == 0 { true } else { ((v >> (k - 1)) & 1) == 1 };
+    if one { let _ = bd_hi(BD_SDA, pp); } else { let _ = bd_lo(BD_SDA, pp); }
+    let _ = bd_delay(BD_HALF_NS / (2 as u32));
+    let _ = bd_hi(BD_SCL, pp);
+    let _ = bd_delay(BD_HALF_NS / (2 as u32));
+    let _ = bd_sample2(BD_SDA, BD_SCL);
+    let _ = bd_delay(BD_HALF_NS / (2 as u32));
+    let _ = bd_lo(BD_SCL, pp);
+    let _ = bd_delay(BD_HALF_NS / (2 as u32));
+    k = k - 1;
+  }
+  if stop {
+    let _ = bd_lo(BD_SDA, pp);
+    let _ = bd_delay(BD_HALF_NS / (2 as u32));
+    let _ = bd_hi(BD_SCL, pp);
+    let _ = bd_delay(BD_HALF_NS);
+    let _ = bd_hi(BD_SDA, pp);                              // STOP: SDA rises while SCL is high
+  }
+  let r: i64 = bd_run();
+  if r < 9 { return if r < 0 { r } else { 0 - 7 }; }
+  let bits: i64 = 0;
+  let i: i64 = 0;
+  while i < 9 { bits = (bits << 1) | (bd_bit(gpio_bb_sample(i), BD_SDA) as i64); i = i + 1; }
+  return bits;
+}
+
+// Both lines released: they must read high (pull-ups present, bus idle).
+fn bd_i2c_bus_ok(pp: bool) -> bool {
+  let _ = bd_reset();
+  let _ = bd_hi(BD_SDA, pp);
+  let _ = bd_hi(BD_SCL, pp);
+  let _ = bd_delay(BD_HALF_NS);
+  let _ = bd_sample2(BD_SDA, BD_SCL);
+  if bd_run() < 1 { return false; }
+  let s: u32 = gpio_bb_sample(0);
+  if (bd_bit(s, BD_SDA) == (1 as u32)) && (bd_bit(s, BD_SCL) == (1 as u32)) { return true; }
+  let _ = uart_puts("i2c: bus lines read low while released (SDA ");
+  let _ = uart_put_i64(bd_bit(s, BD_SDA) as i64);
+  let _ = uart_puts(", SCL ");
+  let _ = uart_put_i64(bd_bit(s, BD_SCL) as i64);
+  let _ = uart_puts(") -- no pull-up resistors (QEMU has none: try `pp`), or a device is holding the bus\n");
+  return false;
+}
+
+// write: START, address + W, the bytes, STOP. Prints what each byte read
+// back on SDA and its ACK. Returns the number of bytes acknowledged.
+fn bd_i2c_write(addr: i64, data: mut ref i64, n: i64, pp: bool) -> i64 {
+  if !bd_i2c_bus_ok(pp) { return 0 - 1; }
+  let acks: i64 = 0;
+  let i: i64 = 0 - 1;                                       // -1: the address byte
+  while i < n {
+    let v: i64 = if i < 0 { (addr << 1) & 254 } else { buf_read_byte(data, i as u32) as i64 };
+    let bits: i64 = bd_i2c_byte(v, i < 0, i == n - 1, pp);
+    if bits < 0 { let _ = uart_puts("i2c: bit-bang program failed ("); let _ = uart_put_i64(bits); let _ = uart_puts(")\n"); return 0 - 1; }
+    let _ = uart_puts(if i < 0 { "i2c: address " } else { "i2c: data    " });
+    let _ = bd_hex(v);
+    let _ = uart_puts("  SDA read back ");
+    let _ = bd_hex(bits >> 1);
+    let ack: bool = (bits & 1) == 0;
+    let _ = uart_puts(if ack { "  ACK\n" } else { "  NACK\n" });
+    if ack { acks = acks + 1; } else {
+      if (i < n - 1) && !pp {                               // no device: STOP and give up (pp: nothing can acknowledge -- show every byte)
+        let _ = bd_reset(); let _ = bd_lo(BD_SDA, pp); let _ = bd_delay(BD_HALF_NS); let _ = bd_hi(BD_SCL, pp); let _ = bd_delay(BD_HALF_NS); let _ = bd_hi(BD_SDA, pp); let _ = bd_run();
+        return acks;
+      }
+    }
+    i = i + 1;
+  }
+  return acks;
+}
+
+// scan 0x08..0x77: the address of every device that acknowledges
+fn bd_i2c_scan() -> i64 {
+  if !bd_i2c_bus_ok(false) { return 0 - 1; }
+  let found: i64 = 0;
+  let a: i64 = 8;
+  while a < 120 {
+    let bits: i64 = bd_i2c_byte((a << 1) & 254, true, true, false);
+    if (bits >= 0) && ((bits & 1) == 0) {
+      let _ = uart_puts("i2c: device at ");
+      let _ = bd_hex(a);
+      let _ = uart_puts("\n");
+      found = found + 1;
+    }
+    let _ = task_sleep_ms(1);                               // let the rest of the system run between addresses
+    a = a + 1;
+  }
+  let _ = uart_puts("i2c: scan done, ");
+  let _ = uart_put_i64(found);
+  return uart_puts(" device(s) on SDA 2 / SCL 3\n");
+}
+
+// ---- shell ----------------------------------------------------------------
+
+fn bd_parse_byte(b: mut ref i64, s: i64, e: i64) -> i64 {
+  if (e - s >= 3) && (buf_read_byte(b, s as u32) == (48 as u32)) && ((buf_read_byte(b, (s + 1) as u32) | (32 as u32)) == (120 as u32)) {
+    let v: i64 = 0;
+    let i: i64 = s + 2;
+    while i < e {
+      let c: u32 = buf_read_byte(b, i as u32) | (32 as u32);
+      let d: i64 = if (c >= (48 as u32)) && (c <= (57 as u32)) { (c - (48 as u32)) as i64 } else { if (c >= (97 as u32)) && (c <= (102 as u32)) { (c - (87 as u32)) as i64 } else { 0 - 1 } };
+      if d < 0 { return 0 - 1; }
+      v = v * 16 + d;
+      i = i + 1;
+    }
+    return if v <= 255 { v } else { 0 - 1 };
+  }
+  let v2: i64 = shell_parse_decimal(b, s, e);
+  return if (v2 >= 0) && (v2 <= 255) { v2 } else { 0 - 1 };
+}
+
+static BD_DATA: [u8; 16];
+
+fn busdemo_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  let usage: Str = "usage: busdemo spi <byte>... | busdemo i2c scan | busdemo i2c write <addr> <byte>... [pp]   (bytes: 0xA5 or 165, up to 16)\n";
+  if cmd_end >= line_len { return uart_puts(usage); }
+  let a1: i64 = cmd_end + 1;
+  let a1e: i64 = shell_find_space(line_buf, a1, line_len);
+  let p: i64 = a1e + 1;
+  if shell_word_matches(line_buf, a1, a1e, "spi") == 1 {
+    // collect the bytes
+    let n: i64 = 0;
+    while (p < line_len) && (n < 16) {
+      let pe: i64 = shell_find_space(line_buf, p, line_len);
+      let v: i64 = bd_parse_byte(line_buf, p, pe);
+      if v < 0 { return uart_puts(usage); }
+      let _ = buf_write_byte(addr_ref(BD_DATA), n as u32, v as u32);
+      n = n + 1;
+      p = pe + 1;
+    }
+    if n == 0 { return uart_puts(usage); }
+    let _ = bd_spi_setup();
+    let i: i64 = 0;
+    while i < n {
+      let v: i64 = buf_read_byte(addr_ref(BD_DATA), i as u32) as i64;
+      let r: i64 = bd_spi_byte(v, i == 0, i == n - 1);
+      if r < 0 { let _ = uart_puts("spi: bit-bang program failed ("); let _ = uart_put_i64(r); return uart_puts(")\n"); }
+      let _ = uart_puts("spi: sent ");
+      let _ = bd_hex(v);
+      let _ = uart_puts(" (MOSI read back ");
+      let _ = bd_hex(mmio_read_u32(BD_ST + 8) as i64);
+      let _ = uart_puts("), received ");
+      let _ = bd_hex(r);
+      let _ = uart_puts("\n");
+      i = i + 1;
+    }
+    return 0;
+  }
+  if shell_word_matches(line_buf, a1, a1e, "i2c") == 1 {
+    let pe: i64 = shell_find_space(line_buf, p, line_len);
+    if (a1e < line_len) && (shell_word_matches(line_buf, p, pe, "scan") == 1) { return bd_i2c_scan(); }
+    if (a1e < line_len) && (shell_word_matches(line_buf, p, pe, "write") == 1) {
+      let q: i64 = pe + 1;
+      let qe: i64 = shell_find_space(line_buf, q, line_len);
+      let addr: i64 = if pe < line_len { bd_parse_byte(line_buf, q, qe) } else { 0 - 1 };
+      if (addr < 0) || (addr > 127) { return uart_puts(usage); }
+      let n: i64 = 0;
+      let pp: bool = false;
+      let r: i64 = qe + 1;
+      while (r < line_len) && (n < 16) {
+        let re: i64 = shell_find_space(line_buf, r, line_len);
+        if shell_word_matches(line_buf, r, re, "pp") == 1 { pp = true; } else {
+          let v: i64 = bd_parse_byte(line_buf, r, re);
+          if v < 0 { return uart_puts(usage); }
+          let _ = buf_write_byte(addr_ref(BD_DATA), n as u32, v as u32);
+          n = n + 1;
+        }
+        r = re + 1;
+      }
+      if pp { let _ = uart_puts("i2c: push-pull test mode -- never use it on a real bus\n"); }
+      let acks: i64 = bd_i2c_write(addr, addr_ref(BD_DATA), n, pp);
+      if acks < 0 { return 0; }
+      let _ = uart_puts("i2c: ");
+      let _ = uart_put_i64(acks);
+      let _ = uart_puts(" of ");
+      let _ = uart_put_i64(n + 1);
+      return uart_puts(" byte(s) acknowledged\n");
+    }
+  }
+  return uart_puts(usage);
+}
