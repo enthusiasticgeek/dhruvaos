@@ -96,9 +96,13 @@ network, SSH / TLS / MQTT / NTP.
       interrupt poller stopped) -- the new network watch could still use the
       bus (DHCP restart + PHY reads through the LAN9512) when the reset hit.
       Board: 12/12 console reboots + an SSH-started field update (138 s,
-      trial confirmed), dongle up every time. Open: PHY polling only when
-      the wired port is preferred (fewer transfers; untested on the board);
-      unplanned resets (watchdog, fatal) cannot quiesce.
+      trial confirmed), dongle up every time. PHY polling now only while the
+      wired port is preferred: 12/12 more reboots. Unplanned resets:
+      `fault usbwedge` (radio off, reset during continuous PHY reads, no
+      quiesce) 10/10 dongle OK -- the exact original trigger (likely the
+      DHCP bulk frames through the LAN9512 at link-down) not reproduced.
+      `usbhubreset` (LAN_RUN, GPIO 6) exists; recovery of a wedged dongle
+      untested (no wedge to test it on).
 - [x] MQTT to a real broker (2026-12-22): `mqtt pub|sub|ca` (net/mqttc.vani)
       over a new TLS 1.3 client (net/tlsc.vani: X25519MLKEM768 post-quantum
       hybrid with x25519 fallback -- ML-KEM-768 keygen + decaps added,
