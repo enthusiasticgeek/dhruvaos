@@ -65,6 +65,7 @@ command prints its own `usage:` line when given wrong arguments.
 | `stream write <path> <bytes> [seed]` / `stream read <path> [seed]` / `stream rm <path>` | Large files stored as 4 KB segments behind a manifest. A crash mid-write keeps the previous version. `write` stores a test pattern; `read` verifies it when given the seed. |
 | `bulk` / `bulk info` / `bulk ls` / `bulk verify <name> [seed]` / `bulk rm <name>` / `bulk format` / `bulk fill <name> <bytes> [seed]` | The bulk store for files of megabytes to hundreds of gigabytes, in its own partition (docs/BULK_STORE.md). `ls` shows each file's size and SHA-256. `verify` reads the whole file and checks every block's CRC and the SHA-256. `format` (root) starts an empty store in milliseconds. `fill` (test builds only) writes a pattern file. Over SSH: `scp -O file user@board:/bulk/name`. |
 | `audio` / `audio tone <hz> [ms]` / `audio play </bulk/name \| stream>` / `audio vol <0..100>` | Sound out of the 3.5 mm jack (PWM + DMA, services/audio.vani). `tone` plays a sine; `play` a PCM WAV (8/16-bit, mono/stereo, 8000..48000 Hz) from the bulk store or a stream at its own rate. Any console key stops playback. Prints frames played and underruns. |
+| `protodemo [port]` | Test builds: a template for your own TCP protocol (app/protodemo.vani). Answers PING, UPTIME, ECHO <text>, QUIT on one connection (default port 7000); see the tutorial "Your own commands and protocols". |
 | `fsstat` | Space used, free and reclaimable on the card. |
 | `catchup` | Run a filesystem garbage-collection pass now (root). |
 | `fsrepair [selftest]` | Check and repair the filesystem (root). |
@@ -190,6 +191,7 @@ itself at boot, and joins again with backoff if the link drops.
 |---|---|
 | `ble service [on\|off]` | Run the board as a BLE keyboard plus Nordic UART echo, advertising as "DhruvaOS" (persisted; default off). |
 | `ble type <text>` / `ble typeln <text>` | Type on the paired host through the BLE keyboard (`typeln` adds Enter). |
+| `ble sc [only\|any]` | Show or set LE pairing security: `only` refuses legacy pairing (a peer must offer LE Secure Connections), `any` accepts legacy too (the default). Each pairing logs what the peer asked for. |
 | `ble bonds [load\|save\|forget\|persist on\|off]` | Bonded devices. Keys are stored encrypted under the device key. |
 | `ble hscan [seconds]` | Scan for BLE devices. |
 | `ble hconnect <AA:BB:CC:DD:EE:FF> [public\|random]` / `ble hpair [sc\|legacy]` / `ble hdisconnect` | Connect as central, discover services, pair, disconnect. |

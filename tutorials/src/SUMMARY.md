@@ -1,6 +1,7 @@
 # Summary
 
 [Introduction](introduction.md)
+[What you can build](applications.md)
 [What you need](what_you_need.md)
 
 # Beginner
@@ -31,6 +32,7 @@
 - [The security model](advanced/03_security.md)
 - [Adding a shell command](advanced/04_add_command.md)
 - [Testing: QEMU suite, soak, real-hardware gate](advanced/05_testing.md)
+- [Your own commands and protocols](advanced/06_commands_protocols.md)
 
 ---
 

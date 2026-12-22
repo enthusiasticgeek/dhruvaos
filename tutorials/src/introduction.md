@@ -1,5 +1,7 @@
 # Introduction
 
+<p align="center"><img src="images/logo.png" alt="DhruvaOS logo" width="240"></p>
+
 DhruvaOS is a small operating system for the **Raspberry Pi 1 Model B**,
 written in [vāṇī](https://github.com/enthusiasticgeek/vani-compiler). It
 aims to behave as much like a real-time OS as a hobby project can:
@@ -11,6 +13,9 @@ It is meant for DIY devices: a sensor logger, a GPIO controller, a small
 network service, an audio source. The Pi 1 B is old and cheap, and often
 sitting unused in a drawer; DhruvaOS gives it a second life instead of the
 landfill.
+
+[What you can build](applications.md) lists project ideas with the pages
+each one needs.
 
 ## How these tutorials are organised
 

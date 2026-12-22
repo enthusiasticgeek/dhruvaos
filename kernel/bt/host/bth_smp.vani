@@ -102,6 +102,7 @@ const BSM_NC_LAST: i64 = 40;        // last numeric comparison value shown
 const BSM_TEST_BADPK: i64 = 44;     // test: send an off-curve public key (must be refused)
 const BSM_PASS_PRESET: i64 = 48;    // passkey announced before pairing (a board without a screen)
 const BSM_PASS_PRESET_OK: i64 = 52; // 1 = BSM_PASS_PRESET is set; one pairing attempt consumes it
+const BSM_SC_ONLY: i64 = 56;        // 1 = refuse legacy pairing (`ble sc only`)
 static BSM_G: [u8; 64];
 
 // bonds: keys peers gave us (to encrypt as central) and keys we gave
@@ -124,6 +125,8 @@ static BSM_D: [u8; 16];
 static BSM_O: [u8; 16];
 
 fn bsm_g(off: i64) -> u32 { return mmio_read_u32(BSM_G + off); }
+fn bth_smp_sc_required() -> bool { return bsm_g(BSM_SC_ONLY) == (1 as u32); }
+fn bth_smp_sc_only_set(on: bool) -> i64 { return bsm_gs(BSM_SC_ONLY, if on { 1 as u32 } else { 0 as u32 }); }
 fn bsm_gs(off: i64, v: u32) -> i64 { return mmio_write_u32(BSM_G + off, v); }
 fn bsm_s(ci: i64) -> mut ref i64 { return bth_conn_smp_ref(ci); }
 fn sm_b(ci: i64, off: i64) -> u32 { return buf_read_byte(bsm_s(ci), off as u32); }
@@ -563,6 +566,35 @@ fn bth_smp_rx(ci: i64, f: mut ref i64, off: i64, n: i64) -> i64 {
     // rules say passkey (method 3), else Numeric Comparison / Just Works
     let sc: bool = ((peer_auth & (8 as u32)) != (0 as u32)) && (bsm_g(BSM_SC_ON) == (1 as u32));
     if sc { if sm_b(ci, SM_METHOD) == (1 as u32) { let _ = sm_bs(ci, SM_METHOD, 3 as u32); } else { let _ = bsm_sc_method(ci, my_io, peer_io, mitm); } }
+    // 2026-12-21: what the peer asked for and what we chose (a phone's fresh
+    // pairing kept coming out legacy; this shows whether it offered SC)
+    let _ = uart_puts("ble: pairing request io=");
+    let _ = uart_put_i64(peer_io as i64);
+    let _ = uart_puts(" authreq=0x");
+    let _ = uart_put_hex_byte(peer_auth);
+    let _ = uart_puts(" (bond ");
+    let _ = uart_put_i64((peer_auth & (1 as u32)) as i64);
+    let _ = uart_puts(", mitm ");
+    let _ = uart_put_i64(((peer_auth >> (2 as u32)) & (1 as u32)) as i64);
+    let _ = uart_puts(", sc ");
+    let _ = uart_put_i64(((peer_auth >> (3 as u32)) & (1 as u32)) as i64);
+    let _ = uart_puts(") keysize ");
+    let _ = uart_put_i64(peer_ks as i64);
+    let _ = uart_puts(" -> ");
+    let _ = uart_puts(if sc { "Secure Connections" } else { "legacy" });
+    let _ = uart_puts(", our io ");
+    let _ = uart_put_i64(my_io as i64);
+    let _ = uart_puts(", method ");
+    let _ = uart_put_i64(sm_b(ci, SM_METHOD) as i64);
+    let _ = uart_puts(if bsm_g(BSM_SC_ON) == (1 as u32) { "" } else { " (SC off on this board)" });
+    let _ = uart_puts("\n");
+    // 2026-12-21: Secure Connections only -- a legacy pairing's keys can be
+    // recovered by anyone who recorded it ("crackle"); refused outright
+    // instead of silently falling back (Authentication Requirements)
+    if !sc && bth_smp_sc_required() {
+      let _ = uart_puts("ble: pairing refused -- the peer did not offer LE Secure Connections (`ble sc only`)\n");
+      return bsm_fail(ci, 0x03 as u32);
+    }
     if mitm && (bsm_g(BSM_MITM) == (1 as u32)) && (sm_b(ci, SM_METHOD) == (0 as u32)) { return bsm_fail(ci, 0x03 as u32); }   // we need MITM, IO can't give it
     let ks: u32 = if peer_ks > (16 as u32) { 16 as u32 } else { peer_ks };
     let _ = sm_bs(ci, SM_KEYSZ, ks);
@@ -622,6 +654,10 @@ fn bth_smp_rx(ci: i64, f: mut ref i64, off: i64, n: i64) -> i64 {
     let mitm: bool = ((peer_auth & (4 as u32)) != (0 as u32)) || (bsm_g(BSM_MITM) == (1 as u32));
     let we_show: i64 = bsm_method(ci, bsm_g(BSM_IOCAP), peer_io, mitm);
     let sc: bool = ((buf_read_byte(s, (SM_PREQ + 3) as u32) & (8 as u32)) != (0 as u32)) && ((peer_auth & (8 as u32)) != (0 as u32));
+    if !sc && bth_smp_sc_required() {
+      let _ = uart_puts("ble: pairing refused -- the peer did not offer LE Secure Connections (`ble sc only`)\n");
+      return bsm_fail(ci, 0x03 as u32);
+    }
     if sc {
       if sm_b(ci, SM_METHOD) == (1 as u32) { let _ = sm_bs(ci, SM_METHOD, 3 as u32); } else { let _ = bsm_sc_method(ci, bsm_g(BSM_IOCAP), peer_io, mitm); }
       if (bsm_g(BSM_MITM) == (1 as u32)) && (sm_b(ci, SM_METHOD) == (0 as u32)) { return bsm_fail(ci, 0x03 as u32); }
