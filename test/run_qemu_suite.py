@@ -69,6 +69,7 @@ TESTS = [
     ("qemu_kernel_update_ssh_test", [], 8.0),   # 2026-12-22: update with no serial: SSH-started upload, window, trial boot confirm + revert
     ("qemu_mqtt_test", [], 2.0),           # 2026-12-22: MQTT to a real broker (Mosquitto on the PC): plain, TLS 1.3, mTLS; SKIP without mosquitto
     ("qemu_clientfuzz_test", [], 3.0),     # 2026-12-22: hostile MQTT broker + TLS server answer the board's `mqtt` client; no fault
+    ("qemu_tlsc_deep_fuzz_test", [], 4.0), # 2026-12-23: TLS client vs a server holding a TRUSTED cert: post-signature stages fuzzed, each refused at its stage
     ("qemu_mqtt_qos_test", [], 1.5),       # 2026-12-22: QoS 0/1/2 against a scripted broker: retransmits, PUBREL repeats, lost acks, window
     ("qemu_shared_stress_test", [], 2.5),  # 2026-12-22: `app start bank`: 4 workers + auditor, nested ceiling sections, no lost update / deadlock; racy run caught
     ("qemu_many_tasks_test", [], 1.5),     # 2026-12-22: `app start swarm 48`: slots 16-63 all used, rate-monotonic bands, no misses, 49th refused
@@ -93,7 +94,7 @@ QUICK = {"phase4_milestone", "qemu_shell_input_queue_test", "qemu_boot_count_tes
 
 
 # per-test time limits beyond --timeout (minutes)
-LONG_TIMEOUT = {"qemu_heap_soak_test": 40, "qemu_kernel_update_ssh_test": 30, "qemu_clientfuzz_test": 30}
+LONG_TIMEOUT = {"qemu_heap_soak_test": 40, "qemu_kernel_update_ssh_test": 30, "qemu_clientfuzz_test": 30, "qemu_tlsc_deep_fuzz_test": 30}
 
 
 RUNNING = set()   # process-group ids of tests in flight

@@ -116,9 +116,19 @@ network, SSH / TLS / MQTT / NTP.
       alignment fault fails the test) -- the shared FAULTS list missed vani
       panics; ALIGN_CHECK=1 build option (SCTLR.A: QEMU faults unaligned
       accesses); tools/doc_staleness_check.py (links, paths, commands).
-- [ ] Run the QEMU suite on an ALIGN_CHECK=1 build and fix what faults.
-- [ ] clientfuzz: a fuzzer holding a real CA key, so the post-signature TLS
-      client parsing (key extraction, CertificateVerify, Finished) is fuzzed.
+- [x] QEMU suite on an ALIGN_CHECK=1 build (SCTLR.A, sctlr 0x00C5187B,
+      2026-12-23): no alignment fault in any test. The one failure was the
+      new ipc self-test's "sleep after the section" check, which a pending
+      IPC wake legitimately ended early -- the check now asserts the rule
+      (not refused, not counted) instead of a duration.
+- [x] TLS client fuzzed past the signature check (2026-12-23,
+      test/qemu_tlsc_deep_fuzz_test.py): a real Python TLS 1.3 server with a
+      certificate signed by the board's trusted CA; mutations applied to the
+      plaintext and encrypted correctly. Baseline publishes; every targeted
+      case is refused at its own stage; a split flight (legal TLS) succeeds.
+- [x] Watchdog health gate on the REAL board (2026-12-23): `fault deadlock`
+      -> verdict within 1 s, hardware reset 17 s later, next boot reports
+      "reset for DEADLOCK: task 16", dongle up, boot confirmed.
 - [x] A hostile MQTT broker could crash the board's `mqtt` client (2026-12-22,
       found by the new test/qemu_clientfuzz_test.py): a PUBLISH with QoS 1
       and topic length 0xFFFF read index 65540 of the 512-byte packet

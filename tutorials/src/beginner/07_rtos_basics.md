@@ -289,9 +289,11 @@ An RTOS has to stay correct when a task misbehaves:
   its guard page and private memory stop it from damaging others, and
   `incident` reports what happened.
 - **A task that hangs** stops making progress, and the health check stops
-  feeding the hardware watchdog, which then resets the board. (Watchdog
-  resets are proven on the board for kernel faults; the hung-task path is
-  tested in QEMU and still waiting for its real-board test.)
+  feeding the hardware watchdog, which then resets the board. Tested on the
+  real board (`fault deadlock`): the deadlock was seen within a second, the
+  board reset itself 17 s later, and the next boot said why --
+  `watchdog: the previous boot was reset for DEADLOCK: task 16, waiting for
+  task 16`.
 
 ## The checklist
 
