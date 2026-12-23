@@ -20,9 +20,14 @@ tested; optional in a product build), signed kernel updates over UART and
 network, SSH / TLS / MQTT / NTP.
 
 **Remaining work, in order:**
-- [ ] WiFi setup over Bluetooth: a GATT service taking the SSID and passphrase,
-      only over a bonded, encrypted link; stored encrypted in the critical
-      config store; triggers a join. (Headless setup without UART.)
+- [-] CLOSED 2026-12-23 (needs hardware we will not add): WiFi setup over
+      Bluetooth. The GATT service exists (bt/host/bth_wifiprov.vani: SSID and
+      passphrase only over a bonded, encrypted link, stored encrypted, triggers
+      a join), but the board's 4.0 dongle makes Android phones fall back to
+      LEGACY pairing (keys recoverable from a recording), which the service
+      rightly refuses; it needs a Bluetooth 4.2+ controller with Secure
+      Connections. Headless setup without UART is covered by the WiFi access
+      point instead (join it, SSH to 192.168.4.1, `wifi join`).
 - [ ] WiFi access point mode -- a local network to reach the board (setup,
       SSH, MQTT), no internet:
   - [x] WPA2-PSK authenticator (wifi/ap_auth.vani), verified against the
@@ -84,9 +89,11 @@ network, SSH / TLS / MQTT / NTP.
   - [ ] wired clients through the board's WiFi (NAT, sides swapped):
         Ethernet-only devices online, an isolated segment for untrusted
         devices. Needs a wired device on the Pi's port to test.
-  - [ ] WiFi uplink: station + access point on the one RTL8188CU (both
-        MAC ports, same channel) -- unproven on this chip; a second USB
-        WiFi dongle (the driver is single-instance today)
+  - [-] CLOSED 2026-12-23 (needs hardware we will not add): WiFi uplink
+        while the access point runs. Station + access point on the one
+        RTL8188CU (both MAC ports, same channel) is unproven on this chip,
+        and the clean way is a second USB WiFi dongle. The uplink for the
+        router is wired Ethernet.
 
 - [x] Early-boot SENTINEL "corrupted resume state, resume_pc=8, ctxsw=0"
       (2026-12-22, seen once in QEMU, the 12-18 board one likely the same):
@@ -346,7 +353,8 @@ network, SSH / TLS / MQTT / NTP.
        the tick fails the build, so new work goes to tasks (as task_health did). No change.
  - [x] CVE audit follow-ups: random DNS client port + serialized lookups, TCP window only
        from in-sequence segments, strict KEX required in sshd (12-19)
- - [ ] BIAS/BLUFFS need a Bluetooth 4.2+ controller with Secure Connections (hardware)
+ - [-] CLOSED 2026-12-23 (needs hardware we will not add): BIAS/BLUFFS checks need a
+       Bluetooth 4.2+ controller with Secure Connections; the 4.0 dongle cannot run them.
  - [x] next audit: tlsd, MQTT, SCP, USB descriptors, DharaFS metadata -- done 12-21 (above);
        continuous parser fuzzing under QEMU still open (above)
  - [x] scheduler demo lock cycles are off on the board (`demo on`), on under QEMU; product
@@ -419,7 +427,8 @@ checksum check; 4 boot self-tests already failing before 2026-11-26
 - [x] SCP over the SSH session channel (2026-12-18, net/scp.vani): `scp -O` upload into a DharaFS stream (4 KB segments, atomic replace, 16 MB max, no whole-file buffer) and download from a stream or an ordinary file, as the session user; directories refused; qemu_sshd_test round-trips 50 KB byte-exact. The SFTP subsystem (OpenSSH's default without -O) is not implemented
 - [x] SSH server step 3 of the security program (a4b6abd, 2026-12-04): message-driven server, endpoint demux (tcp 22), mlkem768x25519-sha256, strict KEX (Terrapin), key + password for root, pty/shell/exec
 - [x] ICMP destination unreachable (2026-12-18): a datagram the firewall admits to a UDP port nobody bound gets a port unreachable (RFC 1122/1812, 10 a second max, never for broadcast/multicast; `netstat` counts sent/suppressed; qemu_net_icmp_test); a received unreachable goes to the UDP endpoint it quotes and ends a DNS/NTP wait at once (boot self-test icmp_unreach_self_test)
-- [ ] WiFi AP mode (hotspot), then concurrent STA+AP
+- [x] WiFi AP mode (hotspot): see the access point section above (milestones 1-2,
+      clients, ping). Concurrent STA+AP: CLOSED 2026-12-23 (needs a second dongle).
 - [x] Scheduler: asm reference picker/mutex paths, their boot cross-checks and the shadow predictor deleted (2026-12-05/12; stale comments fixed 2026-12-18)
 - [x] USB mass storage host (BOT/SCSI, kernel/drivers/usb/state/usb_msd_state.vani; QEMU-verified, see the rounds below)
 - [x] Full BLE stack (L2CAP/ATT/GATT/SMP, kernel/bt/host/; real phone 2026-12-12) + classic BR/EDR and A2DP (2026-12-14; docs/A2DP_PLAN.md; phone->board sink -> 3.5 mm jack verified by ear 2026-12-21)
