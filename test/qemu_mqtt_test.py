@@ -90,6 +90,26 @@ allow_anonymous true
 certfile {j(other, 'server_rogue_cert.pem')}
 keyfile {j(other, 'server_rogue_key.pem')}
 tls_version tlsv1.3
+# 2026-12-23: the same listeners over IPv6 (QEMU's fec0::2 reaches the host's ::1)
+listener {PLAIN} ::1
+allow_anonymous true
+listener {TLS} ::1
+allow_anonymous true
+certfile {j(pki, 'server_broker_cert.pem')}
+keyfile {j(pki, 'server_broker_key.pem')}
+tls_version tlsv1.3
+listener {MTLS} ::1
+allow_anonymous true
+cafile {j(pki, 'ca_cert.pem')}
+certfile {j(pki, 'server_broker_cert.pem')}
+keyfile {j(pki, 'server_broker_key.pem')}
+require_certificate true
+tls_version tlsv1.3
+listener {FOREIGN} ::1
+allow_anonymous true
+certfile {j(other, 'server_rogue_cert.pem')}
+keyfile {j(other, 'server_rogue_key.pem')}
+tls_version tlsv1.3
 """)
     mlog = open(j(tmp, "mosquitto.log"), "w")
     broker = subprocess.Popen([MOSQ, "-c", conf], stdout=mlog, stderr=subprocess.STDOUT)
@@ -112,7 +132,7 @@ tls_version tlsv1.3
         f.truncate(64 * 1024 * 1024)
     q = subprocess.Popen([p4.QEMU_BIN, "-M", p4.MACHINE, "-nographic", "-kernel", elf,
                           "-drive", f"file={sd},if=sd,format=raw,cache=writethrough",
-                          "-device", "usb-net,netdev=n0", "-netdev", "user,id=n0"],
+                          "-device", "usb-net,netdev=n0", "-netdev", "user,id=n0,ipv4=on,ipv6=on"],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     state = {"buf": b""}
     lock = threading.Lock()
@@ -259,6 +279,58 @@ tls_version tlsv1.3
         mm = re.search(r"q0 (\d+) sent .*?\| q1 (\d+) sent, (\d+) PUBACK \| q2 (\d+) sent, (\d+) PUBREC, (\d+) PUBCOMP \| unconfirmed (\d+)", out.replace("\r", "").replace("\n", " "))
         check(mm is not None and mm.group(2) == mm.group(3) and mm.group(4) == mm.group(5) == mm.group(6),
               "`mqtt stats` adds up: every q1 PUBLISH has its PUBACK, every q2 its PUBREC and PUBCOMP", out[-600:])
+
+        # ---- the same over IPv6 (2026-12-23): QEMU's fec0::2 is the host's ::1.
+        # The board must have its SLAAC address first.
+        v6ok = False
+        for _ in range(20):
+            o6 = cmd("ip6", "dropped:", 10)
+            if "/64 preferred" in o6:
+                v6ok = True
+                break
+            time.sleep(2)
+        check(v6ok, "IPv6: the board has a SLAAC address (router advertisement from QEMU)", o6[-600:])
+        for port, mode in ((PLAIN, "plain"), (TLS, "tls"), (MTLS, "mtls")):
+            s6 = subprocess.Popen(["mosquitto_sub", "-h", "::1", "-p", str(port), "-t", f"dhruva/v6/{mode}", "-C", "1", "-W", "60", *tls_args[port]],
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            time.sleep(1.0)
+            out = cmd(f"mqtt pub [fec0::2]:{port} {mode} dhruva/v6/{mode} hello-v6-{mode}", "mqtt: published", 90) + cmd("", "zz", 2)
+            try:
+                got6, _ = s6.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                s6.kill()
+                got6 = ""
+            check("acknowledged by the broker (QoS 1)" in out, f"[IPv6 {mode}] board publish acknowledged over IPv6", out[-800:])
+            check(f"hello-v6-{mode}" in got6, f"[IPv6 {mode}] the PC subscriber (on ::1) got it", got6)
+            if mode != "plain":
+                check("TLS 1.3 up (X25519MLKEM768 post-quantum hybrid" in out, f"[IPv6 {mode}] TLS 1.3 + X25519MLKEM768 over IPv6", out[-600:])
+        N6 = 10
+        s6 = subprocess.Popen(["mosquitto_sub", "-h", "::1", "-p", str(MTLS), "-t", "dhruva/v6/burst", "-q", "2", "-C", str(N6), "-W", "90", *tls_args[MTLS]],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        time.sleep(1.0)
+        out = cmd(f"mqtt burst [fec0::2]:{MTLS} mtls q2 dhruva/v6/burst {N6}", "mqtt: burst", 120) + cmd("", "zz", 1)
+        try:
+            got6, _ = s6.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            s6.kill()
+            got6, _ = s6.communicate()
+        seqs6 = re.findall(r"seq=(\d+)/%d" % N6, got6)
+        check(f"{N6} of {N6} sent, {N6} confirmed (PUBCOMP), 0 unconfirmed" in out and sorted(int(x) for x in seqs6) == list(range(1, N6 + 1)),
+              f"[IPv6 mTLS] QoS 2 burst: {N6} confirmed, each seq exactly once at the PC", out[-500:])
+        m = mark()
+        q.stdin.write(f"mqtt sub [fec0::2]:{MTLS} mtls q2 dhruva/v6/in 20\r".encode())
+        q.stdin.flush()
+        subd = wait_for(m, "subscribed (granted QoS 2)", 60) is not None
+        for k in range(3):
+            subprocess.run(["mosquitto_pub", "-h", "::1", "-p", str(MTLS), "-t", "dhruva/v6/in", "-m", f"v6msg-{k}", "-q", "2", *tls_args[MTLS]], capture_output=True, timeout=20)
+        wait_for(m, "awaiting PUBREL", 40)
+        time.sleep(0.5)
+        t = since(m)
+        check(subd and "3 message(s) received (q0 0, q1 0, q2 3; duplicates suppressed 0; QoS 2 awaiting PUBREL 0)" in t,
+              "[IPv6 mTLS] board subscribed at QoS 2 over IPv6, 3 messages exactly once", t[-700:])
+        out = cmd("ip6", "dropped:", 10)
+        mt = re.search(r"translated in (\d+) out (\d+)", out)
+        check(mt is not None and int(mt.group(1)) > 0 and int(mt.group(2)) > 0, f"IPv6 traffic went through the translator (in {mt.group(1) if mt else '?'}, out {mt.group(2) if mt else '?'})", out[-500:])
 
         # ---- refusals
         out = cmd(f"mqtt pub 10.0.2.2:{FOREIGN} tls dhruva/x nope", "mqtt: ", 60) + cmd("", "zz", 1)

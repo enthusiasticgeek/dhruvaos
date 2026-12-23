@@ -180,6 +180,17 @@ fn netif_recv_frame(out_buf: mut ref i64, max_len: i64) -> i64 {
 fn netif_recv_frame_dev(out_buf: mut ref i64, max_len: i64) -> i64 {
   let r: i64 = netif_recv_frame_inner(out_buf, max_len);
   if r > 0 { let _ = net_prof_add(true, r); }
+  // 2026-12-23: IPv6 (net/ipv6.vani). ICMPv6 / Neighbor Discovery end there;
+  // TCP/UDP for the board come back as IPv4 from the peer's stand-in and
+  // then pass the SAME stateful inbound firewall as IPv4 (filter_inbound)
+  if (r >= 54) && (buf_read_u16_be(out_buf, 12) == (0x86DD as u32)) {
+    let r4: i64 = ip6_input(out_buf, r);
+    if r4 < 0 { return 0 - 1; }
+    // an `fw6` allow rule admits it as an `fw` allow rule would; otherwise
+    // the shared stateful policy decides (a deny rule never got this far)
+    if (ip6_fw_verdict() != (1 as u32)) && (filter_inbound(out_buf, r4) == (0 as u32)) { return 0 - 1; }
+    return r4;
+  }
   return r;
 }
 fn netif_send_frame_inner(buf: mut ref i64, frame_len: i64) -> i64 {
@@ -207,6 +218,19 @@ fn netif_send_frame_inner(buf: mut ref i64, frame_len: i64) -> i64 {
   if fault_netdrop_maybe_inject() == (1 as u32) {
     return 0;
   }
+  // 2026-12-23: IPv4 to an IPv6 peer's stand-in (0.255.0.N): sent as IPv6
+  // (net/ipv6.vani translator) -- after the outgoing rules above
+  if (frame_len >= 34) && (buf_read_u16_be(buf, 12) == (0x0800 as u32)) && v6x_is_alias(buf_read_u32_be(buf, 30)) {
+    return ip6_translate_out(buf, frame_len);
+  }
+  return netif_send_backend(buf, frame_len);
+}
+// 2026-12-23: an IPv6 frame built by net/ipv6.vani (no translation, no IPv4 rules)
+fn netif_send_raw6(buf: mut ref i64, frame_len: i64) -> i64 {
+  if frame_len > netif_frame_slot_size() { return 0 - 1; }
+  return netif_send_backend(buf, frame_len);
+}
+fn netif_send_backend(buf: mut ref i64, frame_len: i64) -> i64 {
   // 2026-11-26: a joined WPA2 link takes precedence over the wired/
   // loopback backends -- see the wifi_link_* section's header.
   if wifi_ap_active() {

@@ -1,0 +1,1313 @@
+// net/ipv6.vani -- IPv6 (2026-12-23; design: docs/IPV6_PLAN.md)
+//
+// Two halves:
+//  1. NATIVE IPv6 -- what only IPv6 has: the header and extension-header
+//     walk, ICMPv6 (echo, errors, Packet Too Big), Neighbor Discovery
+//     (NS/NA, RS/RA, solicited-node multicast), duplicate address
+//     detection, SLAAC with RFC 7217 stable-privacy interface IDs, routers,
+//     prefixes and DNS servers (RDNSS) from router advertisements, a
+//     bounded neighbor cache, `ping6` and `ip6`.
+//  2. THE TRANSLATOR -- TCP and UDP over IPv6 reuse the board's hardened
+//     IPv4 TCP/UDP code unchanged. Each IPv6 peer gets a stable stand-in
+//     IPv4 address 0.255.0.N (0.0.0.0/8 is "this network": never a
+//     destination on any wire, so it cannot collide with a real peer); the
+//     board itself is 0.255.255.254 in translated frames. Received IPv6
+//     TCP/UDP for the board is checksum-verified and rewritten in place as
+//     IPv4 from the peer's stand-in -- then the ordinary path runs, the
+//     stateful IPv4 firewall included. Sent IPv4 to a stand-in is rewritten
+//     as IPv6 (source = the board's address of matching scope), the L4
+//     checksum recomputed over the IPv6 pseudo-header, and a SYN's MSS
+//     clamped to 1440 (the IPv6 header is 20 bytes longer). The CLAT half
+//     of 464XLAT (RFC 6877), inside one host.
+//
+// Everything is bounded: fixed tables (16 neighbors, 2 routers, 2 prefixes,
+// 2 DNS servers, 16 stand-ins), at most 32 options and 4 extension headers
+// per packet, every length checked against the packet before it is used, an
+// option of length 0 drops the packet (RFC 4861 4.6). Neighbor Discovery is
+// only believed with hop limit 255 (it came from the link), router
+// advertisements only from link-local sources.
+//
+// Not here (docs/IPV6_PLAN.md): fragment reassembly (fragments dropped and
+// counted), DHCPv6, routing between interfaces.
+
+// ---- state --------------------------------------------------------------
+static V6: [u8; 160];
+const V6_ON: i64 = 0;            // 1 = IPv6 enabled (default; `ip6 off`)
+const V6_LLSTATE: i64 = 4;       // link-local: 0 none, 1 tentative, 2 preferred, 3 duplicate
+const V6_DADT: i64 = 8;          // ms (low 32): DAD of the tentative address(es) ends
+const V6_RSN: i64 = 12;          // router solicitations sent
+const V6_RST: i64 = 16;          // ms (low 32): next router solicitation
+const V6_MTU: i64 = 20;          // link MTU (RA / Packet Too Big), default 1500
+const V6_MACK: i64 = 24;         // the MAC the addresses were made for (4 low bytes, + 28 the first 2)
+const V6_INIT: i64 = 32;         // 1 = addresses formed for the current MAC
+const V6_C: i64 = 40;            // counters from here, 4 bytes each
+const C_RX: i64 = 40;
+const C_TX: i64 = 44;
+const C_BADHDR: i64 = 48;
+const C_EXT: i64 = 52;           // extension header refused
+const C_FRAG: i64 = 56;
+const C_CSUM: i64 = 60;
+const C_NS: i64 = 64;
+const C_NA: i64 = 68;
+const C_RA: i64 = 72;
+const C_ECHO: i64 = 76;          // echo requests answered
+const C_DAD: i64 = 80;           // duplicate addresses found
+const C_XIN: i64 = 84;           // translated in (TCP/UDP)
+const C_XOUT: i64 = 88;          // translated out
+const C_NONB: i64 = 92;          // sent with no neighbor yet (NS sent, frame dropped)
+const C_PTB: i64 = 96;
+const C_NDBAD: i64 = 100;        // ND refused (hop limit, source, options)
+const C_RATE: i64 = 104;         // echo requests over the rate limit
+const C_NOTME: i64 = 108;        // not for one of our addresses
+const C_XBIG: i64 = 112;         // a translated frame too big for the link
+const C_ALFULL: i64 = 116;       // stand-in table full (oldest reused)
+const V6_ECHOW: i64 = 120;       // echo rate window start (s)
+const V6_ECHON: i64 = 124;       // echo replies in this window
+const V6_ALNEXT: i64 = 128;      // round-robin cursor for the stand-in table
+const V6_FWV: i64 = 132;         // verdict of `fw6` rules for the frame just translated: 1 allow, 0 deny, 2 no rule
+const C_FWDROP: i64 = 136;       // dropped by an `fw6` deny rule
+
+static V6_LL: [u8; 16];          // our link-local address
+static V6_GA: [u8; 64];          // 2 x 32: address 16, state (0 free, 1 tentative, 2 preferred, 3 deprecated, 4 duplicate), valid-until (s), preferred-until (s), prefix slot
+static V6_PFX: [u8; 64];         // 2 x 32: prefix 16 (first 8 used), length, valid-until, preferred-until, on-link
+static V6_RTR: [u8; 64];         // 2 x 32: address 16, MAC 8, lifetime-until (s), in use
+static V6_DNS: [u8; 48];         // 2 x 24: address 16, until (s), in use
+static V6_NC: [u8; 512];         // 16 x 32: address 16, MAC 6, state 1 (0 free, 1 incomplete, 2 reachable, 3 stale), probes 1, updated (s), pad
+static V6_AL: [u8; 384];         // 16 x 24: address 16, last use (s), in use
+static V6_SECRET: [u8; 16];      // RFC 7217 secret (critical config "ip6_secret")
+static V6_TX: [u8; 1600];        // frames this module builds
+static V6_TMP: [u8; 64];         // HMAC input / output
+static V6_PING: [u8; 32];        // +0 id, +4 seq, +8 replies seen for seq, +12 rtt us, +16 sent at us
+static V6_DSTMAC: [u8; 8];
+static V6_PDST: [u8; 16];
+// `fw6` rules (RAM, like `fw`): 8 x 24: in use 1, action 1 (1 allow, 0 deny),
+// protocol 1 (0 any, 58 ICMPv6, 6 TCP, 17 UDP), prefix length 1, prefix 16,
+// destination port 2 (0 any), pad 2
+static V6_FW: [u8; 192];        // ping6's destination (V6_TMP is scratch the resolver overwrites)
+
+fn v6_get(o: i64) -> u32 { return mmio_read_u32(V6 + o); }
+fn v6_set(o: i64, v: u32) -> i64 { return mmio_write_u32(V6 + o, v); }
+fn v6_inc(o: i64) -> i64 { return v6_set(o, wrapping_add(v6_get(o), 1 as u32)); }
+fn v6_now_s() -> u32 { return (uptime_ms() / 1000) as u32; }
+fn v6_now_ms() -> u32 { return (uptime_ms() & 0xFFFFFFFF) as u32; }
+fn ip6_enabled() -> bool { return v6_get(V6_ON) == (1 as u32); }
+
+// ---- 16-byte addresses ----------------------------------------------------
+fn a6_eq(a: mut ref i64, ao: i64, b: mut ref i64, bo: i64) -> bool {
+  let k: i64 = 0;
+  while k < 16 { if buf_read_byte(a, (ao + k) as u32) != buf_read_byte(b, (bo + k) as u32) { return false; } k = k + 1; }
+  return true;
+}
+fn a6_copy(d: mut ref i64, dof: i64, s: mut ref i64, sof: i64) -> i64 { return buf_copy_bytes(d, dof as u32, s, sof as u32, 16 as u32); }
+fn a6_zero(d: mut ref i64, dof: i64) -> i64 {
+  let k: i64 = 0;
+  while k < 16 { let _ = buf_write_byte(d, (dof + k) as u32, 0 as u32); k = k + 1; }
+  return 0;
+}
+fn a6_is_unspec(a: mut ref i64, ao: i64) -> bool {
+  let k: i64 = 0;
+  while k < 16 { if buf_read_byte(a, (ao + k) as u32) != (0 as u32) { return false; } k = k + 1; }
+  return true;
+}
+fn a6_is_ll(a: mut ref i64, ao: i64) -> bool { return (buf_read_byte(a, ao as u32) == (0xFE as u32)) && ((buf_read_byte(a, (ao + 1) as u32) & (0xC0 as u32)) == (0x80 as u32)); }
+fn a6_is_mc(a: mut ref i64, ao: i64) -> bool { return buf_read_byte(a, ao as u32) == (0xFF as u32); }
+fn a6_prefix64_eq(a: mut ref i64, ao: i64, b: mut ref i64, bo: i64) -> bool {
+  let k: i64 = 0;
+  while k < 8 { if buf_read_byte(a, (ao + k) as u32) != buf_read_byte(b, (bo + k) as u32) { return false; } k = k + 1; }
+  return true;
+}
+// ff02::1:ffXX:XXXX for target address t
+fn a6_solicited(d: mut ref i64, dof: i64, t: mut ref i64, tof: i64) -> i64 {
+  let _ = a6_zero(d, dof);
+  let _ = buf_write_byte(d, dof as u32, 0xFF as u32);
+  let _ = buf_write_byte(d, (dof + 1) as u32, 0x02 as u32);
+  let _ = buf_write_byte(d, (dof + 11) as u32, 0x01 as u32);
+  let _ = buf_write_byte(d, (dof + 12) as u32, 0xFF as u32);
+  let k: i64 = 13;
+  while k < 16 { let _ = buf_write_byte(d, (dof + k) as u32, buf_read_byte(t, (tof + k) as u32)); k = k + 1; }
+  return 0;
+}
+// the Ethernet address of a multicast group: 33:33 + its last 4 bytes
+fn a6_mc_mac(d: mut ref i64, a: mut ref i64, ao: i64) -> i64 {
+  let _ = buf_write_byte(d, 0 as u32, 0x33 as u32);
+  let _ = buf_write_byte(d, 1 as u32, 0x33 as u32);
+  let k: i64 = 0;
+  while k < 4 { let _ = buf_write_byte(d, (2 + k) as u32, buf_read_byte(a, (ao + 12 + k) as u32)); k = k + 1; }
+  return 0;
+}
+fn a6_all_nodes(d: mut ref i64, dof: i64) -> i64 { let _ = a6_zero(d, dof); let _ = buf_write_byte(d, dof as u32, 0xFF as u32); let _ = buf_write_byte(d, (dof + 1) as u32, 2 as u32); return buf_write_byte(d, (dof + 15) as u32, 1 as u32); }
+fn a6_all_routers(d: mut ref i64, dof: i64) -> i64 { let _ = a6_all_nodes(d, dof); return buf_write_byte(d, (dof + 15) as u32, 2 as u32); }
+
+// print RFC 5952 form (longest run of zero groups as ::)
+fn ip6_print(a: mut ref i64, ao: i64) -> i64 {
+  let best: i64 = 0 - 1;
+  let bestn: i64 = 0;
+  let g: i64 = 0;
+  while g < 8 {
+    if buf_read_u16_be(a, ao + g * 2) == (0 as u32) {
+      let h: i64 = g;
+      while (h < 8) && (buf_read_u16_be(a, ao + h * 2) == (0 as u32)) { h = h + 1; }
+      if (h - g) > bestn { best = g; bestn = h - g; }
+      g = h;
+    } else { g = g + 1; }
+  }
+  if bestn < 2 { best = 0 - 1; }
+  g = 0;
+  while g < 8 {
+    if g == best {
+      let _ = uart_puts("::");                     // the longest zero run
+      g = g + bestn;
+      continue;
+    }
+    if (g > 0) && ((best < 0) || (g != best + bestn)) { let _ = uart_puts(":"); }
+    let v: u32 = buf_read_u16_be(a, ao + g * 2);
+    let started: bool = false;
+    let sh: i64 = 12;
+    while sh >= 0 {
+      let d: u32 = (v >> (sh as u32)) & (0xF as u32);
+      if (d != (0 as u32)) || started || (sh == 0) {
+        started = true;
+        let _ = uart_putc(if d < (10 as u32) { (48 + d) as i64 } else { (87 + d) as i64 });
+      }
+      sh = sh - 4;
+    }
+    g = g + 1;
+  }
+  return 0;
+}
+// parse a literal (full or :: compressed; no embedded IPv4) into d[dof..];
+// 1 ok, 0 not an IPv6 address
+fn ip6_parse(b: mut ref i64, s: i64, e: i64, d: mut ref i64, dof: i64) -> i64 {
+  let groups: [u32; 8] = [0 as u32; 8];
+  let n: i64 = 0;
+  let dbl: i64 = 0 - 1;
+  let p: i64 = s;
+  if (e - s) < 2 { return 0; }
+  if (buf_read_byte(b, s as u32) == (58 as u32)) {
+    if buf_read_byte(b, (s + 1) as u32) != (58 as u32) { return 0; }
+    dbl = 0;
+    p = s + 2;
+  }
+  while p < e {
+    if n >= 8 { return 0; }
+    let v: u32 = 0 as u32;
+    let digits: i64 = 0;
+    while p < e {
+      let c: u32 = buf_read_byte(b, p as u32);
+      let hv: i64 = if (c >= (48 as u32)) && (c <= (57 as u32)) { (c - (48 as u32)) as i64 } else { if (c >= (97 as u32)) && (c <= (102 as u32)) { (c - (87 as u32)) as i64 } else { if (c >= (65 as u32)) && (c <= (70 as u32)) { (c - (55 as u32)) as i64 } else { 0 - 1 } } };
+      if hv < 0 { break; }
+      v = (v << (4 as u32)) | (hv as u32);
+      digits = digits + 1;
+      if digits > 4 { return 0; }
+      p = p + 1;
+    }
+    if digits == 0 { return 0; }
+    groups[n] = v;
+    n = n + 1;
+    if p >= e { break; }
+    if buf_read_byte(b, p as u32) != (58 as u32) { return 0; }
+    p = p + 1;
+    if (p < e) && (buf_read_byte(b, p as u32) == (58 as u32)) {
+      if dbl >= 0 { return 0; }
+      dbl = n;
+      p = p + 1;
+    } else { if p >= e { return 0; } }
+  }
+  if (dbl < 0) && (n != 8) { return 0; }
+  if (dbl >= 0) && (n > 7) { return 0; }
+  let _ = a6_zero(d, dof);
+  let k: i64 = 0;
+  if dbl < 0 {
+    while k < 8 { let _ = buf_write_u16_be(d, dof + k * 2, groups[k]); k = k + 1; }
+  } else {
+    while k < dbl { let _ = buf_write_u16_be(d, dof + k * 2, groups[k]); k = k + 1; }
+    let tail: i64 = n - dbl;
+    let t: i64 = 0;
+    while t < tail { let _ = buf_write_u16_be(d, dof + (8 - tail + t) * 2, groups[dbl + t]); t = t + 1; }
+  }
+  return 1;
+}
+
+// ---- checksums ------------------------------------------------------------
+// one's-complement sum of f[off..off+n)
+fn v6_sum(f: mut ref i64, off: i64, n: i64, acc0: u32) -> u32 {
+  let acc: u32 = acc0;
+  let k: i64 = 0;
+  while (k + 1) < n { acc = acc + buf_read_u16_be(f, off + k); if acc > (0xFFFF as u32) { acc = (acc & (0xFFFF as u32)) + (1 as u32); } k = k + 2; }
+  if k < n { acc = acc + (buf_read_byte(f, (off + k) as u32) << (8 as u32)); if acc > (0xFFFF as u32) { acc = (acc & (0xFFFF as u32)) + (1 as u32); } }
+  return acc;
+}
+// the upper-layer checksum of an IPv6 packet whose header is at f[14..54):
+// pseudo-header (src, dst, length, next header) + l4[0..l4n)
+fn v6_l4_csum(f: mut ref i64, l4: i64, l4n: i64, nh: u32) -> u32 {
+  let acc: u32 = v6_sum(f, 22, 32, 0 as u32);
+  acc = acc + ((l4n as u32) >> (16 as u32)); if acc > (0xFFFF as u32) { acc = (acc & (0xFFFF as u32)) + (1 as u32); }
+  acc = acc + ((l4n as u32) & (0xFFFF as u32)); if acc > (0xFFFF as u32) { acc = (acc & (0xFFFF as u32)) + (1 as u32); }
+  acc = acc + nh; if acc > (0xFFFF as u32) { acc = (acc & (0xFFFF as u32)) + (1 as u32); }
+  acc = v6_sum(f, l4, l4n, acc);
+  return (acc ^ (0xFFFF as u32)) & (0xFFFF as u32);
+}
+// the same over an IPv4 pseudo-header (src, dst at f[26..34)): for frames the translator turns into IPv4
+fn v4_l4_csum(f: mut ref i64, l4: i64, l4n: i64, proto: u32) -> u32 {
+  let acc: u32 = v6_sum(f, 26, 8, 0 as u32);
+  acc = acc + proto; if acc > (0xFFFF as u32) { acc = (acc & (0xFFFF as u32)) + (1 as u32); }
+  acc = acc + ((l4n as u32) & (0xFFFF as u32)); if acc > (0xFFFF as u32) { acc = (acc & (0xFFFF as u32)) + (1 as u32); }
+  acc = v6_sum(f, l4, l4n, acc);
+  return (acc ^ (0xFFFF as u32)) & (0xFFFF as u32);
+}
+
+// ---- our addresses ----------------------------------------------------------
+fn v6_ga(i: i64) -> i64 { return V6_GA + i * 32; }
+fn v6_pfx(i: i64) -> i64 { return V6_PFX + i * 32; }
+fn v6_rtr(i: i64) -> i64 { return V6_RTR + i * 32; }
+fn v6_dns(i: i64) -> i64 { return V6_DNS + i * 24; }
+fn v6_nc(i: i64) -> i64 { return V6_NC + i * 32; }
+fn v6_al(i: i64) -> i64 { return V6_AL + i * 24; }
+fn v6_ga_state(i: i64) -> u32 { return mmio_read_u32(v6_ga(i) + 16); }
+
+// a usable unicast address of ours (preferred or deprecated; link-local or
+// a SLAAC one); tentative counts only for DAD itself (tent = true)
+fn v6_is_mine(a: mut ref i64, ao: i64, tent: bool) -> bool {
+  let ls: u32 = v6_get(V6_LLSTATE);
+  if ((ls == (2 as u32)) || (tent && (ls == (1 as u32)))) && a6_eq(a, ao, addr_ref(V6_LL), 0) { return true; }
+  let i: i64 = 0;
+  while i < 2 {
+    let st: u32 = v6_ga_state(i);
+    if ((st == (2 as u32)) || (st == (3 as u32)) || (tent && (st == (1 as u32)))) && a6_eq(a, ao, addr_ref(v6_ga(i)), 0) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+// multicast groups we listen to: all-nodes, and the solicited-node group of
+// each of our (incl. tentative) addresses
+fn v6_mc_mine(a: mut ref i64, ao: i64) -> bool {
+  let _ = a6_all_nodes(addr_ref(V6_TMP), 0);
+  if a6_eq(a, ao, addr_ref(V6_TMP), 0) { return true; }
+  if v6_get(V6_LLSTATE) != (0 as u32) {
+    let _ = a6_solicited(addr_ref(V6_TMP), 0, addr_ref(V6_LL), 0);
+    if a6_eq(a, ao, addr_ref(V6_TMP), 0) { return true; }
+  }
+  let i: i64 = 0;
+  while i < 2 {
+    if v6_ga_state(i) != (0 as u32) {
+      let _ = a6_solicited(addr_ref(V6_TMP), 0, addr_ref(v6_ga(i)), 0);
+      if a6_eq(a, ao, addr_ref(V6_TMP), 0) { return true; }
+    }
+    i = i + 1;
+  }
+  return false;
+}
+// RFC 7217: IID = the first 64 bits of HMAC-SHA256(secret, prefix(8) ||
+// interface MAC(6) || DAD counter). Stable per network and board, unlinkable
+// across networks, not derived from the MAC alone.
+fn v6_iid(prefix: mut ref i64, po: i64, dad: u32, out: mut ref i64, oo: i64) -> i64 {
+  let t: mut ref i64 = addr_ref(V6_TMP);
+  let k: i64 = 0;
+  while k < 8 { let _ = buf_write_byte(t, k as u32, buf_read_byte(prefix, (po + k) as u32)); k = k + 1; }
+  let _ = netif_get_mac(addr_ref(V6_TMP + 8));
+  let _ = buf_write_byte(t, 14 as u32, dad);
+  let _ = hmac_sha256(addr_ref(V6_SECRET), 16, t, 15, addr_ref(V6_TMP + 32));
+  k = 0;
+  while k < 8 { let _ = buf_write_byte(out, (oo + 8 + k) as u32, buf_read_byte(t, (32 + k) as u32)); k = k + 1; }
+  return 0;
+}
+fn v6_secret_load() -> i64 {
+  if critical_config_read("ip6_secret", addr_ref(V6_SECRET)) == 16 { return 0; }
+  let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), addr_ref(V6_SECRET), 16);
+  return critical_config_write("ip6_secret", addr_ref(V6_SECRET), 16, 1 as u32);
+}
+
+// ---- frames ----------------------------------------------------------------
+// the IPv6 header at f[14..54): payload length, next header, hop limit, src, dst (16-byte addresses from buffers)
+fn v6_hdr(f: mut ref i64, plen: i64, nh: u32, hl: u32, src: mut ref i64, so: i64, dst: mut ref i64, dof: i64) -> i64 {
+  let _ = buf_write_u16_be(f, 12, 0x86DD as u32);
+  let _ = buf_write_u32_be(f, 14, 0x60000000 as u32);
+  let _ = buf_write_u16_be(f, 18, plen as u32);
+  let _ = buf_write_byte(f, 20 as u32, nh);
+  let _ = buf_write_byte(f, 21 as u32, hl);
+  let _ = a6_copy(f, 22, src, so);
+  return a6_copy(f, 38, dst, dof);
+}
+// the source address for a destination: our link-local for link-local and
+// multicast link scope, else a preferred SLAAC address (else link-local)
+fn v6_src_for(dst: mut ref i64, dof: i64, out: mut ref i64, oo: i64) -> i64 {
+  if !a6_is_ll(dst, dof) && !(a6_is_mc(dst, dof) && ((buf_read_byte(dst, (dof + 1) as u32) & (0x0F as u32)) == (2 as u32))) {
+    let i: i64 = 0;
+    while i < 2 { if v6_ga_state(i) == (2 as u32) { return a6_copy(out, oo, addr_ref(v6_ga(i)), 0); } i = i + 1; }
+    i = 0;
+    while i < 2 { if v6_ga_state(i) == (3 as u32) { return a6_copy(out, oo, addr_ref(v6_ga(i)), 0); } i = i + 1; }
+  }
+  return a6_copy(out, oo, addr_ref(V6_LL), 0);
+}
+// is the destination on the link (link-local, or inside an on-link prefix)?
+fn v6_on_link(a: mut ref i64, ao: i64) -> bool {
+  if a6_is_ll(a, ao) || a6_is_mc(a, ao) { return true; }
+  let i: i64 = 0;
+  while i < 2 {
+    if (mmio_read_u32(v6_pfx(i) + 16) != (0 as u32)) && (mmio_read_u32(v6_pfx(i) + 28) == (1 as u32)) && a6_prefix64_eq(a, ao, addr_ref(v6_pfx(i)), 0) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+// the default router whose lifetime has not run out, or -1
+fn v6_router() -> i64 {
+  let now: u32 = v6_now_s();
+  let i: i64 = 0;
+  while i < 2 {
+    if (mmio_read_u32(v6_rtr(i) + 28) == (1 as u32)) && (wrapping_sub(mmio_read_u32(v6_rtr(i) + 24), now) < (0x80000000 as u32)) { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+// send f (an IPv6 frame, header at 14, total n bytes; the Ethernet source
+// and destination are filled here). Multicast: its group MAC. Unicast: the
+// next hop's neighbor entry; if there is none yet, a Neighbor Solicitation
+// goes out instead and the frame is dropped (the sender retransmits, as
+// with ARP). 0 sent, -1 dropped.
+// v6_xmit only transmits: -2 when the next hop's MAC is not known yet (the
+// next hop is left in V6_TMP[0..16)); it never starts a resolution, so
+// Neighbor Discovery's own messages (sent with it) cannot recurse.
+fn v6_xmit(f: mut ref i64, n: i64) -> i64 {
+  if n > (14 + (v6_get(V6_MTU) as i64)) { let _ = v6_inc(C_XBIG); return 0 - 1; }
+  if a6_is_mc(f, 38) {
+    let _ = a6_mc_mac(f, f, 38);
+  } else {
+    let nh: mut ref i64 = addr_ref(V6_TMP);
+    if v6_on_link(f, 38) { let _ = a6_copy(nh, 0, f, 38); }
+    else {
+      let r: i64 = v6_router();
+      if r < 0 { let _ = v6_inc(C_NONB); return 0 - 1; }
+      let _ = a6_copy(nh, 0, addr_ref(v6_rtr(r)), 0);
+    }
+    let ni: i64 = v6_nc_find(nh, 0);
+    if (ni < 0) || (buf_read_byte(addr_ref(v6_nc(ni)), 22 as u32) == (1 as u32)) { let _ = v6_inc(C_NONB); return 0 - 2; }
+    let _ = buf_copy_bytes(f, 0 as u32, addr_ref(v6_nc(ni)), 16 as u32, 6 as u32);
+  }
+  let _ = netif_get_mac(addr_ref(ref_addr(f) + 6));
+  let _ = v6_inc(C_TX);
+  let tk: bool = usb_hc_hold();
+  let r2: i64 = netif_send_raw6(f, n);
+  let _ = usb_hc_release(tk);
+  return r2;
+}
+fn v6_send_nd(f: mut ref i64, n: i64) -> i64 { let r: i64 = v6_xmit(f, n); return if r == (0 - 2) { 0 - 1 } else { r }; }
+// send f; if the next hop is not known yet, a Neighbor Solicitation goes out
+// instead and the frame is dropped (the sender retransmits, as with ARP)
+fn v6_send(f: mut ref i64, n: i64) -> i64 {
+  let r: i64 = v6_xmit(f, n);
+  if r != (0 - 2) { return r; }
+  let _ = a6_copy(addr_ref(V6_TMP), 48, addr_ref(V6_TMP), 0);
+  let _ = v6_nc_resolve(addr_ref(V6_TMP), 48);
+  return 0 - 1;
+}
+
+// ---- neighbor cache -----------------------------------------------------------
+fn v6_nc_find(a: mut ref i64, ao: i64) -> i64 {
+  let i: i64 = 0;
+  while i < 16 {
+    if (buf_read_byte(addr_ref(v6_nc(i)), 22 as u32) != (0 as u32)) && a6_eq(addr_ref(v6_nc(i)), 0, a, ao) { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+// learn / update a neighbor's MAC (reachable); the oldest entry is reused when full
+fn v6_nc_learn(a: mut ref i64, ao: i64, mac: mut ref i64, mo: i64, state: u32) -> i64 {
+  let i: i64 = v6_nc_find(a, ao);
+  if i < 0 {
+    let oldest: i64 = 0;
+    let ot: u32 = 0xFFFFFFFF as u32;
+    let k: i64 = 0;
+    while k < 16 {
+      if buf_read_byte(addr_ref(v6_nc(k)), 22 as u32) == (0 as u32) { oldest = k; ot = 0 as u32; k = 16; }
+      else { let t: u32 = mmio_read_u32(v6_nc(k) + 24); if t < ot { ot = t; oldest = k; } k = k + 1; }
+    }
+    i = oldest;
+    let _ = a6_copy(addr_ref(v6_nc(i)), 0, a, ao);
+  }
+  let _ = buf_copy_bytes(addr_ref(v6_nc(i)), 16 as u32, mac, mo as u32, 6 as u32);
+  let _ = buf_write_byte(addr_ref(v6_nc(i)), 22 as u32, state);
+  let _ = buf_write_byte(addr_ref(v6_nc(i)), 23 as u32, 0 as u32);
+  return mmio_write_u32(v6_nc(i) + 24, v6_now_s());
+}
+// start resolving a: an incomplete entry and a Neighbor Solicitation to its
+// solicited-node group (at most one per second per entry)
+fn v6_nc_resolve(a: mut ref i64, ao: i64) -> i64 {
+  let i: i64 = v6_nc_find(a, ao);
+  let now: u32 = v6_now_s();
+  if i >= 0 {
+    if wrapping_sub(now, mmio_read_u32(v6_nc(i) + 24)) < (1 as u32) { return 0; }
+    let pr: u32 = buf_read_byte(addr_ref(v6_nc(i)), 23 as u32);
+    if pr >= (3 as u32) { let _ = buf_write_byte(addr_ref(v6_nc(i)), 22 as u32, 0 as u32); return 0; }   // unreachable: forget it
+    let _ = buf_write_byte(addr_ref(v6_nc(i)), 23 as u32, pr + (1 as u32));
+    let _ = mmio_write_u32(v6_nc(i) + 24, now);
+  } else {
+    let _ = buf_write_u32_be(addr_ref(V6_DSTMAC), 0, 0 as u32);
+    let _ = buf_write_u16_be(addr_ref(V6_DSTMAC), 4, 0 as u32);
+    let _ = v6_nc_learn(a, ao, addr_ref(V6_DSTMAC), 0, 1 as u32);
+  }
+  return v6_send_ns(a, ao, false);
+}
+
+// ---- Neighbor Discovery messages -------------------------------------------------
+// Neighbor Solicitation for target t. dad: from :: with no source option.
+fn v6_send_ns(t: mut ref i64, tof: i64, dad: bool) -> i64 {
+  let f: mut ref i64 = addr_ref(V6_TX);
+  let _ = a6_copy(addr_ref(V6_TMP), 16, t, tof);                  // keep the target (t may be V6_TMP)
+  let _ = a6_solicited(f, 38, addr_ref(V6_TMP), 16);
+  if dad { let _ = a6_zero(f, 22); } else { let _ = v6_src_for(f, 38, f, 22); }
+  let _ = buf_write_u32_be(f, 54, 0x87000000 as u32);              // type 135, code 0, checksum 0
+  let _ = buf_write_u32_be(f, 58, 0 as u32);
+  let _ = a6_copy(f, 62, addr_ref(V6_TMP), 16);
+  let ln: i64 = 24;
+  if !dad {
+    let _ = buf_write_byte(f, 78 as u32, 1 as u32);                // source link-layer address
+    let _ = buf_write_byte(f, 79 as u32, 1 as u32);
+    let _ = netif_get_mac(addr_ref(ref_addr(f) + 80));
+    ln = 32;
+  }
+  let _ = v6_hdr_keep(f, ln, 58 as u32, 255 as u32);
+  let _ = buf_write_u16_be(f, 56, v6_l4_csum(f, 54, ln, 58 as u32));
+  let _ = v6_inc(C_NS);
+  return v6_send_nd(f, 54 + ln);
+}
+// header fields only (addresses already in place)
+fn v6_hdr_keep(f: mut ref i64, plen: i64, nh: u32, hl: u32) -> i64 {
+  let _ = buf_write_u16_be(f, 12, 0x86DD as u32);
+  let _ = buf_write_u32_be(f, 14, 0x60000000 as u32);
+  let _ = buf_write_u16_be(f, 18, plen as u32);
+  let _ = buf_write_byte(f, 20 as u32, nh);
+  return buf_write_byte(f, 21 as u32, hl);
+}
+// Neighbor Advertisement for our address t, to dst (or all-nodes)
+fn v6_send_na(t: mut ref i64, tof: i64, dst: mut ref i64, dof: i64, solicited: bool) -> i64 {
+  let f: mut ref i64 = addr_ref(V6_TX);
+  let _ = a6_copy(addr_ref(V6_TMP), 16, t, tof);
+  if a6_is_unspec(dst, dof) { let _ = a6_all_nodes(f, 38); } else { let _ = a6_copy(f, 38, dst, dof); }
+  let _ = a6_copy(f, 22, addr_ref(V6_TMP), 16);
+  let _ = buf_write_u32_be(f, 54, 0x88000000 as u32);              // type 136
+  let _ = buf_write_u32_be(f, 58, 0 as u32);
+  let _ = buf_write_byte(f, 58 as u32, if solicited { 0x60 as u32 } else { 0x20 as u32 });          // flags: S|O or O
+  let _ = a6_copy(f, 62, addr_ref(V6_TMP), 16);
+  let _ = buf_write_byte(f, 78 as u32, 2 as u32);                  // target link-layer address
+  let _ = buf_write_byte(f, 79 as u32, 1 as u32);
+  let _ = netif_get_mac(addr_ref(ref_addr(f) + 80));
+  let _ = v6_hdr_keep(f, 32, 58 as u32, 255 as u32);
+  let _ = buf_write_u16_be(f, 56, v6_l4_csum(f, 54, 32, 58 as u32));
+  let _ = v6_inc(C_NA);
+  return v6_send_nd(f, 54 + 32);
+}
+fn v6_send_rs() -> i64 {
+  let f: mut ref i64 = addr_ref(V6_TX);
+  let _ = a6_all_routers(f, 38);
+  let usable: bool = v6_get(V6_LLSTATE) == (2 as u32);
+  if usable { let _ = a6_copy(f, 22, addr_ref(V6_LL), 0); } else { let _ = a6_zero(f, 22); }
+  let _ = buf_write_u32_be(f, 54, 0x85000000 as u32);              // type 133
+  let _ = buf_write_u32_be(f, 58, 0 as u32);
+  let ln: i64 = 8;
+  if usable {
+    let _ = buf_write_byte(f, 62 as u32, 1 as u32);
+    let _ = buf_write_byte(f, 63 as u32, 1 as u32);
+    let _ = netif_get_mac(addr_ref(ref_addr(f) + 64));
+    ln = 16;
+  }
+  let _ = v6_hdr_keep(f, ln, 58 as u32, 255 as u32);
+  let _ = buf_write_u16_be(f, 56, v6_l4_csum(f, 54, ln, 58 as u32));
+  return v6_send_nd(f, 54 + ln);
+}
+
+// ---- address configuration -----------------------------------------------------
+// form the link-local address for the current MAC and start its DAD
+fn v6_start() -> i64 {
+  let _ = v6_secret_load();
+  let k: i64 = 0;
+  while k < 64 { let _ = buf_write_byte(addr_ref(V6_GA), k as u32, 0 as u32); let _ = buf_write_byte(addr_ref(V6_PFX), k as u32, 0 as u32); let _ = buf_write_byte(addr_ref(V6_RTR), k as u32, 0 as u32); k = k + 1; }
+  k = 0;
+  while k < 512 { let _ = buf_write_byte(addr_ref(V6_NC), k as u32, 0 as u32); k = k + 1; }
+  let _ = a6_zero(addr_ref(V6_LL), 0);
+  let _ = buf_write_byte(addr_ref(V6_LL), 0 as u32, 0xFE as u32);
+  let _ = buf_write_byte(addr_ref(V6_LL), 1 as u32, 0x80 as u32);
+  let _ = v6_iid(addr_ref(V6_LL), 0, 0 as u32, addr_ref(V6_LL), 0);
+  let _ = v6_set(V6_LLSTATE, 1 as u32);
+  let _ = v6_set(V6_MTU, 1500 as u32);
+  let _ = v6_set(V6_RSN, 0 as u32);
+  let _ = v6_send_ns(addr_ref(V6_LL), 0, true);
+  let _ = v6_set(V6_DADT, wrapping_add(v6_now_ms(), 1000 as u32));
+  let _ = netif_get_mac(addr_ref(V6_DSTMAC));
+  let _ = v6_set(V6_MACK, buf_read_u32_be(addr_ref(V6_DSTMAC), 2));
+  let _ = v6_set(V6_INIT, 1 as u32);
+  return 0;
+}
+// a SLAAC address for prefix slot p (from an RA with the A flag)
+fn v6_slaac(p: i64, valid: u32, preferred: u32) -> i64 {
+  let now: u32 = v6_now_s();
+  let i: i64 = 0;
+  while i < 2 {
+    if (v6_ga_state(i) != (0 as u32)) && (mmio_read_u32(v6_ga(i) + 28) == (p as u32)) {
+      let _ = mmio_write_u32(v6_ga(i) + 20, wrapping_add(now, valid));
+      let _ = mmio_write_u32(v6_ga(i) + 24, wrapping_add(now, preferred));
+      return 0;
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while i < 2 {
+    if v6_ga_state(i) == (0 as u32) {
+      let _ = a6_copy(addr_ref(v6_ga(i)), 0, addr_ref(v6_pfx(p)), 0);
+      let _ = v6_iid(addr_ref(v6_pfx(p)), 0, 0 as u32, addr_ref(v6_ga(i)), 0);
+      let _ = mmio_write_u32(v6_ga(i) + 16, 1 as u32);
+      let _ = mmio_write_u32(v6_ga(i) + 20, wrapping_add(now, valid));
+      let _ = mmio_write_u32(v6_ga(i) + 24, wrapping_add(now, preferred));
+      let _ = mmio_write_u32(v6_ga(i) + 28, p as u32);
+      let _ = v6_send_ns(addr_ref(v6_ga(i)), 0, true);
+      let _ = v6_set(V6_DADT, wrapping_add(v6_now_ms(), 1000 as u32));
+      return 0;
+    }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+// a duplicate was seen for our tentative address a: stop using it
+fn v6_dad_failed(a: mut ref i64, ao: i64) -> i64 {
+  let _ = v6_inc(C_DAD);
+  if (v6_get(V6_LLSTATE) == (1 as u32)) && a6_eq(a, ao, addr_ref(V6_LL), 0) {
+    let _ = v6_set(V6_LLSTATE, 3 as u32);
+    let _ = uart_puts("ip6: DUPLICATE link-local address -- IPv6 stays off on this link\n");
+    return 0;
+  }
+  let i: i64 = 0;
+  while i < 2 {
+    if (v6_ga_state(i) == (1 as u32)) && a6_eq(a, ao, addr_ref(v6_ga(i)), 0) {
+      let _ = mmio_write_u32(v6_ga(i) + 16, 4 as u32);
+      let _ = uart_puts("ip6: duplicate address for a prefix -- not used\n");
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// ---- router advertisements -------------------------------------------------------
+fn v6_ra(f: mut ref i64, l4: i64, l4n: i64) -> i64 {
+  if (buf_read_byte(f, 21 as u32) != (255 as u32)) || !a6_is_ll(f, 22) || (l4n < 16) { let _ = v6_inc(C_NDBAD); return 0; }
+  let _ = v6_inc(C_RA);
+  let now: u32 = v6_now_s();
+  let life: u32 = buf_read_u16_be(f, l4 + 6);
+  // the router: learned / refreshed / removed (lifetime 0)
+  let r: i64 = 0 - 1;
+  let i: i64 = 0;
+  while i < 2 { if (mmio_read_u32(v6_rtr(i) + 28) == (1 as u32)) && a6_eq(addr_ref(v6_rtr(i)), 0, f, 22) { r = i; } i = i + 1; }
+  if (r < 0) && (life != (0 as u32)) {
+    i = 0;
+    while (i < 2) && (r < 0) { if mmio_read_u32(v6_rtr(i) + 28) == (0 as u32) { r = i; } i = i + 1; }
+    if r >= 0 { let _ = a6_copy(addr_ref(v6_rtr(r)), 0, f, 22); let _ = mmio_write_u32(v6_rtr(r) + 28, 1 as u32); }
+  }
+  if r >= 0 {
+    if life == (0 as u32) { let _ = mmio_write_u32(v6_rtr(r) + 28, 0 as u32); }
+    else { let _ = mmio_write_u32(v6_rtr(r) + 24, wrapping_add(now, life)); }
+  }
+  // options: 8-byte units, length 0 = malformed (drop the rest)
+  let p: i64 = l4 + 16;
+  let e: i64 = l4 + l4n;
+  let cnt: i64 = 0;
+  while ((p + 2) <= e) && (cnt < 32) {
+    let ot: u32 = buf_read_byte(f, p as u32);
+    let ol: i64 = (buf_read_byte(f, (p + 1) as u32) as i64) * 8;
+    if (ol == 0) || ((p + ol) > e) { let _ = v6_inc(C_NDBAD); return 0; }
+    if (ot == (1 as u32)) && (ol >= 8) { let _ = v6_nc_learn(f, 22, f, p + 2, 3 as u32); }
+    if (ot == (5 as u32)) && (ol == 8) {
+      let mtu: u32 = buf_read_u32_be(f, p + 4);
+      if (mtu >= (1280 as u32)) && (mtu <= (1500 as u32)) { let _ = v6_set(V6_MTU, mtu); }
+    }
+    if (ot == (3 as u32)) && (ol == 32) && (buf_read_byte(f, (p + 2) as u32) == (64 as u32)) {
+      let flags: u32 = buf_read_byte(f, (p + 3) as u32);
+      let valid: u32 = buf_read_u32_be(f, p + 4);
+      let pref: u32 = buf_read_u32_be(f, p + 8);
+      if (pref <= valid) && !a6_is_ll(f, p + 16) && !a6_is_mc(f, p + 16) {
+        let s: i64 = 0 - 1;
+        let k: i64 = 0;
+        while k < 2 { if (mmio_read_u32(v6_pfx(k) + 16) != (0 as u32)) && a6_prefix64_eq(addr_ref(v6_pfx(k)), 0, f, p + 16) { s = k; } k = k + 1; }
+        if (s < 0) && (valid != (0 as u32)) { k = 0; while (k < 2) && (s < 0) { if mmio_read_u32(v6_pfx(k) + 16) == (0 as u32) { s = k; } k = k + 1; } }
+        if s >= 0 {
+          let _ = a6_copy(addr_ref(v6_pfx(s)), 0, f, p + 16);
+          let _ = mmio_write_u32(v6_pfx(s) + 16, 64 as u32);
+          let _ = mmio_write_u32(v6_pfx(s) + 20, wrapping_add(now, valid));
+          let _ = mmio_write_u32(v6_pfx(s) + 24, wrapping_add(now, pref));
+          let _ = mmio_write_u32(v6_pfx(s) + 28, if (flags & (0x80 as u32)) != (0 as u32) { 1 as u32 } else { 0 as u32 });
+          // RFC 4862 5.5.3: an attacker cannot shorten an address's life below 2 h
+          if ((flags & (0x40 as u32)) != (0 as u32)) && (v6_get(V6_LLSTATE) == (2 as u32)) {
+            let vv: u32 = if valid > (7200 as u32) { valid } else { 7200 as u32 };
+            let _ = v6_slaac(s, vv, if pref > vv { vv } else { pref });
+          }
+        }
+      }
+    }
+    if (ot == (25 as u32)) && (ol >= 24) {
+      let lt: u32 = buf_read_u32_be(f, p + 4);
+      let n6: i64 = (ol - 8) / 16;
+      let a: i64 = 0;
+      while (a < n6) && (a < 2) {
+        let _ = a6_copy(addr_ref(v6_dns(a)), 0, f, p + 8 + a * 16);
+        let _ = mmio_write_u32(v6_dns(a) + 16, wrapping_add(now, lt));
+        let _ = mmio_write_u32(v6_dns(a) + 20, if lt == (0 as u32) { 0 as u32 } else { 1 as u32 });
+        a = a + 1;
+      }
+    }
+    p = p + ol;
+    cnt = cnt + 1;
+  }
+  return 0;
+}
+
+// ---- `fw6`: IPv6 address rules ------------------------------------------------------
+// Rules by port/protocol with source `any` in `fw` already cover IPv6 peers
+// (their stand-in matches `any`); these add what `fw` cannot say: IPv6
+// sources and prefixes. First match wins: 1 allow (even unsolicited), 0 deny,
+// 2 no rule (the shared stateful policy decides).
+fn v6_prefix_match(a: mut ref i64, ao: i64, p: mut ref i64, po: i64, plen: u32) -> bool {
+  let bits: i64 = plen as i64;
+  let k: i64 = 0;
+  while bits >= 8 {
+    if buf_read_byte(a, (ao + k) as u32) != buf_read_byte(p, (po + k) as u32) { return false; }
+    bits = bits - 8;
+    k = k + 1;
+  }
+  if bits > 0 {
+    let mask: u32 = ((0xFF as u32) << ((8 - bits) as u32)) & (0xFF as u32);
+    if (buf_read_byte(a, (ao + k) as u32) & mask) != (buf_read_byte(p, (po + k) as u32) & mask) { return false; }
+  }
+  return true;
+}
+fn v6_fw_verdict(f: mut ref i64, nh: u32, l4: i64, l4n: i64) -> u32 {
+  let i: i64 = 0;
+  while i < 8 {
+    let r: i64 = V6_FW + i * 24;
+    if buf_read_byte(addr_ref(r), 0 as u32) == (1 as u32) {
+      let rp: u32 = buf_read_byte(addr_ref(r), 2 as u32);
+      let pm: bool = (rp == (0 as u32)) || (rp == nh);
+      let sm: bool = v6_prefix_match(f, 22, addr_ref(r), 4, buf_read_byte(addr_ref(r), 3 as u32));
+      let port: u32 = buf_read_u16_be(addr_ref(r), 20);
+      let has_port: bool = ((nh == (6 as u32)) || (nh == (17 as u32))) && (l4n >= 4);
+      let om: bool = (port == (0 as u32)) || (has_port && (buf_read_u16_be(f, l4 + 2) == port));
+      if pm && sm && om { return buf_read_byte(addr_ref(r), 1 as u32); }
+    }
+    i = i + 1;
+  }
+  return 2 as u32;
+}
+fn ip6_fw_verdict() -> u32 { return v6_get(V6_FWV); }
+
+// ---- received IPv6 --------------------------------------------------------------
+// called for every received frame with EtherType 0x86DD. Returns -1 when the
+// frame was consumed here (ICMPv6) or dropped; else the length of the IPv4
+// frame it was translated into, in place (TCP/UDP for the board).
+// every entry point holds the USB host mutex for its whole body: the module's
+// tables and frame buffers are shared, and all network I/O serializes on
+// that (reentrant) mutex anyway
+fn ip6_input(f: mut ref i64, n: i64) -> i64 {
+  let tk: bool = usb_hc_hold();
+  let r: i64 = ip6_input_body(f, n);
+  let _ = usb_hc_release(tk);
+  return r;
+}
+fn ip6_input_body(f: mut ref i64, n: i64) -> i64 {
+  if !ip6_enabled() || (v6_get(V6_INIT) != (1 as u32)) { return 0 - 1; }
+  let _ = v6_inc(C_RX);
+  if (n < 54) || ((buf_read_byte(f, 14 as u32) >> (4 as u32)) != (6 as u32)) { let _ = v6_inc(C_BADHDR); return 0 - 1; }
+  let plen: i64 = buf_read_u16_be(f, 18) as i64;
+  if (54 + plen) > n { let _ = v6_inc(C_BADHDR); return 0 - 1; }
+  let to_me: bool = v6_is_mine(f, 38, false);
+  let to_mc: bool = a6_is_mc(f, 38) && v6_mc_mine(f, 38);
+  let to_tent: bool = v6_is_mine(f, 38, true);
+  if !to_me && !to_mc && !to_tent { let _ = v6_inc(C_NOTME); return 0 - 1; }
+  if a6_is_mc(f, 22) { let _ = v6_inc(C_BADHDR); return 0 - 1; }   // a multicast source is never valid
+  // extension headers: padding-only Hop-by-Hop / Destination options are
+  // skipped; Routing with segments left, Fragment and anything else end here
+  let nh: u32 = buf_read_byte(f, 20 as u32);
+  let p: i64 = 54;
+  let e: i64 = 54 + plen;
+  let hops: i64 = 0;
+  while ((nh == (0 as u32)) || (nh == (60 as u32)) || (nh == (43 as u32)) || (nh == (44 as u32))) && (hops < 4) {
+    if (p + 8) > e { let _ = v6_inc(C_EXT); return 0 - 1; }
+    if nh == (44 as u32) { let _ = v6_inc(C_FRAG); return 0 - 1; }
+    let hl: i64 = ((buf_read_byte(f, (p + 1) as u32) as i64) + 1) * 8;
+    if (p + hl) > e { let _ = v6_inc(C_EXT); return 0 - 1; }
+    if nh == (43 as u32) {
+      if buf_read_byte(f, (p + 3) as u32) != (0 as u32) { let _ = v6_inc(C_EXT); return 0 - 1; }   // segments left: we route nothing
+    } else {
+      // only Pad1 / PadN allowed
+      let q: i64 = p + 2;
+      while q < (p + hl) {
+        let t: u32 = buf_read_byte(f, q as u32);
+        if t == (0 as u32) { q = q + 1; }
+        else {
+          if (t != (1 as u32)) || ((q + 2) > (p + hl)) { let _ = v6_inc(C_EXT); return 0 - 1; }
+          q = q + 2 + (buf_read_byte(f, (q + 1) as u32) as i64);
+        }
+      }
+    }
+    nh = buf_read_byte(f, p as u32);
+    p = p + hl;
+    hops = hops + 1;
+  }
+  let l4n: i64 = e - p;
+  // `fw6` address rules (Neighbor Discovery is never filtered: without it
+  // IPv6 itself stops working)
+  let nd: bool = (nh == (58 as u32)) && (l4n >= 1) && (buf_read_byte(f, p as u32) >= (133 as u32)) && (buf_read_byte(f, p as u32) <= (137 as u32));
+  let fv: u32 = if nd { 2 as u32 } else { v6_fw_verdict(f, nh, p, l4n) };
+  let _ = v6_set(V6_FWV, fv);
+  if fv == (0 as u32) { let _ = v6_inc(C_FWDROP); return 0 - 1; }
+  if nh == (58 as u32) {
+    if l4n < 4 { let _ = v6_inc(C_BADHDR); return 0 - 1; }
+    if v6_l4_csum(f, p, l4n, 58 as u32) != (0 as u32) { let _ = v6_inc(C_CSUM); return 0 - 1; }
+    let _ = v6_icmp(f, p, l4n, to_me);
+    return 0 - 1;
+  }
+  if ((nh == (6 as u32)) || (nh == (17 as u32))) && to_me {
+    return v6x_in(f, p, l4n, nh);
+  }
+  return 0 - 1;
+}
+
+fn v6_icmp(f: mut ref i64, l4: i64, l4n: i64, to_me: bool) -> i64 {
+  let t: u32 = buf_read_byte(f, l4 as u32);
+  if (t == (135 as u32)) && (l4n >= 24) {                 // Neighbor Solicitation
+    if (buf_read_byte(f, 21 as u32) != (255 as u32)) || a6_is_mc(f, l4 + 8) { let _ = v6_inc(C_NDBAD); return 0; }
+    let dad: bool = a6_is_unspec(f, 22);
+    if v6_is_mine(f, l4 + 8, true) && dad {
+      // someone else is checking an address we hold as tentative -> it is a duplicate
+      if !v6_is_mine(f, l4 + 8, false) { return v6_dad_failed(f, l4 + 8); }
+      return v6_send_na(f, l4 + 8, f, 22, false);         // defend ours: to all-nodes
+    }
+    if !v6_is_mine(f, l4 + 8, false) { return 0; }
+    // learn the asker from its source link-layer option
+    let p: i64 = l4 + 24;
+    let cnt: i64 = 0;
+    while ((p + 8) <= (l4 + l4n)) && (cnt < 8) {
+      let ol: i64 = (buf_read_byte(f, (p + 1) as u32) as i64) * 8;
+      if (ol == 0) || ((p + ol) > (l4 + l4n)) { let _ = v6_inc(C_NDBAD); return 0; }
+      if buf_read_byte(f, p as u32) == (1 as u32) { let _ = v6_nc_learn(f, 22, f, p + 2, 3 as u32); }
+      p = p + ol;
+      cnt = cnt + 1;
+    }
+    let _ = a6_copy(addr_ref(V6_TMP), 32, f, 22);
+    return v6_send_na(f, l4 + 8, addr_ref(V6_TMP), 32, true);
+  }
+  if (t == (136 as u32)) && (l4n >= 24) {                 // Neighbor Advertisement
+    if buf_read_byte(f, 21 as u32) != (255 as u32) { let _ = v6_inc(C_NDBAD); return 0; }
+    if v6_is_mine(f, l4 + 8, true) && !v6_is_mine(f, l4 + 8, false) { return v6_dad_failed(f, l4 + 8); }
+    let p: i64 = l4 + 24;
+    let cnt: i64 = 0;
+    while ((p + 8) <= (l4 + l4n)) && (cnt < 8) {
+      let ol: i64 = (buf_read_byte(f, (p + 1) as u32) as i64) * 8;
+      if (ol == 0) || ((p + ol) > (l4 + l4n)) { let _ = v6_inc(C_NDBAD); return 0; }
+      if buf_read_byte(f, p as u32) == (2 as u32) {
+        // only update entries we asked about (no unsolicited cache poisoning)
+        if v6_nc_find(f, l4 + 8) >= 0 { let _ = v6_nc_learn(f, l4 + 8, f, p + 2, 2 as u32); }
+      }
+      p = p + ol;
+      cnt = cnt + 1;
+    }
+    return 0;
+  }
+  if t == (134 as u32) { return v6_ra(f, l4, l4n); }
+  if (t == (128 as u32)) && to_me && (l4n >= 8) {         // echo request -> reply (rate limited)
+    let now: u32 = v6_now_s();
+    if now != v6_get(V6_ECHOW) { let _ = v6_set(V6_ECHOW, now); let _ = v6_set(V6_ECHON, 0 as u32); }
+    if v6_get(V6_ECHON) >= (20 as u32) { let _ = v6_inc(C_RATE); return 0; }
+    let _ = v6_inc(V6_ECHON);
+    if (54 + l4n) > 1600 { return 0; }
+    let r: mut ref i64 = addr_ref(V6_TX);
+    let _ = a6_copy(r, 38, f, 22);
+    let _ = a6_copy(r, 22, f, 38);
+    let _ = buf_copy_bytes(r, 54 as u32, f, l4 as u32, l4n as u32);
+    let _ = buf_write_byte(r, 54 as u32, 129 as u32);
+    let _ = buf_write_u16_be(r, 56, 0 as u32);
+    let _ = v6_hdr_keep(r, l4n, 58 as u32, 64 as u32);
+    let _ = buf_write_u16_be(r, 56, v6_l4_csum(r, 54, l4n, 58 as u32));
+    // the asker is a neighbor (or behind the router): its MAC is in this frame
+    if v6_on_link(f, 22) && (v6_nc_find(f, 22) < 0) { let _ = v6_nc_learn(f, 22, f, 6, 3 as u32); }
+    let _ = v6_inc(C_ECHO);
+    return v6_send(r, 54 + l4n);
+  }
+  if (t == (129 as u32)) && to_me && (l4n >= 8) {         // echo reply for `ping6`
+    if (buf_read_u16_be(f, l4 + 4) == v6_ping_get(0)) && (buf_read_u16_be(f, l4 + 6) == v6_ping_get(4)) {
+      let _ = v6_ping_set(8, wrapping_add(v6_ping_get(8), 1 as u32));
+      let _ = v6_ping_set(12, wrapping_sub(timer_now_us(), v6_ping_get(16)));
+      let _ = a6_copy(addr_ref(V6_PING), 20 - 20, addr_ref(V6_PING), 0);   // (no-op: keeps the layout explicit)
+    }
+    return 0;
+  }
+  if (t == (2 as u32)) && (l4n >= 8) {                    // Packet Too Big
+    let _ = v6_inc(C_PTB);
+    let mtu: u32 = buf_read_u32_be(f, l4 + 4);
+    if (mtu >= (1280 as u32)) && (mtu < v6_get(V6_MTU)) { let _ = v6_set(V6_MTU, mtu); }
+    return 0;
+  }
+  return 0;
+}
+fn v6_ping_get(o: i64) -> u32 { return mmio_read_u32(V6_PING + o); }
+fn v6_ping_set(o: i64, v: u32) -> i64 { return mmio_write_u32(V6_PING + o, v); }
+
+// ---- periodic (task_e) -----------------------------------------------------------
+fn ip6_service() -> i64 {
+  if !ip6_enabled() { return 0; }
+  let tk: bool = usb_hc_hold();
+  let r: i64 = ip6_service_body();
+  let _ = usb_hc_release(tk);
+  return r;
+}
+fn ip6_service_body() -> i64 {
+  // the network changed (WiFi <-> wired <-> access point): new addresses
+  let _ = netif_get_mac(addr_ref(V6_DSTMAC));
+  let mk: u32 = buf_read_u32_be(addr_ref(V6_DSTMAC), 2);
+  if (mk == (0 as u32)) || (netif_link_up() == false) { return 0; }
+  if (v6_get(V6_INIT) != (1 as u32)) || (mk != v6_get(V6_MACK)) { return v6_start(); }
+  let nowms: u32 = v6_now_ms();
+  // DAD timers: tentative -> preferred after 1 s without a duplicate
+  if wrapping_sub(nowms, v6_get(V6_DADT)) < (0x80000000 as u32) {
+    if v6_get(V6_LLSTATE) == (1 as u32) {
+      let _ = v6_set(V6_LLSTATE, 2 as u32);
+      let _ = v6_set(V6_RST, nowms);
+      let _ = uart_puts("ip6: link-local ");
+      let _ = ip6_print(addr_ref(V6_LL), 0);
+      let _ = uart_puts("\n");
+    }
+    let i: i64 = 0;
+    while i < 2 {
+      if v6_ga_state(i) == (1 as u32) {
+        let _ = mmio_write_u32(v6_ga(i) + 16, 2 as u32);
+        let _ = uart_puts("ip6: address ");
+        let _ = ip6_print(addr_ref(v6_ga(i)), 0);
+        let _ = uart_puts(" (SLAAC)\n");
+      }
+      i = i + 1;
+    }
+  }
+  // router solicitations: 3, 4 s apart, until a router answers
+  if (v6_get(V6_LLSTATE) == (2 as u32)) && (v6_router() < 0) && (v6_get(V6_RSN) < (3 as u32)) && (wrapping_sub(nowms, v6_get(V6_RST)) < (0x80000000 as u32)) {
+    let _ = v6_send_rs();
+    let _ = v6_inc(V6_RSN);
+    let _ = v6_set(V6_RST, wrapping_add(nowms, 4000 as u32));
+  }
+  // lifetimes
+  let now: u32 = v6_now_s();
+  let i: i64 = 0;
+  while i < 2 {
+    let st: u32 = v6_ga_state(i);
+    if (st == (2 as u32)) || (st == (3 as u32)) {
+      if wrapping_sub(now, mmio_read_u32(v6_ga(i) + 20)) < (0x80000000 as u32) { let _ = mmio_write_u32(v6_ga(i) + 16, 0 as u32); }
+      else { if (st == (2 as u32)) && (wrapping_sub(now, mmio_read_u32(v6_ga(i) + 24)) < (0x80000000 as u32)) { let _ = mmio_write_u32(v6_ga(i) + 16, 3 as u32); } }
+    }
+    if (mmio_read_u32(v6_pfx(i) + 16) != (0 as u32)) && (wrapping_sub(now, mmio_read_u32(v6_pfx(i) + 20)) < (0x80000000 as u32)) { let _ = mmio_write_u32(v6_pfx(i) + 16, 0 as u32); }
+    if (mmio_read_u32(v6_dns(i) + 20) == (1 as u32)) && (wrapping_sub(now, mmio_read_u32(v6_dns(i) + 16)) < (0x80000000 as u32)) { let _ = mmio_write_u32(v6_dns(i) + 20, 0 as u32); }
+    i = i + 1;
+  }
+  return 0;
+}
+fn ip6_init() -> i64 {
+  let _ = v6_set(V6_ON, if critical_config_read("ip6_off", addr_ref(V6_TMP)) > 0 { 0 as u32 } else { 1 as u32 });
+  return 0;
+}
+// a DNS server learned from router advertisements (RDNSS), or false
+fn ip6_dns_server(out: mut ref i64, oo: i64) -> bool {
+  let i: i64 = 0;
+  while i < 2 { if mmio_read_u32(v6_dns(i) + 20) == (1 as u32) { let _ = a6_copy(out, oo, addr_ref(v6_dns(i)), 0); return true; } i = i + 1; }
+  return false;
+}
+
+// ---- the translator ------------------------------------------------------------------
+const V6X_SELF: u32 = 0x00FFFFFE;      // 0.255.255.254: the board in translated frames
+fn v6x_is_alias(ip: u32) -> bool { return ((ip >> (16 as u32)) == (0x00FF as u32)) && (ip != V6X_SELF); }
+fn v6x_alias_ip(i: i64) -> u32 { return (0x00FF0001 as u32) + (i as u32); }
+// the stand-in for a: an existing entry, a free one, else the least recently used
+fn v6x_alias_of(a: mut ref i64, ao: i64) -> u32 {
+  let now: u32 = v6_now_s();
+  let i: i64 = 0;
+  while i < 16 {
+    if (mmio_read_u32(v6_al(i) + 20) == (1 as u32)) && a6_eq(addr_ref(v6_al(i)), 0, a, ao) { let _ = mmio_write_u32(v6_al(i) + 16, now); return v6x_alias_ip(i); }
+    i = i + 1;
+  }
+  let pick: i64 = 0 - 1;
+  let ot: u32 = 0xFFFFFFFF as u32;
+  i = 0;
+  while i < 16 {
+    if mmio_read_u32(v6_al(i) + 20) == (0 as u32) { pick = i; i = 16; }
+    else { let t: u32 = mmio_read_u32(v6_al(i) + 16); if t < ot { ot = t; pick = i; } i = i + 1; }
+  }
+  if mmio_read_u32(v6_al(pick) + 20) == (1 as u32) { let _ = v6_inc(C_ALFULL); }
+  let _ = a6_copy(addr_ref(v6_al(pick)), 0, a, ao);
+  let _ = mmio_write_u32(v6_al(pick) + 16, now);
+  let _ = mmio_write_u32(v6_al(pick) + 20, 1 as u32);
+  return v6x_alias_ip(pick);
+}
+// the IPv6 address behind stand-in ip, into out[oo..]; false if unknown
+fn v6x_addr_of(ip: u32, out: mut ref i64, oo: i64) -> bool {
+  if !v6x_is_alias(ip) { return false; }
+  let i: i64 = (ip - (0x00FF0001 as u32)) as i64;
+  if (i < 0) || (i >= 16) || (mmio_read_u32(v6_al(i) + 20) != (1 as u32)) { return false; }
+  let _ = mmio_write_u32(v6_al(i) + 16, v6_now_s());
+  let _ = a6_copy(out, oo, addr_ref(v6_al(i)), 0);
+  return true;
+}
+// stand-ins (and ARP lookups of them): the translator resolves the real next hop
+fn ip6_alias_mac(ip: u32, out: mut ref i64) -> bool {
+  if !v6x_is_alias(ip) && (ip != V6X_SELF) { return false; }
+  let k: i64 = 0;
+  while k < 6 { let _ = buf_write_byte(out, k as u32, if k == 0 { 0x02 as u32 } else { 0 as u32 }); k = k + 1; }
+  return true;
+}
+// a received IPv6 TCP/UDP segment for us -> an IPv4 frame in place
+fn v6x_in(f: mut ref i64, l4: i64, l4n: i64, nh: u32) -> i64 {
+  if (nh == (6 as u32)) && (l4n < 20) { let _ = v6_inc(C_BADHDR); return 0 - 1; }
+  if (nh == (17 as u32)) && (l4n < 8) { let _ = v6_inc(C_BADHDR); return 0 - 1; }
+  if (nh == (17 as u32)) && (buf_read_u16_be(f, l4 + 6) == (0 as u32)) { let _ = v6_inc(C_CSUM); return 0 - 1; }   // UDP checksum is mandatory in IPv6
+  if v6_l4_csum(f, l4, l4n, nh) != (0 as u32) { let _ = v6_inc(C_CSUM); return 0 - 1; }
+  if (34 + l4n) > 1514 { let _ = v6_inc(C_XBIG); return 0 - 1; }
+  // the sender is on the link or behind a router: remember how to reach it
+  if v6_on_link(f, 22) && (v6_nc_find(f, 22) < 0) { let _ = v6_nc_learn(f, 22, f, 6, 3 as u32); }
+  let src: u32 = v6x_alias_of(f, 22);
+  let hl: u32 = buf_read_byte(f, 21 as u32);
+  // L4 moves down to offset 34 (forward copy: destination below source)
+  let k: i64 = 0;
+  while k < l4n { let _ = buf_write_byte(f, (34 + k) as u32, buf_read_byte(f, (l4 + k) as u32)); k = k + 1; }
+  let _ = buf_write_u16_be(f, 12, 0x0800 as u32);
+  let _ = ipv4_build_header(f, 14, 20 + l4n, nh, src, V6X_SELF);
+  let _ = buf_write_byte(f, 22 as u32, if hl == (0 as u32) { 1 as u32 } else { hl });   // TTL = hop limit
+  let _ = buf_write_u16_be(f, 24, 0 as u32);
+  let _ = buf_write_u16_be(f, 24, (ipv4_checksum(f, 14) ^ (0xFFFF as u32)) & (0xFFFF as u32));   // ipv4_checksum is the raw sum
+  let co: i64 = if nh == (6 as u32) { 34 + 16 } else { 34 + 6 };
+  let _ = buf_write_u16_be(f, co, 0 as u32);
+  let cs: u32 = v4_l4_csum(f, 34, l4n, nh);
+  let _ = buf_write_u16_be(f, co, if (nh == (17 as u32)) && (cs == (0 as u32)) { 0xFFFF as u32 } else { cs });
+  let _ = v6_inc(C_XIN);
+  return 34 + l4n;
+}
+// a SYN's MSS option clamped to 1440 (TCP header at f[t..])
+fn v6x_clamp_mss(f: mut ref i64, t: i64, l4n: i64) -> i64 {
+  if (buf_read_byte(f, (t + 13) as u32) & (0x02 as u32)) == (0 as u32) { return 0; }
+  let doff: i64 = ((buf_read_byte(f, (t + 12) as u32) >> (4 as u32)) as i64) * 4;
+  if (doff < 20) || (doff > l4n) { return 0; }
+  let p: i64 = t + 20;
+  let e: i64 = t + doff;
+  while p < e {
+    let k: u32 = buf_read_byte(f, p as u32);
+    if k == (0 as u32) { return 0; }
+    if k == (1 as u32) { p = p + 1; continue; }
+    if (p + 2) > e { return 0; }
+    let ol: i64 = buf_read_byte(f, (p + 1) as u32) as i64;
+    if (ol < 2) || ((p + ol) > e) { return 0; }
+    if (k == (2 as u32)) && (ol == 4) && (buf_read_u16_be(f, p + 2) > (1440 as u32)) { let _ = buf_write_u16_be(f, p + 2, 1440 as u32); }
+    p = p + ol;
+  }
+  return 0;
+}
+// an IPv4 frame (header without options at 14) to a stand-in -> IPv6, sent.
+// Called from netif_send_frame_inner; 0 sent, -1 dropped.
+fn ip6_translate_out(f: mut ref i64, n: i64) -> i64 {
+  if !ip6_enabled() { return 0 - 1; }
+  let tk: bool = usb_hc_hold();
+  let r: i64 = ip6_translate_out_body(f, n);
+  let _ = usb_hc_release(tk);
+  return r;
+}
+fn ip6_translate_out_body(f: mut ref i64, n: i64) -> i64 {
+  let ihl: i64 = ((buf_read_byte(f, 14 as u32) & (0x0F as u32)) as i64) * 4;
+  let tl: i64 = buf_read_u16_be(f, 16) as i64;
+  if (ihl != 20) || (tl < 20) || ((14 + tl) > n) { let _ = v6_inc(C_BADHDR); return 0 - 1; }
+  let proto: u32 = buf_read_byte(f, 23 as u32);
+  if (proto != (6 as u32)) && (proto != (17 as u32)) { return 0 - 1; }   // ICMP to a stand-in: nothing sensible to say
+  let l4n: i64 = tl - 20;
+  if (54 + l4n) > 1600 { let _ = v6_inc(C_XBIG); return 0 - 1; }
+  let x: mut ref i64 = addr_ref(V6_TX);
+  if !v6x_addr_of(buf_read_u32_be(f, 30), x, 38) { return 0 - 1; }
+  let _ = buf_copy_bytes(x, 54 as u32, f, 34 as u32, l4n as u32);
+  let _ = v6_src_for(x, 38, x, 22);
+  let _ = v6_hdr_keep(x, l4n, proto, 64 as u32);
+  if proto == (6 as u32) { let _ = v6x_clamp_mss(x, 54, l4n); }
+  let co: i64 = if proto == (6 as u32) { 54 + 16 } else { 54 + 6 };
+  let _ = buf_write_u16_be(x, co, 0 as u32);
+  let cs: u32 = v6_l4_csum(x, 54, l4n, proto);
+  let _ = buf_write_u16_be(x, co, if (proto == (17 as u32)) && (cs == (0 as u32)) { 0xFFFF as u32 } else { cs });
+  let _ = v6_inc(C_XOUT);
+  return v6_send(x, 54 + l4n);
+}
+
+// ---- host[:port] for commands: IPv4 or IPv6 ---------------------------------------
+// "a.b.c.d[:port]", "[v6]:port", "[v6]" or a bare "v6": ip = the IPv4 address
+// or the IPv6 peer's stand-in (0 if not an address), port = -1 when absent
+struct HostPort { ip: i64, port: i64 }
+fn net_host_port_parse(b: mut ref i64, s: i64, e: i64) -> HostPort {
+  let bad: HostPort = HostPort { ip: 0, port: 0 - 1 };
+  if s >= e { return bad; }
+  if buf_read_byte(b, s as u32) == (91 as u32) {                    // [v6]...
+    let c: i64 = s + 1;
+    while (c < e) && (buf_read_byte(b, c as u32) != (93 as u32)) { c = c + 1; }
+    if c >= e { return bad; }
+    if ip6_parse(b, s + 1, c, addr_ref(V6_TMP), 48) != 1 { return bad; }
+    let port: i64 = if ((c + 1) < e) && (buf_read_byte(b, (c + 1) as u32) == (58 as u32)) { shell_parse_decimal(b, c + 2, e) } else { 0 - 1 };
+    if ((c + 1) < e) && (port < 0) { return bad; }
+    let tk: bool = usb_hc_hold();
+    let ip: u32 = v6x_alias_of(addr_ref(V6_TMP), 48);
+    let _ = usb_hc_release(tk);
+    return HostPort { ip: ip as i64, port: port };
+  }
+  let colons: i64 = 0;
+  let c2: i64 = s;
+  let first: i64 = 0 - 1;
+  while c2 < e { if buf_read_byte(b, c2 as u32) == (58 as u32) { colons = colons + 1; if first < 0 { first = c2; } } c2 = c2 + 1; }
+  if colons >= 2 {                                                  // bare v6, no port
+    if ip6_parse(b, s, e, addr_ref(V6_TMP), 48) != 1 { return bad; }
+    let tk2: bool = usb_hc_hold();
+    let ip2: u32 = v6x_alias_of(addr_ref(V6_TMP), 48);
+    let _ = usb_hc_release(tk2);
+    return HostPort { ip: ip2 as i64, port: 0 - 1 };
+  }
+  let ce: i64 = if first < 0 { e } else { first };
+  let v4: i64 = ip_parse_dotted_quad(b, s, ce);
+  if v4 <= 0 { return bad; }
+  return HostPort { ip: v4, port: if first < 0 { 0 - 1 } else { shell_parse_decimal(b, first + 1, e) } };
+}
+
+// ---- shell: ip6, ping6 ------------------------------------------------------------
+fn ip6_status() -> i64 {
+  let _ = uart_puts("ip6: ");
+  if !ip6_enabled() { return uart_puts("off (`ip6 on`)\n"); }
+  let ls: u32 = v6_get(V6_LLSTATE);
+  let _ = uart_puts(if ls == (2 as u32) { "link-local " } else { if ls == (1 as u32) { "link-local (checking for duplicates) " } else { if ls == (3 as u32) { "DUPLICATE link-local " } else { "no address yet " } } });
+  if ls != (0 as u32) { let _ = ip6_print(addr_ref(V6_LL), 0); }
+  let _ = uart_puts(", MTU ");
+  let _ = uart_put_i64(v6_get(V6_MTU) as i64);
+  let _ = uart_puts("\n");
+  let now: u32 = v6_now_s();
+  let i: i64 = 0;
+  while i < 2 {
+    let st: u32 = v6_ga_state(i);
+    if st != (0 as u32) {
+      let _ = uart_puts("ip6: address ");
+      let _ = ip6_print(addr_ref(v6_ga(i)), 0);
+      let _ = uart_puts(if st == (1 as u32) { "/64 tentative" } else { if st == (2 as u32) { "/64 preferred" } else { if st == (3 as u32) { "/64 deprecated" } else { "/64 DUPLICATE" } } });
+      let _ = uart_puts(", valid ");
+      let _ = uart_put_i64(wrapping_sub(mmio_read_u32(v6_ga(i) + 20), now) as i64);
+      let _ = uart_puts(" s\n");
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while i < 2 {
+    if mmio_read_u32(v6_rtr(i) + 28) == (1 as u32) {
+      let _ = uart_puts("ip6: router ");
+      let _ = ip6_print(addr_ref(v6_rtr(i)), 0);
+      let _ = uart_puts(", ");
+      let _ = uart_put_i64(wrapping_sub(mmio_read_u32(v6_rtr(i) + 24), now) as i64);
+      let _ = uart_puts(" s left\n");
+    }
+    if mmio_read_u32(v6_dns(i) + 20) == (1 as u32) {
+      let _ = uart_puts("ip6: DNS ");
+      let _ = ip6_print(addr_ref(v6_dns(i)), 0);
+      let _ = uart_puts(" (router advertisement)\n");
+    }
+    i = i + 1;
+  }
+  let nn: i64 = 0;
+  i = 0;
+  while i < 16 {
+    let st: u32 = buf_read_byte(addr_ref(v6_nc(i)), 22 as u32);
+    if st != (0 as u32) {
+      let _ = uart_puts("ip6: neighbor ");
+      let _ = ip6_print(addr_ref(v6_nc(i)), 0);
+      if st != (1 as u32) {
+        let _ = uart_puts(" ");
+        let k: i64 = 0;
+        while k < 6 { if k > 0 { let _ = uart_puts(":"); } let _ = uart_put_hex_byte(buf_read_byte(addr_ref(v6_nc(i)), (16 + k) as u32)); k = k + 1; }
+      }
+      let _ = uart_puts(if st == (1 as u32) { " (resolving)\n" } else { if st == (2 as u32) { " reachable\n" } else { " stale\n" } });
+      nn = nn + 1;
+    }
+    i = i + 1;
+  }
+  let _ = uart_puts("ip6: rx ");
+  let _ = uart_put_i64(v6_get(C_RX) as i64);
+  let _ = uart_puts(" tx ");
+  let _ = uart_put_i64(v6_get(C_TX) as i64);
+  let _ = uart_puts(", TCP/UDP translated in ");
+  let _ = uart_put_i64(v6_get(C_XIN) as i64);
+  let _ = uart_puts(" out ");
+  let _ = uart_put_i64(v6_get(C_XOUT) as i64);
+  let _ = uart_puts(", echo answered ");
+  let _ = uart_put_i64(v6_get(C_ECHO) as i64);
+  let _ = uart_puts(" (over the limit ");
+  let _ = uart_put_i64(v6_get(C_RATE) as i64);
+  let _ = uart_puts("), RA ");
+  let _ = uart_put_i64(v6_get(C_RA) as i64);
+  let _ = uart_puts("; dropped: header ");
+  let _ = uart_put_i64(v6_get(C_BADHDR) as i64);
+  let _ = uart_puts(", checksum ");
+  let _ = uart_put_i64(v6_get(C_CSUM) as i64);
+  let _ = uart_puts(", extension headers ");
+  let _ = uart_put_i64(v6_get(C_EXT) as i64);
+  let _ = uart_puts(", fragments ");
+  let _ = uart_put_i64(v6_get(C_FRAG) as i64);
+  let _ = uart_puts(", ND refused ");
+  let _ = uart_put_i64(v6_get(C_NDBAD) as i64);
+  let _ = uart_puts(", no neighbor yet ");
+  let _ = uart_put_i64(v6_get(C_NONB) as i64);
+  let _ = uart_puts(", duplicates ");
+  let _ = uart_put_i64(v6_get(C_DAD) as i64);
+  return uart_puts("\n");
+}
+// `ping6 <address> [count]`
+fn ping6_cmd(line_buf: mut ref i64, s: i64, e: i64, count: i64) -> i64 {
+  if !ip6_enabled() || (v6_get(V6_LLSTATE) != (2 as u32)) { return uart_puts("ping6: IPv6 has no usable address yet (`ip6`)\n"); }
+  let x: mut ref i64 = addr_ref(V6_TX);
+  let dst: mut ref i64 = addr_ref(V6_TMP);
+  if ip6_parse(line_buf, s, e, addr_ref(V6_PDST), 0) != 1 { return uart_puts("ping6: not an IPv6 address\n"); }
+  let _ = dst;
+  let id: u32 = (timer_now_us() & (0xFFFF as u32)) | (1 as u32);
+  let _ = v6_ping_set(0, id);
+  let got: i64 = 0;
+  let q: i64 = 1;
+  while q <= count {
+    let _ = v6_ping_set(4, q as u32);
+    let _ = v6_ping_set(8, 0 as u32);
+    let att: i64 = 0;
+    while (att < 3) && (v6_ping_get(8) == (0 as u32)) {
+      let tk0: bool = usb_hc_hold();                               // the module's buffers are shared: one task at a time
+      let _ = a6_copy(x, 38, addr_ref(V6_PDST), 0);
+      let _ = v6_src_for(x, 38, x, 22);
+      let _ = buf_write_u32_be(x, 54, 0x80000000 as u32);           // type 128
+      let _ = buf_write_u16_be(x, 58, id);
+      let _ = buf_write_u16_be(x, 60, q as u32);
+      let k: i64 = 0;
+      while k < 32 { let _ = buf_write_byte(x, (62 + k) as u32, (0x61 + (k % 26)) as u32); k = k + 1; }
+      let _ = v6_hdr_keep(x, 40, 58 as u32, 64 as u32);
+      let _ = buf_write_u16_be(x, 56, v6_l4_csum(x, 54, 40, 58 as u32));
+      let _ = v6_ping_set(16, timer_now_us());
+      let _ = v6_send(x, 54 + 40);
+      let _ = usb_hc_release(tk0);
+      let t0: i64 = uptime_ms();
+      let scratch: mut ref i64 = net_recv_scratch_get();
+      while ((uptime_ms() - t0) < 1000) && (v6_ping_get(8) == (0 as u32)) {
+        let tk: bool = usb_hc_hold();
+        let _ = netif_recv_frame(scratch, netif_frame_slot_size());
+        let _ = usb_hc_release(tk);
+        let _ = task_sleep_ms(2);
+      }
+      att = att + 1;
+    }
+    if v6_ping_get(8) != (0 as u32) {
+      got = got + 1;
+      let _ = uart_puts("ping6: reply from ");
+      let _ = ip6_print(addr_ref(V6_PDST), 0);
+      let _ = uart_puts(" seq ");
+      let _ = uart_put_i64(q);
+      let _ = uart_puts(" time ");
+      let _ = uart_put_i64((v6_ping_get(12) / (1000 as u32)) as i64);
+      let _ = uart_puts(".");
+      let _ = uart_put_i64(((v6_ping_get(12) % (1000 as u32)) / (100 as u32)) as i64);
+      let _ = uart_puts(" ms\n");
+    } else {
+      let _ = uart_puts("ping6: no reply, seq ");
+      let _ = uart_put_i64(q);
+      let _ = uart_puts("\n");
+    }
+    q = q + 1;
+  }
+  let _ = uart_puts("ping6: ");
+  let _ = uart_put_i64(got);
+  let _ = uart_puts(" of ");
+  let _ = uart_put_i64(count);
+  return uart_puts(" replies\n");
+}
+// `fw6 add <allow|deny> <any|icmp6|tcp|udp> <prefix/len|any> <port|any>` | list | flush
+fn fw6_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  let usage: Str = "usage: fw6 add <allow|deny> <any|icmp6|tcp|udp> <ipv6-prefix/len|any> <dst-port|any> | fw6 list | fw6 flush\n";
+  if cmd_end >= line_len { return uart_puts(usage); }
+  let s0: i64 = cmd_end + 1;
+  let e0: i64 = shell_find_space(line_buf, s0, line_len);
+  if shell_word_matches(line_buf, s0, e0, "flush") == 1 {
+    let k: i64 = 0;
+    while k < 192 { let _ = buf_write_byte(addr_ref(V6_FW), k as u32, 0 as u32); k = k + 1; }
+    return uart_puts("fw6: no rules\n");
+  }
+  if shell_word_matches(line_buf, s0, e0, "list") == 1 {
+    let n: i64 = 0;
+    let i: i64 = 0;
+    while i < 8 {
+      let r: i64 = V6_FW + i * 24;
+      if buf_read_byte(addr_ref(r), 0 as u32) == (1 as u32) {
+        let _ = uart_puts("fw6 ");
+        let _ = uart_put_i64(i);
+        let _ = uart_puts(if buf_read_byte(addr_ref(r), 1 as u32) == (1 as u32) { ": allow " } else { ": deny " });
+        let pr: u32 = buf_read_byte(addr_ref(r), 2 as u32);
+        let _ = uart_puts(if pr == (6 as u32) { "tcp " } else { if pr == (17 as u32) { "udp " } else { if pr == (58 as u32) { "icmp6 " } else { "any " } } });
+        if buf_read_byte(addr_ref(r), 3 as u32) == (0 as u32) { let _ = uart_puts("any"); } else { let _ = ip6_print(addr_ref(r), 4); let _ = uart_puts("/"); let _ = uart_put_i64(buf_read_byte(addr_ref(r), 3 as u32) as i64); }
+        let pt: u32 = buf_read_u16_be(addr_ref(r), 20);
+        let _ = uart_puts(" port ");
+        if pt == (0 as u32) { let _ = uart_puts("any"); } else { let _ = uart_put_i64(pt as i64); }
+        let _ = uart_puts("\n");
+        n = n + 1;
+      }
+      i = i + 1;
+    }
+    let _ = uart_puts("fw6: ");
+    let _ = uart_put_i64(n);
+    let _ = uart_puts(" rule(s); dropped by a deny rule ");
+    let _ = uart_put_i64(v6_get(C_FWDROP) as i64);
+    return uart_puts(" (no match: the stateful policy shared with IPv4, `fw status`)\n");
+  }
+  if shell_word_matches(line_buf, s0, e0, "add") != 1 { return uart_puts(usage); }
+  let s1: i64 = e0 + 1;
+  let e1: i64 = shell_find_space(line_buf, s1, line_len);
+  let s2: i64 = e1 + 1;
+  let e2: i64 = shell_find_space(line_buf, s2, line_len);
+  let s3: i64 = e2 + 1;
+  let e3: i64 = shell_find_space(line_buf, s3, line_len);
+  let s4: i64 = e3 + 1;
+  let e4: i64 = shell_find_space(line_buf, s4, line_len);
+  if s4 >= line_len { return uart_puts(usage); }
+  let act: i64 = if shell_word_matches(line_buf, s1, e1, "allow") == 1 { 1 } else { if shell_word_matches(line_buf, s1, e1, "deny") == 1 { 0 } else { 0 - 1 } };
+  let pr: i64 = if shell_word_matches(line_buf, s2, e2, "any") == 1 { 0 } else { if shell_word_matches(line_buf, s2, e2, "tcp") == 1 { 6 } else { if shell_word_matches(line_buf, s2, e2, "udp") == 1 { 17 } else { if shell_word_matches(line_buf, s2, e2, "icmp6") == 1 { 58 } else { 0 - 1 } } } };
+  if (act < 0) || (pr < 0) { return uart_puts(usage); }
+  let slot: i64 = 0 - 1;
+  let i: i64 = 0;
+  while (i < 8) && (slot < 0) { if buf_read_byte(addr_ref(V6_FW + i * 24), 0 as u32) == (0 as u32) { slot = i; } i = i + 1; }
+  if slot < 0 { return uart_puts("fw6: 8 rules already (`fw6 flush`)\n"); }
+  let r: i64 = V6_FW + slot * 24;
+  let plen: i64 = 0;
+  if shell_word_matches(line_buf, s3, e3, "any") != 1 {
+    let sl: i64 = s3;
+    while (sl < e3) && (buf_read_byte(line_buf, sl as u32) != (47 as u32)) { sl = sl + 1; }
+    if ip6_parse(line_buf, s3, sl, addr_ref(r), 4) != 1 { return uart_puts("fw6: not an IPv6 prefix\n"); }
+    plen = if sl < e3 { shell_parse_decimal(line_buf, sl + 1, e3) } else { 128 };
+    if (plen < 1) || (plen > 128) { return uart_puts("fw6: prefix length 1..128\n"); }
+  }
+  let port: i64 = if shell_word_matches(line_buf, s4, e4, "any") == 1 { 0 } else { shell_parse_decimal(line_buf, s4, e4) };
+  if (port < 0) || (port > 65535) { return uart_puts(usage); }
+  let _ = buf_write_byte(addr_ref(r), 1 as u32, act as u32);
+  let _ = buf_write_byte(addr_ref(r), 2 as u32, pr as u32);
+  let _ = buf_write_byte(addr_ref(r), 3 as u32, plen as u32);
+  let _ = buf_write_u16_be(addr_ref(r), 20, port as u32);
+  let _ = buf_write_byte(addr_ref(r), 0 as u32, 1 as u32);
+  return uart_puts("fw6: rule added\n");
+}
+
+fn ip6_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  if cmd_end >= line_len { return ip6_status(); }
+  let s: i64 = cmd_end + 1;
+  let e: i64 = shell_find_space(line_buf, s, line_len);
+  if shell_word_matches(line_buf, s, e, "off") == 1 {
+    let one: [u8; 4] = [1 as u8, 0 as u8, 0 as u8, 0 as u8];
+    let _ = buf_write_byte(addr_ref(V6_TMP), 0 as u32, 1 as u32);
+    let _ = critical_config_write("ip6_off", addr_ref(V6_TMP), 1, 0 as u32);
+    let _ = one;
+    let _ = v6_set(V6_ON, 0 as u32);
+    let _ = v6_set(V6_INIT, 0 as u32);
+    return uart_puts("ip6: off (kept across reboots)\n");
+  }
+  if shell_word_matches(line_buf, s, e, "on") == 1 {
+    let _ = critical_config_write("ip6_off", addr_ref(V6_TMP), 0, 0 as u32);
+    let _ = v6_set(V6_ON, 1 as u32);
+    let _ = v6_set(V6_INIT, 0 as u32);
+    return uart_puts("ip6: on -- addresses form within a few seconds (`ip6`)\n");
+  }
+  return uart_puts("usage: ip6 [on | off]   (ping6 <address> [count])\n");
+}
