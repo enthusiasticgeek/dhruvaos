@@ -88,6 +88,16 @@ network, SSH / TLS / MQTT / NTP.
         MAC ports, same channel) -- unproven on this chip; a second USB
         WiFi dongle (the driver is single-instance today)
 
+- [x] Unaligned word access was silently wrong on the real board (2026-12-22):
+      SCTLR.U (bit 22) was clear at kernel entry (sctlr_at_entry=0x00050078,
+      `dhdl query power`), so an unaligned STR landed on the aligned word
+      below. QEMU does unaligned access correctly either way -- never seen in
+      tests. Visible as "STALE directory-index entry ... block E9000007" on
+      many boots (the 41-byte dirindex snapshot entries overwrote the
+      previous entry's block number with hash bytes). Fixed both ways:
+      mmu_init sets SCTLR.U (as Linux does); the snapshot packs byte-wise
+      (DhruvaOS + dharafs cbad4dd). Board: 0 STALE lines in 12 boots after
+      the first (was most boots); dongle 12/12.
 - [x] WiFi dongle failed to enumerate after ~1 in 4 software reboots with
       the 12-22 kernel (needs a power cut: the Pi 1B's hub ports are not
       power-switched, usbhubpowercycle does not reach the dongle). Fix:

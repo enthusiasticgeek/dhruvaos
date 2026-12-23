@@ -898,8 +898,18 @@ mmu_init_domain_outer_done:
      * exact same physical address it would have without the MMU at
      * all -- no jump discontinuity, seamless enable. */
     mrc p15, 0, r5, c1, c0, 0
+    ldr r6, =sctlr_at_entry         /* 2026-12-22: as the firmware/stage0 left it */
+    str r5, [r6]
     orr r5, r5, #0x1
     orr r5, r5, #0x800000
+    /* 2026-12-22: SCTLR.U (bit 22) -- ARMv6 unaligned access support. With U
+     * clear (its value as the firmware/stage0 left it on the Pi 1B) an
+     * unaligned word store lands on the aligned word below and an unaligned
+     * load rotates: real HW corrupted DharaFS's directory-index snapshot
+     * (41-byte entries) this way while QEMU, which does unaligned access
+     * correctly, never could. With U set, unaligned LDR/STR to Normal memory
+     * behave as written (Linux sets it too); aligned accesses are unchanged. */
+    orr r5, r5, #0x400000
     /* 2026-11-27: SCTLR.I (bit 12, instruction cache) and SCTLR.Z (bit
      * 11, branch prediction). With every mapping non-cacheable and both
      * off, each instruction fetch went to SDRAM -- measured on the Pi 1B
@@ -947,6 +957,8 @@ mmu_init_domain_outer_done:
      * file's header already documents repeatedly, one layer deeper. */
     mov r0, #0
     mcr p15, 0, r0, c7, c5, 4
+    ldr r6, =sctlr_set_by_mmu_init   /* 2026-12-22: for cpu_sctlr_get (after the ISB) */
+    str r5, [r6]
 
     ldmia sp!, {r4-r7, lr}
     bx lr
@@ -1064,6 +1076,30 @@ dcache_enable_seq:
     mcr p15, 0, r1, c1, c0, 0
     mcr p15, 0, r0, c7, c5, 4       /* ISB */
     bx lr
+
+/* u32 cpu_sctlr_get(void): SCTLR as mmu_init last wrote it (diagnostics).
+ * Recorded at boot, not read with mrc: the callers include user-mode tasks
+ * (the shell), where a CP15 access is an undefined instruction. */
+.global cpu_sctlr_get
+cpu_sctlr_get:
+    ldr r0, =sctlr_set_by_mmu_init
+    ldr r0, [r0]
+    bx lr
+
+/* u32 cpu_sctlr_at_entry(void): SCTLR as the kernel found it at mmu_init. */
+.global cpu_sctlr_at_entry
+cpu_sctlr_at_entry:
+    ldr r0, =sctlr_at_entry
+    ldr r0, [r0]
+    bx lr
+
+    .pushsection .bss
+    .align 2
+sctlr_at_entry:
+    .word 0
+sctlr_set_by_mmu_init:
+    .word 0
+    .popsection
 
 /* u32 mmu_l1_table_addr(void): the first-level table's address (identity
  * mapped, so also its virtual address). */
