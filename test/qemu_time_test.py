@@ -268,7 +268,10 @@ def main():
         buf = p4._wait_for_recovery_complete(q, buf, p4.BOOT_READY_TIMEOUT_S)
         state = {"buf": buf, "run": True}
         threading.Thread(target=reader, daemon=True).start()
-        out = cmd("", "config:", 60)
+        # the loader's own line: a bare "config:" also matches the USB
+        # driver's "USB: config bConfigurationValue=..." early in boot,
+        # which made this check a race with USB enumeration (2026-12-23)
+        out = cmd("", "config: /config/", 60)
         log = state["buf"].decode(errors="replace")
         check("time zone IST-5:30" in log, "after a reboot: /config/timezone loaded once storage is ready", log[-400:])
         out = cmd("date utc 0", ")")

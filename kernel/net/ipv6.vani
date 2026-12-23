@@ -311,10 +311,41 @@ fn v6_iid(prefix: mut ref i64, po: i64, dad: u32, out: mut ref i64, oo: i64) -> 
   while k < 8 { let _ = buf_write_byte(out, (oo + 8 + k) as u32, buf_read_byte(t, (32 + k) as u32)); k = k + 1; }
   return 0;
 }
+// The secret lives in the critical config store (DharaFS). It is read or
+// stored ONLY from ip6_secret_deferred: FS lock held, no USB host mutex,
+// and DharaFS's background recovery scan finished (as boot_config_load_
+// deferred). History: first read/written from v6_start (network path,
+// under the USB host mutex, no FS lock), then from ip6_init -- still during
+// the recovery scan; either way the write mid-scan made the NEXT boot's
+// recovery miss /config/timezone (qemu_time_test). Until then the
+// addresses use a boot-only secret from RAM; a different stored secret
+// re-forms them once. Without a device key the store refuses secrets and
+// the address is stable for one boot only.
+static V6_SECRET_OK: [u8; 4];    // 0 none, 2 RAM (this boot), 1 loaded/stored, 3 store refused
+static V6_SECRET_RD: [u8; 16];
+fn ip6_secret_deferred() -> i64 {   // task_e, FS lock held
+  let st: u32 = mmio_read_u32(V6_SECRET_OK);
+  if (st == (1 as u32)) || (st == (3 as u32)) || (dharafs_recovery_active_get() != (0 as u32)) { return 0; }
+  if critical_config_read("ip6_secret", addr_ref(V6_SECRET_RD)) == 16 {
+    let same: bool = st == (2 as u32);
+    let k: i64 = 0;
+    while k < 16 { if buf_read_byte(addr_ref(V6_SECRET_RD), k as u32) != buf_read_byte(addr_ref(V6_SECRET), k as u32) { same = false; } k = k + 1; }
+    let tk: bool = usb_hc_hold();
+    let _ = buf_copy_bytes(addr_ref(V6_SECRET), 0 as u32, addr_ref(V6_SECRET_RD), 0 as u32, 16 as u32);
+    let _ = mmio_write_u32(V6_SECRET_OK, 1 as u32);
+    if (st == (2 as u32)) && (!same) { let _ = v6_set(V6_INIT, 0 as u32); }   // addresses re-form with the stored secret
+    let _ = usb_hc_release(tk);
+    return 0;
+  }
+  if st == (0 as u32) { let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), addr_ref(V6_SECRET), 16); }
+  let ok: bool = critical_config_write("ip6_secret", addr_ref(V6_SECRET), 16, 1 as u32) == 0;
+  return mmio_write_u32(V6_SECRET_OK, if ok { 1 as u32 } else { 3 as u32 });
+}
+// network path: never storage; a boot-only secret if ip6_init has not run
 fn v6_secret_load() -> i64 {
-  if critical_config_read("ip6_secret", addr_ref(V6_SECRET)) == 16 { return 0; }
+  if mmio_read_u32(V6_SECRET_OK) != (0 as u32) { return 0; }
   let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), addr_ref(V6_SECRET), 16);
-  return critical_config_write("ip6_secret", addr_ref(V6_SECRET), 16, 1 as u32);
+  return mmio_write_u32(V6_SECRET_OK, 2 as u32);
 }
 
 // ---- frames ----------------------------------------------------------------
@@ -903,11 +934,31 @@ fn ip6_service_body() -> i64 {
   }
   return 0;
 }
-fn ip6_init() -> i64 {
+fn ip6_init() -> i64 {            // FS lock held (task_e boot block); the secret: ip6_secret_deferred
   let _ = v6_set(V6_ON, if critical_config_read("ip6_off", addr_ref(V6_TMP)) > 0 { 0 as u32 } else { 1 as u32 });
   return 0;
 }
 // a DNS server learned from router advertisements (RDNSS), or false
+// the RDNSS server as a stand-in (0 if none): DNS over IPv6 then works
+// through the translator with the unchanged resolver
+static V6_DNSA: [u8; 16];
+fn ip6_dns_alias() -> u32 {
+  if !ip6_enabled() { return 0 as u32; }
+  let tk: bool = usb_hc_hold();
+  let r: u32 = if ip6_dns_server(addr_ref(V6_DNSA), 0) { v6x_alias_of(addr_ref(V6_DNSA), 0) } else { 0 as u32 };
+  let _ = usb_hc_release(tk);
+  return r;
+}
+// print an address: IPv6 for a stand-in, dotted quad otherwise
+fn net_put_addr(ip: u32) -> i64 {
+  if v6x_is_alias(ip) {
+    let tk: bool = usb_hc_hold();
+    let ok: bool = v6x_addr_of(ip, addr_ref(V6_DNSA), 0);
+    let _ = usb_hc_release(tk);
+    if ok { return ip6_print(addr_ref(V6_DNSA), 0); }
+  }
+  return uart_put_ip(ip);
+}
 fn ip6_dns_server(out: mut ref i64, oo: i64) -> bool {
   let i: i64 = 0;
   while i < 2 { if mmio_read_u32(v6_dns(i) + 20) == (1 as u32) { let _ = a6_copy(out, oo, addr_ref(v6_dns(i)), 0); return true; } i = i + 1; }
@@ -1484,10 +1535,8 @@ fn ip6_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   let e: i64 = shell_find_space(line_buf, s, line_len);
   if shell_word_matches(line_buf, s, e, "selftest") == 1 { return ip6_selftest(); }
   if shell_word_matches(line_buf, s, e, "off") == 1 {
-    let one: [u8; 4] = [1 as u8, 0 as u8, 0 as u8, 0 as u8];
     let _ = buf_write_byte(addr_ref(V6_TMP), 0 as u32, 1 as u32);
     let _ = critical_config_write("ip6_off", addr_ref(V6_TMP), 1, 0 as u32);
-    let _ = one;
     let _ = v6_set(V6_ON, 0 as u32);
     let _ = v6_set(V6_INIT, 0 as u32);
     return uart_puts("ip6: off (kept across reboots)\n");

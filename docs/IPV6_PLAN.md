@@ -1,4 +1,4 @@
-# IPv6 on DhruvaOS (plan, 2026-12-23)
+# IPv6 on DhruvaOS (plan and status, 2026-12-23)
 
 The user asked for IPv6 "for everything available in the network stack":
 the board's own addresses, ping, DNS, NTP, SSH/SCP, the TLS server and
@@ -21,7 +21,7 @@ are also the modules that were hardened, fuzzed and board-tested this month
                  \    |      |       |    |    |    /
                   TCP / UDP / endpoints (32-bit addresses, unchanged)
                                |
-            IPv4 frames  <---->+<----> translator (net/ipv6x.vani)
+            IPv4 frames  <---->+<----> translator (net/ipv6.vani)
                                |        IPv6 peer <-> stand-in 0.255.x.y
                                |        checksums recomputed, MSS sized
              ARP <-- IPv4      |        IPv6 firewall (stateful) first
@@ -84,8 +84,8 @@ are also the modules that were hardened, fuzzed and board-tested this month
 
 ## Testing
 
-- QEMU (`-netdev user,ipv6=on`: prefix fec0::/64, host fec0::2, DNS
-  fec0::3): SLAAC address, DAD, ping6 the host, TCP and UDP to the PC over
+- QEMU (`-netdev user,ipv4=on,ipv6=on` -- naming only `ipv6=on` turns
+  IPv4 OFF: prefix fec0::/64, host fec0::2, DNS fec0::3): SLAAC address, DAD, ping6 the host, TCP and UDP to the PC over
   IPv6 (MQTT to Mosquitto on ::1, TLS), DNS AAAA, the firewall, fuzz cases.
 - Board: the home network is link-local only, so board <-> PC over fe80::
   (WiFi, and the eno1 cable), and the phone on the board's access point
@@ -98,3 +98,24 @@ are also the modules that were hardened, fuzzed and board-tested this month
 3. Firewall + fuzzing.
 4. RAs on the access point / wired-inside port.
 5. Board tests; tutorials.
+
+## Status (2026-12-23)
+
+| Area | State | Test |
+|---|---|---|
+| Link-local + DAD, SLAAC (RFC 7217 IIDs), routers, RDNSS, neighbor cache | done | `qemu_ipv6_test` |
+| `ip6`, `ping6` (global and link-local) | done | `qemu_ipv6_test` |
+| Translator (TCP/UDP through the hardened IPv4 services) | done | `qemu_mqtt_test`, `qemu_ipv6_test` |
+| MQTT plain / TLS 1.3 / mTLS, X25519MLKEM768, QoS 2 over IPv6 | done | `qemu_mqtt_test` (47 checks, both families) |
+| Firewall: same stateful policy for IPv6; `fw6` prefix rules | done | `ip6 selftest` in `qemu_ipv6_test` |
+| Hostile input: zero-length ND options, off-link RA, extension headers, fragments, checksums, cache exhaustion, echo flood | done | `ip6 selftest` |
+| DNS over IPv6 (server `[addr]:port`, RDNSS fallback) and AAAA (as a stand-in, CNAMEs followed) | done | `qemu_ipv6_test` (fake server on `[::1]`) |
+| NTP over IPv6 (`ntp servers [addr]:port`) | done | `qemu_ipv6_test` |
+| Inbound IPv6 (sshd, tlsd, kernel upload) | translator path shared; not yet tested end to end -- QEMU 10's `hostfwd` rejects IPv6 host addresses, so this is a board test (link-local from the PC) | board |
+| RAs with a ULA prefix on the access point / wired-inside port | not started | -- |
+| Stage0 recovery loader | IPv4 only, by design (see above) | -- |
+
+QEMU caveat: slirp relays DNS for fec0::3 only to an IPv6 nameserver in
+the host's resolv.conf. Without one, queries to fec0::3 go unanswered,
+which is why the test uses its own server on `[::1]`.
+

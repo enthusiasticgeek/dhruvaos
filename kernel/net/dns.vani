@@ -28,9 +28,20 @@ static DNS_XID: [u8; 8];
 // 2026-12-19: length of the query last sent (its question section is
 // compared against every reply, RFC 5452 s9.1)
 static DNS_QLEN: [u8; 4];
+// 2026-12-23: AAAA (IPv6). DNS_MODE 1: the query asks for AAAA (type 28)
+// and the answer comes back as the peer's IPv6 stand-in (net/ipv6.vani), so
+// every caller that takes a 32-bit address reaches IPv6 hosts unchanged.
+// DNS_LAST: how the last lookup ended (1 answer, 2 unreachable, 3 the
+// server answered without a record of that type, 0 no answer).
+static DNS_MODE: [u8; 4];
+static DNS_LAST: [u8; 4];
 fn dns_xid_scratch() -> mut ref i64 { return addr_ref(DNS_XID); }
 
-fn dns_server_port() -> u32 { return 53 as u32; }
+// 2026-12-23: `nslookup <name> <server>:<port>` asks a server on another
+// port (DNS_SPORT, for that one lookup); otherwise 53
+static DNS_SPORT: [u8; 4];
+fn dns_server_port() -> u32 { let p: u32 = mmio_read_u32(DNS_SPORT); return if p != (0 as u32) { p } else { 53 as u32 }; }
+fn dns_server_port_set(p: u32) -> i64 { return mmio_write_u32(DNS_SPORT, p); }
 
 fn dns_resolve_start(my_mac: mut ref i64, my_ip: u32, dns_server_ip: u32, hostname: mut ref i64, hostname_len: i64, xid: u32) -> i64 {
   let dst_mac: mut ref i64 = dns_server_mac_scratch_get();
@@ -56,6 +67,9 @@ fn dns_resolve_start(my_mac: mut ref i64, my_ip: u32, dns_server_ip: u32, hostna
   while qi < query_len {
     let _ = buf_write_byte(query, qi as u32, local[qi] as u32);
     qi = qi + 1;
+  }
+  if (mmio_read_u32(DNS_MODE) == (1 as u32)) && (query_len >= 16) {
+    let _ = buf_write_u16_be(query, query_len - 4, 28 as u32);   // QTYPE AAAA
   }
   let _ = mmio_write_u32(DNS_QLEN, query_len as u32);
   return udp_send(my_mac, dst_mac, my_ip, dns_server_ip, dns_client_port(), dns_server_port(), query, query_len);
@@ -110,6 +124,16 @@ fn dns_resolve_poll(expect_xid: u32, server_ip: u32, out_ip: mut ref i64) -> i64
     if buf_read_byte(frame, (42 + qk) as u32) != buf_read_byte(query, qk as u32) { return 0; }
     qk = qk + 1;
   }
+  // a reply to our query (ID and QR bit) that has no usable record of the
+  // asked type ends the wait: 3 (before, the lookup waited out its 3 s)
+  let is_reply: bool = (buf_read_u16_be(frame, 42) == expect_xid) && ((buf_read_byte(frame, 44 as u32) & (0x80 as u32)) != (0 as u32));
+  if mmio_read_u32(DNS_MODE) == (1 as u32) {
+    if !is_reply { return 0; }
+    let a: u32 = dns_parse_aaaa(frame, 42, dns_len, qlen);
+    if a == (0 as u32) { return 3; }
+    let _ = buf_write_u32_be(out_ip, 0, a);
+    return 1;
+  }
   let local: [u8; 512] = netstack_zero_frame();
   let li: i64 = 0;
   while li < dns_len {
@@ -118,7 +142,7 @@ fn dns_resolve_poll(expect_xid: u32, server_ip: u32, out_ip: mut ref i64) -> i64
   }
   let result: DnsResolveResult = netstack_dns_parse_response(ref local, 0, dns_len, expect_xid);
   if result.ok != 1 {
-    return 0;
+    return if is_reply { 3 } else { 0 };
   }
   let _ = buf_write_u32_be(out_ip, 0, result.resolved_ip);
   return 1;
@@ -148,7 +172,15 @@ fn dns_resolve(my_mac: mut ref i64, my_ip: u32, dns_server_ip: u32, hostname: mu
     }
     tries = tries + 1;
   }
+  let _ = mmio_write_u32(DNS_MODE, 0 as u32);
+  let _ = mmio_write_u32(DNS_LAST, 0 as u32);
   let r: u32 = if ep >= 0 { dns_resolve_body(my_mac, my_ip, dns_server_ip, hostname, hostname_len) } else { 0 as u32 };
+  // no A record (the server said so): ask for AAAA, the host may be IPv6-only
+  if (ep >= 0) && (r == (0 as u32)) && (mmio_read_u32(DNS_LAST) == (3 as u32)) && ip6_enabled() {
+    let _ = mmio_write_u32(DNS_MODE, 1 as u32);
+    r = dns_resolve_body(my_mac, my_ip, dns_server_ip, hostname, hostname_len);
+    let _ = mmio_write_u32(DNS_MODE, 0 as u32);
+  }
   if ep >= 0 { let _ = netep_release(ep); }
   let _ = mmio_write_u32(DNS_PORT, 0 as u32);
   let _ = tlock_release(DNS_LK);
@@ -205,14 +237,65 @@ fn dns_resolve_body(my_mac: mut ref i64, my_ip: u32, dns_server_ip: u32, hostnam
     } else if got == 2 {
       let _ = uart_puts("dns: the server answered port unreachable\n");
       resolved = 2;
+    } else if got == 3 {
+      resolved = 3;
     } else {
       let _ = netep_wait_ms(200);
     }
   }
+  let _ = mmio_write_u32(DNS_LAST, resolved as u32);
   if resolved != 1 {
     return 0 as u32;
   }
   return buf_read_u32_be(resolved_scratch, 0);
+}
+
+// The first usable AAAA record of a reply (at f+b, n bytes; the question
+// ends at qlen), as the address's stand-in; 0 if none. CNAMEs and other
+// records are skipped; names may be compressed. Bounded: at most 16
+// answers, 64 labels per name, every offset checked against n. Only
+// global/unique-local unicast is accepted (not ::, ::1, multicast,
+// link-local, IPv4-mapped): a DNS answer must not point the board at its
+// own loopback or a scope it cannot route.
+fn dns_parse_aaaa(f: mut ref i64, b: i64, n: i64, qlen: i64) -> u32 {
+  if (buf_read_byte(f, (b + 3) as u32) & (0x0F as u32)) != (0 as u32) { return 0 as u32; }   // RCODE
+  let an: i64 = buf_read_u16_be(f, b + 6) as i64;
+  let p: i64 = qlen;
+  let i: i64 = 0;
+  while (i < an) && (i < 16) {
+    let lab: i64 = 0;
+    let done: bool = false;
+    while (!done) && (lab < 64) {
+      if p >= n { return 0 as u32; }
+      let c: u32 = buf_read_byte(f, (b + p) as u32);
+      if c == (0 as u32) { p = p + 1; done = true; }
+      else if (c & (0xC0 as u32)) == (0xC0 as u32) { p = p + 2; done = true; }
+      else if (c & (0xC0 as u32)) != (0 as u32) { return 0 as u32; }
+      else { p = p + 1 + (c as i64); }
+      lab = lab + 1;
+    }
+    if (!done) || ((p + 10) > n) { return 0 as u32; }
+    let ty: u32 = buf_read_u16_be(f, b + p);
+    let cl: u32 = buf_read_u16_be(f, b + p + 2);
+    let rdl: i64 = buf_read_u16_be(f, b + p + 8) as i64;
+    if (p + 10 + rdl) > n { return 0 as u32; }
+    if (ty == (28 as u32)) && (cl == (1 as u32)) && (rdl == 16) {
+      let a0: u32 = buf_read_byte(f, (b + p + 10) as u32);
+      let a1: u32 = buf_read_byte(f, (b + p + 11) as u32);
+      let zero8: bool = (buf_read_u32_be(f, b + p + 10) == (0 as u32)) && (buf_read_u32_be(f, b + p + 14) == (0 as u32));
+      let ll: bool = (a0 == (0xFE as u32)) && ((a1 & (0xC0 as u32)) == (0x80 as u32));
+      // zero8 covers ::, ::1, ::ffff:a.b.c.d and the deprecated ::a.b.c.d
+      if (a0 != (0xFF as u32)) && (!ll) && (!zero8) {
+        let tk: bool = usb_hc_hold();
+        let al: u32 = v6x_alias_of(f, b + p + 10);
+        let _ = usb_hc_release(tk);
+        return al;
+      }
+    }
+    p = p + 10 + rdl;
+    i = i + 1;
+  }
+  return 0 as u32;
 }
 
 // Boot-time self-test: drains the request queue arp_resolve_start/dns_

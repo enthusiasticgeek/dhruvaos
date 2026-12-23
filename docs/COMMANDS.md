@@ -80,7 +80,7 @@ command prints its own `usage:` line when given wrong arguments.
 | `uptime` | Time since boot. |
 | `date` / `date set YYYY-MM-DD HH:MM:SS` / `date utc <unix seconds>` | Show or set the UTC clock (2026-2099). NTP corrects it when reachable. |
 | `timezone [<Region/City \| POSIX rule>]` | Show or set the local time zone, e.g. `Asia/Kolkata`, `America/New_York`, `EST5EDT,M3.2.0,M11.1.0` (setting needs CAP_SYS). |
-| `ntp` / `ntp sync` / `ntp kick` / `ntp servers <host[:port]> ...` | NTP status, sync now, or set up to 4 servers (none = built-in list). |
+| `ntp` / `ntp sync` / `ntp kick` / `ntp servers <host[:port]> ...` | NTP status, sync now, or set up to 4 servers (none = built-in list). A server may be an IPv6 address or `[ipv6]:port`. |
 | `tasks` | Every task: priority, state, CPU use, stack headroom, budget, lock misuse counters. |
 | `diagnose` | One-shot health report: heap, scheduler, IRQs, mutex contention, recent activity, kernel-log queue, console counters. |
 | `heap` | Kernel heap use. |
@@ -170,7 +170,7 @@ the running kernel can always be replaced over UART or the network.
 | `app` / `app start templog [s]` / `app start jitter` / `app start pipeline` / `app start workers` / `app start bank [racy]` / `app start swarm [3..48]` / `app bootcount` | The example applications of the tutorials "Your own tasks", "Shared data under stress" (bank: 4 workers + auditor, critical sections) and "Many tasks" (swarm: up to 48 periodic tasks, rate-monotonic). Not in product builds. |
 | `netstat` | ARP cache and TCP connections. |
 | `ping <a.b.c.d>` | ICMP echo. |
-| `nslookup <hostname> [server_ip]` | DNS lookup. |
+| `nslookup <hostname> [server]` | DNS lookup. The server may be `a.b.c.d[:port]`, an IPv6 address or `[ipv6]:port`; default: the DHCP/`net dns` server, else one from IPv6 router advertisements. With no A record, AAAA is asked and an IPv6 answer is printed (and usable by commands that take a host). |
 | `fw status` / `fw list` / `fw flush` / `fw default <allow\|deny>` / `fw add <allow\|deny> <any\|icmp\|tcp\|udp> <src_ip\|any> <dst_port\|any>` | Packet filter (8 rules). |
 | `sshd start\|stop\|status\|fingerprint` | SSH server (logins with Ed25519 keys from `sshkey`). |
 | `tlsd status\|keygen\|pubkey\|client <hex64>\|certbegin\|certchunk <hex>\|certend\|serve [port]` | TLS 1.3 server keys, certificate and listener. |
