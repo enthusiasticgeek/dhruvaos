@@ -54,6 +54,27 @@ TASKS = [
 ]
 
 
+# 2026-12-23: every task created at run time with task_spawn_usr(entry,
+# kernel_bytes, user_bytes, prio) is found in the source and checked too --
+# the hand-kept list above missed them (the wired router's polling task
+# overflowed its 4 KB user stack on the board: 5415-byte worst case). Its
+# code runs on the USER stack, so that is the budget.
+import glob as _glob
+import os as _os
+import re as _re
+
+
+def spawned_tasks(source):
+    root = _os.path.dirname(_os.path.abspath(source))
+    found = {}
+    pat = _re.compile(r"task_spawn_usr\(\s*([a-z_0-9]+)\s*,\s*(\d+) as u32\s*,\s*(\d+) as u32")
+    for f in _glob.glob(_os.path.join(root, "**", "*.vani"), recursive=True):
+        for m in pat.finditer(open(f, errors="replace").read()):
+            name, ub = m.group(1), int(m.group(3))
+            found[name] = min(found.get(name, ub), ub)       # the smallest stack it is ever given
+    return found
+
+
 def margin_budget(allocated: int) -> int:
     return (allocated * 7) // 8
 
@@ -88,8 +109,10 @@ def main() -> int:
 
     failed = False
     warned = False
+    listed = {n for n, _ in TASKS}
+    tasks = list(TASKS) + sorted((n, b) for n, b in spawned_tasks(SOURCE).items() if n not in listed)
     print("Per-task stack-depth gate (allocated real budget, 1/8 margin):")
-    for name, allocated in TASKS:
+    for name, allocated in tasks:
         entry = by_name.get(name)
         if entry is None:
             print(f"  ERROR: {name}: NOT FOUND in stack-depth report (renamed, removed, or "
