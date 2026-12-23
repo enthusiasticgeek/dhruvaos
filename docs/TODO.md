@@ -86,7 +86,13 @@ network, SSH / TLS / MQTT / NTP.
         netif, which reads only WiFi while WiFi is up -- fixed (84cfbfd),
         board re-run pending
   - [ ] `router on` + `wifi ap test`, a phone/laptop on the AP browsing
-  - [ ] wired clients through the board's WiFi (NAT, sides swapped):
+  - [x] wired clients through the board's WiFi (NAT, sides swapped):
+        BOARD-VERIFIED 2026-12-23 (PC on the Pi's port, test/wired_client_pc_test.sh):
+        lease 192.168.5.10 with no gateway, ping 192.168.5.1 2.4 ms, 1.1.1.1
+        through the board's NAT over WiFi (ping 4/4, HTTP 301 over TCP), the
+        PC's default route never moved. On the way: the router task overflowed
+        4 KB and then 12 KB (DHCP readers copied 1 KB arrays: ~12 KB per lookup,
+        fixed) and the stack gate now covers every task_spawn_usr task.
         DONE in software 2026-12-23 (`router wired on [gateway]`, net/router.vani
         mode 3: 192.168.5.0/24 on the Ethernet port, DHCP .10-.13 with NO
         gateway unless asked, ARP/ping on .5.1, NAT out through the board's own
