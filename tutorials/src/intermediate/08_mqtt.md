@@ -290,3 +290,12 @@ runs against a real Mosquitto with a throwaway CA.
   Connect for a burst of messages rather than one connection per reading.
 - `plain` sends everything, the topic and the message, readable by anyone on
   the network.
+- **A misbehaving broker can't crash the board.** A packet that doesn't add
+  up (a topic or packet id running past the packet's end, a bad length
+  field, QoS 3) is dropped without an ack, and the board closes the
+  connection, as MQTT 3.1.1 section 4.8 requires:
+  `mqtt: malformed packet from the broker -- connection closed (MQTT 4.8)`.
+  If you see it with a real broker, something in the path is corrupting
+  traffic: try `tls`, which detects that. `test/qemu_clientfuzz_test.py`
+  points a deliberately hostile broker and TLS server at the client on every
+  suite run.

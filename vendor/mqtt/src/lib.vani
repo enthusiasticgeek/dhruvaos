@@ -97,12 +97,25 @@ fn mqtt_write_u16(buf: mut ref [u8; 512], pos: i64, value: i64) -> i64 {
   return pos + 2;
 }
 
-#[bounded_stack(bytes=72)]
-#[wcet(cycles=35)]
+#[bounded_stack(bytes=144)]
+#[wcet(cycles=149)]
 fn mqtt_read_u16(buf: ref [u8; 512], pos: i64) -> i64 {
-  let hi: i64 = buf[pos] as i64;
-  let lo: i64 = buf[pos + 1] as i64;
+  let hi: i64 = mqtt_byte_at(buf, pos);
+  let lo: i64 = mqtt_byte_at(buf, pos + 1);
+  if (hi < 0) || (lo < 0) { return 0 - 1; }
   return (hi << 8) | lo;
+}
+
+// 0.3.1 (2026-12-22): every parser reads through this. The positions a
+// parser reads come from the peer (string lengths, the remaining
+// length), so a hostile packet could point anywhere; outside the
+// 512-byte buffer this answers -1 instead of indexing (found by
+// DhruvaOS's hostile-broker fuzz test: a PUBLISH topic length of 0xFFFF
+// read index 65540).
+#[bounded_stack(bytes=64)]
+fn mqtt_byte_at(buf: ref [u8; 512], pos: i64) -> i64 {
+  if (pos < 0) || (pos >= 512) { return 0 - 1; }
+  return buf[pos] as i64;
 }
 
 #[bounded_stack(bytes=160)]
@@ -119,10 +132,12 @@ fn mqtt_write_string(buf: mut ref [u8; 512], pos: i64, s: Str) -> i64 {
 
 struct MqttSpan { start: i64, span_len: i64 }
 
-#[bounded_stack(bytes=160)]
-#[wcet(cycles=58)]
+#[bounded_stack(bytes=264)]
+#[wcet(cycles=225)]
 fn mqtt_read_string_span(buf: ref [u8; 512], pos: i64) -> MqttSpan {
   let str_len: i64 = mqtt_read_u16(buf, pos);
+  // span_len -1: the length field or the string itself lies outside the buffer
+  if (str_len < 0) || (pos + 2 + str_len > 512) { return MqttSpan { start: pos + 2, span_len: 0 - 1 }; }
   return MqttSpan { start: pos + 2, span_len: str_len };
 }
 
@@ -154,7 +169,7 @@ fn mqtt_encode_remaining_length(buf: mut ref [u8; 512], pos: i64, value: i64) ->
 
 struct MqttRemLenResult { value: i64, next_pos: i64 }
 
-#[bounded_stack(bytes=200)]
+#[bounded_stack(bytes=296)]
 fn mqtt_decode_remaining_length(buf: ref [u8; 512], pos: i64) -> MqttRemLenResult {
   let multiplier: i64 = 1;
   let value: i64 = 0;
@@ -162,7 +177,8 @@ fn mqtt_decode_remaining_length(buf: ref [u8; 512], pos: i64) -> MqttRemLenResul
   let iter: i64 = 0;
   let continue_loop: i64 = 1;
   while (continue_loop == 1) && (iter < 4) {
-    let digit: i64 = buf[p] as i64;
+    let digit: i64 = mqtt_byte_at(buf, p);
+    if digit < 0 { return MqttRemLenResult { value: 0 - 1, next_pos: 0 - 1 }; } // ran off the buffer
     value = value + ((digit & 127) * multiplier);
     multiplier = multiplier * 128;
     p = p + 1;
@@ -179,9 +195,9 @@ fn mqtt_decode_remaining_length(buf: ref [u8; 512], pos: i64) -> MqttRemLenResul
 
 struct MqttFixedHeader { packet_type: i64, flags: i64, remaining_length: i64, variable_header_start: i64 }
 
-#[bounded_stack(bytes=328)]
+#[bounded_stack(bytes=424)]
 fn mqtt_parse_fixed_header(buf: ref [u8; 512]) -> MqttFixedHeader {
-  let byte0: i64 = buf[0] as i64;
+  let byte0: i64 = mqtt_byte_at(buf, 0);
   let packet_type: i64 = (byte0 >> 4) & 15;
   let flags: i64 = byte0 & 15;
   let rl: MqttRemLenResult = mqtt_decode_remaining_length(buf, 1);
@@ -221,7 +237,7 @@ fn mqtt_build_connect(buf: mut ref [u8; 512], client_id: Str, keep_alive: i64) -
 
 struct MqttConnectResult { ok: i64, client_id: MqttSpan, keep_alive: i64 }
 
-#[bounded_stack(bytes=464)]
+#[bounded_stack(bytes=600)]
 fn mqtt_parse_connect(buf: ref [u8; 512], variable_header_start: i64) -> MqttConnectResult {
   let name_span: MqttSpan = mqtt_read_string_span(buf, variable_header_start);
   if name_span.span_len != 4 {
@@ -230,7 +246,7 @@ fn mqtt_parse_connect(buf: ref [u8; 512], variable_header_start: i64) -> MqttCon
   let ni: i64 = 0;
   let name_ok: i64 = 1;
   while ni < 4 {
-    if buf[name_span.start + ni] != (str_byte_at("MQTT", ni) as u8) {
+    if mqtt_byte_at(buf, name_span.start + ni) != (str_byte_at("MQTT", ni) as i64) {
       name_ok = 0;
     }
     ni = ni + 1;
@@ -239,13 +255,16 @@ fn mqtt_parse_connect(buf: ref [u8; 512], variable_header_start: i64) -> MqttCon
     return MqttConnectResult { ok: 0, client_id: MqttSpan { start: 0, span_len: 0 }, keep_alive: 0 };
   }
   let level_pos: i64 = name_span.start + name_span.span_len;
-  if buf[level_pos] != (4 as u8) {
+  if mqtt_byte_at(buf, level_pos) != 4 {
     return MqttConnectResult { ok: 0, client_id: MqttSpan { start: 0, span_len: 0 }, keep_alive: 0 };
   }
   let flags_pos: i64 = level_pos + 1;
   let keep_alive_pos: i64 = flags_pos + 1;
   let keep_alive: i64 = mqtt_read_u16(buf, keep_alive_pos);
   let client_id_span: MqttSpan = mqtt_read_string_span(buf, keep_alive_pos + 2);
+  if (keep_alive < 0) || (client_id_span.span_len < 0) {
+    return MqttConnectResult { ok: 0, client_id: MqttSpan { start: 0, span_len: 0 }, keep_alive: 0 };
+  }
   return MqttConnectResult { ok: 1, client_id: client_id_span, keep_alive: keep_alive };
 }
 
@@ -260,11 +279,13 @@ fn mqtt_build_connack(buf: mut ref [u8; 512], session_present: i64, return_code:
 
 struct MqttConnackResult { session_present: i64, return_code: i64 }
 
-#[bounded_stack(bytes=96)]
-#[wcet(cycles=34)]
+#[bounded_stack(bytes=192)]
+#[wcet(cycles=153)]
 fn mqtt_parse_connack(buf: ref [u8; 512], variable_header_start: i64) -> MqttConnackResult {
-  let flags: i64 = buf[variable_header_start] as i64;
-  let return_code: i64 = buf[variable_header_start + 1] as i64;
+  let flags: i64 = mqtt_byte_at(buf, variable_header_start);
+  let return_code: i64 = mqtt_byte_at(buf, variable_header_start + 1);
+  // return_code -1: the packet was too short (never 0, so never "accepted")
+  if (flags < 0) || (return_code < 0) { return MqttConnackResult { session_present: 0, return_code: 0 - 1 }; }
   return MqttConnackResult { session_present: flags & 1, return_code: return_code };
 }
 
@@ -318,18 +339,28 @@ struct MqttPublishResult { topic: MqttSpan, packet_id: i64, payload_start: i64, 
 // is the one packet type in this package whose variable-header shape
 // depends on a fixed-header field, so the caller threads it through
 // rather than this function re-deriving it from a raw flags byte.
-#[bounded_stack(bytes=344)]
-#[wcet(cycles=180)]
+#[bounded_stack(bytes=616)]
+#[wcet(cycles=600)]
 fn mqtt_parse_publish(buf: ref [u8; 512], variable_header_start: i64, remaining_length: i64, fixed_header_end: i64, qos: i64) -> MqttPublishResult {
+  // 0.3.1: payload_len -1 = malformed (QoS 3, a negative or over-long
+  // remaining length, or a topic / packet id that runs past the packet's
+  // end); the caller must drop the packet. Every field is checked
+  // against the packet's own end, not just the buffer.
+  let bad: MqttPublishResult = MqttPublishResult { topic: MqttSpan { start: 0, span_len: 0 }, packet_id: 0 - 1, payload_start: 0, payload_len: 0 - 1 };
+  let packet_end: i64 = fixed_header_end + remaining_length;
+  if (qos < 0) || (qos > 2) || (remaining_length < 0) || (fixed_header_end < 0) || (packet_end > 512) { return bad; }
   let topic_span: MqttSpan = mqtt_read_string_span(buf, variable_header_start);
+  if topic_span.span_len < 0 { return bad; }
   let after_topic: i64 = topic_span.start + topic_span.span_len;
+  if after_topic > packet_end { return bad; }
   let packet_id: i64 = 0 - 1;
   let payload_start: i64 = after_topic;
   if qos > 0 {
+    if after_topic + 2 > packet_end { return bad; }
     packet_id = mqtt_read_u16(buf, after_topic);
     payload_start = after_topic + 2;
   }
-  let payload_len: i64 = (fixed_header_end + remaining_length) - payload_start;
+  let payload_len: i64 = packet_end - payload_start;
   return MqttPublishResult { topic: topic_span, packet_id: packet_id, payload_start: payload_start, payload_len: payload_len };
 }
 
@@ -349,8 +380,8 @@ fn mqtt_build_puback(buf: mut ref [u8; 512], packet_id: i64) -> i64 {
   return mqtt_write_u16(buf, header_end, packet_id);
 }
 
-#[bounded_stack(bytes=128)]
-#[wcet(cycles=47)]
+#[bounded_stack(bytes=200)]
+#[wcet(cycles=161)]
 fn mqtt_parse_puback(buf: ref [u8; 512], variable_header_start: i64) -> i64 {
   return mqtt_read_u16(buf, variable_header_start);
 }
@@ -362,8 +393,8 @@ fn mqtt_build_pubrec(buf: mut ref [u8; 512], packet_id: i64) -> i64 {
   return mqtt_write_u16(buf, header_end, packet_id);
 }
 
-#[bounded_stack(bytes=128)]
-#[wcet(cycles=47)]
+#[bounded_stack(bytes=200)]
+#[wcet(cycles=161)]
 fn mqtt_parse_pubrec(buf: ref [u8; 512], variable_header_start: i64) -> i64 {
   return mqtt_read_u16(buf, variable_header_start);
 }
@@ -375,8 +406,8 @@ fn mqtt_build_pubrel(buf: mut ref [u8; 512], packet_id: i64) -> i64 {
   return mqtt_write_u16(buf, header_end, packet_id);
 }
 
-#[bounded_stack(bytes=128)]
-#[wcet(cycles=47)]
+#[bounded_stack(bytes=200)]
+#[wcet(cycles=161)]
 fn mqtt_parse_pubrel(buf: ref [u8; 512], variable_header_start: i64) -> i64 {
   return mqtt_read_u16(buf, variable_header_start);
 }
@@ -388,8 +419,8 @@ fn mqtt_build_pubcomp(buf: mut ref [u8; 512], packet_id: i64) -> i64 {
   return mqtt_write_u16(buf, header_end, packet_id);
 }
 
-#[bounded_stack(bytes=128)]
-#[wcet(cycles=47)]
+#[bounded_stack(bytes=200)]
+#[wcet(cycles=161)]
 fn mqtt_parse_pubcomp(buf: ref [u8; 512], variable_header_start: i64) -> i64 {
   return mqtt_read_u16(buf, variable_header_start);
 }
@@ -411,12 +442,13 @@ fn mqtt_build_subscribe(buf: mut ref [u8; 512], packet_id: i64, topic_filter: St
 
 struct MqttSubscribeResult { packet_id: i64, topic: MqttSpan, qos: i64 }
 
-#[bounded_stack(bytes=288)]
-#[wcet(cycles=147)]
+#[bounded_stack(bytes=392)]
+#[wcet(cycles=483)]
 fn mqtt_parse_subscribe(buf: ref [u8; 512], variable_header_start: i64) -> MqttSubscribeResult {
   let packet_id: i64 = mqtt_read_u16(buf, variable_header_start);
   let topic_span: MqttSpan = mqtt_read_string_span(buf, variable_header_start + 2);
-  let qos: i64 = buf[topic_span.start + topic_span.span_len] as i64;
+  // qos -1: the topic length ran past the buffer
+  let qos: i64 = if topic_span.span_len < 0 { 0 - 1 } else { mqtt_byte_at(buf, topic_span.start + topic_span.span_len) };
   return MqttSubscribeResult { packet_id: packet_id, topic: topic_span, qos: qos };
 }
 
@@ -433,11 +465,11 @@ fn mqtt_build_suback(buf: mut ref [u8; 512], packet_id: i64, granted_qos: i64) -
 
 struct MqttSubackResult { packet_id: i64, granted_qos: i64 }
 
-#[bounded_stack(bytes=168)]
-#[wcet(cycles=65)]
+#[bounded_stack(bytes=240)]
+#[wcet(cycles=221)]
 fn mqtt_parse_suback(buf: ref [u8; 512], variable_header_start: i64) -> MqttSubackResult {
   let packet_id: i64 = mqtt_read_u16(buf, variable_header_start);
-  let granted_qos: i64 = buf[variable_header_start + 2] as i64;
+  let granted_qos: i64 = mqtt_byte_at(buf, variable_header_start + 2); // -1: too short
   return MqttSubackResult { packet_id: packet_id, granted_qos: granted_qos };
 }
 
@@ -723,5 +755,49 @@ fn mqtt_buffer_builders_self_test() -> i64 {
   if mqtt_build_publish_b(mut ref b, ref t, 0, 0, 0, 0, 0, 0) != (0 - 1) { ok = 0; }
   if mqtt_build_publish_b(mut ref b, ref t, n, 0, 0, 0, 0, 500) != (0 - 1) { ok = 0; }
   if mqtt_build_connect_b(mut ref f, ref t, 129, 30) != (0 - 1) { ok = 0; }
+  return ok;
+}
+
+// 0.3.1: hostile input never indexes outside the buffer, and a
+// malformed packet is reported as such (the cases DhruvaOS's
+// hostile-broker fuzz test found or targets).
+#[bounded_stack(bytes=2408)]
+fn mqtt_hostile_input_self_test() -> i64 {
+  let ok: i64 = 1;
+  let p: [u8; 512] = mqtt_zero512_bytes();
+  // the crash case: PUBLISH QoS 1, topic length 0xFFFF
+  p[0] = 0x32 as u8; p[1] = 10 as u8; p[2] = 0xFF as u8; p[3] = 0xFF as u8;
+  let fh: MqttFixedHeader = mqtt_parse_fixed_header(ref p);
+  let pr: MqttPublishResult = mqtt_parse_publish(ref p, fh.variable_header_start, fh.remaining_length, fh.variable_header_start, 1);
+  if pr.payload_len != (0 - 1) { ok = 0; }
+  // topic inside the buffer but past the packet's end
+  p[2] = 0 as u8; p[3] = 20 as u8;
+  let pr2: MqttPublishResult = mqtt_parse_publish(ref p, 2, 10, 2, 0);
+  if pr2.payload_len != (0 - 1) { ok = 0; }
+  // QoS 1 with no room for the packet id
+  p[3] = 8 as u8;
+  if mqtt_parse_publish(ref p, 2, 10, 2, 1).payload_len != (0 - 1) { ok = 0; }
+  // QoS 3, negative / huge remaining length
+  if mqtt_parse_publish(ref p, 2, 10, 2, 3).payload_len != (0 - 1) { ok = 0; }
+  if mqtt_parse_publish(ref p, 2, 0 - 5, 2, 0).payload_len != (0 - 1) { ok = 0; }
+  if mqtt_parse_publish(ref p, 2, 100000, 2, 0).payload_len != (0 - 1) { ok = 0; }
+  // a valid one still parses: topic 8 bytes, QoS 0, payload 0
+  let good: MqttPublishResult = mqtt_parse_publish(ref p, 2, 10, 2, 0);
+  if (good.payload_len != 0) || (good.topic.span_len != 8) { ok = 0; }
+  // remaining length running off the end of the buffer
+  let q: [u8; 512] = mqtt_zero512_bytes();
+  let k: i64 = 0;
+  while k < 512 { q[k] = 0x80 as u8; k = k + 1; }
+  if mqtt_decode_remaining_length(ref q, 509).value != (0 - 1) { ok = 0; }
+  if mqtt_decode_remaining_length(ref q, 1).value != (0 - 1) { ok = 0; }
+  // readers at the edge and outside
+  if mqtt_read_u16(ref q, 511) != (0 - 1) { ok = 0; }
+  if mqtt_read_u16(ref q, 0 - 1) != (0 - 1) { ok = 0; }
+  if mqtt_read_string_span(ref q, 600).span_len != (0 - 1) { ok = 0; }
+  if mqtt_parse_connack(ref q, 511).return_code != (0 - 1) { ok = 0; }
+  if mqtt_parse_suback(ref q, 510).granted_qos != (0 - 1) { ok = 0; }
+  if mqtt_parse_subscribe(ref q, 400).qos != (0 - 1) { ok = 0; }
+  if mqtt_parse_connect(ref q, 505).ok != 0 { ok = 0; }
+  if mqtt_parse_puback(ref q, 600) != (0 - 1) { ok = 0; }
   return ok;
 }

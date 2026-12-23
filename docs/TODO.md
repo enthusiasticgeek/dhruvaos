@@ -88,6 +88,16 @@ network, SSH / TLS / MQTT / NTP.
         MAC ports, same channel) -- unproven on this chip; a second USB
         WiFi dongle (the driver is single-instance today)
 
+- [x] A hostile MQTT broker could crash the board's `mqtt` client (2026-12-22,
+      found by the new test/qemu_clientfuzz_test.py): a PUBLISH with QoS 1
+      and topic length 0xFFFF read index 65540 of the 512-byte packet
+      buffer (panic). vani-mqtt 0.3.1 (319e22b): every parser reads through
+      a bounds-safe mqtt_byte_at; parse_publish checks topic / packet id /
+      payload against the packet's end and reports payload_len -1. mqttc
+      drops a malformed packet unacked and closes the connection (MQTT
+      4.8); a malformed remaining length no longer spins the receive loop.
+      clientfuzz: hostile broker (60 cases) + hostile TLS server (20) in
+      the suite.
 - [x] Unaligned word access was silently wrong on the real board (2026-12-22):
       SCTLR.U (bit 22) was clear at kernel entry (sctlr_at_entry=0x00050078,
       `dhdl query power`), so an unaligned STR landed on the aligned word
