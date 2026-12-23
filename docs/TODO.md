@@ -171,8 +171,9 @@ network, SSH / TLS / MQTT / NTP.
       mTLS with the board's tlsd certificate). vani-mqtt 0.3.0 buffer
       builders. qemu_mqtt_test against Mosquitto (plain/TLS/mTLS, PQ group
       negotiated with OpenSSL 3.5, foreign-CA and missing-client-cert
-      refusals, subscribe both ways). Board test pending (console only:
-      it takes the network).
+      refusals, subscribe both ways). Board: plain, TLS and mTLS publish
+      acknowledged and received on the PC, mTLS subscribe 3/3,
+      X25519MLKEM768 negotiated with Mosquitto/OpenSSL 3.5 (2026-12-22).
 - [x] IPC (2026-12-22, core/msgq.vani, docs/IPC.md): message queues + event
       flags, static, send never blocks, receive with timeout, IPC wake token
       (no lost wake-up, sched_sleep_prepare). `ipc`, `ipc selftest`. The old
@@ -196,7 +197,10 @@ network, SSH / TLS / MQTT / NTP.
       else back to the previous slot after `kernelslot trialwindow` (600 s)
       and a reboot. test/realhw_deploy_ssh.py. QEMU: qemu_kernel_update_ssh_test
       (stage0 + real kernel image: slow upload stopped, update + automatic
-      reboot + trial confirm, trial without network reverted). Board pending.
+      reboot + trial confirm, trial without network reverted). Board
+      (2026-12-22): SSH-only field update ~135 s with the trial confirmed;
+      trial without network reverted to the old slot after 600 s. Used for
+      every deploy since.
 - [x] `net prefer wifi|wired` (2026-12-22, net/uplink.vani): WiFi default;
       wired = leave WiFi and pause its automatic join while the cable has
       link, resume when it goes. Wired link watched every 2 s (PHY over
@@ -418,7 +422,7 @@ checksum check; 4 boot self-tests already failing before 2026-11-26
 - [ ] WiFi AP mode (hotspot), then concurrent STA+AP
 - [x] Scheduler: asm reference picker/mutex paths, their boot cross-checks and the shadow predictor deleted (2026-12-05/12; stale comments fixed 2026-12-18)
 - [x] USB mass storage host (BOT/SCSI, kernel/drivers/usb/state/usb_msd_state.vani; QEMU-verified, see the rounds below)
-- [x] Full BLE stack (L2CAP/ATT/GATT/SMP, kernel/bt/host/; real phone 2026-12-12) + classic BR/EDR and A2DP (2026-12-14; docs/A2DP_PLAN.md -- phone->board sink still open)
+- [x] Full BLE stack (L2CAP/ATT/GATT/SMP, kernel/bt/host/; real phone 2026-12-12) + classic BR/EDR and A2DP (2026-12-14; docs/A2DP_PLAN.md; phone->board sink -> 3.5 mm jack verified by ear 2026-12-21)
 - [-] OUT OF SCOPE on Pi 1B 2026-12-18: MIPI CSI-2 camera (and its 32 MB frame pool). Why: the ISP is in
   the closed VideoCore firmware (raw Bayer only, all processing on the 700 MHz ARM), sensor/receiver
   power and pins are firmware-owned bring-up with no QEMU model. Back in scope with a HW upgrade
