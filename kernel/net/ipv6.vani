@@ -66,6 +66,10 @@ const V6_ECHON: i64 = 124;       // echo replies in this window
 const V6_ALNEXT: i64 = 128;      // round-robin cursor for the stand-in table
 const V6_FWV: i64 = 132;         // verdict of `fw6` rules for the frame just translated: 1 allow, 0 deny, 2 no rule
 const C_FWDROP: i64 = 136;       // dropped by an `fw6` deny rule
+const V6_ADV: i64 = 140;         // 1 = advertising our ULA prefix on this link (the access point)
+const V6_ADVT: i64 = 144;        // ms: next unsolicited router advertisement
+const V6_RSRL: i64 = 148;        // ms: last solicited router advertisement (rate limit)
+const C_RAOUT: i64 = 152;        // router advertisements sent (both links)
 
 static V6_LL: [u8; 16];          // our link-local address
 static V6_GA: [u8; 64];          // 2 x 32: address 16, state (0 free, 1 tentative, 2 preferred, 3 deprecated, 4 duplicate), valid-until (s), preferred-until (s), prefix slot
@@ -283,6 +287,10 @@ fn v6_is_mine(a: mut ref i64, ao: i64, tent: bool) -> bool {
 fn v6_mc_mine(a: mut ref i64, ao: i64) -> bool {
   let _ = a6_all_nodes(addr_ref(V6_TMP), 0);
   if a6_eq(a, ao, addr_ref(V6_TMP), 0) { return true; }
+  if v6_get(V6_ADV) == (1 as u32) {
+    let _ = a6_all_routers(addr_ref(V6_TMP), 0);
+    if a6_eq(a, ao, addr_ref(V6_TMP), 0) { return true; }
+  }
   if v6_get(V6_LLSTATE) != (0 as u32) {
     let _ = a6_solicited(addr_ref(V6_TMP), 0, addr_ref(V6_LL), 0);
     if a6_eq(a, ao, addr_ref(V6_TMP), 0) { return true; }
@@ -301,10 +309,15 @@ fn v6_mc_mine(a: mut ref i64, ao: i64) -> bool {
 // interface MAC(6) || DAD counter). Stable per network and board, unlinkable
 // across networks, not derived from the MAC alone.
 fn v6_iid(prefix: mut ref i64, po: i64, dad: u32, out: mut ref i64, oo: i64) -> i64 {
+  let _ = netif_get_mac(addr_ref(V6_DSTMAC));
+  return v6_iid_mac(prefix, po, addr_ref(V6_DSTMAC), 0, dad, out, oo);
+}
+// the same for another interface's MAC (the router's wired-inside port)
+fn v6_iid_mac(prefix: mut ref i64, po: i64, mac: mut ref i64, mo: i64, dad: u32, out: mut ref i64, oo: i64) -> i64 {
   let t: mut ref i64 = addr_ref(V6_TMP);
   let k: i64 = 0;
   while k < 8 { let _ = buf_write_byte(t, k as u32, buf_read_byte(prefix, (po + k) as u32)); k = k + 1; }
-  let _ = netif_get_mac(addr_ref(V6_TMP + 8));
+  let _ = buf_copy_bytes(t, 8 as u32, mac, mo as u32, 6 as u32);
   let _ = buf_write_byte(t, 14 as u32, dad);
   let _ = hmac_sha256(addr_ref(V6_SECRET), 16, t, 15, addr_ref(V6_TMP + 32));
   k = 0;
@@ -561,6 +574,7 @@ fn v6_start() -> i64 {
   let _ = v6_set(V6_LLSTATE, 1 as u32);
   let _ = v6_set(V6_MTU, 1500 as u32);
   let _ = v6_set(V6_RSN, 0 as u32);
+  let _ = v6_set(V6_ADV, 0 as u32);                                // the access point re-begins on the next pass
   let _ = v6_send_ns(addr_ref(V6_LL), 0, true);
   let _ = v6_set(V6_DADT, wrapping_add(v6_now_ms(), 1000 as u32));
   let _ = netif_get_mac(addr_ref(V6_DSTMAC));
@@ -840,6 +854,12 @@ fn v6_icmp(f: mut ref i64, l4: i64, l4n: i64, to_me: bool) -> i64 {
     return 0;
   }
   if t == (134 as u32) { return v6_ra(f, l4, l4n); }
+  if (t == (133 as u32)) && (v6_get(V6_ADV) == (1 as u32)) {   // Router Solicitation, while we advertise
+    if (buf_read_byte(f, 21 as u32) != (255 as u32)) || (l4n < 8) { let _ = v6_inc(C_NDBAD); return 0; }
+    if wrapping_sub(v6_now_ms(), v6_get(V6_RSRL)) < (1000 as u32) { return 0; }   // at most one answer a second
+    let _ = v6_set(V6_RSRL, v6_now_ms());
+    return v6_adv_send();
+  }
   if (t == (128 as u32)) && to_me && (l4n >= 8) {         // echo request -> reply (rate limited)
     let now: u32 = v6_now_s();
     if now != v6_get(V6_ECHOW) { let _ = v6_set(V6_ECHOW, now); let _ = v6_set(V6_ECHON, 0 as u32); }
@@ -878,6 +898,285 @@ fn v6_icmp(f: mut ref i64, l4: i64, l4n: i64, to_me: bool) -> i64 {
 fn v6_ping_get(o: i64) -> u32 { return mmio_read_u32(V6_PING + o); }
 fn v6_ping_set(o: i64, v: u32) -> i64 { return mmio_write_u32(V6_PING + o, v); }
 
+// ---- advertising a ULA prefix on the board's own networks -------------------------
+// The access point (subnet 1) and the router's wired-inside port (subnet 2)
+// get a unique local prefix (RFC 4193): fd + 40 bits from HMAC-SHA256 over
+// the board's secret (stable across reboots once stored) + the subnet. The
+// board is <prefix>::1 there. Router lifetime 0: clients form addresses and
+// reach the board, but get no IPv6 default route through it -- there is no
+// IPv6 uplink (the home network is link-local only), and a client must not
+// send its IPv6 internet traffic into a dead end.
+fn v6_ula(sub: u32, out: mut ref i64, oo: i64) -> i64 {
+  let t: mut ref i64 = addr_ref(V6_TMP);
+  let tag: Str = "dhruva-ula-v1";
+  let k: i64 = 0;
+  while k < 13 { let _ = buf_write_byte(t, k as u32, str_byte_at(tag, k) as u32); k = k + 1; }
+  let _ = hmac_sha256(addr_ref(V6_SECRET), 16, t, 13, addr_ref(V6_TMP + 32));
+  let _ = a6_zero(out, oo);
+  let _ = buf_write_byte(out, oo as u32, 0xFD as u32);
+  k = 0;
+  while k < 5 { let _ = buf_write_byte(out, (oo + 1 + k) as u32, buf_read_byte(t, (32 + k) as u32)); k = k + 1; }
+  return buf_write_u16_be(out, oo + 6, sub);
+}
+// a router advertisement into f: from src (link-local) / smac, for prefix
+// pfx (/64), to all-nodes. Returns the frame length.
+fn v6_build_ra(f: mut ref i64, src: mut ref i64, so: i64, smac: mut ref i64, smo: i64, pfx: mut ref i64, po: i64) -> i64 {
+  let _ = buf_write_u32_be(f, 0, 0x33330000 as u32);
+  let _ = buf_write_u16_be(f, 4, 0x0001 as u32);
+  let _ = buf_copy_bytes(f, 6 as u32, smac, smo as u32, 6 as u32);
+  let _ = a6_copy(f, 22, src, so);
+  let _ = a6_all_nodes(f, 38);
+  let _ = buf_write_u32_be(f, 54, 0x86000000 as u32);              // type 134
+  let _ = buf_write_u32_be(f, 58, 0x40000000 as u32);              // hop limit 64, flags 0, router lifetime 0
+  let _ = buf_write_u32_be(f, 62, 0 as u32);                       // reachable time
+  let _ = buf_write_u32_be(f, 66, 0 as u32);                       // retrans timer
+  let _ = buf_write_u16_be(f, 70, 0x0101 as u32);                  // source link-layer address
+  let _ = buf_copy_bytes(f, 72 as u32, smac, smo as u32, 6 as u32);
+  let _ = buf_write_u32_be(f, 78, 0x05010000 as u32);              // MTU 1500
+  let _ = buf_write_u32_be(f, 82, 1500 as u32);
+  let _ = buf_write_u32_be(f, 86, 0x034040C0 as u32);              // prefix information: /64, on-link + autonomous
+  let _ = buf_write_u32_be(f, 90, 86400 as u32);                   // valid 1 day
+  let _ = buf_write_u32_be(f, 94, 14400 as u32);                   // preferred 4 h
+  let _ = buf_write_u32_be(f, 98, 0 as u32);
+  let _ = a6_copy(f, 102, pfx, po);
+  let _ = v6_hdr_keep(f, 64, 58 as u32, 255 as u32);
+  let _ = buf_write_u16_be(f, 56, v6_l4_csum(f, 54, 64, 58 as u32));
+  let _ = v6_inc(C_RAOUT);
+  return 54 + 64;
+}
+// the access point: install <ULA:1>::1 as ours with its prefix on-link
+fn v6_adv_begin() -> i64 {
+  let a: i64 = v6_ga(0);
+  let _ = v6_ula(1 as u32, addr_ref(a), 0);
+  let _ = buf_write_byte(addr_ref(a), 15 as u32, 1 as u32);
+  let now: u32 = v6_now_s();
+  let _ = mmio_write_u32(a + 16, 2 as u32);                        // preferred (we are the router: no DAD)
+  let _ = mmio_write_u32(a + 20, wrapping_add(now, 0x40000000 as u32));
+  let _ = mmio_write_u32(a + 24, wrapping_add(now, 0x40000000 as u32));
+  let _ = mmio_write_u32(a + 28, 0 as u32);
+  let pp: i64 = v6_pfx(0);
+  let _ = a6_copy(addr_ref(pp), 0, addr_ref(a), 0);
+  let _ = buf_write_u32_be(addr_ref(pp), 12, 0 as u32);
+  let _ = mmio_write_u32(pp + 16, 64 as u32);
+  let _ = mmio_write_u32(pp + 20, wrapping_add(now, 0x40000000 as u32));
+  let _ = mmio_write_u32(pp + 24, wrapping_add(now, 0x40000000 as u32));
+  let _ = mmio_write_u32(pp + 28, 1 as u32);
+  let _ = v6_set(V6_ADV, 1 as u32);
+  let _ = v6_set(V6_ADVT, v6_now_ms());
+  let _ = uart_puts("ip6: access point: advertising ");
+  let _ = ip6_print(addr_ref(pp), 0);
+  let _ = uart_puts("/64, the board is ");
+  let _ = ip6_print(addr_ref(a), 0);
+  return uart_puts("\n");
+}
+fn v6_adv_send() -> i64 {
+  let f: mut ref i64 = addr_ref(V6_TX);
+  let _ = netif_get_mac(addr_ref(V6_DSTMAC));
+  let n: i64 = v6_build_ra(f, addr_ref(V6_LL), 0, addr_ref(V6_DSTMAC), 0, addr_ref(v6_pfx(0)), 0);
+  let _ = v6_inc(C_TX);
+  let tk: bool = usb_hc_hold();
+  let r: i64 = netif_send_raw6(f, n);
+  let _ = usb_hc_release(tk);
+  return r;
+}
+
+// ---- the router's wired-inside port (mode 3): a separate link ------------------------
+// Parity with IPv4 there (ARP, the DHCP server, ping to the board): Neighbor
+// Discovery for the board's two addresses (link-local, <ULA:2>::1), router
+// advertisements (on solicitation and every 30 s), echo to the board.
+// Anything else to the board on that port is not served (as IPv4).
+static V6_IN: [u8; 64];          // link-local 16, ULA address 16, formed @32, next RA ms @36, last solicited RA ms @40
+static V6_ITX: [u8; 256];        // frames for the wired-inside port (ND, RA, echo replies up to 202 bytes of payload)
+static V6_IMAC: [u8; 8];
+fn v6_in_mine(f: mut ref i64, o: i64) -> bool { return a6_eq(f, o, addr_ref(V6_IN), 0) || a6_eq(f, o, addr_ref(V6_IN), 16); }
+fn v6_in_form() -> i64 {
+  let _ = rt_in_mac(addr_ref(V6_IMAC));
+  let _ = a6_zero(addr_ref(V6_IN), 0);
+  let _ = buf_write_u16_be(addr_ref(V6_IN), 0, 0xFE80 as u32);
+  let _ = v6_iid_mac(addr_ref(V6_IN), 0, addr_ref(V6_IMAC), 0, 0 as u32, addr_ref(V6_IN), 0);
+  let _ = v6_ula(2 as u32, addr_ref(V6_IN), 16);
+  let _ = buf_write_byte(addr_ref(V6_IN), 31 as u32, 1 as u32);
+  let _ = mmio_write_u32(V6_IN + 36, v6_now_ms());
+  return mmio_write_u32(V6_IN + 32, 1 as u32);
+}
+fn v6_in_ra() -> i64 {             // the USB host mutex is reentrant: held across build and send (shared scratch)
+  let tk: bool = usb_hc_hold();
+  let f: mut ref i64 = addr_ref(V6_ITX);
+  let _ = a6_copy(addr_ref(V6_TMP), 48, addr_ref(V6_IN), 16);
+  let _ = buf_write_u32_be(addr_ref(V6_TMP), 56, 0 as u32);         // the /64 of <ULA:2>::1
+  let _ = buf_write_u32_be(addr_ref(V6_TMP), 60, 0 as u32);
+  let n: i64 = v6_build_ra(f, addr_ref(V6_IN), 0, addr_ref(V6_IMAC), 0, addr_ref(V6_TMP), 48);
+  let r: i64 = rt_in_send(f, n);
+  let _ = usb_hc_release(tk);
+  return r;
+}
+// called by the router for every non-IPv4/ARP frame on the wired-inside
+// port; true = consumed.
+fn ip6_inside_frame(f: mut ref i64, n: i64) -> bool {
+  if !ip6_enabled() || (n < 62) || (buf_read_u16_be(f, 12) != (0x86DD as u32)) { return false; }
+  let tk: bool = usb_hc_hold();
+  if mmio_read_u32(V6_IN + 32) != (1 as u32) { let _ = v6_in_form(); }
+  let plen: i64 = buf_read_u16_be(f, 18) as i64;
+  if ((buf_read_byte(f, 14 as u32) >> (4 as u32)) != (6 as u32)) || ((54 + plen) > n) || (plen < 8) || (buf_read_byte(f, 20 as u32) != (58 as u32)) || a6_is_mc(f, 22) {
+    let _ = usb_hc_release(tk);
+    return true;
+  }
+  // for us: one of our addresses, all-nodes, all-routers, or the solicited-node group of ours
+  let mine: bool = v6_in_mine(f, 38);
+  let _ = a6_all_nodes(addr_ref(V6_TMP), 0);
+  let mc: bool = a6_eq(f, 38, addr_ref(V6_TMP), 0);
+  let _ = a6_all_routers(addr_ref(V6_TMP), 0);
+  mc = mc || a6_eq(f, 38, addr_ref(V6_TMP), 0);
+  let _ = a6_solicited(addr_ref(V6_TMP), 0, addr_ref(V6_IN), 0);
+  mc = mc || a6_eq(f, 38, addr_ref(V6_TMP), 0);
+  let _ = a6_solicited(addr_ref(V6_TMP), 0, addr_ref(V6_IN), 16);
+  mc = mc || a6_eq(f, 38, addr_ref(V6_TMP), 0);
+  if (!mine && !mc) || (v6_l4_csum(f, 54, plen, 58 as u32) != (0 as u32)) { let _ = usb_hc_release(tk); return true; }
+  let t: u32 = buf_read_byte(f, 54 as u32);
+  let hl255: bool = buf_read_byte(f, 21 as u32) == (255 as u32);
+  let r: mut ref i64 = addr_ref(V6_ITX);
+  let out: i64 = 0;
+  if (t == (135 as u32)) && hl255 && (plen >= 24) && v6_in_mine(f, 62) {   // NS for one of ours -> NA
+    let dad: bool = a6_is_unspec(f, 22);
+    let _ = buf_copy_bytes(r, 0 as u32, f, 6 as u32, 6 as u32);
+    if dad { let _ = buf_write_u32_be(r, 0, 0x33330000 as u32); let _ = buf_write_u16_be(r, 4, 0x0001 as u32); let _ = a6_all_nodes(r, 38); }
+    else { let _ = a6_copy(r, 38, f, 22); }
+    let _ = buf_copy_bytes(r, 6 as u32, addr_ref(V6_IMAC), 0 as u32, 6 as u32);
+    let _ = a6_copy(r, 22, f, 62);
+    let _ = buf_write_u32_be(r, 54, 0x88000000 as u32);
+    let _ = buf_write_u32_be(r, 58, 0 as u32);
+    let _ = buf_write_byte(r, 58 as u32, if dad { 0xA0 as u32 } else { 0xE0 as u32 });   // R|O (+S): we are a router
+    let _ = a6_copy(r, 62, f, 62);
+    let _ = buf_write_u16_be(r, 78, 0x0201 as u32);
+    let _ = buf_copy_bytes(r, 80 as u32, addr_ref(V6_IMAC), 0 as u32, 6 as u32);
+    let _ = v6_hdr_keep(r, 32, 58 as u32, 255 as u32);
+    let _ = buf_write_u16_be(r, 56, v6_l4_csum(r, 54, 32, 58 as u32));
+    let _ = v6_inc(C_NA);
+    out = 54 + 32;
+  }
+  if (t == (133 as u32)) && hl255 && (wrapping_sub(v6_now_ms(), mmio_read_u32(V6_IN + 40)) >= (1000 as u32)) {   // RS -> RA
+    let _ = mmio_write_u32(V6_IN + 40, v6_now_ms());
+    let _ = usb_hc_release(tk);
+    let _ = v6_in_ra();
+    return true;
+  }
+  if (t == (128 as u32)) && mine && (plen <= 202) {               // echo request -> reply (same rate limit as the board's own link)
+    let now: u32 = v6_now_s();
+    if now != v6_get(V6_ECHOW) { let _ = v6_set(V6_ECHOW, now); let _ = v6_set(V6_ECHON, 0 as u32); }
+    if v6_get(V6_ECHON) < (20 as u32) {
+      let _ = v6_inc(V6_ECHON);
+      let _ = buf_copy_bytes(r, 0 as u32, f, 6 as u32, 6 as u32);
+      let _ = buf_copy_bytes(r, 6 as u32, addr_ref(V6_IMAC), 0 as u32, 6 as u32);
+      let _ = a6_copy(r, 38, f, 22);
+      let _ = a6_copy(r, 22, f, 38);
+      let _ = buf_copy_bytes(r, 54 as u32, f, 54 as u32, plen as u32);
+      let _ = buf_write_byte(r, 54 as u32, 129 as u32);
+      let _ = buf_write_u16_be(r, 56, 0 as u32);
+      let _ = v6_hdr_keep(r, plen, 58 as u32, 64 as u32);
+      let _ = buf_write_u16_be(r, 56, v6_l4_csum(r, 54, plen, 58 as u32));
+      let _ = v6_inc(C_ECHO);
+      out = 54 + plen;
+    } else { let _ = v6_inc(C_RATE); }
+  }
+  let _ = usb_hc_release(tk);
+  if out > 0 { let _ = rt_in_send(r, out); }
+  return true;
+}
+// the wired-inside port's periodic advertisement (the router's task)
+fn ip6_inside_service() -> i64 {
+  if !ip6_enabled() { return 0; }
+  let tk: bool = usb_hc_hold();
+  if mmio_read_u32(V6_IN + 32) != (1 as u32) { let _ = v6_in_form(); }
+  let due: bool = wrapping_sub(v6_now_ms(), mmio_read_u32(V6_IN + 36)) < (0x80000000 as u32);
+  if due { let _ = mmio_write_u32(V6_IN + 36, wrapping_add(v6_now_ms(), 30000 as u32)); }
+  let _ = usb_hc_release(tk);
+  if due { let _ = v6_in_ra(); }
+  return 0;
+}
+// `router wired test` (mode 4): the simulated station on the port. f is the
+// station's frame buffer; frames go in through rt_wired_frame (the real
+// receive path) and answers come out of the station's queue. Returns failures.
+fn v6ist_frame(f: mut ref i64, dst: mut ref i64, dof: i64, hl: u32, plen: i64) -> i64 {
+  let k: i64 = 0;
+  while k < 160 { let _ = buf_write_byte(f, k as u32, 0 as u32); k = k + 1; }
+  if a6_is_mc(dst, dof) { let _ = a6_mc_mac(f, dst, dof); } else { let _ = buf_copy_bytes(f, 0 as u32, addr_ref(V6_IMAC), 0 as u32, 6 as u32); }
+  let _ = buf_write_u32_be(f, 6, 0x02000000 as u32);                // the station: 02:00:00:00:44:0A
+  let _ = buf_write_u16_be(f, 10, 0x440A as u32);
+  let _ = buf_write_u16_be(f, 12, 0x86DD as u32);
+  let _ = buf_write_u32_be(f, 14, 0x60000000 as u32);
+  let _ = buf_write_u16_be(f, 18, plen as u32);
+  let _ = buf_write_byte(f, 20 as u32, 58 as u32);
+  let _ = buf_write_byte(f, 21 as u32, hl);
+  let _ = buf_write_u16_be(f, 22, 0xFE80 as u32);                   // from fe80::44:a
+  let _ = buf_write_u32_be(f, 34, 0x0044000A as u32);
+  return a6_copy(f, 38, dst, dof);
+}
+fn v6ist_go(f: mut ref i64, plen: i64) -> i64 {
+  let _ = buf_write_u16_be(f, 56, 0 as u32);
+  let _ = buf_write_u16_be(f, 56, v6_l4_csum(f, 54, plen, 58 as u32));
+  let _ = rt_wired_frame(f, 54 + plen);
+  return rt_ts_get(f);
+}
+fn ip6_inside_selftest(f: mut ref i64) -> i64 {
+  if !ip6_enabled() { let _ = uart_puts("router test: (IPv6 is off: `ip6 on` for the IPv6 checks)\n"); return 0; }
+  let tk: bool = usb_hc_hold();
+  let _ = v6_in_form();
+  let _ = mmio_write_u32(V6_IN + 40, wrapping_sub(v6_now_ms(), 5000 as u32));
+  let _ = usb_hc_release(tk);
+  let fails: i64 = 0;
+  // 1. router solicitation -> advertisement of <ULA:2>::/64, router lifetime 0
+  let _ = a6_all_routers(addr_ref(V6_TMP), 0);
+  let _ = v6ist_frame(f, addr_ref(V6_TMP), 0, 255 as u32, 16);
+  let _ = buf_write_u32_be(f, 54, 0x85000000 as u32);
+  let _ = buf_write_u16_be(f, 62, 0x0101 as u32);
+  let _ = buf_write_u32_be(f, 64, 0x02000000 as u32);
+  let _ = buf_write_u16_be(f, 68, 0x440A as u32);
+  let n: i64 = v6ist_go(f, 16);
+  let _ = v6_ula(2 as u32, addr_ref(V6_TMP), 0);
+  let ra_ok: bool = (n == 118) && (buf_read_byte(f, 54 as u32) == (134 as u32)) && (buf_read_byte(f, 21 as u32) == (255 as u32))
+    && (buf_read_u16_be(f, 60) == (0 as u32)) && a6_eq(f, 22, addr_ref(V6_IN), 0) && (buf_read_byte(f, 86 as u32) == (3 as u32))
+    && (buf_read_byte(f, 88 as u32) == (64 as u32)) && ((buf_read_byte(f, 89 as u32) & (0xC0 as u32)) == (0xC0 as u32)) && a6_prefix64_eq(f, 102, addr_ref(V6_TMP), 0)
+    && (v6_l4_csum(f, 54, 64, 58 as u32) == (0 as u32));
+  fails = fails + v6st_check_r(ra_ok, "wired IPv6: router solicitation -> advertisement of the board's ULA prefix (subnet 2), router lifetime 0, from its link-local");
+  // 2. NS for <ULA:2>::1 -> NA (router, solicited, override)
+  let _ = a6_copy(addr_ref(V6_TMP), 16, addr_ref(V6_IN), 16);
+  let _ = a6_solicited(addr_ref(V6_TMP), 32, addr_ref(V6_TMP), 16);
+  let _ = v6ist_frame(f, addr_ref(V6_TMP), 32, 255 as u32, 32);
+  let _ = buf_write_u32_be(f, 54, 0x87000000 as u32);
+  let _ = a6_copy(f, 62, addr_ref(V6_TMP), 16);
+  let _ = buf_write_u16_be(f, 78, 0x0101 as u32);
+  let _ = buf_write_u32_be(f, 80, 0x02000000 as u32);
+  let _ = buf_write_u16_be(f, 84, 0x440A as u32);
+  n = v6ist_go(f, 32);
+  let na_ok: bool = (n == 86) && (buf_read_byte(f, 54 as u32) == (136 as u32)) && (buf_read_byte(f, 58 as u32) == (0xE0 as u32))
+    && a6_eq(f, 62, addr_ref(V6_IN), 16) && (buf_read_u16_be(f, 0) == (0x0200 as u32)) && (buf_read_u16_be(f, 4) == (0x440A as u32));
+  fails = fails + v6st_check_r(na_ok, "wired IPv6: Neighbor Solicitation for <ULA>::1 -> Neighbor Advertisement (R|S|O) to the station's MAC");
+  // 3. echo to <ULA:2>::1 -> reply; 4. echo to another address -> nothing
+  let _ = v6ist_frame(f, addr_ref(V6_IN), 16, 64 as u32, 16);
+  let _ = buf_write_u32_be(f, 54, 0x80000000 as u32);
+  let _ = buf_write_u32_be(f, 58, 0x66060001 as u32);
+  let _ = buf_write_u32_be(f, 62, 0x64687275 as u32);
+  n = v6ist_go(f, 16);
+  let echo_ok: bool = (n == 70) && (buf_read_byte(f, 54 as u32) == (129 as u32)) && a6_eq(f, 22, addr_ref(V6_IN), 16) && (buf_read_u32_be(f, 62) == (0x64687275 as u32))
+    && (v6_l4_csum(f, 54, 16, 58 as u32) == (0 as u32));
+  fails = fails + v6st_check_r(echo_ok, "wired IPv6: ping6 <ULA>::1 answers");
+  let _ = a6_copy(addr_ref(V6_TMP), 0, addr_ref(V6_IN), 16);
+  let _ = buf_write_byte(addr_ref(V6_TMP), 15 as u32, 9 as u32);
+  let _ = v6ist_frame(f, addr_ref(V6_TMP), 0, 64 as u32, 8);
+  let _ = buf_write_u32_be(f, 54, 0x80000000 as u32);
+  n = v6ist_go(f, 8);
+  fails = fails + v6st_check_r(n < 0, "wired IPv6: an echo to an address that is not the board's: no answer");
+  return fails;
+}
+fn v6st_check_r(ok: bool, what: Str) -> i64 {
+  let _ = uart_puts(if ok { "router test: PASS " } else { "router test: FAIL " });
+  let _ = uart_puts(what);
+  let _ = uart_puts("\n");
+  return if ok { 0 } else { 1 };
+}
+// the router left wired-inside mode: forget the port's addresses (a new MAC next time)
+fn ip6_inside_stop() -> i64 { return mmio_write_u32(V6_IN + 32, 0 as u32); }
+
 // ---- periodic (task_e) -----------------------------------------------------------
 fn ip6_service() -> i64 {
   if !ip6_enabled() { return 0; }
@@ -893,6 +1192,14 @@ fn ip6_service_body() -> i64 {
   if (mk == (0 as u32)) || (netif_link_up() == false) { return 0; }
   if (v6_get(V6_INIT) != (1 as u32)) || (mk != v6_get(V6_MACK)) { return v6_start(); }
   let nowms: u32 = v6_now_ms();
+  // the access point: advertise our prefix once the link-local is usable
+  if wifi_ap_active() && (v6_get(V6_LLSTATE) == (2 as u32)) {
+    if v6_get(V6_ADV) != (1 as u32) { let _ = v6_adv_begin(); }
+    if wrapping_sub(nowms, v6_get(V6_ADVT)) < (0x80000000 as u32) {
+      let _ = v6_set(V6_ADVT, wrapping_add(nowms, 30000 as u32));
+      let _ = v6_adv_send();
+    }
+  }
   // DAD timers: tentative -> preferred after 1 s without a duplicate
   if wrapping_sub(nowms, v6_get(V6_DADT)) < (0x80000000 as u32) {
     if v6_get(V6_LLSTATE) == (1 as u32) {
@@ -914,7 +1221,7 @@ fn ip6_service_body() -> i64 {
     }
   }
   // router solicitations: 3, 4 s apart, until a router answers
-  if (v6_get(V6_LLSTATE) == (2 as u32)) && (v6_router() < 0) && (v6_get(V6_RSN) < (3 as u32)) && (wrapping_sub(nowms, v6_get(V6_RST)) < (0x80000000 as u32)) {
+  if (v6_get(V6_ADV) != (1 as u32)) && (v6_get(V6_LLSTATE) == (2 as u32)) && (v6_router() < 0) && (v6_get(V6_RSN) < (3 as u32)) && (wrapping_sub(nowms, v6_get(V6_RST)) < (0x80000000 as u32)) {
     let _ = v6_send_rs();
     let _ = v6_inc(V6_RSN);
     let _ = v6_set(V6_RST, wrapping_add(nowms, 4000 as u32));
@@ -1127,6 +1434,21 @@ fn ip6_status() -> i64 {
   if ls != (0 as u32) { let _ = ip6_print(addr_ref(V6_LL), 0); }
   let _ = uart_puts(", MTU ");
   let _ = uart_put_i64(v6_get(V6_MTU) as i64);
+  let _ = uart_puts("\n");
+  if v6_get(V6_ADV) == (1 as u32) {
+    let _ = uart_puts("ip6: access point: advertising ");
+    let _ = ip6_print(addr_ref(v6_pfx(0)), 0);
+    let _ = uart_puts("/64 (no default route: no IPv6 uplink)\n");
+  }
+  if router_wired_inside() && (mmio_read_u32(V6_IN + 32) == (1 as u32)) {
+    let _ = uart_puts("ip6: wired-inside port: ");
+    let _ = ip6_print(addr_ref(V6_IN), 0);
+    let _ = uart_puts(" and ");
+    let _ = ip6_print(addr_ref(V6_IN), 16);
+    let _ = uart_puts("/64 advertised (no default route)\n");
+  }
+  let _ = uart_puts("ip6: router advertisements sent ");
+  let _ = uart_put_i64(v6_get(C_RAOUT) as i64);
   let _ = uart_puts("\n");
   let now: u32 = v6_now_s();
   let i: i64 = 0;

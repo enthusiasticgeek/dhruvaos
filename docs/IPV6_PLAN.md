@@ -111,8 +111,9 @@ are also the modules that were hardened, fuzzed and board-tested this month
 | Hostile input: zero-length ND options, off-link RA, extension headers, fragments, checksums, cache exhaustion, echo flood | done | `ip6 selftest` |
 | DNS over IPv6 (server `[addr]:port`, RDNSS fallback) and AAAA (as a stand-in, CNAMEs followed) | done | `qemu_ipv6_test` (fake server on `[::1]`) |
 | NTP over IPv6 (`ntp servers [addr]:port`) | done | `qemu_ipv6_test` |
-| Inbound IPv6 (sshd, tlsd, kernel upload) | translator path shared; not yet tested end to end -- QEMU 10's `hostfwd` rejects IPv6 host addresses, so this is a board test (link-local from the PC) | board |
-| RAs with a ULA prefix on the access point / wired-inside port | not started | -- |
+| Inbound IPv6: SSH (key + password), ping6 both ways | done on the real board over WiFi link-local (12-23) | board |
+| Kernel update over IPv6 (signed TLS upload, trial boot, confirm) | done on the real board: 255.7 KiB/s, same link-local after the reboot (stable secret) | board, `realhw_deploy_ssh.py --host-key-alias` |
+| RAs with a ULA prefix (RFC 4193 from the board secret) on the access point (subnet 1) and wired-inside port (subnet 2); router lifetime 0; NS/NA, RS->RA, echo on the port | done; wired port verified in QEMU (`router wired test`); on the board the RAs go out (counter), PC-side reception being checked; access point needs a phone | `qemu_router_test` |
 | Stage0 recovery loader | IPv4 only, by design (see above) | -- |
 
 QEMU caveat: slirp relays DNS for fec0::3 only to an IPv6 nameserver in

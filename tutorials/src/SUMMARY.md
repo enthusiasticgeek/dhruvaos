@@ -27,6 +27,7 @@
 - [Bluetooth: keyboard, phone setup, audio](intermediate/05_bluetooth.md)
 - [The board as a WiFi access point](intermediate/06_access_point.md)
 - [MQTT: publish and subscribe with a broker](intermediate/08_mqtt.md)
+- [IPv6: the board on both kinds of network](intermediate/09_ipv6.md)
 - [When something goes wrong: diagnosis](intermediate/07_diagnosis.md)
 
 # Advanced

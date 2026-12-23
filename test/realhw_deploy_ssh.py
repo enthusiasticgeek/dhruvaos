@@ -2,6 +2,7 @@
 """Deploy a kernel to the real board over the network only -- no serial.
 
     python3 test/realhw_deploy_ssh.py build/dhruva_real_hw.img [--host 192.168.1.239]
+    python3 test/realhw_deploy_ssh.py build/dhruva_real_hw.img --host 'fe80::...%wlan0' --host-key-alias 192.168.1.239
 
 For a board in the field: WiFi (or the wired port) reachable, no console.
   1. `ssh root@board kernelslot status`         -- the board is up; which slot runs
@@ -31,7 +32,9 @@ CFG = os.path.expanduser("~/.config/dhruva")
 def ssh(a, *cmd, timeout=180):
     env = dict(os.environ, SSH_ASKPASS=a.askpass, SSH_ASKPASS_REQUIRE="force", DISPLAY=":0")
     c = ["ssh", "-i", a.key, "-o", "IdentitiesOnly=yes", "-o", f"UserKnownHostsFile={a.known_hosts}",
-         "-o", "ConnectTimeout=60", "-o", "NumberOfPasswordPrompts=1", f"root@{a.host}", *cmd]
+         "-o", "ConnectTimeout=60", "-o", "NumberOfPasswordPrompts=1",
+         *(["-o", f"HostKeyAlias={a.host_key_alias}"] if getattr(a, "host_key_alias", None) else []),
+         f"root@{a.host}", *cmd]
     try:
         r = subprocess.run(c, capture_output=True, text=True, timeout=timeout, env=env, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
@@ -60,6 +63,9 @@ def main():
     ap.add_argument("--key", default=os.path.join(CFG, "ssh_ed25519"))
     ap.add_argument("--askpass", default=os.path.join(CFG, "askpass.sh"))
     ap.add_argument("--known-hosts", default=os.path.join(CFG, "known_hosts"))
+    # 2026-12-23: deploy over IPv6, e.g. --host fe80::b52a:3cb0:1c57:15f0%wlan0:
+    # the board's key is stored under its IPv4 name -- look it up by that
+    ap.add_argument("--host-key-alias", default=None, help="known_hosts name of the board's key (e.g. 192.168.1.239 when --host is an IPv6 address)")
     ap.add_argument("--confirm-timeout", type=int, default=1200, help="seconds to wait for the trial to confirm (or revert)")
     a = ap.parse_args()
     t0 = time.time()
