@@ -110,3 +110,46 @@ the router fetch its own uplink address, as it does for the access point.
 `test/qemu_router_test.py` runs exactly this in the QEMU suite.
 
 Next: [diagnosis](07_diagnosis.md).
+
+## The other way round: wired devices online through the board's WiFi
+
+`router wired on` turns the Pi's Ethernet port into a small network of its
+own (192.168.5.0/24) and sends its traffic out through the board's WiFi --
+for a device that only has an Ethernet port, or to keep an untrusted device
+on a segment of its own that nothing outside can reach.
+
+```text
+$ router wired on
+router: up -- wired devices 192.168.5.0/24 (DHCP .10-.13, NO gateway offered) -> the board's link 192.168.1.239 via 192.168.1.1
+router: wired DHCP lease 192.168.5.10 (no gateway offered)
+$ router wired off
+```
+
+- The board hands out 192.168.5.10-13 and answers ARP and ping on
+  192.168.5.1. Connections go out with the board's WiFi address
+  (NAT); nothing outside can start a connection to a wired device.
+- **No default gateway is offered unless you ask for it**
+  (`router wired on gateway`). A laptop or PC plugged in therefore keeps its
+  own default route (usually its WiFi) and only reaches 192.168.5.0/24
+  through the cable -- safe to plug into a computer you are working on.
+  With `gateway`, a device with only the cable is fully online through the
+  board.
+- It needs the board on WiFi and `net prefer wifi` (with `net prefer wired`
+  the cable is the board's own uplink instead).
+- Throughput is limited by the board's WiFi and software encryption: expect
+  around 1-2 Mbit/s.
+
+**Testing with a PC without risking its connection.** Make sure the PC's
+wired profile can never take the default route, then route just one address
+through the board:
+
+```sh
+nmcli connection modify "Wired connection 1" ipv4.never-default yes ipv6.never-default yes ipv4.route-metric 2000 ipv6.route-metric 2000
+# cable in, `router wired on` on the board, then:
+sudo test/wired_client_pc_test.sh eno1 1.1.1.1
+```
+
+The script refuses to run if the default route is on the cable, checks the
+lease, pings the board, routes 1.1.1.1 through it (ping + HTTP), removes the
+route again and confirms the default route never changed.
+

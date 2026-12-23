@@ -202,6 +202,7 @@ itself at boot, and joins again with backoff if the link drops.
 | `wifi ap test [seconds 10-600]` | Run the board as an access point (192.168.4.1, with DHCP) for a limited time, then return to the home network automatically. Never starts at boot. |
 | `wifi ap stop` / `wifi ap` | Stop the access point early / show its state and counters. |
 | `router on` / `router off` | Share the wired uplink (Ethernet port) with the access point's stations: IPv4 forwarding + NAT, from the next `wifi ap test` (RAM setting, default off). |
+| `router wired on [gateway]` / `router wired off` / `router wired test <host> <udp-port> <tcp-port>` | Sides swapped: devices on the Ethernet port (192.168.5.0/24; DHCP .10-.13, ARP and ping on 192.168.5.1) reach the network through the board's WiFi, NAT as above. No default gateway is offered unless `gateway` is given, so a PC plugged in keeps its own default route. Needs the board on WiFi and `net prefer wifi`. `test`: a simulated wired station (QEMU). |
 | `router` | Router state, the Ethernet port's link (cable in? speed, MAC), counters and live connections. |
 | `router test <host-ip> <udp-port> <tcp-port> [dhcp]` | Self-test with a simulated station behind the router: UDP and TCP through the NAT to echo servers on `<host-ip>`, plus TTL/fragment/ICMP-error cases (QEMU: `10.0.2.2` is the PC). `dhcp`: the router fetches its own uplink address. |
 

@@ -87,8 +87,14 @@ network, SSH / TLS / MQTT / NTP.
         board re-run pending
   - [ ] `router on` + `wifi ap test`, a phone/laptop on the AP browsing
   - [ ] wired clients through the board's WiFi (NAT, sides swapped):
-        Ethernet-only devices online, an isolated segment for untrusted
-        devices. Needs a wired device on the Pi's port to test.
+        DONE in software 2026-12-23 (`router wired on [gateway]`, net/router.vani
+        mode 3: 192.168.5.0/24 on the Ethernet port, DHCP .10-.13 with NO
+        gateway unless asked, ARP/ping on .5.1, NAT out through the board's own
+        link; a polling task for the wired port; the WiFi receive path hands
+        NAT replies to the router). QEMU: `router wired test` in
+        qemu_router_test (DHCP, ARP, ping, UDP/TCP, inbound denied, ICMP
+        errors). Board test pending: cable to the PC's eno1 with
+        test/wired_client_pc_test.sh (PC keeps its default route).
   - [-] CLOSED 2026-12-23 (needs hardware we will not add): WiFi uplink
         while the access point runs. Station + access point on the one
         RTL8188CU (both MAC ports, same channel) is unproven on this chip,

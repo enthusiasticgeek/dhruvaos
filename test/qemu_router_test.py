@@ -122,6 +122,18 @@ def main():
 
         # what the PC saw: the board's uplink address, never 192.168.4.10
         # (QEMU's NAT shows guest traffic as coming from 127.0.0.1)
+        # 2026-12-23: sides swapped -- a (simulated) wired station behind the
+        # board, out over the board's own link: DHCP, ARP, ping, NAT both ways
+        out = cmd(f"router wired test 10.0.2.2 {uport} {tport}", b"router: stopped", 90) + cmd("", b"zz", 2)
+        check("router: up (test) -- simulated wired station 192.168.5.10" in out and "NO gateway offered" in out, "wired mode: up, board's link outside, no gateway offered by default", out)
+        check("PASS wired DHCP: DISCOVER -> OFFER 192.168.5.10" in out, "wired mode: DHCP OFFER/ACK 192.168.5.10 from 192.168.5.1", out)
+        check("PASS wired DHCP: no default gateway" in out, "wired mode: no default gateway in the lease (a plugged-in PC keeps its own route)", out)
+        check("PASS wired ARP" in out and "PASS wired ping" in out, "wired mode: the board answers ARP and ping on 192.168.5.1", out)
+        check("PASS UDP: wired station" in out and "PASS TCP: SYN out" in out and "PASS TCP: data" in out, "wired mode: UDP and TCP through the NAT over the board's own link", out)
+        check("PASS ICMP port unreachable" in out and "PASS no connection entry" in out, "wired mode: inbound denied, ICMP error translated back", out)
+        check("router test: all passed" in out and "FAIL" not in out, "wired mode: whole test passed", out)
+        out = cmd("router wired on", b"no way out", 20) + cmd("", b"zz", 1)
+        check("not on WiFi" in out or "no wired port" in out, "`router wired on` refuses without a WiFi link to route out of (QEMU)", out)
         check(len(useen) >= 2 and all(d == b"dhruva-nat-udp" for d, _ in useen), f"PC got the station's datagrams ({len(useen)})")
         check(len(tseen) >= 2, f"PC accepted the station's TCP connections ({len(tseen)})")
 

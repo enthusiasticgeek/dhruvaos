@@ -1,6 +1,14 @@
 // kernel/net/router.vani -- internet through the access point: IPv4
 // forwarding + NAT (2026-12-22)
 //
+// 2026-12-23: mode 3, sides swapped -- INSIDE is the wired port (devices on
+// the Pi's Ethernet, 192.168.5.0/24, the board 192.168.5.1: DHCP server, ARP,
+// ping answered here) and OUTSIDE is the board's own network link (its WiFi,
+// netif). The wired DHCP server offers NO default gateway unless asked
+// (`router wired on gateway`): plugging a PC in must not move its default
+// route through the board. Mode 4 is mode 3's test: a simulated wired station
+// (rt_ts_*), the board's own link outside -- the QEMU check of everything but
+// the real Ethernet frames.
 // Two interfaces: INSIDE is the board's own network (the WiFi access point,
 // 192.168.4.0/24, the board 192.168.4.1 -- wifi/ap_data.vani) and OUTSIDE is
 // the uplink (wired Ethernet: the Pi 1 B's LAN9512, or a USB CDC-ECM
@@ -49,7 +57,7 @@ const RT_IN_MASK: u32 = 0xFFFFFF00;
 const RT_IN_IP: u32 = 0xC0A80401;      // the board on the inside
 
 // RT_ST offsets
-const RT_MODE: i64 = 0;        // 0 off, 1 access point inside, 2 test station inside
+const RT_MODE: i64 = 0;        // 0 off, 1 access point inside, 2 test station inside, 3 wired inside + own link outside, 4 test station + own link outside
 const RT_ENABLED: i64 = 4;     // `router on`: route when the access point starts
 const RT_OUT_IP: i64 = 8;
 const RT_OUT_MASK: i64 = 12;
@@ -71,6 +79,8 @@ const RT_EVICT: i64 = 72;
 const RT_D_INB: i64 = 76;      // unsolicited inbound dropped (AP mode)
 const RT_LAST_EXP: i64 = 80;   // s, last expiry sweep
 const RT_ARP_T: i64 = 84;      // ms (low 32), last ARP request sent
+const RT_WGW: i64 = 88;        // wired mode: 1 = offer the board as default gateway (DHCP option 3)
+const RT_WTASK: i64 = 92;      // wired mode: the polling task exists (slot + 1)
 
 static RT_ST: [u8; 96];
 static RT_GWMAC: [u8; 8];
@@ -105,13 +115,19 @@ fn router_active() -> bool { return rt_get(RT_MODE) != (0 as u32); }
 fn router_enabled() -> bool { return rt_get(RT_ENABLED) == (1 as u32); }
 fn router_dns() -> u32 { return rt_get(RT_DNS); }
 fn rt_ce(i: i64) -> mut ref i64 { return addr_ref(RT_CT + i * ROUTER_CT_SZ); }
-fn rt_in_net(ip: u32) -> bool { return (ip & RT_IN_MASK) == RT_IN_NET; }
+fn router_wired_inside() -> bool { return rt_get(RT_MODE) == (3 as u32); }
+fn rt_wired_in() -> bool { let m: u32 = rt_get(RT_MODE); return (m == (3 as u32)) || (m == (4 as u32)); }
+fn rt_in_base() -> u32 { return if rt_wired_in() { 0xC0A80500 as u32 } else { RT_IN_NET }; }
+fn rt_in_net(ip: u32) -> bool { return (ip & RT_IN_MASK) == rt_in_base(); }
+fn rt_in_ip() -> u32 { return rt_in_base() + (1 as u32); }
+fn rt_ts_ip() -> u32 { return rt_in_base() + (10 as u32); }
 
 // the uplink's MAC (drivers/net/usbnet.vani)
-fn rt_out_mac(out: mut ref i64) -> i64 { return usbnet_mac(out); }
+fn rt_out_mac(out: mut ref i64) -> i64 { if rt_wired_in() { return netif_get_mac(out); } return usbnet_mac(out); }
 // the board's MAC on the inside
 fn rt_in_mac(out: mut ref i64) -> i64 {
   if rt_get(RT_MODE) == (1 as u32) { return buf_copy_bytes(out, 0 as u32, addr_ref(AP_OWN), 0 as u32, 6 as u32); }
+  if rt_get(RT_MODE) == (3 as u32) { return usbnet_mac(out); }
   let k: i64 = 0;
   while k < 6 { let _ = buf_write_byte(out, k as u32, if k == 0 { 0x02 as u32 } else { if k == 4 { 0x44 as u32 } else { if k == 5 { 0x01 as u32 } else { 0 as u32 } } }); k = k + 1; }
   return 0;
@@ -123,6 +139,13 @@ fn rt_mac_eq(a: mut ref i64, ao: i64, b: mut ref i64, bo: i64) -> bool {
 }
 
 fn rt_out_send(f: mut ref i64, n: i64) -> i64 {
+  if rt_wired_in() {                                  // the board's own link (its WiFi)
+    let tk: bool = usb_hc_hold();
+    let rr: i64 = netif_send_frame(f, n);
+    let _ = usb_hc_release(tk);
+    if rr != 0 { let _ = rt_inc(RT_D_TX); }
+    return rr;
+  }
   if usbnet_present() != (1 as u32) { let _ = rt_inc(RT_D_TX); return 0 - 1; }
   let took: bool = usb_hc_hold();
   let r: i64 = usbnet_tx(f, n);
@@ -131,7 +154,15 @@ fn rt_out_send(f: mut ref i64, n: i64) -> i64 {
   return r;
 }
 fn rt_in_send(f: mut ref i64, n: i64) -> i64 {
-  let r: i64 = if rt_get(RT_MODE) == (1 as u32) { wifi_ap_send_eth(f, n) } else { rt_ts_put(f, n) };
+  let m: u32 = rt_get(RT_MODE);
+  if m == (3 as u32) {                                // the wired port
+    let tk: bool = usb_hc_hold();
+    let rw: i64 = usbnet_tx(f, n);
+    let _ = usb_hc_release(tk);
+    if rw != 0 { let _ = rt_inc(RT_D_TX); }
+    return rw;
+  }
+  let r: i64 = if m == (1 as u32) { wifi_ap_send_eth(f, n) } else { rt_ts_put(f, n) };
   if r != 0 { let _ = rt_inc(RT_D_TX); }
   return r;
 }
@@ -343,7 +374,7 @@ fn router_from_inside(f: mut ref i64, n: i64) -> bool {
   let dst: u32 = buf_read_u32_be(f, ip + 16);
   if rt_in_net(dst) || !rt_in_net(src) { return false; }                        // not routed
   if (dst >> (28 as u32)) >= (14 as u32) { return false; }                      // multicast / class E / broadcast
-  if (dst == rt_get(RT_OUT_IP)) && (rt_get(RT_MODE) == (1 as u32)) { return false; }  // the board itself
+  if (dst == rt_get(RT_OUT_IP)) && ((rt_get(RT_MODE) == (1 as u32)) || (rt_get(RT_MODE) == (3 as u32))) { return false; }  // the board itself
   let took: bool = usb_hc_hold();
   let r: bool = rt_forward_out(f, n, hl);
   let _ = usb_hc_release(took);
@@ -590,6 +621,33 @@ fn rt_reset_table() -> i64 {
 fn router_start(mode: u32, own_dhcp: bool) -> i64 {
   let _ = rt_set(RT_MODE, 0 as u32);
   let _ = rt_reset_table();
+  if (mode == (3 as u32)) || (mode == (4 as u32)) {
+    // sides swapped: the outside is the board's own link and lease
+    if (mode == (3 as u32)) && (usbnet_present() != (1 as u32)) { let _ = uart_puts("router: no wired port (LAN9512 / USB network adapter)\n"); return 0 - 1; }
+    if (mode == (3 as u32)) && (wifi_link_is_up() != 1) { let _ = uart_puts("router: the board is not on WiFi -- the wired devices would have no way out\n"); return 0 - 1; }
+    if (mode == (3 as u32)) && net_prefer_wired() { let _ = uart_puts("router: `net prefer wired` makes the cable the board's own uplink -- `net prefer wifi` first\n"); return 0 - 1; }
+    if dhcp_state_get_leased_ip() == (0 as u32) { let _ = uart_puts("router: the board has no lease on its own network yet\n"); return 0 - 1; }
+    let _ = rt_set(RT_OUT_IP, dhcp_state_get_leased_ip());
+    let _ = rt_set(RT_OUT_MASK, if dhcp_subnet_mask() == (0 as u32) { 0xFFFFFF00 as u32 } else { dhcp_subnet_mask() });
+    let _ = rt_set(RT_GW, dhcp_router());
+    let _ = rt_set(RT_DNS, net_dns_server());
+    let _ = rt_set(RT_SRC, 1 as u32);
+    if rt_get(RT_GW) == (0 as u32) { let _ = uart_puts("router: the board's lease has no router\n"); return 0 - 1; }
+    let _ = mmio_write_u32(RT_WL, 0 as u32);
+    let z: i64 = 0;
+    while z < 32 { let _ = buf_write_byte(addr_ref(RT_WL), z as u32, 0 as u32); z = z + 1; }
+    let _ = rt_set(RT_MODE, mode);
+    let _ = rt_set(RT_LAST_EXP, rt_now_s());
+    let _ = rt_set(RT_ARP_T, (uptime_ms() as u32) - (1000 as u32));
+    let _ = rt_arp_request(rt_get(RT_GW));
+    let _ = uart_puts(if mode == (3 as u32) { "router: up -- wired devices 192.168.5.0/24 (DHCP .10-.13" } else { "router: up (test) -- simulated wired station 192.168.5.10 (DHCP .10-.13" });
+    let _ = uart_puts(if rt_get(RT_WGW) == (1 as u32) { ", the board offered as gateway" } else { ", NO gateway offered" });
+    let _ = uart_puts(") -> the board's link ");
+    let _ = uart_put_ip(rt_get(RT_OUT_IP));
+    let _ = uart_puts(" via ");
+    let _ = uart_put_ip(rt_get(RT_GW));
+    return uart_puts("\n");
+  }
   if usbnet_present() != (1 as u32) { let _ = uart_puts("router: no uplink (wired Ethernet / USB network adapter) -- stations get no internet\n"); return 0 - 1; }
   // the board's own lease is on the uplink when no WiFi link or access point is up
   let host_on_uplink: bool = (mode == (2 as u32)) && (wifi_link_is_up() != 1) && (dhcp_state_get_leased_ip() != (0 as u32));
@@ -640,6 +698,169 @@ fn router_service() -> i64 {
   return if n > 0 { 1 } else { 0 };
 }
 
+// ---- wired inside (modes 3, 4): ARP, ping and DHCP for 192.168.5.1 --------
+static RT_WL: [u8; 32];        // DHCP leases: 4 x (client MAC 6, in use 1, pad 1) -> .10 + slot
+static RT_WR: [u8; 1600];      // a frame from the wired port (the polling task)
+fn rt_wl_slot(mac: mut ref i64, mo: i64) -> i64 {
+  let free: i64 = 0 - 1;
+  let i: i64 = 0;
+  while i < 4 {
+    let e: i64 = i * 8;
+    if buf_read_byte(addr_ref(RT_WL), (e + 6) as u32) == (1 as u32) {
+      if rt_mac_eq(addr_ref(RT_WL + e), 0, mac, mo) { return i; }
+    } else { if free < 0 { free = i; } }
+    i = i + 1;
+  }
+  if free >= 0 {
+    let _ = buf_copy_bytes(addr_ref(RT_WL + free * 8), 0 as u32, mac, mo as u32, 6 as u32);
+    let _ = buf_write_byte(addr_ref(RT_WL), (free * 8 + 6) as u32, 1 as u32);
+  }
+  return free;
+}
+// true when the frame was for the board on the inside (handled here)
+fn rt_inside_local(f: mut ref i64, n: i64) -> bool {
+  if !rt_wired_in() || (n < 42) { return false; }
+  let et: u32 = buf_read_u16_be(f, 12);
+  if et == (0x0806 as u32) {
+    if (arp_get_operation(f) == (1 as u32)) && (arp_get_target_ip(f) == rt_in_ip()) {
+      let rip: u32 = arp_get_sender_ip(f);
+      let _ = arp_get_sender_mac(f, addr_ref(RT_MAC));
+      let _ = rt_in_mac(addr_ref(RT_DP));
+      let rn: i64 = arp_build_reply(addr_ref(RT_TX), addr_ref(RT_DP), rt_in_ip(), addr_ref(RT_MAC), rip);
+      let _ = rt_in_send(addr_ref(RT_TX), rn);
+    }
+    return true;                                     // ARP on the inside is never routed
+  }
+  if et != (0x0800 as u32) { return true; }          // IPv6 etc.: not routed (counted nowhere: link noise)
+  if ipv4_header_is_well_formed(f, 14) != 1 { return false; }
+  let pr: u32 = ipv4_get_protocol(f, 14);
+  if (pr == (17 as u32)) && (n >= 42 + 240) && (udp_get_dst_port(f, 34) == (67 as u32)) { return rt_wdhcp(f, n); }
+  if (pr == (1 as u32)) && (ipv4_get_dst_ip(f, 14) == rt_in_ip()) && (icmp_get_type(f, 34) == icmp_type_echo_request()) {
+    let tl: i64 = ipv4_get_total_len(f, 14) as i64;
+    if (tl < 28) || (14 + tl > n) { return true; }
+    let src: u32 = ipv4_get_src_ip(f, 14);
+    let k: i64 = 0;
+    while k < 6 { let _ = buf_write_byte(f, k as u32, buf_read_byte(f, (6 + k) as u32)); k = k + 1; }
+    let _ = rt_in_mac(addr_ref(ref_addr(f) + 6));
+    let _ = buf_write_byte(f, 34 as u32, icmp_type_echo_reply());
+    let _ = buf_write_u16_be(f, 36, 0 as u32);
+    let _ = buf_write_u16_be(f, 36, (icmp_checksum(f, 34, tl - 20) ^ (0xFFFF as u32)) & (0xFFFF as u32));
+    let _ = ipv4_build_header(f, 14, tl, 1 as u32, rt_in_ip(), src);
+    let _ = rt_in_send(f, 14 + tl);
+    return true;
+  }
+  if ipv4_get_dst_ip(f, 14) == rt_in_ip() { return true; }   // other traffic to the board on the inside: not served
+  return false;
+}
+// the wired DHCP server: leases .10-.13 by MAC; the board as gateway only
+// with `router wired on gateway`
+fn rt_wdhcp(eth: mut ref i64, n: i64) -> bool {
+  let off: i64 = 42;
+  let dlen: i64 = n - off;
+  if dhcp_verify_magic_cookie(eth, off) != 1 { return true; }
+  if dhcp_get_op(eth, off) != dhcp_op_bootrequest() { return true; }
+  let mt: i64 = dhcp_find_option_byte(eth, off, dlen, 53 as u32);
+  let reply: i64 = if mt == (dhcp_msgtype_discover() as i64) { dhcp_msgtype_offer() as i64 } else { if mt == (dhcp_msgtype_request() as i64) { dhcp_msgtype_ack() as i64 } else { 0 } };
+  if reply == 0 { return true; }
+  let slot: i64 = rt_wl_slot(eth, off + 28);
+  if slot < 0 { return true; }                       // all four leases taken: silence
+  let yi: u32 = rt_in_base() + (10 as u32) + (slot as u32);
+  if mt == (dhcp_msgtype_request() as i64) {
+    let sid: u32 = dhcp_find_option_u32(eth, off, dlen, 54 as u32);
+    let req: u32 = dhcp_find_option_u32(eth, off, dlen, 50 as u32);
+    if (sid != (0 as u32)) && (sid != rt_in_ip()) { return true; }
+    if (req != (0 as u32)) && (req != yi) { return true; }
+  }
+  let p: mut ref i64 = addr_ref(RT_DP);
+  let z: i64 = 0;
+  while z < 320 { let _ = buf_write_byte(p, z as u32, 0 as u32); z = z + 1; }
+  let _ = buf_write_byte(p, 0 as u32, 2 as u32);
+  let _ = buf_write_byte(p, 1 as u32, 1 as u32);
+  let _ = buf_write_byte(p, 2 as u32, 6 as u32);
+  let _ = buf_copy_bytes(p, 4 as u32, eth, (off + 4) as u32, 4 as u32);        // xid
+  let _ = buf_copy_bytes(p, 10 as u32, eth, (off + 10) as u32, 2 as u32);      // flags
+  let _ = buf_write_u32_be(p, 16, yi);
+  let _ = buf_write_u32_be(p, 20, rt_in_ip());
+  let _ = buf_copy_bytes(p, 28 as u32, eth, (off + 28) as u32, 16 as u32);     // chaddr
+  let _ = buf_write_u32_be(p, 236, 0x63825363 as u32);
+  let o: i64 = 240;
+  let _ = buf_write_byte(p, o as u32, 53 as u32); let _ = buf_write_byte(p, (o + 1) as u32, 1 as u32); let _ = buf_write_byte(p, (o + 2) as u32, reply as u32);
+  o = o + 3;
+  let _ = buf_write_byte(p, o as u32, 54 as u32); let _ = buf_write_byte(p, (o + 1) as u32, 4 as u32); let _ = buf_write_u32_be(p, o + 2, rt_in_ip());
+  o = o + 6;
+  let _ = buf_write_byte(p, o as u32, 51 as u32); let _ = buf_write_byte(p, (o + 1) as u32, 4 as u32); let _ = buf_write_u32_be(p, o + 2, 3600 as u32);
+  o = o + 6;
+  let _ = buf_write_byte(p, o as u32, 1 as u32); let _ = buf_write_byte(p, (o + 1) as u32, 4 as u32); let _ = buf_write_u32_be(p, o + 2, RT_IN_MASK);
+  o = o + 6;
+  if rt_get(RT_WGW) == (1 as u32) {
+    let _ = buf_write_byte(p, o as u32, 3 as u32); let _ = buf_write_byte(p, (o + 1) as u32, 4 as u32); let _ = buf_write_u32_be(p, o + 2, rt_in_ip());
+    o = o + 6;
+  }
+  if rt_get(RT_DNS) != (0 as u32) {
+    let _ = buf_write_byte(p, o as u32, 6 as u32); let _ = buf_write_byte(p, (o + 1) as u32, 4 as u32); let _ = buf_write_u32_be(p, o + 2, rt_get(RT_DNS));
+    o = o + 6;
+  }
+  let _ = buf_write_byte(p, o as u32, 255 as u32);
+  let plen: i64 = 300;
+  let d: mut ref i64 = addr_ref(RT_TX);
+  let k: i64 = 0;
+  while k < 6 { let _ = buf_write_byte(d, k as u32, buf_read_byte(eth, (6 + k) as u32)); k = k + 1; }
+  let _ = rt_in_mac(addr_ref(ref_addr(d) + 6));
+  let _ = buf_write_u16_be(d, 12, 0x0800 as u32);
+  let _ = ipv4_build_header(d, 14, 20 + 8 + plen, 17 as u32, rt_in_ip(), 0xFFFFFFFF as u32);
+  let _ = udp_build(d, 34, 67 as u32, 68 as u32, p, plen, rt_in_ip(), 0xFFFFFFFF as u32);
+  if (reply == (dhcp_msgtype_ack() as i64)) && (rt_get(RT_MODE) == (3 as u32)) {
+    let _ = uart_puts("router: wired DHCP lease ");
+    let _ = uart_put_ip(yi);
+    let _ = uart_puts(if rt_get(RT_WGW) == (1 as u32) { " (gateway offered)\n" } else { " (no gateway offered)\n" });
+  }
+  let _ = rt_in_send(d, 14 + 20 + 8 + plen);
+  return true;
+}
+// a frame from the inside of a wired mode: the board's own services first,
+// then routing
+fn rt_wired_frame(f: mut ref i64, n: i64) -> i64 {
+  if rt_inside_local(f, n) { return 0; }
+  let _ = router_from_inside(f, n);
+  return 0;
+}
+// the wired-inside polling task (mode 3): up to 8 frames per pass, then a
+// 2 ms sleep; idle at 100 ms when not routing. Created once, by the first
+// `router wired on` (tasks never exit).
+fn rt_wired_task() -> i64 {
+  while true {
+    if rt_get(RT_MODE) == (3 as u32) {
+      let k: i64 = 0;
+      let got: bool = true;
+      while got && (k < 8) {
+        let tk: bool = usb_hc_hold();
+        let n: i64 = usbnet_rx(addr_ref(RT_WR), 1514);
+        let _ = usb_hc_release(tk);
+        got = n > 0;
+        if got { let _ = rt_wired_frame(addr_ref(RT_WR), n); }
+        k = k + 1;
+      }
+      let _ = rt_expire_sweep();
+      if wifi_link_is_up() != 1 { let _ = uart_puts("router: the board left WiFi -- wired routing stopped\n"); let _ = router_stop(); }
+      let _ = task_sleep_ms(2);
+    } else {
+      let _ = task_sleep_ms(100);
+    }
+  }
+  return 0;
+}
+fn router_wired_on(gw: bool) -> i64 {
+  if router_active() { return uart_puts("router: already routing (`router wired off` / stop the access point first)\n"); }
+  if wifi_ap_active() { return uart_puts("router: not while the access point runs\n"); }
+  let _ = rt_set(RT_WGW, if gw { 1 as u32 } else { 0 as u32 });
+  if rt_get(RT_WTASK) == (0 as u32) {
+    let t: u32 = task_spawn_usr(rt_wired_task, 4096 as u32, 4096 as u32, 3 as u32);
+    if t >= TASK_SLOTS_U { return uart_puts("router: no free task slot for the wired router\n"); }
+    let _ = rt_set(RT_WTASK, t + (1 as u32));
+  }
+  return router_start(3 as u32, false);
+}
+
 // ---- simulated station (test mode) ---------------------------------------
 // a station at 192.168.4.10, MAC 02:00:00:00:44:0a; the router delivers to
 // RT_TSQ, `router test` reads it
@@ -672,7 +893,7 @@ fn rt_ts_hdr(proto: u32, dst: u32, l4len: i64) -> i64 {
   let k: i64 = 0;
   while k < 6 { let _ = buf_write_byte(f, (6 + k) as u32, if k == 0 { 0x02 as u32 } else { if k == 4 { 0x44 as u32 } else { if k == 5 { 0x0A as u32 } else { 0 as u32 } } }); k = k + 1; }
   let _ = buf_write_u16_be(f, 12, 0x0800 as u32);
-  return ipv4_build_header(f, 14, 20 + l4len, proto, RT_TS_IP, dst);
+  return ipv4_build_header(f, 14, 20 + l4len, proto, rt_ts_ip(), dst);
 }
 // change one byte of the station frame's IPv4 header, checksum kept valid
 fn rt_ts_set_ip_byte(off: i64, v: u32) -> i64 {
@@ -710,13 +931,74 @@ fn rt_ts_check(ok: bool, what: Str) -> i64 {
   return if ok { 0 } else { 1 };
 }
 // `router test <host-ip> <udp-echo-port> <tcp-echo-port> [dhcp]`
-fn rt_test(host: u32, uport: u32, tport: u32, own_dhcp: bool) -> i64 {
+fn rt_test(host: u32, uport: u32, tport: u32, own_dhcp: bool) -> i64 { return rt_test_mode(host, uport, tport, own_dhcp, false); }
+// the station's DHCP DISCOVER (msgtype 1) or REQUEST (3, for `req`) in RT_TSF
+fn rt_ts_dhcp(msgtype: u32, req: u32) -> i64 {
+  let f: mut ref i64 = addr_ref(RT_TSF);
+  let p: mut ref i64 = addr_ref(RT_DP);
+  let z: i64 = 0;
+  while z < 320 { let _ = buf_write_byte(p, z as u32, 0 as u32); z = z + 1; }
+  let _ = buf_write_byte(p, 0 as u32, 1 as u32);
+  let _ = buf_write_byte(p, 1 as u32, 1 as u32);
+  let _ = buf_write_byte(p, 2 as u32, 6 as u32);
+  let _ = buf_write_u32_be(p, 4, 0x44484350 as u32);                // xid
+  let k: i64 = 0;
+  while k < 6 { let _ = buf_write_byte(p, (28 + k) as u32, if k == 0 { 0x02 as u32 } else { if k == 4 { 0x44 as u32 } else { if k == 5 { 0x0A as u32 } else { 0 as u32 } } }); k = k + 1; }
+  let _ = buf_write_u32_be(p, 236, 0x63825363 as u32);
+  let o: i64 = 240;
+  let _ = buf_write_byte(p, o as u32, 53 as u32); let _ = buf_write_byte(p, (o + 1) as u32, 1 as u32); let _ = buf_write_byte(p, (o + 2) as u32, msgtype);
+  o = o + 3;
+  if req != (0 as u32) { let _ = buf_write_byte(p, o as u32, 50 as u32); let _ = buf_write_byte(p, (o + 1) as u32, 4 as u32); let _ = buf_write_u32_be(p, o + 2, req); o = o + 6; }
+  let _ = buf_write_byte(p, o as u32, 255 as u32);
+  k = 0;
+  while k < 6 { let _ = buf_write_byte(f, k as u32, 0xFF as u32); let _ = buf_write_byte(f, (6 + k) as u32, buf_read_byte(p, (28 + k) as u32)); k = k + 1; }
+  let _ = buf_write_u16_be(f, 12, 0x0800 as u32);
+  let _ = ipv4_build_header(f, 14, 20 + 8 + 300, 17 as u32, 0 as u32, 0xFFFFFFFF as u32);
+  let _ = udp_build(f, 34, 68 as u32, 67 as u32, p, 300, 0 as u32, 0xFFFFFFFF as u32);
+  return 14 + 20 + 8 + 300;
+}
+// the router's DHCP reply now in RT_TSF: its message type, and whether it
+// carries option `code`
+fn rt_ts_dhcp_type() -> i64 { return dhcp_find_option_byte(addr_ref(RT_TSF), 42, 300, 53 as u32); }
+fn rt_ts_dhcp_has(code: u32) -> bool { return dhcp_find_option_u32(addr_ref(RT_TSF), 42, 300, code) != (0 as u32); }
+fn rt_test_mode(host: u32, uport: u32, tport: u32, own_dhcp: bool, wired: bool) -> i64 {
   if wifi_ap_active() { return uart_puts("router test: not while the access point runs\n"); }
   let _ = mmio_write_u32(RT_TSS, 0 as u32);
   let _ = mmio_write_u32(RT_TSS + 4, 0 as u32);
-  if router_start(2 as u32, own_dhcp) != 0 { return uart_puts("router test: FAIL could not start\n"); }
+  if router_start(if wired { 4 as u32 } else { 2 as u32 }, own_dhcp) != 0 { return uart_puts("router test: FAIL could not start\n"); }
   let fails: i64 = 0;
   let f: mut ref i64 = addr_ref(RT_TSF);
+  if wired {
+    // 0. the wired station: DHCP from the board, ARP and ping to 192.168.5.1
+    let dn: i64 = rt_ts_dhcp(1 as u32, 0 as u32);
+    let _ = rt_wired_frame(f, dn);
+    let on: i64 = rt_ts_get(f);
+    let offer_ok: bool = (on > 0) && (rt_ts_dhcp_type() == (2 as i64)) && (buf_read_u32_be(f, 42 + 16) == rt_ts_ip())
+      && (dhcp_find_option_u32(f, 42, 300, 54 as u32) == rt_in_ip());
+    let no_gw: bool = (on > 0) && !rt_ts_dhcp_has(3 as u32);
+    let rn: i64 = rt_ts_dhcp(3 as u32, rt_ts_ip());
+    let _ = rt_wired_frame(f, rn);
+    let an: i64 = rt_ts_get(f);
+    let ack_ok: bool = (an > 0) && (rt_ts_dhcp_type() == (5 as i64)) && (buf_read_u32_be(f, 42 + 16) == rt_ts_ip());
+    fails = fails + rt_ts_check(offer_ok && ack_ok, "wired DHCP: DISCOVER -> OFFER 192.168.5.10, REQUEST -> ACK (server 192.168.5.1)");
+    fails = fails + rt_ts_check(no_gw, "wired DHCP: no default gateway offered unless `router wired on gateway`");
+    // ARP for the board
+    let g: mut ref i64 = addr_ref(RT_TSF);
+    let k: i64 = 0;
+    while k < 6 { let _ = buf_write_byte(addr_ref(RT_MAC), k as u32, if k == 0 { 0x02 as u32 } else { if k == 4 { 0x44 as u32 } else { if k == 5 { 0x0A as u32 } else { 0 as u32 } } }); k = k + 1; }
+    let qn: i64 = arp_build_request(g, addr_ref(RT_MAC), rt_ts_ip(), rt_in_ip());
+    let _ = rt_wired_frame(g, qn);
+    let arn: i64 = rt_ts_get(g);
+    fails = fails + rt_ts_check((arn >= 42) && (arp_get_operation(g) == (2 as u32)) && (arp_get_sender_ip(g) == rt_in_ip()), "wired ARP: the board answers for 192.168.5.1");
+    // ping the board
+    let pk: i64 = 0;
+    while pk < 8 { let _ = buf_write_byte(addr_ref(RT_DP), pk as u32, (0x41 + pk) as u32); pk = pk + 1; }
+    let _ = rt_ts_hdr(1 as u32, rt_in_ip(), 8 + 8);
+    let _ = icmp_build_echo(f, 34, icmp_type_echo_request(), 0x5555 as u32, 1 as u32, addr_ref(RT_DP), 8);
+    let _ = rt_wired_frame(f, 14 + 20 + 8 + 8);
+    let pn: i64 = rt_ts_get(f);
+    fails = fails + rt_ts_check((pn >= 50) && (icmp_get_type(f, 34) == icmp_type_echo_reply()) && (ipv4_get_src_ip(f, 14) == rt_in_ip()) && (icmp_verify_checksum(f, 34, 16) == 1), "wired ping: 192.168.5.1 answers");
+  }
   // 1. UDP: the station sends, the PC echoes, the reply comes back translated
   let msg: [u8; 14] = [0x64 as u8, 0x68 as u8, 0x72 as u8, 0x75 as u8, 0x76 as u8, 0x61 as u8, 0x2D as u8, 0x6E as u8, 0x61 as u8, 0x74 as u8, 0x2D as u8, 0x75 as u8, 0x64 as u8, 0x70 as u8];  // "dhruva-nat-udp"
   let k: i64 = 0;
@@ -725,33 +1007,33 @@ fn rt_test(host: u32, uport: u32, tport: u32, own_dhcp: bool) -> i64 {
   let attempt: i64 = 0;
   while (got < 0) && (attempt < 3) {                           // the first may wait for ARP
     let _ = rt_ts_hdr(17 as u32, host, 8 + 14);
-    let _ = udp_build(f, 34, 5353 as u32, uport, addr_ref(RT_DP), 14, RT_TS_IP, host);
+    let _ = udp_build(f, 34, 5353 as u32, uport, addr_ref(RT_DP), 14, rt_ts_ip(), host);
     let _ = router_from_inside(f, 14 + 20 + 8 + 14);
     got = rt_ts_wait(1500 as u32);
     attempt = attempt + 1;
   }
-  let udp_ok: bool = (got >= 56) && (ipv4_get_dst_ip(f, 14) == RT_TS_IP) && (ipv4_get_src_ip(f, 14) == host)
+  let udp_ok: bool = (got >= 56) && (ipv4_get_dst_ip(f, 14) == rt_ts_ip()) && (ipv4_get_src_ip(f, 14) == host)
     && (udp_get_dst_port(f, 34) == (5353 as u32)) && (udp_get_src_port(f, 34) == uport)
-    && (ipv4_verify_checksum(f, 14) == 1) && (udp_verify_checksum(host, RT_TS_IP, f, 34, 8 + 14) == 1)
+    && (ipv4_verify_checksum(f, 14) == 1) && (udp_verify_checksum(host, rt_ts_ip(), f, 34, 8 + 14) == 1)
     && (buf_read_byte(f, 42 as u32) == (0x64 as u32)) && (buf_read_byte(f, 55 as u32) == (0x70 as u32));
-  fails = fails + rt_ts_check(udp_ok, "UDP: station 192.168.4.10:5353 -> PC and back, addresses/port/checksums translated");
+  fails = fails + rt_ts_check(udp_ok, if wired { "UDP: wired station 192.168.5.10:5353 -> PC over the board's own link and back, translated" } else { "UDP: station 192.168.4.10:5353 -> PC and back, addresses/port/checksums translated" });
   // 2. TCP: SYN -> SYN-ACK, ACK + data -> echoed data, RST
   let iseq: u32 = 0x10203040 as u32;
   // (TCP first: a SYN carries the MSS option, and the IP length covers it)
-  let syn_len: i64 = tcp_build_header(f, 34, 40123 as u32, tport, iseq, 0 as u32, 0x02 as u32, 8192 as u32, addr_ref(RT_DP), 0, RT_TS_IP, host);
+  let syn_len: i64 = tcp_build_header(f, 34, 40123 as u32, tport, iseq, 0 as u32, 0x02 as u32, 8192 as u32, addr_ref(RT_DP), 0, rt_ts_ip(), host);
   let _ = rt_ts_hdr(6 as u32, host, syn_len);
   let _ = router_from_inside(f, 14 + 20 + syn_len);
   let sa: i64 = rt_ts_wait(2000 as u32);
   let synack: bool = (sa >= 54) && (ipv4_get_protocol(f, 14) == (6 as u32)) && ((buf_read_byte(f, 47 as u32) & (0x12 as u32)) == (0x12 as u32))
     && (buf_read_u32_be(f, 42) == wrapping_add(iseq, 1 as u32)) && (buf_read_u16_be(f, 36) == (40123 as u32))
-    && (tcp_verify_checksum(host, RT_TS_IP, f, 34, (ipv4_get_total_len(f, 14) as i64) - 20) == 1);
+    && (tcp_verify_checksum(host, rt_ts_ip(), f, 34, (ipv4_get_total_len(f, 14) as i64) - 20) == 1);
   fails = fails + rt_ts_check(synack, "TCP: SYN out, SYN-ACK back to the station (port + checksum translated)");
   if synack {
     let rseq: u32 = wrapping_add(buf_read_u32_be(f, 38), 1 as u32);
     let hello: [u8; 5] = [0x68 as u8, 0x65 as u8, 0x6C as u8, 0x6C as u8, 0x6F as u8];
     k = 0;
     while k < 5 { let _ = buf_write_byte(addr_ref(RT_DP), k as u32, hello[k] as u32); k = k + 1; }
-    let dl: i64 = tcp_build_header(f, 34, 40123 as u32, tport, wrapping_add(iseq, 1 as u32), rseq, 0x18 as u32, 8192 as u32, addr_ref(RT_DP), 5, RT_TS_IP, host);
+    let dl: i64 = tcp_build_header(f, 34, 40123 as u32, tport, wrapping_add(iseq, 1 as u32), rseq, 0x18 as u32, 8192 as u32, addr_ref(RT_DP), 5, rt_ts_ip(), host);
     let _ = rt_ts_hdr(6 as u32, host, dl);
     let _ = router_from_inside(f, 14 + 20 + dl);
     // the echo may come as a bare ACK first, then the data
@@ -764,12 +1046,12 @@ fn rt_test(host: u32, uport: u32, tport: u32, own_dhcp: bool) -> i64 {
         let doff: i64 = ((buf_read_byte(f, 46 as u32) >> (4 as u32)) * (4 as u32)) as i64;
         let plen: i64 = tl - 20 - doff;
         echoed = (plen == 5) && (buf_read_byte(f, (34 + doff) as u32) == (0x68 as u32)) && (buf_read_byte(f, (34 + doff + 4) as u32) == (0x6F as u32))
-          && (tcp_verify_checksum(host, RT_TS_IP, f, 34, tl - 20) == 1);
+          && (tcp_verify_checksum(host, rt_ts_ip(), f, 34, tl - 20) == 1);
       }
       tries = tries + 1;
     }
     fails = fails + rt_ts_check(echoed, "TCP: data through the connection, echoed back by the PC");
-    let rl: i64 = tcp_build_header(f, 34, 40123 as u32, tport, wrapping_add(iseq, 6 as u32), 0 as u32, 0x04 as u32, 0 as u32, addr_ref(RT_DP), 0, RT_TS_IP, host);
+    let rl: i64 = tcp_build_header(f, 34, 40123 as u32, tport, wrapping_add(iseq, 6 as u32), 0 as u32, 0x04 as u32, 0 as u32, addr_ref(RT_DP), 0, rt_ts_ip(), host);
     let _ = rt_ts_hdr(6 as u32, host, rl);
     let _ = router_from_inside(f, 14 + 20 + rl);
   }
@@ -781,18 +1063,18 @@ fn rt_test(host: u32, uport: u32, tport: u32, own_dhcp: bool) -> i64 {
   // segment of no known connection, another protocol (GRE)
   let d_ttl: u32 = rt_get(RT_D_TTL);
   let _ = rt_ts_hdr(17 as u32, host, 8 + 14);
-  let _ = udp_build(f, 34, 5354 as u32, uport, addr_ref(RT_DP), 14, RT_TS_IP, host);
+  let _ = udp_build(f, 34, 5354 as u32, uport, addr_ref(RT_DP), 14, rt_ts_ip(), host);
   let _ = rt_ts_set_ip_byte(8, 1 as u32);                        // TTL 1
   let _ = router_from_inside(f, 14 + 20 + 8 + 14);
   fails = fails + rt_ts_check(rt_get(RT_D_TTL) == wrapping_add(d_ttl, 1 as u32), "TTL 1: not forwarded (counted)");
   let d_fr: u32 = rt_get(RT_D_FRAG);
   let _ = rt_ts_hdr(17 as u32, host, 8 + 14);
-  let _ = udp_build(f, 34, 5355 as u32, uport, addr_ref(RT_DP), 14, RT_TS_IP, host);
+  let _ = udp_build(f, 34, 5355 as u32, uport, addr_ref(RT_DP), 14, rt_ts_ip(), host);
   let _ = rt_ts_set_ip_byte(6, 0x20 as u32);                     // more fragments
   let _ = router_from_inside(f, 14 + 20 + 8 + 14);
   fails = fails + rt_ts_check(rt_get(RT_D_FRAG) == wrapping_add(d_fr, 1 as u32), "IP fragment: dropped (counted)");
   let d_pr: u32 = rt_get(RT_D_PROTO);
-  let al: i64 = tcp_build_header(f, 34, 40200 as u32, tport, 1 as u32, 1 as u32, 0x10 as u32, 8192 as u32, addr_ref(RT_DP), 0, RT_TS_IP, host);
+  let al: i64 = tcp_build_header(f, 34, 40200 as u32, tport, 1 as u32, 1 as u32, 0x10 as u32, 8192 as u32, addr_ref(RT_DP), 0, rt_ts_ip(), host);
   let _ = rt_ts_hdr(6 as u32, host, al);
   let _ = router_from_inside(f, 14 + 20 + al);
   let _ = rt_ts_hdr(47 as u32, host, 8);
@@ -801,7 +1083,7 @@ fn rt_test(host: u32, uport: u32, tport: u32, own_dhcp: bool) -> i64 {
   // 5. an ICMP port-unreachable from outside about the station's UDP flow
   // (the PC's answer, as a router on the way would send it): the quoted
   // header must come back to the station with ITS address and port
-  let ui: i64 = rt_find_out(17 as u32, RT_TS_IP, 5353 as u32, host, uport);
+  let ui: i64 = rt_find_out(17 as u32, rt_ts_ip(), 5353 as u32, host, uport);
   let icmp_ok: bool = false;
   if ui >= 0 {
     let np: u32 = buf_read_u16_be(rt_ce(ui), CT_NPORT);
@@ -823,8 +1105,8 @@ fn rt_test(host: u32, uport: u32, tport: u32, own_dhcp: bool) -> i64 {
     let _ = router_from_outside(g, 14 + 20 + ilen);
     let _ = usb_hc_release(took);
     let en: i64 = rt_ts_get(f);
-    icmp_ok = (en == (14 + 20 + ilen)) && (ipv4_get_dst_ip(f, 14) == RT_TS_IP) && (buf_read_byte(f, 34 as u32) == (3 as u32))
-      && (buf_read_u32_be(f, 42 + 12) == RT_TS_IP) && (buf_read_u16_be(f, 62) == (5353 as u32))
+    icmp_ok = (en == (14 + 20 + ilen)) && (ipv4_get_dst_ip(f, 14) == rt_ts_ip()) && (buf_read_byte(f, 34 as u32) == (3 as u32))
+      && (buf_read_u32_be(f, 42 + 12) == rt_ts_ip()) && (buf_read_u16_be(f, 62) == (5353 as u32))
       && (ipv4_verify_checksum(f, 14) == 1) && (ipv4_verify_checksum(f, 42) == 1) && (icmp_verify_checksum(f, 34, ilen) == 1);
   }
   fails = fails + rt_ts_check(icmp_ok, "ICMP port unreachable from outside: translated back to the station (quoted header too)");
@@ -923,6 +1205,32 @@ fn router_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
     let _ = rt_set(RT_ENABLED, 0 as u32);
     return uart_puts("router: off -- the access point is a local network only (takes effect at the next start)\n");
   }
+  if shell_word_matches(line_buf, a0, a0e, "wired") == 1 {
+    // router wired on [gateway] | off | test <host-ip> <udp-port> <tcp-port>
+    let w0: i64 = a0e + 1;
+    let w1: i64 = shell_find_space(line_buf, w0, line_len);
+    if (w0 < line_len) && (shell_word_matches(line_buf, w0, w1, "on") == 1) {
+      let gw: bool = (w1 + 1 < line_len) && (shell_word_matches(line_buf, w1 + 1, shell_find_space(line_buf, w1 + 1, line_len), "gateway") == 1);
+      return router_wired_on(gw);
+    }
+    if (w0 < line_len) && (shell_word_matches(line_buf, w0, w1, "off") == 1) {
+      if !rt_wired_in() { return uart_puts("router: wired routing is not running\n"); }
+      return router_stop();
+    }
+    if (w0 < line_len) && (shell_word_matches(line_buf, w0, w1, "test") == 1) {
+      let h0: i64 = w1 + 1;
+      let h1: i64 = shell_find_space(line_buf, h0, line_len);
+      let u1: i64 = shell_find_space(line_buf, h1 + 1, line_len);
+      let t1: i64 = shell_find_space(line_buf, u1 + 1, line_len);
+      if (h0 >= line_len) || (h1 + 1 >= line_len) || (u1 + 1 >= line_len) { return uart_puts("usage: router wired test <host-ip> <udp-echo-port> <tcp-echo-port>\n"); }
+      let host: i64 = ip_parse_dotted_quad(line_buf, h0, h1);
+      let up: i64 = shell_parse_decimal(line_buf, h1 + 1, u1);
+      let tp: i64 = shell_parse_decimal(line_buf, u1 + 1, t1);
+      if (host <= 0) || (up < 1) || (up > 65535) || (tp < 1) || (tp > 65535) { return uart_puts("usage: router wired test <host-ip> <udp-echo-port> <tcp-echo-port>\n"); }
+      return rt_test_mode(host as u32, up as u32, tp as u32, false, true);
+    }
+    return uart_puts("usage: router wired on [gateway] | router wired off | router wired test <host-ip> <udp-port> <tcp-port>\n");
+  }
   if shell_word_matches(line_buf, a0, a0e, "test") == 1 {
     // router test <host-ip> <udp-port> <tcp-port> [dhcp]
     let h0: i64 = a0e + 1;
@@ -937,5 +1245,5 @@ fn router_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
     let dh: bool = (t1 + 1 < line_len) && (shell_word_matches(line_buf, t1 + 1, shell_find_space(line_buf, t1 + 1, line_len), "dhcp") == 1);
     return rt_test(host as u32, up as u32, tp as u32, dh);
   }
-  return uart_puts("usage: router [on | off | test <host-ip> <udp-port> <tcp-port> [dhcp]]\n");
+  return uart_puts("usage: router [on | off | test <host-ip> <udp-port> <tcp-port> [dhcp] | wired on [gateway] | wired off | wired test <host-ip> <udp-port> <tcp-port>]\n");
 }
