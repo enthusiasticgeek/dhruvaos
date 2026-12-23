@@ -73,6 +73,8 @@ TESTS = [
     ("qemu_mqtt_qos_test", [], 1.5),       # 2026-12-22: QoS 0/1/2 against a scripted broker: retransmits, PUBREL repeats, lost acks, window
     ("qemu_shared_stress_test", [], 2.5),  # 2026-12-22: `app start bank`: 4 workers + auditor, nested ceiling sections, no lost update / deadlock; racy run caught
     ("qemu_many_tasks_test", [], 1.5),     # 2026-12-22: `app start swarm 48`: slots 16-63 all used, rate-monotonic bands, no misses, 49th refused
+    ("qemu_ipv6_test", [], 1.5),           # 2026-12-23: IPv6: SLAAC/DAD/router, ping6, hostile frames, firewall decisions (selftest)
+
     ("qemu_tasks_test", [], 3.0),          # 2026-12-22: message queues + event flags (ipc selftest), the tutorial's apps, /config/startup
     ("qemu_router_test", [], 0.6),         # 2026-12-22: internet through the board: forwarding + NAT (`router test`), UDP/TCP to the PC
     ("qemu_pagetables_test", [], 1.5),

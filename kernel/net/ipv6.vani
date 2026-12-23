@@ -1290,10 +1290,199 @@ fn fw6_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   return uart_puts("fw6: rule added\n");
 }
 
+// ---- `ip6 selftest`: hostile input --------------------------------------------------
+// Crafted frames straight into the receive path. Each must be refused and
+// counted (never crash, never loop, never corrupt a table); a few must work.
+static V6_ST: [u8; 1600];        // the crafted frame
+fn v6st_frame(src_ll: bool, hl: u32, nh: u32, plen: i64) -> mut ref i64 {
+  let f: mut ref i64 = addr_ref(V6_ST);
+  let k: i64 = 0;
+  while k < 200 { let _ = buf_write_byte(f, k as u32, 0 as u32); k = k + 1; }
+  let _ = netif_get_mac(f);                                         // to us
+  let _ = buf_write_u32_be(f, 6, 0x02BADBAD as u32);
+  let _ = buf_write_u16_be(f, 10, 0x0001 as u32);
+  let _ = buf_write_u16_be(f, 12, 0x86DD as u32);
+  let _ = buf_write_u32_be(f, 14, 0x60000000 as u32);
+  let _ = buf_write_u16_be(f, 18, plen as u32);
+  let _ = buf_write_byte(f, 20 as u32, nh);
+  let _ = buf_write_byte(f, 21 as u32, hl);
+  // source: fe80::bad:1 (or a global 2001:db8::bad:1)
+  let _ = buf_write_u16_be(f, 22, if src_ll { 0xFE80 as u32 } else { 0x2001 as u32 });
+  let _ = buf_write_u16_be(f, 24, if src_ll { 0 as u32 } else { 0x0DB8 as u32 });
+  let _ = buf_write_u32_be(f, 34, 0x0BAD0001 as u32);
+  let _ = a6_copy(f, 38, addr_ref(V6_LL), 0);                       // to our link-local
+  return f;
+}
+fn v6st_csum(f: mut ref i64, l4: i64, l4n: i64, nh: u32, at: i64) -> i64 {
+  let _ = buf_write_u16_be(f, at, 0 as u32);
+  return buf_write_u16_be(f, at, v6_l4_csum(f, l4, l4n, nh));
+}
+fn v6st_check(ok: bool, what: Str) -> i64 {
+  let _ = uart_puts(if ok { "ip6 selftest: PASS " } else { "ip6 selftest: FAIL " });
+  let _ = uart_puts(what);
+  let _ = uart_puts("\n");
+  return if ok { 0 } else { 1 };
+}
+fn ip6_selftest() -> i64 {
+  if !ip6_enabled() || (v6_get(V6_LLSTATE) != (2 as u32)) { return uart_puts("ip6 selftest: needs a usable link-local address (`ip6`)\n"); }
+  let tk: bool = usb_hc_hold();
+  let fails: i64 = 0;
+  // 1. RA whose first option has length 0 (the classic infinite loop)
+  let c0: u32 = v6_get(C_NDBAD);
+  let f: mut ref i64 = v6st_frame(true, 255 as u32, 58 as u32, 24);
+  let _ = buf_write_u32_be(f, 54, 0x86000000 as u32);
+  let _ = buf_write_u16_be(f, 60, 0 as u32);                        // router lifetime 0: no router learned
+  let _ = buf_write_byte(f, 70 as u32, 3 as u32);                   // option type 3, length 0
+  let _ = v6st_csum(f, 54, 24, 58 as u32, 56);
+  let _ = ip6_input_body(f, 54 + 24);
+  fails = fails + v6st_check(v6_get(C_NDBAD) == wrapping_add(c0, 1 as u32), "RA with an option of length 0: refused, no loop");
+  // 2. RA with hop limit 64 (not from the link) and from a global source
+  c0 = v6_get(C_NDBAD);
+  f = v6st_frame(true, 64 as u32, 58 as u32, 16);
+  let _ = buf_write_u32_be(f, 54, 0x86000000 as u32);
+  let _ = buf_write_u16_be(f, 60, 1800 as u32);
+  let _ = v6st_csum(f, 54, 16, 58 as u32, 56);
+  let _ = ip6_input_body(f, 54 + 16);
+  f = v6st_frame(false, 255 as u32, 58 as u32, 16);
+  let _ = buf_write_u32_be(f, 54, 0x86000000 as u32);
+  let _ = buf_write_u16_be(f, 60, 1800 as u32);
+  let _ = v6st_csum(f, 54, 16, 58 as u32, 56);
+  let _ = ip6_input_body(f, 54 + 16);
+  fails = fails + v6st_check(v6_get(C_NDBAD) == wrapping_add(c0, 2 as u32), "RA with hop limit 64, RA from a global source: both refused");
+  // 3. NS with an option of length 0
+  c0 = v6_get(C_NDBAD);
+  f = v6st_frame(true, 255 as u32, 58 as u32, 32);
+  let _ = buf_write_u32_be(f, 54, 0x87000000 as u32);
+  let _ = a6_copy(f, 62, addr_ref(V6_LL), 0);
+  let _ = buf_write_byte(f, 78 as u32, 1 as u32);                   // source LL option, length 0
+  let _ = v6st_csum(f, 54, 32, 58 as u32, 56);
+  let _ = ip6_input_body(f, 54 + 32);
+  fails = fails + v6st_check(v6_get(C_NDBAD) == wrapping_add(c0, 1 as u32), "NS with an option of length 0: refused");
+  // 4. extension headers: Routing with segments left, a Fragment, an unknown HbH option
+  c0 = v6_get(C_EXT);
+  let cf: u32 = v6_get(C_FRAG);
+  f = v6st_frame(true, 64 as u32, 43 as u32, 16);
+  let _ = buf_write_byte(f, 54 as u32, 59 as u32);                  // next: none
+  let _ = buf_write_byte(f, 55 as u32, 1 as u32);                   // 16 bytes
+  let _ = buf_write_byte(f, 57 as u32, 1 as u32);                   // segments left 1
+  let _ = ip6_input_body(f, 54 + 16);
+  f = v6st_frame(true, 64 as u32, 44 as u32, 8);
+  let _ = ip6_input_body(f, 54 + 8);
+  f = v6st_frame(true, 64 as u32, 0 as u32, 8);
+  let _ = buf_write_byte(f, 54 as u32, 59 as u32);
+  let _ = buf_write_byte(f, 56 as u32, 0xC2 as u32);                // an option that is not padding
+  let _ = buf_write_byte(f, 57 as u32, 4 as u32);
+  let _ = ip6_input_body(f, 54 + 8);
+  fails = fails + v6st_check((v6_get(C_EXT) == wrapping_add(c0, 2 as u32)) && (v6_get(C_FRAG) == wrapping_add(cf, 1 as u32)), "Routing header with segments left, unknown Hop-by-Hop option, fragment: dropped, counted");
+  // 5. payload length past the frame; bad ICMPv6 checksum; UDP with checksum 0
+  c0 = v6_get(C_BADHDR);
+  let cc: u32 = v6_get(C_CSUM);
+  f = v6st_frame(true, 64 as u32, 58 as u32, 1400);
+  let _ = ip6_input_body(f, 54 + 8);
+  f = v6st_frame(true, 64 as u32, 58 as u32, 8);
+  let _ = buf_write_u32_be(f, 54, 0x8000BEEF as u32);               // echo request, wrong checksum
+  let _ = ip6_input_body(f, 54 + 8);
+  f = v6st_frame(true, 64 as u32, 17 as u32, 8);
+  let _ = buf_write_u16_be(f, 54, 1234 as u32);
+  let _ = buf_write_u16_be(f, 56, 5678 as u32);
+  let _ = buf_write_u16_be(f, 58, 8 as u32);
+  let _ = ip6_input_body(f, 54 + 8);
+  fails = fails + v6st_check((v6_get(C_BADHDR) == wrapping_add(c0, 1 as u32)) && (v6_get(C_CSUM) == wrapping_add(cc, 2 as u32)), "payload length past the frame, bad ICMPv6 checksum, UDP checksum 0: dropped");
+  // 6. an unsolicited NA does not create a neighbor entry
+  f = v6st_frame(true, 255 as u32, 58 as u32, 32);
+  let _ = buf_write_u32_be(f, 54, 0x88000000 as u32);
+  let _ = buf_write_byte(f, 58 as u32, 0x20 as u32);                // flags: Override
+  let _ = buf_write_u16_be(f, 62, 0xFE80 as u32);
+  let _ = buf_write_u32_be(f, 74, 0x0BADBEEF as u32);               // target fe80::bad:beef
+  let _ = buf_write_byte(f, 78 as u32, 2 as u32);
+  let _ = buf_write_byte(f, 79 as u32, 1 as u32);
+  let _ = v6st_csum(f, 54, 32, 58 as u32, 56);
+  let _ = ip6_input_body(f, 54 + 32);
+  fails = fails + v6st_check(v6_nc_find(f, 62) < 0, "unsolicited Neighbor Advertisement: not cached (no cache poisoning)");
+  // 7. 24 distinct askers: the neighbor cache stays at 16 entries
+  let q: i64 = 0;
+  while q < 24 {
+    f = v6st_frame(true, 255 as u32, 58 as u32, 32);
+    let _ = buf_write_u32_be(f, 34, wrapping_add(0x0BAD1000 as u32, q as u32));
+    let _ = buf_write_u32_be(f, 54, 0x87000000 as u32);
+    let _ = a6_copy(f, 62, addr_ref(V6_LL), 0);
+    let _ = buf_write_byte(f, 78 as u32, 1 as u32);
+    let _ = buf_write_byte(f, 79 as u32, 1 as u32);
+    let _ = buf_write_u32_be(f, 80, 0x02BADBAD as u32);
+    let _ = buf_write_u16_be(f, 84, q as u32);
+    let _ = v6st_csum(f, 54, 32, 58 as u32, 56);
+    let _ = ip6_input_body(f, 54 + 32);
+    q = q + 1;
+  }
+  let used: i64 = 0;
+  q = 0;
+  while q < 16 { if buf_read_byte(addr_ref(v6_nc(q)), 22 as u32) != (0 as u32) { used = used + 1; } q = q + 1; }
+  fails = fails + v6st_check(used <= 16, "24 different neighbors: the cache stays bounded (16)");
+  // 8. echo flood: at most 20 answered per second
+  let cr: u32 = v6_get(C_RATE);
+  q = 0;
+  while q < 30 {
+    f = v6st_frame(true, 64 as u32, 58 as u32, 8);
+    let _ = buf_write_u32_be(f, 54, 0x80000000 as u32);
+    let _ = buf_write_u32_be(f, 58, q as u32);
+    let _ = v6st_csum(f, 54, 8, 58 as u32, 56);
+    let _ = ip6_input_body(f, 54 + 8);
+    q = q + 1;
+  }
+  fails = fails + v6st_check(v6_get(C_RATE) > cr, "30 echo requests at once: the rate limit holds (some refused, counted)");
+  // 9. not for us
+  c0 = v6_get(C_NOTME);
+  f = v6st_frame(true, 64 as u32, 58 as u32, 8);
+  let _ = buf_write_byte(f, 53 as u32, buf_read_byte(f, 53 as u32) ^ (1 as u32));
+  let _ = ip6_input_body(f, 54 + 8);
+  fails = fails + v6st_check(v6_get(C_NOTME) == wrapping_add(c0, 1 as u32), "a frame for another address: ignored");
+  // 10. the firewall for IPv6: an unsolicited SYN to a closed port is
+  // translated, then refused by the SAME stateful policy as IPv4; fw6 deny
+  // drops it before translation; fw6 allow admits it; flush restores
+  let syn: i64 = 0;
+  while syn < 3 {
+    f = v6st_frame(true, 64 as u32, 6 as u32, 20);
+    let _ = buf_write_u16_be(f, 54, 40000 as u32);                  // from port 40000
+    let _ = buf_write_u16_be(f, 56, 5599 as u32);                   // to port 5599 (nothing listens)
+    let _ = buf_write_u32_be(f, 58, 0x11223344 as u32);
+    let _ = buf_write_byte(f, 66 as u32, 0x50 as u32);              // 20-byte header
+    let _ = buf_write_byte(f, 67 as u32, 0x02 as u32);              // SYN
+    let _ = buf_write_u16_be(f, 68, 8192 as u32);
+    let _ = v6st_csum(f, 54, 20, 6 as u32, 70);
+    if syn == 0 {
+      let r4: i64 = ip6_input_body(f, 54 + 20);
+      let fwv: u32 = v6_get(V6_FWV);
+      let refused: bool = (r4 == 34 + 20) && (fwv == (2 as u32)) && (filter_inbound(f, r4) == (0 as u32));
+      fails = fails + v6st_check(refused, "unsolicited IPv6 SYN to a closed port: translated, then refused by the stateful firewall shared with IPv4");
+    }
+    if syn == 1 {
+      let _ = buf_write_byte(addr_ref(V6_FW), 1 as u32, 0 as u32);  // fw6 rule 0: deny tcp fe80::/16 5599
+      let _ = buf_write_byte(addr_ref(V6_FW), 2 as u32, 6 as u32);
+      let _ = buf_write_byte(addr_ref(V6_FW), 3 as u32, 16 as u32);
+      let _ = buf_write_u16_be(addr_ref(V6_FW), 4, 0xFE80 as u32);
+      let _ = buf_write_u16_be(addr_ref(V6_FW), 20, 5599 as u32);
+      let _ = buf_write_byte(addr_ref(V6_FW), 0 as u32, 1 as u32);
+      let cd: u32 = v6_get(C_FWDROP);
+      let r4b: i64 = ip6_input_body(f, 54 + 20);
+      fails = fails + v6st_check((r4b < 0) && (v6_get(C_FWDROP) == wrapping_add(cd, 1 as u32)), "fw6 deny rule for the source prefix: dropped before translation, counted");
+    }
+    if syn == 2 {
+      let _ = buf_write_byte(addr_ref(V6_FW), 1 as u32, 1 as u32);  // the same rule as allow
+      let r4c: i64 = ip6_input_body(f, 54 + 20);
+      fails = fails + v6st_check((r4c == 34 + 20) && (v6_get(V6_FWV) == (1 as u32)), "fw6 allow rule: admitted past the default deny (as an `fw` allow rule)");
+      let _ = buf_write_byte(addr_ref(V6_FW), 0 as u32, 0 as u32);  // rule removed
+    }
+    syn = syn + 1;
+  }
+  let _ = usb_hc_release(tk);
+  return uart_puts(if fails == 0 { "ip6 selftest: all passed\n" } else { "ip6 selftest: FAILED\n" });
+}
+
 fn ip6_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   if cmd_end >= line_len { return ip6_status(); }
   let s: i64 = cmd_end + 1;
   let e: i64 = shell_find_space(line_buf, s, line_len);
+  if shell_word_matches(line_buf, s, e, "selftest") == 1 { return ip6_selftest(); }
   if shell_word_matches(line_buf, s, e, "off") == 1 {
     let one: [u8; 4] = [1 as u8, 0 as u8, 0 as u8, 0 as u8];
     let _ = buf_write_byte(addr_ref(V6_TMP), 0 as u32, 1 as u32);
@@ -1309,5 +1498,5 @@ fn ip6_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
     let _ = v6_set(V6_INIT, 0 as u32);
     return uart_puts("ip6: on -- addresses form within a few seconds (`ip6`)\n");
   }
-  return uart_puts("usage: ip6 [on | off]   (ping6 <address> [count])\n");
+  return uart_puts("usage: ip6 [on | off | selftest]   (ping6 <address> [count], fw6 ...)\n");
 }

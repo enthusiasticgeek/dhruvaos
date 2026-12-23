@@ -201,6 +201,9 @@ itself at boot, and joins again with backoff if the link drops.
 | `wifi ap config <ssid> <passphrase 8-63> [channel 1-11]` | Set up the access point (WPA2-PSK). Stored encrypted. |
 | `wifi ap test [seconds 10-600]` | Run the board as an access point (192.168.4.1, with DHCP) for a limited time, then return to the home network automatically. Never starts at boot. |
 | `wifi ap stop` / `wifi ap` | Stop the access point early / show its state and counters. |
+| `ip6` / `ip6 on\|off` / `ip6 selftest` | IPv6 (on by default): the link-local and SLAAC addresses (RFC 7217 interface IDs), routers, DNS servers from router advertisements, neighbors, counters (translated TCP/UDP, drops by reason). `off`/`on` is kept across reboots. `selftest`: hostile frames and the firewall decisions for IPv6. |
+| `ping6 <ipv6-address> [count]` | Ping over IPv6 (default 3). |
+| `fw6 add <allow\|deny> <any\|icmp6\|tcp\|udp> <prefix/len\|any> <port\|any>` / `fw6 list` / `fw6 flush` | IPv6 address rules (8, RAM). Port rules with source `any` in `fw` already cover IPv6 peers; with no rule, the stateful policy shared with IPv4 decides. Neighbor Discovery is never filtered. |
 | `router on` / `router off` | Share the wired uplink (Ethernet port) with the access point's stations: IPv4 forwarding + NAT, from the next `wifi ap test` (RAM setting, default off). |
 | `router wired on [gateway]` / `router wired off` / `router wired test <host> <udp-port> <tcp-port>` | Sides swapped: devices on the Ethernet port (192.168.5.0/24; DHCP .10-.13, ARP and ping on 192.168.5.1) reach the network through the board's WiFi, NAT as above. No default gateway is offered unless `gateway` is given, so a PC plugged in keeps its own default route. Needs the board on WiFi and `net prefer wifi`. `test`: a simulated wired station (QEMU). |
 | `router` | Router state, the Ethernet port's link (cable in? speed, MAC), counters and live connections. |
