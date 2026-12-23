@@ -166,48 +166,73 @@ fn dhcp_build_renew_request(buf: mut ref i64, dhcp_offset: i64, mac: mut ref i64
   return dhcp_append_hostname(buf, dhcp_offset, msg_len);
 }
 
+// 2026-12-23: the readers below take the field straight from the frame.
+// They used to copy the message into a [u8; 1024] local through a helper
+// that returned another [u8; 1024] by value -- about 12 KB of stack per
+// option lookup in the compiled code (vanic's stack model counted ~4 KB),
+// which overflowed the wired router task on the board. Same bounds as
+// vani-netstack 0.8.1's scanners: never past dhcp_offset + 1024.
+fn dhcp_end(dhcp_offset: i64, dhcp_len: i64) -> i64 {
+  let cap: i64 = if (dhcp_offset + dhcp_len) > 1024 { 1024 - dhcp_offset } else { dhcp_len };
+  return dhcp_offset + (if cap < 0 { 0 } else { cap });
+}
 fn dhcp_get_op(buf: mut ref i64, dhcp_offset: i64) -> u32 {
-  let local: [u8; 1024] = dhcp_copy_msg_to_local(buf, dhcp_offset, 1);
-  return netstack_dhcp_get_op(ref local, dhcp_offset);
+  return buf_read_byte(buf, dhcp_offset as u32);
 }
 
 fn dhcp_get_xid(buf: mut ref i64, dhcp_offset: i64) -> u32 {
-  let local: [u8; 1024] = dhcp_copy_msg_to_local(buf, dhcp_offset, 8);
-  return netstack_dhcp_get_xid(ref local, dhcp_offset);
+  return buf_read_u32_be(buf, dhcp_offset + 4);
 }
 
 fn dhcp_get_yiaddr(buf: mut ref i64, dhcp_offset: i64) -> u32 {
-  let local: [u8; 1024] = dhcp_copy_msg_to_local(buf, dhcp_offset, 20);
-  return netstack_dhcp_get_yiaddr(ref local, dhcp_offset);
+  return buf_read_u32_be(buf, dhcp_offset + 16);
 }
 
 fn dhcp_get_ciaddr(buf: mut ref i64, dhcp_offset: i64) -> u32 {
-  let local: [u8; 1024] = dhcp_copy_msg_to_local(buf, dhcp_offset, 16);
-  return netstack_dhcp_get_ciaddr(ref local, dhcp_offset);
+  return buf_read_u32_be(buf, dhcp_offset + 12);
 }
 
 fn dhcp_verify_magic_cookie(buf: mut ref i64, dhcp_offset: i64) -> i64 {
-  let local: [u8; 1024] = dhcp_copy_msg_to_local(buf, dhcp_offset, 240);
-  return netstack_dhcp_verify_magic_cookie(ref local, dhcp_offset);
+  return if buf_read_u32_be(buf, dhcp_offset + 236) == (0x63825363 as u32) { 1 } else { 0 };
 }
 
-// dhcp_len comes from a real, untrusted-until-validated peer's own
-// UDP length field (dhcp_client_poll already rejects dhcp_len < 240
-// before calling here, but does NOT cap it against this [u8;1024]
-// local's own 1024-dhcp_offset headroom) -- clamp defensively so a
-// malformed/hostile oversized length can't overrun dhcp_copy_msg_to_
-// local's own copy loop the way the real (legitimate, just larger-
-// than-512) OFFER that motivated this whole fix originally did.
+// the data offset of option want_code (at least min_len bytes, all inside
+// the message), or -1. At most 64 options; every length is checked
+// against the end before it is trusted as a skip distance.
+fn dhcp_option_at(buf: mut ref i64, dhcp_offset: i64, dhcp_len: i64, want_code: u32, min_len: i64) -> i64 {
+  let end: i64 = dhcp_end(dhcp_offset, dhcp_len);
+  let pos: i64 = dhcp_offset + 240;
+  let iter: i64 = 0;
+  while (pos < end) && (iter < 64) {
+    let code: u32 = buf_read_byte(buf, pos as u32);
+    if code == (255 as u32) { return 0 - 1; }
+    if code == (0 as u32) { pos = pos + 1; }
+    else {
+      if (pos + 1) >= end { return 0 - 1; }
+      let ol: i64 = buf_read_byte(buf, (pos + 1) as u32) as i64;
+      if code == want_code {
+        if (ol < min_len) || ((pos + 2 + ol) > end) { return 0 - 1; }
+        return pos + 2;
+      }
+      pos = pos + 2 + ol;
+    }
+    iter = iter + 1;
+  }
+  return 0 - 1;
+}
+
+// dhcp_len comes from a peer's UDP length field: bounded by dhcp_end
 fn dhcp_find_option_byte(buf: mut ref i64, dhcp_offset: i64, dhcp_len: i64, want_code: u32) -> i64 {
-  let capped_len: i64 = if (dhcp_offset + dhcp_len) > 1024 { 1024 - dhcp_offset } else { dhcp_len };
-  let local: [u8; 1024] = dhcp_copy_msg_to_local(buf, dhcp_offset, capped_len);
-  return netstack_dhcp_find_option_byte(ref local, dhcp_offset, capped_len, want_code);
+  let at: i64 = dhcp_option_at(buf, dhcp_offset, dhcp_len, want_code, 1);
+  return if at < 0 { 0 - 1 } else { buf_read_byte(buf, at as u32) as i64 };
 }
 
+// 0 when absent (as before); a 4-byte option exactly
 fn dhcp_find_option_u32(buf: mut ref i64, dhcp_offset: i64, dhcp_len: i64, want_code: u32) -> u32 {
-  let capped_len: i64 = if (dhcp_offset + dhcp_len) > 1024 { 1024 - dhcp_offset } else { dhcp_len };
-  let local: [u8; 1024] = dhcp_copy_msg_to_local(buf, dhcp_offset, capped_len);
-  return netstack_dhcp_find_option_u32(ref local, dhcp_offset, capped_len, want_code);
+  let at: i64 = dhcp_option_at(buf, dhcp_offset, dhcp_len, want_code, 4);
+  if at < 0 { return 0 as u32; }
+  if buf_read_byte(buf, (at - 1) as u32) != (4 as u32) { return 0 as u32; }
+  return buf_read_u32_be(buf, at);
 }
 
 fn dhcp_broadcast_mac(out_mac: mut ref i64) -> i64 {
