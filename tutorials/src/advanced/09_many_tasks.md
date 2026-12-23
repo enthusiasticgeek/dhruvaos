@@ -226,7 +226,39 @@ $ app start bank
 app: no free task slot        # all 64 slots in use: refused, nothing breaks
 ```
 
-BOARD_RESULTS_PLACEHOLDER
+### Measured on the real Pi 1B (2026-12-23, 48 tasks, about 65 s)
+
+```text
+band 1 (priority 1, every 5 ms, 50 us work): 12 tasks, releases 157284 (fewest per task 13107),
+       deadline misses 0, worst wake-up late 1966 us, worst response 2017 us
+band 2 (priority 2, every 20 ms, 200 us work): 12 tasks, releases 39324 (fewest per task 3277),
+       deadline misses 0, worst wake-up late 6257 us, worst response 6458 us
+band 3 (priority 3, every 100 ms, 500 us work): 24 tasks, releases 15744 (fewest per task 656),
+       deadline misses 0, worst wake-up late 33879 us, worst response 55909 us
+hrtimer: precise wake-ups 164970, sleeps at tick resolution (all 16 slots busy) 47414
+IRQ handler worst us: ... whole 24     masked worst us: crit section 10
+```
+
+How to read it against the rules above:
+
+- **No deadline was missed in any band**, and every task ran its full share
+  of releases (13,107 x 5 ms = 65 s): nothing starved, including the 24
+  lowest-priority tasks.
+- **Band 1's worst response, 2.0 ms, is well inside its 5 ms period.** Most of
+  it is the tick fallback: 47,414 sleeps found all 16 precise slots taken
+  and woke on the 1 ms tick (up to ~2 ms after the release); the rest is
+  the 12 band-1 jobs of 50 us released at the same instant.
+- **Band 3 is late by tens of milliseconds and still meets its 100 ms
+  deadline**: it waits for all of band 1 and band 2, for its own 23 siblings
+  (12 ms of work released together) and for the system services that share
+  priority 3 -- exactly what the response-time reasoning predicts.
+- **The kernel itself stays out of the way:** the longest interrupt handler
+  took 24 us and interrupts were never masked for more than 10 us.
+
+QEMU runs the same test (`test/qemu_many_tasks_test.py`) for the functional
+checks -- 48 tasks created, none starved, the 49th refused, nothing faults --
+but only reports its timing: under emulation one interrupt can take over a
+millisecond of wall time. Deadlines are judged on the board.
 
 ## Pitfalls
 

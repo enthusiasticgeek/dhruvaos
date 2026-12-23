@@ -373,6 +373,10 @@ task 17 critical sections: 3176, longest 521 us, waits attempted inside / unmatc
 ...
 ```
 
+On the real board (2026-12-23, 40 s): 177,683 transfers, 222 audits with the
+total exactly 8000 every time, no receipt missing or duplicated, no stalled
+window, and the longest critical section 84 microseconds.
+
 Read it as a checklist:
 
 | Number | Means | Must be |
