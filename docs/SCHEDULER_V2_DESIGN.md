@@ -243,6 +243,10 @@ kernel) for stack isolation.
 
 ### P6: more than 16 tasks
 
+> **Status: done.** 64 slots since 2026-12-06/07 (O(1) ready-queue bitmaps,
+> `core/sched_rq.vani`; per-task L1 tables + ASIDs, `arch/armv6/pagetables.vani`).
+> The design below is kept as the record of why.
+
 Two independent limits have to go:
 1. **Table sizes.** Every per-task assembly table becomes sized from one
    `.equ MAX_TASKS`. Hard-coded `#16` loop bounds get audited. Target 64.

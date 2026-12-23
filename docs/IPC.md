@@ -72,6 +72,6 @@ queues and kept only for its boot self-test.
 |---|---|
 | hand work items / samples from one task to another | a message queue |
 | "something happened" (a button, data ready, stop) to one or more tasks | event flags |
-| shared data that several tasks read and update | a mutex (priority ceiling) around it -- keep the held time short |
+| shared data that several tasks read and update | a critical section: `cs_enter(highest sharer's priority)` ... `cs_exit()` (priority ceiling, core/msgq.vani) -- no wait inside (enforced: refused and counted), keep it short; worked example `app start bank`, tutorial advanced/10_shared_data.md |
 | a large buffer (audio, a file) | a queue of small descriptors (offset, length) pointing into a static buffer; never copy kilobytes through a queue |
 | another board, a PC, a phone | MQTT, or the custom-protocol template (`protodemo`) |

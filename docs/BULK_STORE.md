@@ -12,6 +12,38 @@ It lives in its own partition on the same card and is reached as
     bulk verify big.mp4
     bulk rm big.mp4
 
+## Who formats it -- and is it ext4, NTFS or FAT32?
+
+**None of those. The bulk store has its own format, made by DhruvaOS, and
+the board formats it -- you never run `mkfs` or a PC format tool on it.**
+
+| Step | Who | How |
+|---|---|---|
+| Create the partition | you, once, on the PC | `flash_sd_card.sh` does it while flashing (MBR type `0xDA`, "non-file-system data", the rest of the card after the 256 MB boot partition). A card flashed before 2026-12-21: `sudo tools/sd_add_bulk_partition.sh /dev/sdX` once. |
+| Format it | the board, once | `bulk format` (milliseconds, any size) |
+| Put files in / get them out | you | `scp -O file root@board:/bulk/file` and back; `bulk ls`, `bulk rm` |
+
+- **It is not DharaFS either.** DharaFS (the crash-safe log for small files)
+  only holds the bulk store's *catalog*; the large data sits in the `0xDA`
+  partition in DhruvaOS's bulk format (superblock `DBKS`, 32 KB write-once
+  units with a CRC per block).
+- **Do not format it on a PC.** Windows and macOS do not recognise a `0xDA`
+  partition and may offer to "format the disk" when the card is inserted:
+  **cancel**. Formatting it as FAT32/exFAT/NTFS/ext4 writes a foreign file
+  system there; the board then reports `bulk: not formatted` and `bulk
+  format` replaces it again (anything stored is lost either way).
+- **A PC cannot open it.** Move files with `scp` through the board.
+- **The FAT32 partition on the card is the boot partition** (firmware and
+  boot files), written by `flash_sd_card.sh`. It is not the bulk store and
+  not for your data.
+
+Why its own format instead of FAT32 or ext4: FAT32 updates its allocation
+table in place (a power cut can corrupt it) and stops at 4 GB per file;
+ext4 and NTFS need large drivers, journals and `fsck`. The bulk store keeps
+DhruvaOS's guarantees -- a power cut leaves the old or the new file, never
+a damaged one; no repair step at boot; every read checked by CRC; each call
+does a bounded amount of work, so it never makes a real-time task late.
+
 ## Where it lives
 
 The card's partition table (MBR, block 0) gets a second partition of type

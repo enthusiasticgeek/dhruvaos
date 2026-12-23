@@ -22,6 +22,16 @@ can be as large as the partition. See
 DharaFS itself (configuration, keys, logs, small data) keeps up to 20 KB
 per file, about 1.5 MB per stream in practice, and about 3.3 MB in total.
 
+### Do I format the bulk store as FAT32, exFAT, NTFS or ext4?
+
+No. It has its own format (DhruvaOS's bulk store, not DharaFS and not any
+PC file system). `flash_sd_card.sh` creates its partition (MBR type
+`0xDA`); on the board, `bulk format` formats it once. Never format it on a
+PC -- if Windows or macOS offers to format the card when you plug it in,
+cancel. A PC cannot open it; copy files with `scp` through the board. The
+card's FAT32 partition is only the boot partition.
+[Who formats it](intermediate/03b_bulk.md#who-formats-it----and-is-it-ext4-ntfs-or-fat32)
+
 ### Is the bulk store encrypted?
 
 No. It checks integrity (a CRC per block, a SHA-256 per file), but the data

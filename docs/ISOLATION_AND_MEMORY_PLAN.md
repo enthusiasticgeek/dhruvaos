@@ -162,7 +162,9 @@ with a configured budget:
   every task's worst case at build time.
 - With more than 15 tasks, the domain-per-task scheme runs out of DACR
   domains. This is the PORTABILITY_AUDIT step 3 change: per-task page
-  tables with ASIDs, with domains reused for device groups.
+  tables with ASIDs, with domains reused for device groups. **Done
+  2026-12-07** (`arch/armv6/pagetables.vani`): all 64 slots isolated;
+  reusing domains for device groups is still open.
 
 ### 3.4 DMA memory
 

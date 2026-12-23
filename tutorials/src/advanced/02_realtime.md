@@ -5,9 +5,12 @@ ready task runs, and how long it waits is bounded and measured.
 
 ## Priorities
 
-Four levels, 0 the highest. The scheduler picks the highest-priority ready
-task in constant time (O(1)), whatever the number of tasks; equal
-priorities share the CPU round-robin.
+Four levels, 0 the highest (4 is the idle task's band). Applications use
+1, 2 and 3; 0 is the kernel's own (`task_spawn_usr` refuses it). The
+scheduler picks the highest-priority ready task in constant time (O(1)),
+whatever the number of tasks -- up to 64; equal priorities share the CPU
+round-robin with a 10 ms quantum. New to these ideas? Start with
+[what makes it a real-time OS](../beginner/07_rtos_basics.md).
 
 ```text
 $ tasks

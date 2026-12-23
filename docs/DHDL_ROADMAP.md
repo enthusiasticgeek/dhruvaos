@@ -264,7 +264,7 @@ every registered `describe` fn is `fn() -> i64` printing directly via `uart_puts
 variant — meaning a `/dev` read could only ever behave like a triggered print, never a capturable byte
 stream. Fixed via a generic capture mechanism instead of threading a buffer through all 10 already-shipped
 describe fns: every print primitive in this file (`uart_puts`, `uart_put_hex32`, `uart_put_i64`, `dharafs_
-print_data`) bottoms out at exactly one function, `uart_putc`. New `kernel/drivers/uart/uart_capture_state.vani` + a check at
+print_data`) bottoms out at exactly one function, `uart_putc`. New `kernel/core/state/uart_capture_state.vani` + a check at
 the top of `uart_putc` means that when capture mode is active, a byte is appended to a caller-registered
 buffer instead of touching real hardware — zero changes needed to any describe fn, or to `dhdl_call_by_id`
 itself. New `dhdl_call_by_id_captured(id, out_buf, cap) -> i64` wraps `uart_capture_begin`/`dhdl_call_by_id`/
@@ -319,7 +319,7 @@ rejection (never reaches real DharaFS), and `ls /dev/<name>`/`ls /dev/bogus` sin
   N once Phase 1-3's real subsystem count is known.
 - ~~Whether `describe` fns print directly or return structured data a caller formats~~ — **RESOLVED
   2026-10-02**: neither. `describe` fns still print directly (no signature change, no touching 10
-  already-shipped functions); a generic `uart_putc`-level capture mechanism (`kernel/drivers/uart/uart_capture_state.vani`,
+  already-shipped functions); a generic `uart_putc`-level capture mechanism (`kernel/core/state/uart_capture_state.vani`,
   `dhdl_call_by_id_captured`) intercepts that output into a caller buffer instead, giving `/dev` reads real
   byte-buffer semantics without forcing a describe-fn-signature change. Any future non-shell consumer (an
   SSH real command loop, etc.) can reuse the exact same `dhdl_call_by_id_captured` this gave `/dev` — this

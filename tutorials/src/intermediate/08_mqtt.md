@@ -271,6 +271,85 @@ The automated version of all of this (plain, TLS, mTLS, post-quantum, both
 refusals, subscribe in both directions) is `test/qemu_mqtt_test.py`; it
 runs against a real Mosquitto with a throwaway CA.
 
+## 8. Quality of service: QoS 0, 1 and 2, every message accounted for
+
+MQTT offers three delivery guarantees. The board does all three, and it
+never reports a message as delivered unless the protocol proved it.
+
+| QoS | Handshake | Guarantee | Board reports |
+|---|---|---|---|
+| 0 | PUBLISH | at most once -- no acknowledgement exists | "sent (QoS 0: ... no acknowledgement exists by design)" |
+| 1 | PUBLISH -> PUBACK | at least once -- may arrive twice | "acknowledged by the broker (QoS 1)" only after the PUBACK with *this* packet id |
+| 2 | PUBLISH -> PUBREC -> PUBREL -> PUBCOMP | exactly once | "delivered exactly once: PUBREC, PUBREL, PUBCOMP (QoS 2)" only after the PUBCOMP |
+
+Pick the QoS word after the mode (default `q1`):
+
+```text
+$ mqtt pub 192.168.1.73 plain q2 sensors/door open
+mqtt: published 4 bytes, delivered exactly once: PUBREC, PUBREL, PUBCOMP (QoS 2)
+$ mqtt sub 192.168.1.73 plain q2 sensors/# 60
+mqtt: subscribed (granted QoS 2), waiting for messages
+mqtt: sensors/door open
+...
+mqtt: 5 message(s) received (q0 0, q1 0, q2 5; duplicates suppressed 0; QoS 2 awaiting PUBREL 0)
+```
+
+A message is delivered at the **lower** of the publisher's and the
+subscriber's QoS: publish at q2 to a q0 subscription and it arrives at q0.
+The SUBACK says what the broker granted ("lower than asked" if less).
+
+**When an acknowledgement does not come** (broker overloaded, network
+dropped) within 10 s per step, the board says so and the command fails:
+
+```text
+mqtt: no PUBACK from the broker -- the message is UNCONFIRMED (QoS 1)
+mqtt: the QoS 2 handshake did not complete (no PUBREC or PUBCOMP) -- the message is UNCONFIRMED
+```
+
+"Unconfirmed" means exactly that: the broker may or may not have it. Your
+script should retry or alert, never assume.
+
+**Receiving QoS 2 exactly once.** A broker that does not get the board's
+PUBREC sends the PUBLISH again (with the DUP flag). The board remembers the
+packet id of every QoS 2 message until the broker's PUBREL releases it, so
+a repeat is acknowledged again but not delivered twice ("duplicates
+suppressed"). It holds up to 32 such ids -- more than Mosquitto's default
+of 20 messages in flight; a broker that leaves more than 32 unreleased is
+misbehaving and the board closes the connection.
+
+### Counting everything: `mqtt burst` and `mqtt stats`
+
+`mqtt burst` publishes numbered messages (`seq=1/20` ... `seq=20/20`) on one
+connection and reports how many were confirmed:
+
+```text
+$ mqtt burst 192.168.1.73 plain q2 test/burst 20
+mqtt: burst QoS 2: 20 of 20 sent, 20 confirmed (PUBCOMP), 0 unconfirmed, in 412 ms
+```
+
+On the PC, count what arrived -- each sequence number exactly once:
+
+```sh
+mosquitto_sub -h 127.0.0.1 -t test/burst -q 2 -C 20 | sort -t= -k2 -n | uniq -c
+```
+
+`mqtt stats` keeps the totals since boot, so nothing goes missing silently:
+
+```text
+$ mqtt stats
+mqtt stats (since boot):
+  published: q0 20 sent (no acknowledgement by design) | q1 21 sent, 21 PUBACK | q2 21 sent, 21 PUBREC, 21 PUBCOMP | unconfirmed 0
+  received:  q0 5 | q1 3 (DUP flag 0) | q2 10 (duplicates suppressed 0, PUBREL answered 10) | malformed 0
+```
+
+What to check: every q1 `sent` has its `PUBACK`, every q2 `sent` its
+`PUBREC` and `PUBCOMP`; `unconfirmed` and `malformed` are 0 on a healthy
+network. Two tests hold the board to this: `test/qemu_mqtt_test.py`
+(Mosquitto: bursts at each QoS, every sequence number exactly once) and
+`test/qemu_mqtt_qos_test.py` (a scripted broker that retransmits, repeats
+PUBREL, reuses ids, withholds acknowledgements and sends malformed packets,
+checking every byte the board sends back).
+
 ## Limits and caveats
 
 - **Key exchange:** X25519MLKEM768 preferred, X25519 as the fallback. Cipher:
@@ -281,8 +360,10 @@ runs against a real Mosquitto with a throwaway CA.
   it can make a broker your boards trust.
 - **Changing the CA:** run `mqtt ca <new key>` on every board, and issue the
   boards new certificates (step 3c) for mTLS.
-- **QoS 1** for publish and subscribe; messages up to about 400 bytes; one
-  topic filter per subscription (`+` and `#` work, the broker expands them).
+- **QoS 0, 1 and 2** for publish and subscribe (section 8); messages up to
+  400 bytes; one topic filter per subscription (`+` and `#` work, the broker
+  expands them). Clean session only: nothing in flight survives a
+  reconnect, so an unconfirmed message must be sent again by you.
 - **It takes the network for its run**, like a kernel upload. So `mqtt` runs
   from the console or `/config/startup`, not inside an SSH session.
 - **The handshake takes about 3 seconds** on a Pi 1 (the post-quantum key

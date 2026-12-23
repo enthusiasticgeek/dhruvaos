@@ -8,10 +8,12 @@
 
 - [First boot in QEMU (no hardware)](beginner/01_first_boot_qemu.md)
 - [The real board: card, serial cable, first login](beginner/02_real_board.md)
+- [How files survive a power cut: file systems from zero](beginner/03b_how_files_survive.md)
 - [Files: write, read, rename, delete](beginner/03_files.md)
 - [Users and permissions](beginner/04_users_permissions.md)
 - [WiFi, network and time](beginner/05_wifi_network_time.md)
 - [Rebooting and powering off safely](beginner/06_power.md)
+- [What makes it a real-time OS: tasks, priorities, preemption, locks](beginner/07_rtos_basics.md)
 
 # Intermediate
 
@@ -37,6 +39,8 @@
 - [Your own commands and protocols](advanced/06_commands_protocols.md)
 - [Your own tasks: from source to a running RTOS task](advanced/07_tasks.md)
 - [Message queues and event flags: tasks working together](advanced/08_message_queues.md)
+- [Many tasks: 32, 48 and more, while keeping deadlines](advanced/09_many_tasks.md)
+- [Shared data under stress: critical sections without deadlock](advanced/10_shared_data.md)
 
 ---
 

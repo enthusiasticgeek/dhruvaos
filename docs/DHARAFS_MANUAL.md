@@ -401,8 +401,10 @@ sector_for`/`_offset_for`/`_read_counter`/`_read_tag`/`_write_entry`
   includes a critical note on SD partition layout, since this
   filesystem writes raw blocks 1-2048 (~1MB) from the very front of
   the device with zero partition-table awareness.
-- `test/host_harness/README.md` — the host-side ASAN/UBSAN test
-  driver for this filesystem's own logic.
+- the standalone DharaFS repo (`~/source/dharafs`) — its vani host test
+  suites (round trip, hardening, fsqueue, tier 2, tier 3) exercise this
+  filesystem's own logic off the board (the C `test/host_harness/` that
+  used to do this was removed 2026-12-01).
 - `docs/DHARAFS_PORTABILITY.md` — scoping analysis for extracting this
   filesystem as a standalone kosh package other kernels could depend
   on, independent of DhruvaOS's own scheduler/allocator/hardware.

@@ -161,11 +161,13 @@ the running kernel can always be replaced over UART or the network.
 | `net dns auto\|<ip> [<ip>]` | DNS servers: from DHCP (`auto`, default) or the ones given (the second is tried when the first does not answer). Kept across reboots. |
 | `hostname [name]` | The board's name (default `dhruvaos`; letters, digits, `-`): sent to the router with DHCP so it lists the board by name. Kept across reboots. |
 | `netlog` | The network log: every change of the connection (network used, address, router, DNS, wired link, internet reachable or local network only, kernel trial boots). The last 16 lines; all of them in `/logs/netlog-*.log` (rotating, 4 KB x 4). |
-| `mqtt pub <broker-ip>[:port] plain\|tls\|mtls <topic> <message>` | Publish (QoS 1) to an MQTT broker: plain TCP (1883), TLS 1.3 with the broker's certificate checked against the trusted CA, or mutual TLS with the board's certificate (8883). Console only (takes the network). |
-| `mqtt sub <broker-ip>[:port] plain\|tls\|mtls <topic> [seconds]` | Subscribe and print each message (`mqtt: <topic> <payload>`) for the given time (default 30 s). |
+| `mqtt pub <broker-ip>[:port] plain\|tls\|mtls [q0\|q1\|q2] <topic> <message>` | Publish to an MQTT broker at QoS 0, 1 (default) or 2: plain TCP (1883), TLS 1.3 with the broker's certificate checked against the trusted CA, or mutual TLS with the board's certificate (8883). Reports "acknowledged" (q1) / "delivered exactly once" (q2) only after the PUBACK / PUBCOMP, else UNCONFIRMED. Console only (takes the network). |
+| `mqtt sub <broker-ip>[:port] plain\|tls\|mtls [q0\|q1\|q2] <topic> [seconds]` | Subscribe and print each message (`mqtt: <topic> <payload>`) for the given time (default 30 s); QoS 2 delivered exactly once (retransmissions suppressed). Ends with the count per QoS. |
+| `mqtt burst <broker-ip>[:port] plain\|tls\|mtls [q0\|q1\|q2] <topic> <count>` | Publish `count` numbered messages (`seq=<i>/<count>`) on one connection; reports sent / confirmed / unconfirmed. |
+| `mqtt stats` | MQTT counters since boot: sent, PUBACK, PUBREC, PUBCOMP, unconfirmed; received per QoS, duplicates suppressed, malformed. |
 | `mqtt ca <64-hex>` | The CA public key a TLS broker's certificate must be signed by (`test/tls_pki.py ca-pubkey`). Kept. |
-| `ipc` / `ipc selftest` | Message queues and event groups in use (depth, receiver, sent/received, full, timeouts); the self-test runs a producer task against the shell. |
-| `app` / `app start templog [s]` / `app start jitter` / `app start pipeline` / `app start workers` / `app bootcount` | The example applications of the tutorial "Your own tasks" (not in product builds). |
+| `ipc` / `ipc selftest` | Message queues and event groups in use (depth, receiver, sent/received, full, timeouts), and per task its critical sections (`cs_enter`/`cs_exit`): count, longest, waits attempted inside. The self-test runs a producer task against the shell, checks the critical-section rule (no wait inside) and that `task_spawn_usr` refuses priorities 0, 4 and 255. |
+| `app` / `app start templog [s]` / `app start jitter` / `app start pipeline` / `app start workers` / `app start bank [racy]` / `app start swarm [3..48]` / `app bootcount` | The example applications of the tutorials "Your own tasks", "Shared data under stress" (bank: 4 workers + auditor, critical sections) and "Many tasks" (swarm: up to 48 periodic tasks, rate-monotonic). Not in product builds. |
 | `netstat` | ARP cache and TCP connections. |
 | `ping <a.b.c.d>` | ICMP echo. |
 | `nslookup <hostname> [server_ip]` | DNS lookup. |
@@ -242,6 +244,7 @@ purpose.
 
 | Command | What it does |
 |---|---|
+| `rxdiag` | UART receive diagnosis after a stalled `kernelupload stream`: time since the last received byte, overrun count. |
 | `fault alloc\|write\|irqburst\|netdrop\|stuck\|stuckceiling\|stuckmutex <n>` | Inject a fault. `alloc` halts the system on purpose. |
 | `fault contain [on\|off]` / `fault spawn <n>` / `fault conline <1-16>` | Fault containment and console stress tests. |
 | `sdcheck <block> [reads]` | Repeated reads of one SD block (root). |
