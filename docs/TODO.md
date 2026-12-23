@@ -88,6 +88,37 @@ network, SSH / TLS / MQTT / NTP.
         MAC ports, same channel) -- unproven on this chip; a second USB
         WiFi dongle (the driver is single-instance today)
 
+- [x] Early-boot SENTINEL "corrupted resume state, resume_pc=8, ctxsw=0"
+      (2026-12-22, seen once in QEMU, the 12-18 board one likely the same):
+      the FIQ-from-SVC deferral (11-28 fix) was gated on
+      context_switch_count != 0, which stays 0 after the handoff until the
+      first switch -- a tick on the SWI vector in that window took the old
+      clobbering path. New `multitasking_started` flag (set masked, last
+      thing before the first task); the FIQ deferral, the SWI privileged
+      guard, the SWI return-mode check and the resume-mode check use it;
+      fs_lock owner re-check, sd_lock_assert, task_can_sleep and the WiFi
+      firmware storage gate use sched_started() (same gap).
+- [x] task_spawn_usr took any priority (2026-12-22): 255 = free-slot marker
+      (installed task looking free), 5..31 below idle (never runs), 0 the
+      kernel's band. Now 1..3 (0 only at boot); ipc selftest checks it.
+- [x] hrtimer: `precise wake-ups` counter was never incremented; slot
+      exhaustion (16 precise slots) now counted (`app` swarm status).
+- [x] Parsers trusting caller lengths (2026-12-22 audit after the MQTT
+      bug): vani-netstack 0.8.1 (DNS end, DHCP option finders), vani-
+      ieee80211 0.2.1 (ie_find past 256), tlsc cert tail read before its
+      length check. Each package got a hostile-input self-test.
+- [x] Critical sections for applications: cs_enter/cs_exit (IPCP) with the
+      no-wait rule enforced and counted (`ipc`); `app start bank [racy]`
+      stress + qemu_shared_stress_test. MQTT QoS 0/1/2 with accounting
+      (`mqtt stats`, `mqtt burst`) + scripted-broker qemu_mqtt_qos_test.
+      `app start swarm 48` + qemu_many_tasks_test (all 64 slots).
+- [x] Suite-wide fault scan (run_qemu_suite: any FATAL/SENTINEL/panic/
+      alignment fault fails the test) -- the shared FAULTS list missed vani
+      panics; ALIGN_CHECK=1 build option (SCTLR.A: QEMU faults unaligned
+      accesses); tools/doc_staleness_check.py (links, paths, commands).
+- [ ] Run the QEMU suite on an ALIGN_CHECK=1 build and fix what faults.
+- [ ] clientfuzz: a fuzzer holding a real CA key, so the post-signature TLS
+      client parsing (key extraction, CertificateVerify, Finished) is fuzzed.
 - [x] A hostile MQTT broker could crash the board's `mqtt` client (2026-12-22,
       found by the new test/qemu_clientfuzz_test.py): a PUBLISH with QoS 1
       and topic length 0xFFFF read index 65540 of the 512-byte packet

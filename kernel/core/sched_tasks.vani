@@ -15,7 +15,8 @@ const TASK_FIRST_DYNAMIC: u32 = 6;
 // once tasks run, from task mode, with interrupts enabled -- not at boot,
 // in an exception handler or inside a masked/critical section.
 fn task_can_sleep() -> bool {
-  if mmio_read_u32(context_switch_count) == (0 as u32) { return false; }
+  if !sched_started() { return false; }
+  if cs_inside() { let _ = cs_violation(); return false; }   // 2026-12-22: never wait inside a critical section (msgq.vani)
   return cpu_in_task_mode() && !cpu_irqs_masked();
 }
 const TASK_SLOT_FREE: u32 = 255;
@@ -97,6 +98,13 @@ fn task_spawn_usr_impl(entry_fn: fn() -> i64, kbytes: u32, ubytes: u32, priority
   // user stack at region +0x81000 must stay below the pageable window at
   // +0xE0000 (core/pmem.vani): at most 0x5F000
   if (kbytes < (1024 as u32)) || (kbytes > (0x7F000 as u32)) || (ubytes < (1024 as u32)) || (ubytes > (0x5F000 as u32)) { return 0xFFFFFFFF as u32; }
+  // 2026-12-22: the priority used to go into the task table unchecked (this
+  // is a supervisor call any task with spawn rights reaches): 255 is the
+  // free-slot marker (an installed task that looks free), 5..31 queue below
+  // the always-ready idle task (never runs), and 0 is the kernel's own band
+  // (health / watchdog feeding). Tasks: 1..3. Priority 0 only at boot, for
+  // the kernel's own tasks (task_health).
+  if (priority > (3 as u32)) || ((priority == (0 as u32)) && sched_started()) { return 0xFFFFFFFF as u32; }
   let tok: u32 = dhruva_crit_enter();
   let slot: u32 = st_free_slot();
   if slot >= TASK_SLOTS_U {
@@ -206,5 +214,8 @@ fn start_multitasking(sp_a: mut ref i64, sp_b: mut ref i64, sp_c: mut ref i64, s
   let _ = rq_rebuild_all();
   let _ = mmio_write_u32(current_task, 0 as u32);
   let _ = con_line_enable();   // 2026-12-10: per-task console line buffers (core/console.vani)
+  // 2026-12-22: last, still masked: from the first task's first instruction
+  // the FIQ/SWI gates treat SVC as "inside an exception" (sched_state.vani)
+  let _ = mmio_write_u32(multitasking_started, 1 as u32);
   return sched_enter_first_task(sps[0]);
 }

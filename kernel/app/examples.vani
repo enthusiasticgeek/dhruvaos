@@ -14,6 +14,13 @@
 //                             moving-average filter -> a reporter
 //   app start workers         two client tasks send requests to one server
 //                             task, which answers on each client's own queue
+//   app start bank [racy]     four workers move money between shared accounts
+//                             inside critical sections (two lock orders, no
+//                             deadlock); an auditor checks the total, receipt
+//                             sequences and liveness. `racy`: without sections
+//   app start swarm [n]       n periodic tasks (3..48, default 16) of one
+//                             function in three rate-monotonic bands; each
+//                             records lateness, response time, deadline misses
 //   app bootcount             a counter in DharaFS (/data/boots) increased by
 //                             one each time it is run (run it once per boot
 //                             from a start-up script, or by hand)
@@ -436,6 +443,433 @@ fn ex_workers_start() -> i64 {
   return uart_puts(")\n");
 }
 
+// ---- bank: shared data under stress (critical sections + a queue) -------------
+// Four worker tasks move money between 8 accounts (8000 in total) as fast as
+// they can; an auditor task checks that nothing is ever created or lost.
+//  - shared data: the accounts and a journal of the last 16 transfers. Every
+//    access is inside cs_enter(BANK_CEILING) .. cs_exit() (core/msgq.vani):
+//    the ceiling is the highest priority of any task touching the data, so
+//    while one task is inside, no other sharer can run.
+//  - two workers take "bank, then journal", two take "journal, then bank":
+//    the classic recipe for a deadlock with ordinary locks. Ceiling sections
+//    never wait, so it cannot happen -- the auditor proves every worker keeps
+//    progressing.
+//  - inside a section the worker spins 50 us between reading and writing a
+//    balance, so a race (if the protection were missing) would hit often.
+//  - every transfer sends a numbered receipt to the auditor over one queue
+//    (fan-in, one receiver). A full queue is back-pressure: the worker keeps
+//    the receipt and retries; it is never dropped.
+// `app start bank racy` runs the same workers WITHOUT the sections, to show
+// the lost updates the sections prevent (the total drifts).
+const BANK_CEILING: i64 = 1;          // highest priority of the sharers (worker 0)
+const BANK_ACCOUNTS: i64 = 8;
+const BANK_TOTAL: u32 = 8000;
+static EXB: [u8; 256];
+const EXB_ON: i64 = 0;
+const EXB_Q: i64 = 4;
+const EXB_RACY: i64 = 8;
+const EXB_ACC: i64 = 16;              // 8 balances
+const EXB_JN: i64 = 48;               // journal entries written
+const EXB_AUDITS: i64 = 52;           // total checks done
+const EXB_BAD: i64 = 56;              // checks that found total != 8000
+const EXB_RCPT: i64 = 60;             // receipts received
+const EXB_GAP: i64 = 64;              // receipts missing (sequence jumped)
+const EXB_DUP: i64 = 68;              // receipts seen twice / out of order
+const EXB_BP: i64 = 72;               // sends refused: queue full (retried)
+const EXB_STALL: i64 = 76;            // 1 s windows in which some worker made no progress
+const EXB_LASTBAD: i64 = 80;          // the last wrong total
+const EXB_REFUSED: i64 = 84;          // transfers refused: not enough in the account
+const EXB_PROG: i64 = 88;             // 4: transfers done per worker
+const EXB_SEQ: i64 = 104;             // 4: receipts sent per worker
+const EXB_SEEN: i64 = 120;            // 4: last receipt seen per worker (auditor)
+const EXB_SEED: i64 = 136;            // 4: random state per worker
+const EXB_PEND: i64 = 152;            // 4: 1 = a receipt is waiting to be sent again
+const EXB_GAPUS: i64 = 168;           // 4: longest time between two transfers (us)
+const EXB_LAST: i64 = 184;            // 4: time of the last transfer (us)
+const EXB_SNAP: i64 = 200;            // 4: progress at the last liveness window
+const EXB_WIN: i64 = 216;             // liveness windows checked
+const EXB_STALLW: i64 = 220;          // the worker that stalled last
+static EXB_J: [u8; 264];              // journal: +0 next slot, 16 x (from, to, amount, worker) bytes... 16 B each
+static EXB_RB: [u8; 64];              // a receipt per worker (12 bytes used)
+static EXB_AB: [u8; 16];              // the auditor's receipt
+fn exb_get(o: i64) -> u32 { return mmio_read_u32(EXB + o); }
+fn exb_set(o: i64, v: u32) -> i64 { return mmio_write_u32(EXB + o, v); }
+fn exb_inc(o: i64) -> i64 { return exb_set(o, wrapping_add(exb_get(o), 1 as u32)); }
+fn exb_acc(i: i64) -> u32 { return exb_get(EXB_ACC + i * 4); }
+fn exb_rand(w: i64) -> u32 {
+  // xorshift32: cheap, good enough to pick accounts
+  let x: u32 = exb_get(EXB_SEED + w * 4);
+  x = x ^ (x << (13 as u32));
+  x = x ^ (x >> (17 as u32));
+  x = x ^ (x << (5 as u32));
+  let _ = exb_set(EXB_SEED + w * 4, x);
+  return x;
+}
+fn exb_spin_us(us: u32) -> i64 {
+  let t0: u32 = timer_now_us();
+  while wrapping_sub(timer_now_us(), t0) < us { let _ = 0; }
+  return 0;
+}
+fn exb_racy() -> bool { return exb_get(EXB_RACY) == (1 as u32); }
+fn exb_enter() -> i64 { if exb_racy() { return 0; } return cs_enter(BANK_CEILING); }
+fn exb_leave() -> i64 { if exb_racy() { return 0; } return cs_exit(); }
+
+// the transfer itself: read both balances, (spin), write both
+fn exb_move(a: i64, b: i64, amt: u32) -> bool {
+  let src: u32 = exb_acc(a);
+  if src < amt { let _ = exb_inc(EXB_REFUSED); return false; }
+  let dst: u32 = exb_acc(b);
+  let _ = exb_spin_us(50 as u32);            // widen the window a race would need
+  let _ = exb_set(EXB_ACC + a * 4, src - amt);
+  let _ = exb_set(EXB_ACC + b * 4, dst + amt);
+  return true;
+}
+fn exb_journal(w: i64, a: i64, b: i64, amt: u32) -> i64 {
+  let k: u32 = mmio_read_u32(EXB_J) % (16 as u32);
+  let e: i64 = EXB_J + 8 + (k as i64) * 16;
+  let _ = mmio_write_u32(e, a as u32);
+  let _ = mmio_write_u32(e + 4, b as u32);
+  let _ = mmio_write_u32(e + 8, amt);
+  let _ = mmio_write_u32(e + 12, w as u32);
+  let _ = mmio_write_u32(EXB_J, k + (1 as u32));
+  return exb_inc(EXB_JN);
+}
+
+fn ex_bank_worker(w: i64) -> i64 {
+  let rb: mut ref i64 = addr_ref(EXB_RB + w * 16);
+  let q: i64 = exb_get(EXB_Q) as i64;
+  while true {
+    // a receipt the queue refused last time goes first: never dropped
+    if exb_get(EXB_PEND + w * 4) == (1 as u32) {
+      if msgq_send(q, rb, 12) == MSGQ_OK { let _ = exb_set(EXB_PEND + w * 4, 0 as u32); }
+      else { let _ = exb_inc(EXB_BP); let _ = task_sleep_ms(1); continue; }
+    }
+    let r: u32 = exb_rand(w);
+    let a: i64 = (r % (8 as u32)) as i64;
+    let b: i64 = (a + 1 + (((r >> (8 as u32)) % (7 as u32)) as i64)) % BANK_ACCOUNTS;
+    let amt: u32 = ((r >> (16 as u32)) % (50 as u32)) + (1 as u32);
+    let moved: bool = false;
+    // workers 0, 2: bank then journal; 1, 3: journal then bank (nested sections)
+    let _ = exb_enter();
+    if (w % 2) == 0 {
+      moved = exb_move(a, b, amt);
+      let _ = exb_enter();
+      if moved { let _ = exb_journal(w, a, b, amt); }
+      let _ = exb_leave();
+    } else {
+      let _ = exb_enter();
+      let slot: u32 = mmio_read_u32(EXB_J) % (16 as u32);   // the journal first: where this entry goes
+      moved = exb_move(a, b, amt);
+      let _ = slot;
+      if moved { let _ = exb_journal(w, a, b, amt); }
+      let _ = exb_leave();
+    }
+    let _ = exb_leave();
+    // receipt: worker, sequence, amount (0 = refused)
+    let seq: u32 = wrapping_add(exb_get(EXB_SEQ + w * 4), 1 as u32);
+    let _ = exb_set(EXB_SEQ + w * 4, seq);
+    let _ = buf_write_u32_le(rb, 0 as u32, w as u32);
+    let _ = buf_write_u32_le(rb, 4 as u32, seq);
+    let _ = buf_write_u32_le(rb, 8 as u32, if moved { amt } else { 0 as u32 });
+    if msgq_send(q, rb, 12) != MSGQ_OK { let _ = exb_set(EXB_PEND + w * 4, 1 as u32); let _ = exb_inc(EXB_BP); }
+    // liveness: time between two transfers
+    let now: u32 = timer_now_us();
+    let last: u32 = exb_get(EXB_LAST + w * 4);
+    if last != (0 as u32) {
+      let gap: u32 = wrapping_sub(now, last);
+      if gap > exb_get(EXB_GAPUS + w * 4) { let _ = exb_set(EXB_GAPUS + w * 4, gap); }
+    }
+    let _ = exb_set(EXB_LAST + w * 4, now);
+    let _ = exb_inc(EXB_PROG + w * 4);
+    let _ = task_sleep_ms(1);                  // a section never waits; between them we may
+  }
+  return 0;
+}
+fn ex_bank_w0() -> i64 { return ex_bank_worker(0); }
+fn ex_bank_w1() -> i64 { return ex_bank_worker(1); }
+fn ex_bank_w2() -> i64 { return ex_bank_worker(2); }
+fn ex_bank_w3() -> i64 { return ex_bank_worker(3); }
+
+// the auditor, priority 3: receipts in order per worker; the total every
+// 200 ms (read inside a section: a consistent snapshot); each worker's
+// progress every second
+fn ex_bank_auditor() -> i64 {
+  let ab: mut ref i64 = addr_ref(EXB_AB);
+  let q: i64 = exb_get(EXB_Q) as i64;
+  let t_audit: i64 = uptime_ms();
+  let t_live: i64 = uptime_ms();
+  while true {
+    let n: i64 = msgq_recv(q, ab, 100);
+    if n == 12 {
+      let w: i64 = (buf_read_u32_le(ab, 0 as u32) & (3 as u32)) as i64;
+      let seq: u32 = buf_read_u32_le(ab, 4 as u32);
+      let want: u32 = wrapping_add(exb_get(EXB_SEEN + w * 4), 1 as u32);
+      if seq == want { let _ = 0; }
+      else if seq > want { let _ = exb_set(EXB_GAP, wrapping_add(exb_get(EXB_GAP), seq - want)); }
+      else { let _ = exb_inc(EXB_DUP); }
+      if seq >= want { let _ = exb_set(EXB_SEEN + w * 4, seq); }
+      let _ = exb_inc(EXB_RCPT);
+    }
+    if uptime_ms() - t_audit >= 200 {
+      t_audit = uptime_ms();
+      let _ = cs_enter(BANK_CEILING);            // the auditor always reads consistently
+      let total: u32 = 0 as u32;
+      let i: i64 = 0;
+      while i < BANK_ACCOUNTS { total = total + exb_acc(i); i = i + 1; }
+      let _ = cs_exit();
+      let _ = exb_inc(EXB_AUDITS);
+      if total != BANK_TOTAL { let _ = exb_inc(EXB_BAD); let _ = exb_set(EXB_LASTBAD, total); }
+    }
+    if uptime_ms() - t_live >= 1000 {
+      t_live = uptime_ms();
+      let w: i64 = 0;
+      let stalled: bool = false;
+      while w < 4 {
+        let p: u32 = exb_get(EXB_PROG + w * 4);
+        if p == exb_get(EXB_SNAP + w * 4) { stalled = true; let _ = exb_set(EXB_STALLW, w as u32); }
+        let _ = exb_set(EXB_SNAP + w * 4, p);
+        w = w + 1;
+      }
+      if stalled { let _ = exb_inc(EXB_STALL); }
+      let _ = exb_inc(EXB_WIN);
+    }
+  }
+  return 0;
+}
+
+fn ex_bank_start(racy: bool) -> i64 {
+  if exb_get(EXB_ON) == (1 as u32) { return uart_puts("app: bank is already running (one run per boot)\n"); }
+  let q: i64 = msgq_create(16 as u32, 12 as u32);
+  if q < 0 { return uart_puts("app: no free message queue\n"); }
+  let _ = exb_set(EXB_Q, q as u32);
+  let _ = exb_set(EXB_RACY, if racy { 1 as u32 } else { 0 as u32 });
+  let i: i64 = 0;
+  while i < BANK_ACCOUNTS { let _ = exb_set(EXB_ACC + i * 4, BANK_TOTAL / (8 as u32)); i = i + 1; }
+  i = 0;
+  // distinct non-zero seeds (xorshift never leaves 0); hashing constants
+  // wrap on purpose -- vani's arithmetic is checked, so say so
+  while i < 4 { let _ = exb_set(EXB_SEED + i * 4, (wrapping_mul((i + 1) as u32, 0x85EBCA6B as u32) ^ timer_now_us()) | (1 as u32)); i = i + 1; }
+  // the receiver first (it owns the queue), then the workers
+  let at: u32 = task_spawn_usr(ex_bank_auditor, 2048 as u32, 4096 as u32, 3 as u32);
+  let t0: u32 = task_spawn_usr(ex_bank_w0, 2048 as u32, 4096 as u32, 1 as u32);
+  let t1: u32 = task_spawn_usr(ex_bank_w1, 2048 as u32, 4096 as u32, 2 as u32);
+  let t2: u32 = task_spawn_usr(ex_bank_w2, 2048 as u32, 4096 as u32, 2 as u32);
+  let t3: u32 = task_spawn_usr(ex_bank_w3, 2048 as u32, 4096 as u32, 3 as u32);
+  if (at >= TASK_SLOTS_U) || (t0 >= TASK_SLOTS_U) || (t1 >= TASK_SLOTS_U) || (t2 >= TASK_SLOTS_U) || (t3 >= TASK_SLOTS_U) { return uart_puts("app: no free task slot\n"); }
+  let _ = exb_set(EXB_ON, 1 as u32);
+  let _ = uart_puts(if racy { "app: bank started WITHOUT critical sections (racy demonstration) -- auditor task " } else { "app: bank started -- auditor task " });
+  let _ = uart_put_i64(at as i64);
+  let _ = uart_puts(", workers ");
+  let _ = uart_put_i64(t0 as i64);
+  let _ = uart_puts(" (prio 1) ");
+  let _ = uart_put_i64(t1 as i64);
+  let _ = uart_puts(" ");
+  let _ = uart_put_i64(t2 as i64);
+  let _ = uart_puts(" (prio 2) ");
+  let _ = uart_put_i64(t3 as i64);
+  let _ = uart_puts(" (prio 3), queue ");
+  let _ = uart_put_i64(q);
+  return uart_puts("\n");
+}
+
+fn ex_bank_status() -> i64 {
+  let _ = uart_puts("app bank: ");
+  if exb_get(EXB_ON) == (0 as u32) { return uart_puts("not started\n"); }
+  let _ = uart_puts(if exb_racy() { "RACY (no sections); " } else { "" });
+  let _ = uart_puts("transfers ");
+  let w: i64 = 0;
+  let sum: i64 = 0;
+  while w < 4 {
+    let _ = uart_put_i64(exb_get(EXB_PROG + w * 4) as i64);
+    let _ = uart_puts(if w < 3 { "/" } else { "" });
+    sum = sum + (exb_get(EXB_PROG + w * 4) as i64);
+    w = w + 1;
+  }
+  let _ = uart_puts(" (total ");
+  let _ = uart_put_i64(sum);
+  let _ = uart_puts(", refused for funds ");
+  let _ = uart_put_i64(exb_get(EXB_REFUSED) as i64);
+  let _ = uart_puts("), audits ");
+  let _ = uart_put_i64(exb_get(EXB_AUDITS) as i64);
+  let _ = uart_puts(" wrong total ");
+  let _ = uart_put_i64(exb_get(EXB_BAD) as i64);
+  if exb_get(EXB_BAD) != (0 as u32) {
+    let _ = uart_puts(" (last ");
+    let _ = uart_put_i64(exb_get(EXB_LASTBAD) as i64);
+    let _ = uart_puts(" of 8000)");
+  }
+  let _ = uart_puts(", receipts ");
+  let _ = uart_put_i64(exb_get(EXB_RCPT) as i64);
+  let _ = uart_puts(" missing ");
+  let _ = uart_put_i64(exb_get(EXB_GAP) as i64);
+  let _ = uart_puts(" duplicate ");
+  let _ = uart_put_i64(exb_get(EXB_DUP) as i64);
+  let _ = uart_puts(" back-pressure ");
+  let _ = uart_put_i64(exb_get(EXB_BP) as i64);
+  let _ = uart_puts(", liveness windows ");
+  let _ = uart_put_i64(exb_get(EXB_WIN) as i64);
+  let _ = uart_puts(" stalled ");
+  let _ = uart_put_i64(exb_get(EXB_STALL) as i64);
+  let _ = uart_puts(", longest gap between transfers ");
+  let worst: u32 = 0 as u32;
+  w = 0;
+  while w < 4 { if exb_get(EXB_GAPUS + w * 4) > worst { worst = exb_get(EXB_GAPUS + w * 4); } w = w + 1; }
+  let _ = uart_put_i64((worst / (1000 as u32)) as i64);
+  return uart_puts(" ms\n");
+}
+
+// ---- swarm: many periodic tasks, rate-monotonic ---------------------------------
+// `app start swarm N` (N 3..48): N tasks of ONE function, in three bands
+// chosen rate-monotonically (the shorter the period, the higher the priority):
+//   band 1: priority 1, every   5 ms, 50 us of work   (N/4 tasks)
+//   band 2: priority 2, every  20 ms, 200 us of work  (N/4 tasks)
+//   band 3: priority 3, every 100 ms, 500 us of work  (the rest)
+// All start at the same instant (the worst case: every release lines up).
+// Each task sleeps to an ABSOLUTE release time (task_sleep_until_us), does
+// its work, and records: how late it woke, its response time (release to
+// finished) and a deadline miss when it finishes after its next release.
+// Per-task state lives in arrays indexed by the task's own number, so the
+// tasks share nothing and need no critical section.
+const SW_MAX: i64 = 48;
+static SW: [u8; 32];             // +0 started, +4 tasks, +8 go (1 = all spawned), +12 start time (us), +16 spawned
+static SW_SLOT: [u8; 256];       // per index: task slot
+static SW_REL: [u8; 256];        // per index: releases done
+static SW_MISS: [u8; 256];       // per index: deadline misses
+static SW_LATE: [u8; 256];       // per index: worst wake-up lateness (us)
+static SW_RESP: [u8; 256];       // per index: worst response time (us)
+fn sw_get(o: i64) -> u32 { return mmio_read_u32(SW + o); }
+fn sw_set(o: i64, v: u32) -> i64 { return mmio_write_u32(SW + o, v); }
+fn sw_at(t: i64, i: i64) -> u32 { return mmio_read_u32(t + i * 4); }
+fn sw_put(t: i64, i: i64, v: u32) -> i64 { return mmio_write_u32(t + i * 4, v); }
+fn sw_band(i: i64, n: i64) -> i64 { if i < n / 4 { return 1; } if i < n / 2 { return 2; } return 3; }
+fn sw_period_us(band: i64) -> u32 { return if band == 1 { 5000 as u32 } else { if band == 2 { 20000 as u32 } else { 100000 as u32 } }; }
+fn sw_work_us(band: i64) -> u32 { return if band == 1 { 50 as u32 } else { if band == 2 { 200 as u32 } else { 500 as u32 } }; }
+
+fn ex_swarm_task() -> i64 {
+  // wait until every task exists (a band-1 task preempts the spawner the
+  // moment it is created), then find our own index by our slot
+  while sw_get(8) == (0 as u32) { let _ = task_sleep_ms(5); }
+  let me: u32 = current_task_get();
+  let n: i64 = sw_get(4) as i64;
+  let idx: i64 = 0 - 1;
+  let k: i64 = 0;
+  while k < n { if sw_at(SW_SLOT, k) == me { idx = k; } k = k + 1; }
+  if idx < 0 { while true { let _ = task_sleep_ms(1000); } }
+  let band: i64 = sw_band(idx, n);
+  let period: u32 = sw_period_us(band);
+  let work: u32 = sw_work_us(band);
+  let release: u32 = sw_get(12);                 // the common start: all bands line up
+  while true {
+    let _ = task_sleep_until_us(release);
+    let woke: u32 = timer_now_us();
+    let late: u32 = wrapping_sub(woke, release);
+    if late < (0x80000000 as u32) && late > sw_at(SW_LATE, idx) { let _ = sw_put(SW_LATE, idx, late); }
+    let _ = exb_spin_us(work);                   // the job
+    let resp: u32 = wrapping_sub(timer_now_us(), release);
+    if resp > sw_at(SW_RESP, idx) { let _ = sw_put(SW_RESP, idx, resp); }
+    if resp > period { let _ = sw_put(SW_MISS, idx, wrapping_add(sw_at(SW_MISS, idx), 1 as u32)); }
+    let _ = sw_put(SW_REL, idx, wrapping_add(sw_at(SW_REL, idx), 1 as u32));
+    release = wrapping_add(release, period);
+    // fell more than a period behind (a long stall): skip the missed
+    // releases instead of running them back to back
+    if wrapping_sub(timer_now_us(), release) < (0x80000000 as u32) {
+      let behind: u32 = wrapping_sub(timer_now_us(), release) / period + (1 as u32);
+      let _ = sw_put(SW_MISS, idx, wrapping_add(sw_at(SW_MISS, idx), behind));
+      release = wrapping_add(release, wrapping_mul(behind, period));
+    }
+  }
+  return 0;
+}
+
+fn ex_swarm_start(n: i64) -> i64 {
+  if sw_get(0) == (1 as u32) { return uart_puts("app: swarm is already running (one per boot)\n"); }
+  if (n < 3) || (n > SW_MAX) { return uart_puts("app: swarm 3..48 tasks\n"); }
+  let _ = sw_set(0, 1 as u32);
+  let _ = sw_set(4, n as u32);
+  let _ = sw_set(8, 0 as u32);
+  let made: i64 = 0;
+  let i: i64 = 0;
+  while i < n {
+    let t: u32 = task_spawn_usr(ex_swarm_task, 2048 as u32, 2048 as u32, sw_band(i, n) as u32);
+    if t >= TASK_SLOTS_U { i = n; } else { let _ = sw_put(SW_SLOT, i, t); made = made + 1; i = i + 1; }
+  }
+  let _ = sw_set(4, made as u32);              // the ones that exist
+  let _ = sw_set(16, made as u32);
+  let _ = sw_set(12, wrapping_add(timer_now_us(), 50000 as u32));   // first release in 50 ms
+  let _ = sw_set(8, 1 as u32);
+  let _ = uart_puts("app: swarm started -- ");
+  let _ = uart_put_i64(made);
+  let _ = uart_puts(" of ");
+  let _ = uart_put_i64(n);
+  let _ = uart_puts(" tasks (slots ");
+  let _ = uart_put_i64(sw_at(SW_SLOT, 0) as i64);
+  let _ = uart_puts("..");
+  let _ = uart_put_i64(if made > 0 { sw_at(SW_SLOT, made - 1) as i64 } else { 0 });
+  let _ = uart_puts(")");
+  if made < n { let _ = uart_puts(" -- no free task slot for the rest"); }
+  return uart_puts("\n");
+}
+
+fn ex_swarm_status() -> i64 {
+  let _ = uart_puts("app swarm: ");
+  if sw_get(0) == (0 as u32) { return uart_puts("not started\n"); }
+  let n: i64 = sw_get(4) as i64;
+  let _ = uart_put_i64(n);
+  let _ = uart_puts(" tasks\n");
+  let band: i64 = 1;
+  while band <= 3 {
+    let cnt: i64 = 0;
+    let rel_min: u32 = 0xFFFFFFFF as u32;
+    let rel_sum: i64 = 0;
+    let miss: i64 = 0;
+    let late: u32 = 0 as u32;
+    let resp: u32 = 0 as u32;
+    let i: i64 = 0;
+    while i < n {
+      if sw_band(i, n) == band {
+        cnt = cnt + 1;
+        let r: u32 = sw_at(SW_REL, i);
+        if r < rel_min { rel_min = r; }
+        rel_sum = rel_sum + (r as i64);
+        miss = miss + (sw_at(SW_MISS, i) as i64);
+        if sw_at(SW_LATE, i) > late { late = sw_at(SW_LATE, i); }
+        if sw_at(SW_RESP, i) > resp { resp = sw_at(SW_RESP, i); }
+      }
+      i = i + 1;
+    }
+    let _ = uart_puts("  band ");
+    let _ = uart_put_i64(band);
+    let _ = uart_puts(" (priority ");
+    let _ = uart_put_i64(band);
+    let _ = uart_puts(", every ");
+    let _ = uart_put_i64((sw_period_us(band) / (1000 as u32)) as i64);
+    let _ = uart_puts(" ms, ");
+    let _ = uart_put_i64(sw_work_us(band) as i64);
+    let _ = uart_puts(" us work): ");
+    let _ = uart_put_i64(cnt);
+    let _ = uart_puts(" tasks, releases ");
+    let _ = uart_put_i64(rel_sum);
+    let _ = uart_puts(" (fewest per task ");
+    let _ = uart_put_i64(if cnt > 0 { rel_min as i64 } else { 0 });
+    let _ = uart_puts("), deadline misses ");
+    let _ = uart_put_i64(miss);
+    let _ = uart_puts(", worst wake-up late ");
+    let _ = uart_put_i64(late as i64);
+    let _ = uart_puts(" us, worst response ");
+    let _ = uart_put_i64(resp as i64);
+    let _ = uart_puts(" us\n");
+    band = band + 1;
+  }
+  // precise wake-ups come from 16 hardware-timer slots (the interrupt's
+  // work stays bounded); a sleep that finds all 16 busy wakes on the 1 ms
+  // tick instead -- never early, up to a tick late. Counted, not hidden:
+  let _ = uart_puts("  hrtimer: precise wake-ups ");
+  let _ = uart_put_i64(hrtimer_stat(1 as u32) as i64);
+  let _ = uart_puts(", sleeps at tick resolution (all 16 slots busy) ");
+  let _ = uart_put_i64(hrtimer_stat(3 as u32) as i64);
+  return uart_puts("\n");
+}
+
 fn ex_status() -> i64 {
   let _ = uart_puts("app templog: ");
   if ex_get(EX_T_ON) == (0 as u32) { let _ = uart_puts("not started\n"); } else {
@@ -500,18 +934,21 @@ fn ex_status() -> i64 {
     let _ = uart_puts(" us\n");
   }
   let _ = uart_puts("app jitter: ");
-  if ex_get(EX_J_ON) == (0 as u32) { return uart_puts("not started\n"); }
-  let n: u32 = ex_get(EX_J_N);
-  let _ = uart_put_i64(n as i64);
-  let _ = uart_puts(" periods, late avg ");
-  let _ = uart_put_i64(if n > (0 as u32) { (ex_get(EX_J_SUM) / n) as i64 } else { 0 });
-  let _ = uart_puts(" us, worst ");
-  let _ = uart_put_i64(ex_get(EX_J_WORST) as i64);
-  let _ = uart_puts(" us, over budget ");
-  let _ = uart_put_i64(ex_get(EX_J_OVER) as i64);
-  let _ = uart_puts(" (supervisor saw ");
-  let _ = uart_put_i64(ex_get(EX_J_SEEN) as i64);
-  return uart_puts(")\n");
+  if ex_get(EX_J_ON) == (0 as u32) { let _ = uart_puts("not started\n"); } else {
+    let n: u32 = ex_get(EX_J_N);
+    let _ = uart_put_i64(n as i64);
+    let _ = uart_puts(" periods, late avg ");
+    let _ = uart_put_i64(if n > (0 as u32) { (ex_get(EX_J_SUM) / n) as i64 } else { 0 });
+    let _ = uart_puts(" us, worst ");
+    let _ = uart_put_i64(ex_get(EX_J_WORST) as i64);
+    let _ = uart_puts(" us, over budget ");
+    let _ = uart_put_i64(ex_get(EX_J_OVER) as i64);
+    let _ = uart_puts(" (supervisor saw ");
+    let _ = uart_put_i64(ex_get(EX_J_SEEN) as i64);
+    let _ = uart_puts(")\n");
+  }
+  let _ = ex_bank_status();
+  return ex_swarm_status();
 }
 
 fn app_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
@@ -529,6 +966,14 @@ fn app_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
     if shell_word_matches(line_buf, s1, e1, "jitter") == 1 { return ex_jitter_start(); }
     if shell_word_matches(line_buf, s1, e1, "pipeline") == 1 { return ex_pipeline_start(); }
     if shell_word_matches(line_buf, s1, e1, "workers") == 1 { return ex_workers_start(); }
+    if shell_word_matches(line_buf, s1, e1, "swarm") == 1 {
+      let n: i64 = if e1 < line_len { shell_parse_decimal(line_buf, e1 + 1, shell_find_space(line_buf, e1 + 1, line_len)) } else { 16 };
+      return ex_swarm_start(n);
+    }
+    if shell_word_matches(line_buf, s1, e1, "bank") == 1 {
+      let racy: bool = (e1 < line_len) && (shell_word_matches(line_buf, e1 + 1, shell_find_space(line_buf, e1 + 1, line_len), "racy") == 1);
+      return ex_bank_start(racy);
+    }
   }
-  return uart_puts("usage: app | app start templog [seconds] | app start jitter | app start pipeline | app start workers | app bootcount\n");
+  return uart_puts("usage: app | app start templog [seconds] | app start jitter | app start pipeline | app start workers | app start bank [racy] | app start swarm [3..48] | app bootcount\n");
 }

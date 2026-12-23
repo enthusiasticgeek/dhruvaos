@@ -1330,7 +1330,7 @@ resume_pc_sentinel_check:
     and r3, r2, #0x1F
     cmp r3, #0x10
     beq resume_mode_ok
-    ldr r3, =context_switch_count
+    ldr r3, =multitasking_started   /* 2026-12-22: was context_switch_count */
     ldr r3, [r3]
     cmp r3, #0
     beq resume_mode_ok

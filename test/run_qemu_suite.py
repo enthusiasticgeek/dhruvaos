@@ -69,6 +69,9 @@ TESTS = [
     ("qemu_kernel_update_ssh_test", [], 8.0),   # 2026-12-22: update with no serial: SSH-started upload, window, trial boot confirm + revert
     ("qemu_mqtt_test", [], 2.0),           # 2026-12-22: MQTT to a real broker (Mosquitto on the PC): plain, TLS 1.3, mTLS; SKIP without mosquitto
     ("qemu_clientfuzz_test", [], 3.0),     # 2026-12-22: hostile MQTT broker + TLS server answer the board's `mqtt` client; no fault
+    ("qemu_mqtt_qos_test", [], 1.5),       # 2026-12-22: QoS 0/1/2 against a scripted broker: retransmits, PUBREL repeats, lost acks, window
+    ("qemu_shared_stress_test", [], 2.5),  # 2026-12-22: `app start bank`: 4 workers + auditor, nested ceiling sections, no lost update / deadlock; racy run caught
+    ("qemu_many_tasks_test", [], 1.5),     # 2026-12-22: `app start swarm 48`: slots 16-63 all used, rate-monotonic bands, no misses, 49th refused
     ("qemu_tasks_test", [], 3.0),          # 2026-12-22: message queues + event flags (ipc selftest), the tutorial's apps, /config/startup
     ("qemu_router_test", [], 0.6),         # 2026-12-22: internet through the board: forwarding + NAT (`router test`), UDP/TCP to the PC
     ("qemu_pagetables_test", [], 1.5),
@@ -108,6 +111,12 @@ def _stop_all(signum, frame):
     os._exit(130)
 
 
+FAULT_MARKERS = ("FATAL:", "Data Abort", "Prefetch Abort", "Undefined Instruction", "SENTINEL",
+                 "contained:", "alignment fault", "panic caller", "index out of bounds", "integer overflow")
+# tests that fault on purpose (memory protection / page-table / security probes)
+EXPECTS_FAULTS = {"qemu_protect_test", "qemu_pagetables_test", "qemu_security_test"}
+
+
 def run_one(name, extra, elf, logdir, timeout_s):
     timeout_s = max(timeout_s, LONG_TIMEOUT.get(name, 0) * 60)
     if name in ("qemu_stage0_fallback_test", "qemu_kernel_update_ssh_test"):
@@ -137,6 +146,21 @@ def run_one(name, extra, elf, logdir, timeout_s):
     took = time.time() - t0
     text = open(log, errors="replace").read()
     fails = [l for l in text.splitlines() if l.startswith("[FAIL]")]
+    # 2026-12-22: a test whose own checks pass can still have crashed a task
+    # or tripped a kernel guard on the way (the user-mode CP15 read that
+    # stopped the shell; the early-boot SENTINEL). Any fault marker in the
+    # test's log or the guest log fails it, except in the tests that cause
+    # faults on purpose.
+    glog = os.path.join(logdir, name + ".guest.log")
+    gtext = open(glog, errors="replace").read() if os.path.exists(glog) else ""
+    if name not in EXPECTS_FAULTS:
+        for marker in FAULT_MARKERS:
+            hit = next((l for l in (text + "\n" + gtext).splitlines() if marker in l), None)
+            if hit is not None:
+                fails.append(f"[FAIL] unexpected fault in the guest log: {hit.strip()[:160]}")
+                if rc == 0:
+                    rc = 98
+                break
     return name, rc, took, fails, log
 
 

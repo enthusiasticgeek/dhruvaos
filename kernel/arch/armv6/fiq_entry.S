@@ -210,7 +210,9 @@ fiq_entry_not_irq_race:
     beq fiq_entry_defer_exc
     cmp r2, #0x13
     bne fiq_entry_not_svc
-    ldr r1, =context_switch_count
+    /* 2026-12-22: multitasking_started, not context_switch_count (0 until
+     * the first switch -- the window after the handoff; sched_state.vani) */
+    ldr r1, =multitasking_started
     ldr r1, [r1]
     cmp r1, #0
     beq fiq_entry_not_svc

@@ -207,6 +207,56 @@ fn evt_wait(id: i64, mask: u32, all: bool, clear: bool, timeout_ms: i64) -> i64 
 }
 
 // ---- `ipc`: the queues and groups in use ----------------------------------------
+// ---- critical sections over shared data (2026-12-22; docs/IPC.md) --------
+//   cs_enter(ceiling)   cs_exit()
+// Data that several tasks update is guarded by a priority-ceiling section
+// (Immediate Priority Ceiling Protocol): cs_enter raises the caller to
+// `ceiling` -- the highest priority (lowest number) of every task that
+// touches the data -- so none of them can run until cs_exit. On one CPU this
+// is mutual exclusion with no deadlock (a task inside never waits for
+// anything) and each task is delayed at most once, by one section.
+// Sections nest (depth per task); their ceilings may differ.
+// THE RULE: never wait inside one. If the holder slept, a lower-priority
+// sharer would run and enter -- mutual exclusion silently gone. So inside a
+// section task_sleep_ms / task_sleep_until_us return -2 at once and
+// msgq_recv / evt_wait report a timeout without waiting; each attempt is
+// counted against the task (`ipc`). cs_exit without cs_enter is counted too.
+// Hold times are measured: the longest is the worst blocking a sharer sees.
+static CS_DEPTH: [u8; 256];     // per task: nesting depth
+static CS_T0: [u8; 256];        // per task: timer_now_us() at the outermost enter
+static CS_WORST: [u8; 256];     // per task: longest section (us)
+static CS_VIOL: [u8; 256];      // per task: waits attempted inside / unmatched exits
+static CS_N: [u8; 256];         // per task: sections completed
+fn cs_slot(t: u32) -> i64 { return ((t & (63 as u32)) as i64) * 4; }
+fn cs_inside() -> bool { return mmio_read_u32(CS_DEPTH + cs_slot(current_task_get())) != (0 as u32); }
+fn cs_violation() -> i64 {
+  let o: i64 = CS_VIOL + cs_slot(current_task_get());
+  return mmio_write_u32(o, wrapping_add(mmio_read_u32(o), 1 as u32));
+}
+fn cs_enter(ceiling: i64) -> i64 {
+  let t: u32 = current_task_get();
+  let _ = dhruva_prio_lock(ceiling);                    // from here no sharer runs
+  let d: u32 = mmio_read_u32(CS_DEPTH + cs_slot(t));
+  if d == (0 as u32) { let _ = mmio_write_u32(CS_T0 + cs_slot(t), timer_now_us()); }
+  return mmio_write_u32(CS_DEPTH + cs_slot(t), d + (1 as u32));
+}
+fn cs_exit() -> i64 {
+  let t: u32 = current_task_get();
+  let d: u32 = mmio_read_u32(CS_DEPTH + cs_slot(t));
+  if d == (0 as u32) { let _ = cs_violation(); return 0 - 1; }
+  let _ = mmio_write_u32(CS_DEPTH + cs_slot(t), d - (1 as u32));
+  if d == (1 as u32) {
+    let held: u32 = wrapping_sub(timer_now_us(), mmio_read_u32(CS_T0 + cs_slot(t)));
+    if held > mmio_read_u32(CS_WORST + cs_slot(t)) { let _ = mmio_write_u32(CS_WORST + cs_slot(t), held); }
+    let _ = mmio_write_u32(CS_N + cs_slot(t), wrapping_add(mmio_read_u32(CS_N + cs_slot(t)), 1 as u32));
+  }
+  return dhruva_prio_unlock(3);                         // back to the task's own base priority
+}
+fn cs_stat(t: u32, which: i64) -> u32 {
+  let base: i64 = if which == 0 { CS_N } else { if which == 1 { CS_WORST } else { if which == 2 { CS_VIOL } else { CS_DEPTH } } };
+  return mmio_read_u32(base + cs_slot(t));
+}
+
 fn ipc_status_print() -> i64 {
   let any: bool = false;
   let id: i64 = 0;
@@ -255,6 +305,22 @@ fn ipc_status_print() -> i64 {
     id = id + 1;
   }
   if !any { let _ = uart_puts("ipc: no queues or event groups yet\n"); }
+  // critical sections: tasks that used one, or broke the rule
+  let t: u32 = 0 as u32;
+  while t < (64 as u32) {
+    if (cs_stat(t, 0) != (0 as u32)) || (cs_stat(t, 2) != (0 as u32)) {
+      let _ = uart_puts("task ");
+      let _ = uart_put_i64(t as i64);
+      let _ = uart_puts(" critical sections: ");
+      let _ = uart_put_i64(cs_stat(t, 0) as i64);
+      let _ = uart_puts(", longest ");
+      let _ = uart_put_i64(cs_stat(t, 1) as i64);
+      let _ = uart_puts(" us, waits attempted inside / unmatched exits ");
+      let _ = uart_put_i64(cs_stat(t, 2) as i64);
+      let _ = uart_puts(if cs_stat(t, 3) != (0 as u32) { " (inside one now)\n" } else { "\n" });
+    }
+    t = t + (1 as u32);
+  }
   return 0;
 }
 
@@ -362,6 +428,41 @@ fn ipc_selftest() -> i64 {
   let _ = uart_put_i64(el as i64);
   let _ = uart_puts(" ms for 50)\n");
   if !ok_t { fails = fails + 1; }
+  // critical sections: inside one, nothing waits (a sleeping holder would let
+  // a sharer in); every attempt is counted; an exit without enter is counted
+  let me: u32 = current_task_get();
+  let v0: u32 = cs_stat(me, 2);
+  let _ = cs_enter(1);
+  let _ = cs_enter(1);                          // nested
+  let t1: u32 = timer_now_us();
+  let sr: i64 = task_sleep_ms(20);
+  let rr: i64 = msgq_recv(q, b, 50);
+  let el2: u32 = wrapping_sub(timer_now_us(), t1) / (1000 as u32);
+  let _ = cs_exit();
+  let d1: u32 = cs_stat(me, 3);
+  let _ = cs_exit();
+  let d0: u32 = cs_stat(me, 3);
+  let xr: i64 = cs_exit();                      // unmatched
+  let ok_cs: bool = (sr == (0 - 2)) && (rr == (0 - 1)) && (el2 < (5 as u32)) && (d1 == (1 as u32)) && (d0 == (0 as u32))
+                    && (xr == (0 - 1)) && (cs_stat(me, 2) == v0 + (3 as u32));
+  let _ = uart_puts(if ok_cs { "ipc selftest: PASS inside a critical section a sleep is refused and a receive does not wait (" } else { "ipc selftest: FAIL critical-section rule (" });
+  let _ = uart_put_i64(el2 as i64);
+  let _ = uart_puts(" ms); nesting; an unmatched exit is counted\n");
+  if !ok_cs { fails = fails + 1; }
+  // task priorities: 1..3 for tasks; 0 (the kernel's band), 4 (idle) and
+  // 255 (the free-slot marker) are refused without using a slot
+  let ok_pr: bool = (task_spawn_usr(ipc_selftest_producer, 2048 as u32, 2048 as u32, 0 as u32) >= TASK_SLOTS_U)
+                    && (task_spawn_usr(ipc_selftest_producer, 2048 as u32, 2048 as u32, 4 as u32) >= TASK_SLOTS_U)
+                    && (task_spawn_usr(ipc_selftest_producer, 2048 as u32, 2048 as u32, 255 as u32) >= TASK_SLOTS_U);
+  let _ = uart_puts(if ok_pr { "ipc selftest: PASS task_spawn_usr refuses priority 0, 4 and 255 (tasks use 1..3)\n" } else { "ipc selftest: FAIL a task was spawned at a reserved priority\n" });
+  if !ok_pr { fails = fails + 1; }
+  // and after leaving it, waiting works again
+  let t2: u32 = timer_now_us();
+  let _ = task_sleep_ms(10);
+  let el3: u32 = wrapping_sub(timer_now_us(), t2) / (1000 as u32);
+  let ok_after: bool = el3 >= (9 as u32);
+  let _ = uart_puts(if ok_after { "ipc selftest: PASS after the section a sleep sleeps again\n" } else { "ipc selftest: FAIL sleep after the section\n" });
+  if !ok_after { fails = fails + 1; }
   return uart_puts(if fails == 0 { "ipc selftest: all passed\n" } else { "ipc selftest: FAILED\n" });
 }
 

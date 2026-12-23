@@ -7,10 +7,25 @@
 // plain: MQTT over TCP (port 1883). tls: over TLS 1.3, the broker's
 // certificate checked against the CA (8883). mtls: the same, and the board
 // proves itself with its own certificate (the broker requires it).
-// MQTT v3.1.1 packets from the `mqtt` package (vendor/mqtt, v0.3.0 buffer
-// builders). PUBLISH at QoS 1 (waits for PUBACK); SUBSCRIBE at QoS 1,
-// incoming QoS 1 messages acknowledged. Console command: it takes the
-// network for its run (as `tlsd serve`), so an SSH session refuses it.
+// MQTT v3.1.1 packets from the `mqtt` package (vendor/mqtt, 0.3.1).
+//
+// 2026-12-22: QoS 0, 1 and 2, every message accounted for (`mqtt stats`):
+//   q0  PUBLISH only -- "sent"; no acknowledgement exists by design
+//   q1  PUBLISH -> PUBACK -- "confirmed" (at least once)
+//   q2  PUBLISH -> PUBREC -> PUBREL -> PUBCOMP -- "confirmed" (exactly once)
+// A q1/q2 message without its acknowledgement within 10 s per step is
+// counted "unconfirmed" and the command fails -- never reported as sent.
+// Receiving: q1 is acked (PUBACK); q2 is delivered on first receipt and
+// its packet id remembered until PUBREL, so a retransmitted PUBLISH (same
+// id) is acknowledged again but NOT delivered twice ("duplicates
+// suppressed"). Clean session: nothing survives a reconnect.
+// Console command: it takes the network for its run (as `tlsd serve`), so
+// an SSH session refuses it.
+//
+//   mqtt pub   <broker> <mode> [q0|q1|q2] <topic> <message...>   (default q1)
+//   mqtt sub   <broker> <mode> [q0|q1|q2] <topic> [seconds]
+//   mqtt burst <broker> <mode> [q0|q1|q2] <topic> <count>        "seq=<i>/<count>" messages
+//   mqtt stats                                                    the counters since boot
 
 static MQ: [u8; 32];          // +0 mode (0 plain, 1 tls, 2 mtls), +4 rx bytes held, +8 next packet id
 static MQ_RX: [u8; 2048];     // received bytes not yet parsed
@@ -182,13 +197,82 @@ fn mq_next_id() -> i64 {
   return id as i64;
 }
 
-// print one received PUBLISH ("mqtt: <topic> <payload>"); ack QoS 1.
-// -1: malformed (vani-mqtt 0.3.1 checks topic / packet id / payload against
-// the packet's end) -- not printed, not acked; the caller closes (MQTT 4.8)
+// ---- accounting (since boot; `mqtt stats`) ------------------------------
+static MQ_ST: [u8; 64];
+const MQS_SENT0: i64 = 0;       // +0/+1/+2: PUBLISHes sent at QoS 0/1/2
+const MQS_ACK1: i64 = 3;        // QoS 1 confirmed (PUBACK)
+const MQS_COMP2: i64 = 4;       // QoS 2 confirmed (PUBCOMP)
+const MQS_UNCONF: i64 = 5;      // QoS 1/2 sent, acknowledgement never came
+const MQS_RX0: i64 = 6;         // +6/+7/+8: delivered at QoS 0/1/2
+const MQS_DUP2: i64 = 9;        // QoS 2 retransmissions suppressed (not delivered again)
+const MQS_DUP1: i64 = 10;       // QoS 1 deliveries with the DUP flag (at-least-once: expected)
+const MQS_BAD: i64 = 11;        // malformed packets (connection closed)
+const MQS_REL: i64 = 12;        // PUBREL answered with PUBCOMP
+const MQS_REC2: i64 = 13;       // PUBREC received for our QoS 2 PUBLISH
+fn mq_st(i: i64) -> u32 { return mmio_read_u32(MQ_ST + i * 4); }
+fn mq_st_inc(i: i64) -> i64 { return mmio_write_u32(MQ_ST + i * 4, wrapping_add(mmio_read_u32(MQ_ST + i * 4), 1 as u32)); }
+
+// QoS 2 packet ids received whose PUBREL has not come yet (0 = free slot).
+// 32 > Mosquitto's default 20 in-flight messages per client.
+static MQ_P2: [u8; 128];
+fn mq_p2_find(id: i64) -> i64 {
+  let k: i64 = 0;
+  while k < 32 { if mmio_read_u32(MQ_P2 + k * 4) == (id as u32) { return k; } k = k + 1; }
+  return 0 - 1;
+}
+fn mq_p2_add(id: i64) -> bool {
+  let k: i64 = mq_p2_find(0);
+  if k < 0 { return false; }
+  let _ = mmio_write_u32(MQ_P2 + k * 4, id as u32);
+  return true;
+}
+fn mq_p2_del(id: i64) -> i64 {
+  let k: i64 = mq_p2_find(id);
+  if k >= 0 { let _ = mmio_write_u32(MQ_P2 + k * 4, 0 as u32); }
+  return 0;
+}
+fn mq_p2_clear() -> i64 {
+  let k: i64 = 0;
+  while k < 32 { let _ = mmio_write_u32(MQ_P2 + k * 4, 0 as u32); k = k + 1; }
+  return 0;
+}
+fn mq_p2_pending() -> i64 {
+  let n: i64 = 0;
+  let k: i64 = 0;
+  while k < 32 { if mmio_read_u32(MQ_P2 + k * 4) != (0 as u32) { n = n + 1; } k = k + 1; }
+  return n;
+}
+
+fn mq_send_ack(my_mac: mut ref i64, kind: i64, pid: i64) -> i64 {
+  let ack: [u8; 512] = mqtt_zero512_bytes();
+  let an: i64 = if kind == 4 { mqtt_build_puback(mut ref ack, pid) } else { if kind == 5 { mqtt_build_pubrec(mut ref ack, pid) } else { if kind == 6 { mqtt_build_pubrel(mut ref ack, pid) } else { mqtt_build_pubcomp(mut ref ack, pid) } } };
+  return mq_send_local(my_mac, ref ack, an);
+}
+
+// one received PUBLISH: 0 delivered (printed "mqtt: <topic> <payload>"),
+// 1 a QoS 2 retransmission (acked again, not delivered), -1 malformed --
+// vani-mqtt 0.3.1 checks topic / packet id / payload against the packet's
+// end; not printed, not acked; the caller closes (MQTT 4.8)
 fn mq_on_publish(my_mac: mut ref i64, pkt: ref [u8; 512], fh: MqttFixedHeader, n: i64) -> i64 {
   let qos: i64 = mqtt_publish_qos_from_flags(fh.flags);
   let pr: MqttPublishResult = mqtt_parse_publish(pkt, fh.variable_header_start, fh.remaining_length, fh.variable_header_start, qos);
-  if (pr.payload_len < 0) || (fh.variable_header_start + fh.remaining_length != n) { return 0 - 1; }
+  if (pr.payload_len < 0) || (fh.variable_header_start + fh.remaining_length != n) || ((qos > 0) && (pr.packet_id == 0)) {
+    let _ = mq_st_inc(MQS_BAD);
+    return 0 - 1;
+  }
+  if qos == 2 {
+    // a retransmission (id still held): PUBREC again -- the broker resends
+    // until it has one -- but do not deliver twice
+    if mq_p2_find(pr.packet_id) >= 0 {
+      let _ = mq_send_ack(my_mac, 5, pr.packet_id);
+      let _ = mq_st_inc(MQS_DUP2);
+      return 1;
+    }
+    // room first: PUBREC promises delivery, so never send it for a message
+    // that cannot be held (> 32 unreleased: the broker misbehaves)
+    if !mq_p2_add(pr.packet_id) { let _ = mq_st_inc(MQS_BAD); return 0 - 1; }
+    let _ = mq_send_ack(my_mac, 5, pr.packet_id);
+  }
   let _ = uart_puts("mqtt: ");
   let i: i64 = 0;
   while (i < pr.topic.span_len) && ((pr.topic.start + i) < n) { let _ = uart_putc(pkt[pr.topic.start + i] as i64); i = i + 1; }
@@ -201,15 +285,128 @@ fn mq_on_publish(my_mac: mut ref i64, pkt: ref [u8; 512], fh: MqttFixedHeader, n
   }
   let _ = uart_puts("\n");
   if qos == 1 {
-    let ack: [u8; 512] = mqtt_zero512_bytes();
-    let an: i64 = mqtt_build_puback(mut ref ack, pr.packet_id);
-    let _ = mq_send_local(my_mac, ref ack, an);
+    let _ = mq_send_ack(my_mac, 4, pr.packet_id);
+    if (fh.flags & 8) != 0 { let _ = mq_st_inc(MQS_DUP1); }
   }
+  let _ = mq_st_inc(MQS_RX0 + qos);
   return 0;
 }
 
+// after a PUBLISH with packet id pid went out: wait for its acknowledgement.
+// 1 confirmed (QoS 1 PUBACK / QoS 2 PUBCOMP), 0 unconfirmed (counted),
+// -1 malformed stream. 10 s per step; QoS 2 sends PUBREL on PUBREC and
+// answers a repeated PUBREC with PUBREL again (the broker retransmits).
+fn mq_publish_wait(my_mac: mut ref i64, qos: i64, pid: i64) -> i64 {
+  let pkt: [u8; 512] = mqtt_zero512_bytes();
+  let stage: i64 = 0;              // QoS 2: 0 waiting PUBREC, 1 waiting PUBCOMP
+  let t0: u32 = timer_now_us();
+  while wrapping_sub(timer_now_us(), t0) < (10000000 as u32) {
+    let left: u32 = (10000000 as u32) - wrapping_sub(timer_now_us(), t0);
+    let an: i64 = mq_next(my_mac, mut ref pkt, left);
+    if an == (0 - 2) { let _ = mq_st_inc(MQS_BAD); return 0 - 1; }
+    if an <= 0 { break; }
+    let fh: MqttFixedHeader = mqtt_parse_fixed_header(ref pkt);
+    let t: i64 = fh.packet_type;
+    if (qos == 1) && (t == mqtt_packet_type_puback()) && (mqtt_parse_puback(ref pkt, fh.variable_header_start) == pid) {
+      let _ = mq_st_inc(MQS_ACK1);
+      return 1;
+    }
+    if (qos == 2) && (t == mqtt_packet_type_pubrec()) && (mqtt_parse_pubrec(ref pkt, fh.variable_header_start) == pid) {
+      if stage == 0 { let _ = mq_st_inc(MQS_REC2); }
+      stage = 1;
+      let _ = mq_send_ack(my_mac, 6, pid);
+      t0 = timer_now_us();         // the PUBCOMP step gets its own 10 s
+    }
+    if (qos == 2) && (stage == 1) && (t == mqtt_packet_type_pubcomp()) && (mqtt_parse_pubcomp(ref pkt, fh.variable_header_start) == pid) {
+      let _ = mq_st_inc(MQS_COMP2);
+      return 1;
+    }
+  }
+  let _ = mq_st_inc(MQS_UNCONF);
+  return 0;
+}
+
+// build + send one PUBLISH; payload from line_buf[poff..+plen) (plen >= 0)
+// or, with seq > 0, "seq=<seq>/<total>". Then mq_publish_wait.
+// 1 confirmed (QoS 0: sent), 0 unconfirmed, -1 failed, -2 too long
+fn mq_publish_one(my_mac: mut ref i64, topic: ref [u8; 128], tlen: i64, qos: i64, line_buf: mut ref i64, poff: i64, plen0: i64, seq: i64, total: i64) -> i64 {
+  let pl: [u8; 512] = mqtt_zero512_bytes();
+  let plen: i64 = 0;
+  if seq > 0 {
+    plen = mq_put_str(mut ref pl, 0, "seq=");
+    plen = mq_put_dec(mut ref pl, plen, seq);
+    pl[plen] = 47 as u8;
+    plen = mq_put_dec(mut ref pl, plen + 1, total);
+  } else {
+    if plen0 > 400 { return 0 - 2; }
+    let i: i64 = 0;
+    while i < plen0 { pl[i] = buf_read_byte(line_buf, (poff + i) as u32) as u8; i = i + 1; }
+    plen = plen0;
+  }
+  let pid: i64 = if qos > 0 { mq_next_id() } else { 0 };
+  let pkt: [u8; 512] = mqtt_zero512_bytes();
+  let hn: i64 = mqtt_build_publish_b(mut ref pkt, topic, tlen, qos, pid, 0, 0, plen);
+  if (hn < 0) || (hn + plen > 512) { return 0 - 2; }
+  let j: i64 = 0;
+  while j < plen { pkt[hn + j] = pl[j]; j = j + 1; }
+  if mq_send_local(my_mac, ref pkt, hn + plen) != 0 { return 0 - 1; }
+  let _ = mq_st_inc(MQS_SENT0 + qos);
+  if qos == 0 { return 1; }
+  return mq_publish_wait(my_mac, qos, pid);
+}
+
+fn mq_put_str(b: mut ref [u8; 512], pos: i64, s: Str) -> i64 {
+  let n: i64 = str_len_bytes(s);
+  let i: i64 = 0;
+  while i < n { b[pos + i] = str_byte_at(s, i) as u8; i = i + 1; }
+  return pos + n;
+}
+fn mq_put_dec(b: mut ref [u8; 512], pos: i64, v: i64) -> i64 {
+  let d: [u8; 20] = [0 as u8; 20];
+  let n: i64 = 0;
+  let x: i64 = if v < 0 { 0 } else { v };
+  while (x > 0) || (n == 0) { d[n] = (48 + (x % 10)) as u8; x = x / 10; n = n + 1; }
+  let i: i64 = 0;
+  while i < n { b[pos + i] = d[n - 1 - i]; i = i + 1; }
+  return pos + n;
+}
+
+fn mq_qos_name(q: i64) -> Str { return if q == 0 { "QoS 0" } else { if q == 1 { "QoS 1" } else { "QoS 2" } }; }
+
+fn mqtt_stats_cmd() -> i64 {
+  let _ = uart_puts("mqtt stats (since boot):\n  published: q0 ");
+  let _ = uart_put_i64(mq_st(MQS_SENT0) as i64);
+  let _ = uart_puts(" sent (no acknowledgement by design) | q1 ");
+  let _ = uart_put_i64(mq_st(MQS_SENT0 + 1) as i64);
+  let _ = uart_puts(" sent, ");
+  let _ = uart_put_i64(mq_st(MQS_ACK1) as i64);
+  let _ = uart_puts(" PUBACK | q2 ");
+  let _ = uart_put_i64(mq_st(MQS_SENT0 + 2) as i64);
+  let _ = uart_puts(" sent, ");
+  let _ = uart_put_i64(mq_st(MQS_REC2) as i64);
+  let _ = uart_puts(" PUBREC, ");
+  let _ = uart_put_i64(mq_st(MQS_COMP2) as i64);
+  let _ = uart_puts(" PUBCOMP | unconfirmed ");
+  let _ = uart_put_i64(mq_st(MQS_UNCONF) as i64);
+  let _ = uart_puts("\n  received:  q0 ");
+  let _ = uart_put_i64(mq_st(MQS_RX0) as i64);
+  let _ = uart_puts(" | q1 ");
+  let _ = uart_put_i64(mq_st(MQS_RX0 + 1) as i64);
+  let _ = uart_puts(" (DUP flag ");
+  let _ = uart_put_i64(mq_st(MQS_DUP1) as i64);
+  let _ = uart_puts(") | q2 ");
+  let _ = uart_put_i64(mq_st(MQS_RX0 + 2) as i64);
+  let _ = uart_puts(" (duplicates suppressed ");
+  let _ = uart_put_i64(mq_st(MQS_DUP2) as i64);
+  let _ = uart_puts(", PUBREL answered ");
+  let _ = uart_put_i64(mq_st(MQS_REL) as i64);
+  let _ = uart_puts(") | malformed ");
+  let _ = uart_put_i64(mq_st(MQS_BAD) as i64);
+  return uart_puts("\n");
+}
+
 fn mq_usage() -> i64 {
-  return uart_puts("usage: mqtt pub <broker-ip>[:port] plain|tls|mtls <topic> <message> | mqtt sub <broker-ip>[:port] plain|tls|mtls <topic> [seconds] | mqtt ca <64-hex>\n");
+  return uart_puts("usage: mqtt pub <broker-ip>[:port] plain|tls|mtls [q0|q1|q2] <topic> <message> | mqtt sub <broker-ip>[:port] plain|tls|mtls [q0|q1|q2] <topic> [seconds] | mqtt burst <broker-ip>[:port] plain|tls|mtls [q0|q1|q2] <topic> <count> | mqtt stats | mqtt ca <64-hex>\n");
 }
 
 fn mqtt_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
@@ -219,9 +416,11 @@ fn mqtt_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   if shell_word_matches(line_buf, s0, e0, "ca") == 1 {
     return tlsc_set_ca(line_buf, e0 + 1, shell_find_space(line_buf, e0 + 1, line_len));
   }
+  if shell_word_matches(line_buf, s0, e0, "stats") == 1 { return mqtt_stats_cmd(); }
   let is_pub: bool = shell_word_matches(line_buf, s0, e0, "pub") == 1;
   let is_sub: bool = shell_word_matches(line_buf, s0, e0, "sub") == 1;
-  if !(is_pub || is_sub) || (e0 >= line_len) { return mq_usage(); }
+  let is_burst: bool = shell_word_matches(line_buf, s0, e0, "burst") == 1;
+  if !(is_pub || is_sub || is_burst) || (e0 >= line_len) { return mq_usage(); }
   // broker[:port]
   let s1: i64 = e0 + 1;
   let e1: i64 = shell_find_space(line_buf, s1, line_len);
@@ -236,56 +435,85 @@ fn mqtt_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   if (mode == (9 as u32)) || (e2 >= line_len) { return mq_usage(); }
   let port: i64 = if colon < e1 { shell_parse_decimal(line_buf, colon + 1, e1) } else { if mode == (0 as u32) { 1883 } else { 8883 } };
   if (port <= 0) || (port > 65535) { return mq_usage(); }
-  // topic
+  // optional QoS word (default 1)
   let s3: i64 = e2 + 1;
   let e3: i64 = shell_find_space(line_buf, s3, line_len);
+  let qos: i64 = 1;
+  if shell_word_matches(line_buf, s3, e3, "q0") == 1 { qos = 0; }
+  if shell_word_matches(line_buf, s3, e3, "q1") == 1 { qos = 1; }
+  if shell_word_matches(line_buf, s3, e3, "q2") == 1 { qos = 2; }
+  if (shell_word_matches(line_buf, s3, e3, "q0") == 1) || (shell_word_matches(line_buf, s3, e3, "q1") == 1) || (shell_word_matches(line_buf, s3, e3, "q2") == 1) {
+    if e3 >= line_len { return mq_usage(); }
+    s3 = e3 + 1;
+    e3 = shell_find_space(line_buf, s3, line_len);
+  }
+  // topic
   let tlen: i64 = e3 - s3;
   if (tlen < 1) || (tlen > 128) { return uart_puts("mqtt: topic 1..128 characters\n"); }
   let topic: [u8; 128] = mq_field(line_buf, s3, e3);
-  let rest: i64 = e3 + 1;                    // message (pub) / seconds (sub)
-  if is_pub && (rest >= line_len) { return mq_usage(); }
+  let rest: i64 = e3 + 1;                    // message (pub) / seconds (sub) / count (burst)
+  if (is_pub || is_burst) && (rest >= line_len) { return mq_usage(); }
+  let burst_n: i64 = if is_burst { shell_parse_decimal(line_buf, rest, shell_find_space(line_buf, rest, line_len)) } else { 0 };
+  if is_burst && ((burst_n < 1) || (burst_n > 1000)) { return uart_puts("mqtt: burst count 1..1000\n"); }
 
   let _ = netif_fg_session_set(1 as u32);
   let my_mac: mut ref i64 = shell_my_mac_scratch_get();
   let _ = netif_get_mac(my_mac);
   let r: i64 = 0 - 1;
+  let _ = mq_p2_clear();                     // clean session: nothing pending from before
   if mq_open(my_mac, ipv as u32, port as u32, mode) == 0 {
-    let pkt: [u8; 512] = mqtt_zero512_bytes();
     if is_pub {
       let plen: i64 = line_len - rest;
-      let pid: i64 = mq_next_id();
-      let hn: i64 = mqtt_build_publish_b(mut ref pkt, ref topic, tlen, 1, pid, 0, 0, plen);
-      if hn < 0 {
-        let _ = uart_puts("mqtt: message too long for one packet\n");
+      let pr: i64 = mq_publish_one(my_mac, ref topic, tlen, qos, line_buf, rest, plen, 0, 0);
+      if pr == (0 - 2) { let _ = uart_puts("mqtt: message too long for one packet (400 bytes max)\n"); }
+      else if pr == (0 - 1) { let _ = uart_puts("mqtt: the PUBLISH could not be sent, or the broker sent a malformed packet\n"); }
+      else if pr == 0 {
+        let _ = uart_puts(if qos == 1 { "mqtt: no PUBACK from the broker -- the message is UNCONFIRMED (QoS 1)\n" } else { "mqtt: the QoS 2 handshake did not complete (no PUBREC or PUBCOMP) -- the message is UNCONFIRMED\n" });
       } else {
-        let i: i64 = 0;
-        while i < plen { pkt[hn + i] = buf_read_byte(line_buf, (rest + i) as u32) as u8; i = i + 1; }
-        let _ = mq_send_local(my_mac, ref pkt, hn + plen);
-        // PUBACK (other packets meanwhile are dropped)
-        let got: bool = false;
-        let t0: u32 = timer_now_us();
-        while (!got) && (wrapping_sub(timer_now_us(), t0) < (10000000 as u32)) {
-          let an: i64 = mq_next(my_mac, mut ref pkt, 10000000 as u32);
-          if an <= 0 { break; }
-          let fh: MqttFixedHeader = mqtt_parse_fixed_header(ref pkt);
-          if (fh.packet_type == mqtt_packet_type_puback()) && (mqtt_parse_puback(ref pkt, fh.variable_header_start) == pid) { got = true; }
-        }
-        if got {
-          let _ = uart_puts("mqtt: published ");
-          let _ = uart_put_i64(plen);
-          let _ = uart_puts(" bytes, acknowledged by the broker (QoS 1)\n");
-          r = 0;
-        } else {
-          let _ = uart_puts("mqtt: no PUBACK from the broker\n");
-        }
+        let _ = uart_puts("mqtt: published ");
+        let _ = uart_put_i64(plen);
+        let _ = uart_puts(if qos == 0 { " bytes (QoS 0: sent; no acknowledgement exists by design)\n" } else { if qos == 1 { " bytes, acknowledged by the broker (QoS 1)\n" } else { " bytes, delivered exactly once: PUBREC, PUBREL, PUBCOMP (QoS 2)\n" } });
+        r = 0;
       }
+    } else if is_burst {
+      let t0: u32 = timer_now_us();
+      let ok_n: i64 = 0;
+      let unconf: i64 = 0;
+      let failed: bool = false;
+      let k: i64 = 1;
+      while (k <= burst_n) && !failed {
+        let pr: i64 = mq_publish_one(my_mac, ref topic, tlen, qos, line_buf, 0, 0, k, burst_n);
+        if pr == 1 { ok_n = ok_n + 1; }
+        if pr == 0 { unconf = unconf + 1; }
+        if pr < 0 { failed = true; }
+        k = k + 1;
+      }
+      let _ = uart_puts("mqtt: burst ");
+      let _ = uart_puts(mq_qos_name(qos));
+      let _ = uart_puts(": ");
+      let _ = uart_put_i64(k - 1);
+      let _ = uart_puts(" of ");
+      let _ = uart_put_i64(burst_n);
+      let _ = uart_puts(" sent, ");
+      let _ = uart_put_i64(if qos == 0 { 0 } else { ok_n });
+      let _ = uart_puts(if qos == 0 { " confirmed (QoS 0 has no acknowledgement)" } else { if qos == 1 { " confirmed (PUBACK)" } else { " confirmed (PUBCOMP)" } });
+      let _ = uart_puts(", ");
+      let _ = uart_put_i64(unconf);
+      let _ = uart_puts(" unconfirmed, in ");
+      let _ = uart_put_i64((wrapping_sub(timer_now_us(), t0) / (1000 as u32)) as i64);
+      let _ = uart_puts(" ms\n");
+      if failed { let _ = uart_puts("mqtt: burst stopped: send failed or malformed packet from the broker\n"); }
+      r = if (!failed) && (unconf == 0) && (k - 1 == burst_n) { 0 } else { 0 - 1 };
     } else {
+      let pkt: [u8; 512] = mqtt_zero512_bytes();
       let secs: i64 = if rest < line_len { shell_parse_decimal(line_buf, rest, shell_find_space(line_buf, rest, line_len)) } else { 30 };
       let dur: i64 = if (secs > 0) && (secs <= 3600) { secs } else { 30 };
       let pid: i64 = mq_next_id();
-      let sn: i64 = mqtt_build_subscribe_b(mut ref pkt, pid, ref topic, tlen, 1);
+      let sn: i64 = mqtt_build_subscribe_b(mut ref pkt, pid, ref topic, tlen, qos);
       let _ = mq_send_local(my_mac, ref pkt, sn);
       let count: i64 = 0;
+      let dups: i64 = 0;
+      let rx_q: [i64; 3] = [0, 0, 0];
       let subscribed: bool = false;
       let t0: u32 = timer_now_us();
       let last_tx: u32 = t0;
@@ -301,15 +529,33 @@ fn mqtt_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
           let fh: MqttFixedHeader = mqtt_parse_fixed_header(ref pkt);
           if fh.packet_type == mqtt_packet_type_suback() {
             let sa: MqttSubackResult = mqtt_parse_suback(ref pkt, fh.variable_header_start);
-            if sa.granted_qos < 0 { malformed = true; }
+            if (sa.granted_qos < 0) || ((sa.granted_qos > 2) && (sa.granted_qos != 128)) { malformed = true; }
             else if sa.granted_qos == 128 { let _ = uart_puts("mqtt: the broker refused the subscription\n"); alive = false; }
             else {
               subscribed = true;
-              let _ = uart_puts("mqtt: subscribed, waiting for messages\n");
+              let _ = uart_puts("mqtt: subscribed (granted ");
+              let _ = uart_puts(mq_qos_name(sa.granted_qos));
+              let _ = uart_puts(if sa.granted_qos < qos { ", lower than asked"} else { "" });
+              let _ = uart_puts("), waiting for messages\n");
             }
           }
           if fh.packet_type == mqtt_packet_type_publish() {
-            if mq_on_publish(my_mac, ref pkt, fh, an) < 0 { malformed = true; } else { count = count + 1; }
+            let q: i64 = mqtt_publish_qos_from_flags(fh.flags);
+            let o: i64 = mq_on_publish(my_mac, ref pkt, fh, an);
+            if o < 0 { malformed = true; }
+            if o == 1 { dups = dups + 1; }
+            if o == 0 { count = count + 1; if q <= 2 { rx_q[q] = rx_q[q] + 1; } }
+          }
+          if fh.packet_type == mqtt_packet_type_pubrel() {
+            // flags must be 0010 (MQTT 3.6.1); answer PUBCOMP even for an id we
+            // no longer hold (the broker resends PUBREL until it has one)
+            let rid: i64 = mqtt_parse_pubrel(ref pkt, fh.variable_header_start);
+            if ((fh.flags & 15) != 2) || (rid <= 0) { let _ = mq_st_inc(MQS_BAD); malformed = true; }
+            else {
+              let _ = mq_p2_del(rid);
+              let _ = mq_send_ack(my_mac, 7, rid);
+              let _ = mq_st_inc(MQS_REL);
+            }
           }
         }
         // keep-alive (60 s at CONNECT): a PINGREQ after 30 s without sending
@@ -321,7 +567,18 @@ fn mqtt_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
       }
       let _ = uart_puts("mqtt: ");
       let _ = uart_put_i64(count);
-      let _ = uart_puts(if subscribed { " message(s) received\n" } else { " message(s); no SUBACK\n" });
+      let _ = uart_puts(if subscribed { " message(s) received" } else { " message(s); no SUBACK" });
+      let _ = uart_puts(" (q0 ");
+      let _ = uart_put_i64(rx_q[0]);
+      let _ = uart_puts(", q1 ");
+      let _ = uart_put_i64(rx_q[1]);
+      let _ = uart_puts(", q2 ");
+      let _ = uart_put_i64(rx_q[2]);
+      let _ = uart_puts("; duplicates suppressed ");
+      let _ = uart_put_i64(dups);
+      let _ = uart_puts("; QoS 2 awaiting PUBREL ");
+      let _ = uart_put_i64(mq_p2_pending());
+      let _ = uart_puts(")\n");
       r = if subscribed { 0 } else { 0 - 1 };
       if malformed { let _ = uart_puts("mqtt: malformed packet from the broker -- connection closed (MQTT 4.8)\n"); r = 0 - 1; }
       else if !alive { let _ = uart_puts("mqtt: the broker closed the connection\n"); }

@@ -145,7 +145,7 @@ swi_entry:
     and r9, r11, #0x1F
     cmp r9, #0x10
     beq swi_entry_from_usr
-    ldr r9, =context_switch_count
+    ldr r9, =multitasking_started  /* 2026-12-22: was context_switch_count */
     ldr r9, [r9]
     cmp r9, #0
     bne swi_from_privileged       /* before the scheduler starts: allowed */
@@ -578,7 +578,7 @@ swi_return_skip_usr_sp_restore:
     and r12, r3, #0x1F
     cmp r12, #0x10
     beq swi_return_mode_ok
-    ldr r12, =context_switch_count
+    ldr r12, =multitasking_started  /* 2026-12-22: was context_switch_count */
     ldr r12, [r12]
     cmp r12, #0
     bne swi_return_bad_mode

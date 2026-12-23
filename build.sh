@@ -47,6 +47,12 @@ TRIPLE="$(python3 "${ROOT}/tools/genconfig.py" "${CONFIG}" --print TRIPLE)"
 MAX_TASKS="$(python3 "${ROOT}/tools/genconfig.py" "${CONFIG}" --print CONFIG_MAX_TASKS)"
 HEAP_MB="$(python3 "${ROOT}/tools/genconfig.py" "${CONFIG}" --print CONFIG_HEAP_MB)"
 ASM_DEFS="-DCONFIG_MAX_TASKS=${MAX_TASKS} -DCONFIG_HEAP_MB=${HEAP_MB}"
+# 2026-12-22: ALIGN_CHECK=1 -> SCTLR.A on: every unaligned access faults
+# ("alignment fault" in the abort report). QEMU honours SCTLR.A although it
+# performs unaligned accesses correctly otherwise -- so this is how the QEMU
+# suite finds the unaligned accesses that only the real board gets wrong.
+# Test builds only (use BUILD_DIR=... so build/ stays the normal kernel).
+if [ "${ALIGN_CHECK:-0}" = "1" ]; then ASM_DEFS="${ASM_DEFS} -DCONFIG_ALIGN_CHECK=1"; fi
 
 mkdir -p "${BUILD_DIR}"
 

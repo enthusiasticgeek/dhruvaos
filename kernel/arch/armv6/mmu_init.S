@@ -910,6 +910,9 @@ mmu_init_domain_outer_done:
      * correctly, never could. With U set, unaligned LDR/STR to Normal memory
      * behave as written (Linux sets it too); aligned accesses are unchanged. */
     orr r5, r5, #0x400000
+#ifdef CONFIG_ALIGN_CHECK
+    orr r5, r5, #0x2      /* SCTLR.A: unaligned accesses fault (test builds, build.sh ALIGN_CHECK=1) */
+#endif
     /* 2026-11-27: SCTLR.I (bit 12, instruction cache) and SCTLR.Z (bit
      * 11, branch prediction). With every mapping non-cacheable and both
      * off, each instruction fetch went to SDRAM -- measured on the Pi 1B

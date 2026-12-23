@@ -72,8 +72,10 @@ const WLAN_STATUS_SUCCESS: i64 = 0;
 // Response, Authentication Response, Association Response) -- real
 // 802.11 management frames this package cares about (a handful of
 // small fixed fields plus a few short IEs) comfortably fit well within
-// 256 bytes; anything larger is rejected as malformed by the bounds
-// checks below rather than silently truncated.
+// 256 bytes. A longer frame is read as truncated at 256 (0.2.1: ie_find
+// caps every scan at the buffer -- before, a frame_len above 256 let it
+// read past the end; the claim here that larger frames were rejected was
+// not true for the management-frame parsers).
 const FRAME_BUF_LEN: i64 = 256;
 
 #[bounded_stack(bytes=38)]
@@ -117,10 +119,14 @@ fn mac_header_parse(buf: ref [u8; 256], addr1_out: mut ref [u8; 6], addr2_out: m
 // out of the caller's own intended region.
 struct IeFindResult { found: i64, data_off: i64, data_len: i64 }
 
-#[bounded_stack(bytes=200)]
+#[bounded_stack(bytes=240)]
 fn ie_find(buf: ref [u8; 256], ies_off: i64, ies_len: i64, target_eid: i64) -> IeFindResult {
   let pos: i64 = ies_off;
-  let end: i64 = ies_off + ies_len;
+  // 0.2.1 (2026-12-22): never past the buffer, whatever length the caller
+  // passed (a frame longer than 256 bytes is scanned as truncated)
+  let end0: i64 = ies_off + ies_len;
+  let end: i64 = if end0 > FRAME_BUF_LEN { FRAME_BUF_LEN } else { end0 };
+  if ies_off < 0 { return IeFindResult { found: 0, data_off: 0, data_len: 0 }; }
   while (pos + 2) <= end {
     let eid: i64 = buf[pos] as i64;
     let ie_data_len: i64 = buf[pos + 1] as i64;
@@ -752,7 +758,7 @@ struct ProbeReqInfo { ok: i64, ssid_len: i64, is_wildcard: i64 }
 // length) SSID IE is the standard "wildcard" probe every real AP must
 // answer regardless of its own configured network name; a non-empty
 // SSID must match this AP's own to warrant a response.
-#[bounded_stack(bytes=456)]
+#[bounded_stack(bytes=496)]
 fn probe_request_parse(buf: ref [u8; 256], frame_len: i64, ssid_out: mut ref [u8; 32]) -> ProbeReqInfo {
   if frame_len < 24 {
     return ProbeReqInfo { ok: 0, ssid_len: 0, is_wildcard: 0 };
@@ -1550,5 +1556,30 @@ fn ieee80211_self_test() -> i64 {
   if auth_self_test() != 1 { ok = 0; }
   if assoc_self_test() != 1 { ok = 0; }
   if ap_side_self_test() != 1 { ok = 0; }
+  return ok;
+}
+
+
+// 0.2.1: a claimed frame / IE length past the buffer never reads past it
+#[bounded_stack(bytes=1320)]
+fn ieee80211_hostile_input_self_test() -> i64 {
+  let ok: i64 = 1;
+  let b: [u8; 256] = zero256_bytes_80211();
+  let k: i64 = 0;
+  while k < 256 { b[k] = 0xDD as u8; k = k + 1; }      // vendor IE, length 221, forever
+  b[0] = 0x50 as u8; b[1] = 0 as u8;                    // probe response
+  if ie_find(ref b, 36, 100000, 0).found != 0 { ok = 0; }
+  if ie_find(ref b, 250, 100, 0xDD).found != 0 { ok = 0; }
+  if ie_find(ref b, 0 - 2, 100, 0xDD).found != 0 { ok = 0; }
+  let ssid: [u8; 32] = [0 as u8; 32];
+  let rates: [u8; 16] = [0 as u8; 16];
+  let _ = probe_response_parse(ref b, 5000, mut ref ssid, mut ref rates);
+  let _ = probe_request_parse(ref b, 5000, mut ref ssid);
+  let _ = assoc_request_parse(ref b, 5000, mut ref ssid);
+  let _ = assoc_response_parse(ref b, 5000);
+  let _ = auth_response_parse(ref b, 5000);
+  let pl: [u8; 224] = [0 as u8; 224];
+  b[0] = 0x08 as u8;
+  if data_frame_parse_eapol(ref b, 5000, mut ref pl).ok != 0 { ok = 0; }
   return ok;
 }

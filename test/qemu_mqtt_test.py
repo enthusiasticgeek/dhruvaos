@@ -204,7 +204,7 @@ tls_version tlsv1.3
             m = mark()
             q.stdin.write(f"mqtt sub 10.0.2.2:{port} {mode} dhruva/in/{mode} 25\r".encode())
             q.stdin.flush()
-            subd = wait_for(m, "subscribed, waiting", 40) is not None
+            subd = wait_for(m, "subscribed (granted QoS 1), waiting", 40) is not None
             check(subd, f"[{mode}] board subscribed", since(m)[-600:])
             for k in range(3):
                 pc_pub(port, f"dhruva/in/{mode}", f"msg-{k}-for-{mode}")
@@ -213,6 +213,52 @@ tls_version tlsv1.3
             t = since(m)
             check(got and all(f"mqtt: dhruva/in/{mode} msg-{k}-for-{mode}" in t for k in range(3)), f"[{mode}] board received all 3 PC messages", t[-800:])
             check("3 message(s) received" in t, f"[{mode}] subscription ended cleanly with the count", t[-300:])
+
+        # ---- QoS 0 / 1 / 2, every message accounted for (2026-12-22)
+        # board -> PC: 20 numbered messages per QoS; the PC subscriber (QoS 2,
+        # so the delivered QoS is the publisher's) must see each seq exactly once
+        N = 20
+        for qos, port, mode in ((0, PLAIN, "plain"), (1, PLAIN, "plain"), (2, PLAIN, "plain"), (2, MTLS, "mtls")):
+            topic = f"dhruva/burst/q{qos}/{mode}"
+            s = subprocess.Popen(["mosquitto_sub", "-h", "127.0.0.1", "-p", str(port), "-t", topic, "-q", "2", "-C", str(N), "-W", "90", *tls_args[port]],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            time.sleep(1.0)
+            out = cmd(f"mqtt burst 10.0.2.2:{port} {mode} q{qos} {topic} {N}", "mqtt: burst", 120) + cmd("", "zz", 1)
+            try:
+                got, _ = s.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                s.kill()
+                got, _ = s.communicate()
+            seqs = re.findall(r"seq=(\d+)/%d" % N, got)
+            want = "confirmed (QoS 0 has no acknowledgement)" if qos == 0 else ("%d confirmed (PUBACK)" % N if qos == 1 else "%d confirmed (PUBCOMP)" % N)
+            check(f"{N} of {N} sent" in out and want in out and " 0 unconfirmed" in out,
+                  f"[q{qos} {mode}] board: {N} sent, " + ("no acknowledgement by design" if qos == 0 else f"all {N} confirmed, 0 unconfirmed"), out[-500:])
+            check(sorted(int(x) for x in seqs) == list(range(1, N + 1)),
+                  f"[q{qos} {mode}] the PC got seq 1..{N} each exactly once ({len(seqs)} messages)", got[-400:])
+        # PC -> board at QoS 2: delivered exactly once, nothing left awaiting PUBREL
+        for subq, pubq, n in ((2, 2, 10), (0, 2, 5), (1, 0, 5)):
+            m = mark()
+            q.stdin.write(f"mqtt sub 10.0.2.2:{PLAIN} plain q{subq} dhruva/qin/{subq}{pubq} 20\r".encode())
+            q.stdin.flush()
+            subd = wait_for(m, f"subscribed (granted QoS {subq})", 40) is not None
+            for k in range(n):
+                subprocess.run(["mosquitto_pub", "-h", "127.0.0.1", "-p", str(PLAIN), "-t", f"dhruva/qin/{subq}{pubq}", "-m", f"m{k}", "-q", str(pubq)],
+                               capture_output=True, timeout=20)
+            # the summary line's END ("...awaiting PUBREL n)"), not its start:
+            # reading at "message(s) received" raced the rest of the line
+            wait_for(m, "awaiting PUBREL", 40)
+            time.sleep(0.5)
+            t = since(m)
+            dq = min(subq, pubq)     # MQTT: delivered at the lower of the two
+            exp = [0, 0, 0]
+            exp[dq] = n
+            line = f"{n} message(s) received (q0 {exp[0]}, q1 {exp[1]}, q2 {exp[2]}; duplicates suppressed 0; QoS 2 awaiting PUBREL 0)"
+            check(subd and line in t and all(t.count(f"mqtt: dhruva/qin/{subq}{pubq} m{k}\r") + t.count(f"mqtt: dhruva/qin/{subq}{pubq} m{k}\n") == 1 for k in range(n)),
+                  f"[sub q{subq}, PC pub q{pubq}] {n} delivered exactly once at QoS {dq}, nothing awaiting PUBREL", t[-700:])
+        out = cmd("mqtt stats", "malformed", 10)
+        mm = re.search(r"q0 (\d+) sent .*?\| q1 (\d+) sent, (\d+) PUBACK \| q2 (\d+) sent, (\d+) PUBREC, (\d+) PUBCOMP \| unconfirmed (\d+)", out.replace("\r", "").replace("\n", " "))
+        check(mm is not None and mm.group(2) == mm.group(3) and mm.group(4) == mm.group(5) == mm.group(6),
+              "`mqtt stats` adds up: every q1 PUBLISH has its PUBACK, every q2 its PUBREC and PUBCOMP", out[-600:])
 
         # ---- refusals
         out = cmd(f"mqtt pub 10.0.2.2:{FOREIGN} tls dhruva/x nope", "mqtt: ", 60) + cmd("", "zz", 1)

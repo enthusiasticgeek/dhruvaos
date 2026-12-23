@@ -42,7 +42,11 @@ import phase4_milestone as p4  # noqa: E402
 SSH_PORT = 22242     # host side; unique among the suite's tests (they run in parallel)
 TLS_PORT = 4443      # host side -> guest 4433
 GUEST_TLS = 4433
-FAULTS = ("FATAL:", "Data Abort", "Prefetch Abort", "Undefined Instruction", "SENTINEL", "contained:")
+# 2026-12-22: + the vani runtime checks (a panic halts the kernel without
+# "FATAL:" -- the bank example's overflow passed a test's fault check) and
+# the alignment-check build's fault
+FAULTS = ("FATAL:", "Data Abort", "Prefetch Abort", "Undefined Instruction", "SENTINEL", "contained:",
+          "panic caller", "index out of bounds", "integer overflow", "alignment fault")
 
 
 def sshstr(b):
