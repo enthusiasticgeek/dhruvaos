@@ -129,6 +129,11 @@ fn bth_smp_sc_required() -> bool { return bsm_g(BSM_SC_ONLY) == (1 as u32); }
 fn bth_smp_sc_only_set(on: bool) -> i64 { return bsm_gs(BSM_SC_ONLY, if on { 1 as u32 } else { 0 as u32 }); }
 fn bsm_gs(off: i64, v: u32) -> i64 { return mmio_write_u32(BSM_G + off, v); }
 fn bsm_s(ci: i64) -> mut ref i64 { return bth_conn_smp_ref(ci); }
+// Slice views (2026-12-24): the SMP state is 160 bytes, the LE Secure
+// Connections state 256 (bth.vani BC_SMP / BC_SC); accesses through these
+// are checked against those extents.
+fn bsm_ss(ci: i64) -> mut ref [u8] { return addr_slice(ref_addr(bth_conn_smp_ref(ci)), 160); }
+fn bsm_scs(ci: i64) -> mut ref [u8] { return addr_slice(ref_addr(bth_conn_sc_ref(ci)), 256); }
 fn sm_b(ci: i64, off: i64) -> u32 { return buf_read_byte(bsm_s(ci), off as u32); }
 fn sm_bs(ci: i64, off: i64, v: u32) -> i64 { return buf_write_byte(bsm_s(ci), off as u32, v); }
 
@@ -812,7 +817,9 @@ fn bth_smp_on_encryption(ci: i64, status: u32) -> i64 {
   if (st == SMS_I_SC_WENC) || (st == SMS_R_SC_WENC) {
     // SC: the LTK came from f5, nothing to distribute; both sides keep it
     let sc: mut ref i64 = bth_conn_sc_ref(ci);
+  let scs: mut ref [u8] = bsm_scs(ci);
     let z: mut ref i64 = addr_ref(BSC_ZERO);
+  let zs: mut ref [u8] = addr_slice(BSC_ZERO, 16);
     let _ = bsm_store(BSM_PEER_KEYS, bth_conn_ref(ci), BC_PEER, bth_cget(ci, BC_PEER_TYPE), sc, SC_LTK, 0 as u32, z, 0, sm_b(ci, SM_AUTH));
     let _ = bsm_store(BSM_OUR_KEYS, bth_conn_ref(ci), BC_PEER, bth_cget(ci, BC_PEER_TYPE), sc, SC_LTK, 0 as u32, z, 0, sm_b(ci, SM_AUTH));
   }
@@ -935,8 +942,9 @@ fn bsm_sc_ctx(ci: i64) -> i64 {
 
 fn bsm_sc_send_pubkey(ci: i64, next_state: u32) -> i64 {
   let sc: mut ref i64 = bth_conn_sc_ref(ci);
-  if bsc_p256_keygen(sc, SC_PRIV) != 0 { return bsm_fail(ci, 0x08 as u32); }
-  if bsc_p256_pub(sc, SC_PRIV, sc, SC_PUB) != 0 { return bsm_fail(ci, 0x08 as u32); }
+  let scs: mut ref [u8] = bsm_scs(ci);
+  if bsc_p256_keygen(slice(scs, SC_PRIV, SC_PRIV + 32)) != 0 { return bsm_fail(ci, 0x08 as u32); }
+  if bsc_p256_pub(slice(scs, SC_PRIV, SC_PRIV + 32), slice(scs, SC_PUB, SC_PUB + 64)) != 0 { return bsm_fail(ci, 0x08 as u32); }
   let t: mut ref i64 = addr_ref(BSM_TX);
   let _ = buf_write_byte(t, 0 as u32, 0x0C as u32);                  // Pairing Public Key
   let _ = bsm_copy(t, 1, sc, SC_PUB, 64);
@@ -960,10 +968,14 @@ fn bsm_sc_note_nc(ci: i64, v: u32) -> i64 {
 
 fn bsm_sc_rx(ci: i64, code: u32, f: mut ref i64, off: i64, n: i64) -> i64 {
   let s: mut ref i64 = bsm_s(ci);
+  let ss: mut ref [u8] = bsm_ss(ci);
   let sc: mut ref i64 = bth_conn_sc_ref(ci);
+  let scs: mut ref [u8] = bsm_scs(ci);
   let t: mut ref i64 = addr_ref(BSM_TX);
+  let ts: mut ref [u8] = addr_slice(BSM_TX, 80);
   let st: u32 = sm_b(ci, SM_STATE);
   let z: mut ref i64 = addr_ref(BSC_ZERO);
+  let zs: mut ref [u8] = addr_slice(BSC_ZERO, 16);
   if code == (0x0C as u32) {                                         // Pairing Public Key
     if n < 65 { return bsm_fail(ci, 0x0A as u32); }
     let _ = bsm_copy(sc, SC_PPUB, f, off + 1, 64);
@@ -979,10 +991,10 @@ fn bsm_sc_rx(ci: i64, code: u32, f: mut ref i64, off: i64, n: i64) -> i64 {
       if same { return bsm_fail(ci, 0x0B as u32); }                  // DHKey Check Failed
     }
     if st == SMS_R_SC_WPK {
-      if bsc_p256_keygen(sc, SC_PRIV) != 0 { return bsm_fail(ci, 0x08 as u32); }
-      if bsc_p256_pub(sc, SC_PRIV, sc, SC_PUB) != 0 { return bsm_fail(ci, 0x08 as u32); }
+      if bsc_p256_keygen(slice(scs, SC_PRIV, SC_PRIV + 32)) != 0 { return bsm_fail(ci, 0x08 as u32); }
+      if bsc_p256_pub(slice(scs, SC_PRIV, SC_PRIV + 32), slice(scs, SC_PUB, SC_PUB + 64)) != 0 { return bsm_fail(ci, 0x08 as u32); }
       // the DHKey computation validates the peer key (CVE-2018-5383)
-      if bsc_p256_dh(sc, SC_PRIV, sc, SC_PPUB, sc, SC_DH) != 0 { return bsm_fail(ci, 0x0B as u32); }
+      if bsc_p256_dh(slice(scs, SC_PRIV, SC_PRIV + 32), slice(scs, SC_PPUB, SC_PPUB + 64), slice(scs, SC_DH, SC_DH + 32)) != 0 { return bsm_fail(ci, 0x0B as u32); }
       let _ = buf_write_byte(t, 0 as u32, 0x0C as u32);
       let _ = bsm_copy(t, 1, sc, SC_PUB, 64);
       if bsm_send(ci, 65) != 0 { return 0 - 1; }
@@ -995,12 +1007,12 @@ fn bsm_sc_rx(ci: i64, code: u32, f: mut ref i64, off: i64, n: i64) -> i64 {
       // Nb and Cb = f4(PKbx, PKax, Nb, 0)
       let _ = bsm_random16(s, SM_RAND);
       let _ = buf_write_byte(t, 0 as u32, 0x03 as u32);
-      let _ = bsc_f4(sc, SC_PUB, sc, SC_PPUB, s, SM_RAND, 0 as u32, t, 1);
+      let _ = bsc_f4(slice(scs, SC_PUB, SC_PUB + 32), slice(scs, SC_PPUB, SC_PPUB + 32), slice(ss, SM_RAND, SM_RAND + 16), 0 as u32, slice(ts, 1, 17));
       let _ = sm_bs(ci, SM_STATE, SMS_R_SC_WRAND);
       return bsm_send(ci, 17);
     }
     if st == SMS_I_SC_WPK {
-      if bsc_p256_dh(sc, SC_PRIV, sc, SC_PPUB, sc, SC_DH) != 0 { return bsm_fail(ci, 0x0B as u32); }
+      if bsc_p256_dh(slice(scs, SC_PRIV, SC_PRIV + 32), slice(scs, SC_PPUB, SC_PPUB + 64), slice(scs, SC_DH, SC_DH + 32)) != 0 { return bsm_fail(ci, 0x0B as u32); }
       if sm_b(ci, SM_METHOD) == (3 as u32) {
         let _ = buf_write_byte(sc, SC_ROUND as u32, 0 as u32);
         return bsm_sc_pk_commit(ci);                                 // round 0: Ca0
@@ -1015,7 +1027,7 @@ fn bsm_sc_rx(ci: i64, code: u32, f: mut ref i64, off: i64, n: i64) -> i64 {
     let _ = bsm_copy(s, SM_PCONF, f, off + 1, 16);
     let _ = bsm_random16(s, SM_RAND);                                // Nbi
     let _ = buf_write_byte(t, 0 as u32, 0x03 as u32);
-    let _ = bsc_f4(sc, SC_PUB, sc, SC_PPUB, s, SM_RAND, bsm_sc_pk_bit(ci), t, 1);   // Cbi = f4(PKbx, PKax, Nbi, rbi)
+    let _ = bsc_f4(slice(scs, SC_PUB, SC_PUB + 32), slice(scs, SC_PPUB, SC_PPUB + 32), slice(ss, SM_RAND, SM_RAND + 16), bsm_sc_pk_bit(ci), slice(ts, 1, 17));   // Cbi = f4(PKbx, PKax, Nbi, rbi)
     let _ = sm_bs(ci, SM_STATE, SMS_R_SC_PK_WRAND);
     return bsm_send(ci, 17);
   }
@@ -1030,7 +1042,7 @@ fn bsm_sc_rx(ci: i64, code: u32, f: mut ref i64, off: i64, n: i64) -> i64 {
   if (code == (0x04 as u32)) && (st == SMS_R_SC_PK_WRAND) {          // passkey: Nai -> check Cai, reveal Nbi
     if n < 17 { return bsm_fail(ci, 0x0A as u32); }
     let _ = bsm_copy(s, SM_PRAND, f, off + 1, 16);
-    let _ = bsc_f4(sc, SC_PPUB, sc, SC_PUB, s, SM_PRAND, bsm_sc_pk_bit(ci), sc, SC_TMP);   // Cai = f4(PKax, PKbx, Nai, rbi)
+    let _ = bsc_f4(slice(scs, SC_PPUB, SC_PPUB + 32), slice(scs, SC_PUB, SC_PUB + 32), slice(ss, SM_PRAND, SM_PRAND + 16), bsm_sc_pk_bit(ci), slice(scs, SC_TMP, SC_TMP + 16));   // Cai = f4(PKax, PKbx, Nai, rbi)
     if !bsm_eq(sc, SC_TMP, s, SM_PCONF, 16) { return bsm_fail(ci, 0x04 as u32); }
     let _ = buf_write_byte(t, 0 as u32, 0x04 as u32);
     let _ = bsm_copy(t, 1, s, SM_RAND, 16);
@@ -1039,7 +1051,7 @@ fn bsm_sc_rx(ci: i64, code: u32, f: mut ref i64, off: i64, n: i64) -> i64 {
     let _ = buf_write_byte(sc, SC_ROUND as u32, rnd);
     if rnd < (20 as u32) { let _ = sm_bs(ci, SM_STATE, SMS_R_SC_PK_WCONF); return 0; }
     let _ = bsm_sc_ctx(ci);
-    let _ = bsc_f5(sc, SC_DH, s, SM_PRAND, s, SM_RAND, addr_ref(BSC_A), 0, addr_ref(BSC_B), 0, sc, SC_MAC);   // Na20, Nb20
+    let _ = bsc_f5(slice(scs, SC_DH, SC_DH + 32), slice(ss, SM_PRAND, SM_PRAND + 16), slice(ss, SM_RAND, SM_RAND + 16), slice(addr_slice(BSC_A, 8), 0, 7), slice(addr_slice(BSC_B, 8), 0, 7), slice(scs, SC_MAC, SC_MAC + 32));   // Na20, Nb20
     let _ = bsm_sc_mask_ltk(ci);
     let _ = sm_bs(ci, SM_STATE, SMS_R_SC_WCHECK);
     return 0;
@@ -1047,17 +1059,17 @@ fn bsm_sc_rx(ci: i64, code: u32, f: mut ref i64, off: i64, n: i64) -> i64 {
   if (code == (0x04 as u32)) && (st == SMS_I_SC_PK_WRAND) {          // passkey: Nbi -> check Cbi, next round
     if n < 17 { return bsm_fail(ci, 0x0A as u32); }
     let _ = bsm_copy(s, SM_PRAND, f, off + 1, 16);
-    let _ = bsc_f4(sc, SC_PPUB, sc, SC_PUB, s, SM_PRAND, bsm_sc_pk_bit(ci), sc, SC_TMP);   // Cbi = f4(PKbx, PKax, Nbi, rai)
+    let _ = bsc_f4(slice(scs, SC_PPUB, SC_PPUB + 32), slice(scs, SC_PUB, SC_PUB + 32), slice(ss, SM_PRAND, SM_PRAND + 16), bsm_sc_pk_bit(ci), slice(scs, SC_TMP, SC_TMP + 16));   // Cbi = f4(PKbx, PKax, Nbi, rai)
     if !bsm_eq(sc, SC_TMP, s, SM_PCONF, 16) { return bsm_fail(ci, 0x04 as u32); }
     let rnd2: u32 = buf_read_byte(sc, SC_ROUND as u32) + (1 as u32);
     let _ = buf_write_byte(sc, SC_ROUND as u32, rnd2);
     if rnd2 < (20 as u32) { return bsm_sc_pk_commit(ci); }
     let _ = bsm_sc_ctx(ci);
-    let _ = bsc_f5(sc, SC_DH, s, SM_RAND, s, SM_PRAND, addr_ref(BSC_A), 0, addr_ref(BSC_B), 0, sc, SC_MAC);
+    let _ = bsc_f5(slice(scs, SC_DH, SC_DH + 32), slice(ss, SM_RAND, SM_RAND + 16), slice(ss, SM_PRAND, SM_PRAND + 16), slice(addr_slice(BSC_A, 8), 0, 7), slice(addr_slice(BSC_B, 8), 0, 7), slice(scs, SC_MAC, SC_MAC + 32));
     let _ = bsm_sc_mask_ltk(ci);
     // Ea = f6(MacKey, Na, Nb, rb = passkey, IOcapA, A, B)
     let _ = buf_write_byte(t, 0 as u32, 0x0D as u32);
-    let _ = bsc_f6(sc, SC_MAC, s, SM_RAND, s, SM_PRAND, s, SM_TK, addr_ref(BSC_IOA), 0, addr_ref(BSC_A), 0, addr_ref(BSC_B), 0, t, 1);
+    let _ = bsc_f6(slice(scs, SC_MAC, SC_MAC + 16), slice(ss, SM_RAND, SM_RAND + 16), slice(ss, SM_PRAND, SM_PRAND + 16), slice(ss, SM_TK, SM_TK + 16), slice(addr_slice(BSC_IOA, 4), 0, 3), slice(addr_slice(BSC_A, 8), 0, 7), slice(addr_slice(BSC_B, 8), 0, 7), slice(ts, 1, 17));
     let _ = sm_bs(ci, SM_STATE, SMS_I_SC_WCHECK);
     return bsm_send(ci, 17);
   }
@@ -1079,23 +1091,23 @@ fn bsm_sc_rx(ci: i64, code: u32, f: mut ref i64, off: i64, n: i64) -> i64 {
       let _ = buf_write_byte(t, 0 as u32, 0x04 as u32);
       let _ = bsm_copy(t, 1, s, SM_RAND, 16);
       if bsm_send(ci, 17) != 0 { return 0 - 1; }
-      let _ = bsm_sc_note_nc(ci, bsc_g2(sc, SC_PPUB, sc, SC_PUB, s, SM_PRAND, s, SM_RAND));
-      let _ = bsc_f5(sc, SC_DH, s, SM_PRAND, s, SM_RAND, addr_ref(BSC_A), 0, addr_ref(BSC_B), 0, sc, SC_MAC);
+      let _ = bsm_sc_note_nc(ci, bsc_g2(slice(scs, SC_PPUB, SC_PPUB + 32), slice(scs, SC_PUB, SC_PUB + 32), slice(ss, SM_PRAND, SM_PRAND + 16), slice(ss, SM_RAND, SM_RAND + 16)));
+      let _ = bsc_f5(slice(scs, SC_DH, SC_DH + 32), slice(ss, SM_PRAND, SM_PRAND + 16), slice(ss, SM_RAND, SM_RAND + 16), slice(addr_slice(BSC_A, 8), 0, 7), slice(addr_slice(BSC_B, 8), 0, 7), slice(scs, SC_MAC, SC_MAC + 32));
       let _ = bsm_sc_mask_ltk(ci);
       let _ = sm_bs(ci, SM_STATE, SMS_R_SC_WCHECK);
       return 0;
     }
     if st == SMS_I_SC_WRAND {
       // Cb must equal f4(PKbx, PKax, Nb, 0)
-      let _ = bsc_f4(sc, SC_PPUB, sc, SC_PUB, s, SM_PRAND, 0 as u32, sc, SC_TMP);
+      let _ = bsc_f4(slice(scs, SC_PPUB, SC_PPUB + 32), slice(scs, SC_PUB, SC_PUB + 32), slice(ss, SM_PRAND, SM_PRAND + 16), 0 as u32, slice(scs, SC_TMP, SC_TMP + 16));
       if !bsm_eq(sc, SC_TMP, s, SM_PCONF, 16) { return bsm_fail(ci, 0x04 as u32); }   // Confirm Value Failed
-      let _ = bsm_sc_note_nc(ci, bsc_g2(sc, SC_PUB, sc, SC_PPUB, s, SM_RAND, s, SM_PRAND));
+      let _ = bsm_sc_note_nc(ci, bsc_g2(slice(scs, SC_PUB, SC_PUB + 32), slice(scs, SC_PPUB, SC_PPUB + 32), slice(ss, SM_RAND, SM_RAND + 16), slice(ss, SM_PRAND, SM_PRAND + 16)));
       if (sm_b(ci, SM_METHOD) == (2 as u32)) && (bsm_g(BSM_AUTOCONFIRM) != (1 as u32)) { return bsm_fail(ci, 0x0C as u32); }   // Numeric Comparison Failed (no user confirmation)
-      let _ = bsc_f5(sc, SC_DH, s, SM_RAND, s, SM_PRAND, addr_ref(BSC_A), 0, addr_ref(BSC_B), 0, sc, SC_MAC);
+      let _ = bsc_f5(slice(scs, SC_DH, SC_DH + 32), slice(ss, SM_RAND, SM_RAND + 16), slice(ss, SM_PRAND, SM_PRAND + 16), slice(addr_slice(BSC_A, 8), 0, 7), slice(addr_slice(BSC_B, 8), 0, 7), slice(scs, SC_MAC, SC_MAC + 32));
       let _ = bsm_sc_mask_ltk(ci);
       // Ea = f6(MacKey, Na, Nb, 0, IOcapA, A, B)
       let _ = buf_write_byte(t, 0 as u32, 0x0D as u32);
-      let _ = bsc_f6(sc, SC_MAC, s, SM_RAND, s, SM_PRAND, z, 0, addr_ref(BSC_IOA), 0, addr_ref(BSC_A), 0, addr_ref(BSC_B), 0, t, 1);
+      let _ = bsc_f6(slice(scs, SC_MAC, SC_MAC + 16), slice(ss, SM_RAND, SM_RAND + 16), slice(ss, SM_PRAND, SM_PRAND + 16), slice(zs, 0, 16), slice(addr_slice(BSC_IOA, 4), 0, 3), slice(addr_slice(BSC_A, 8), 0, 7), slice(addr_slice(BSC_B, 8), 0, 7), slice(ts, 1, 17));
       let _ = sm_bs(ci, SM_STATE, SMS_I_SC_WCHECK);
       return bsm_send(ci, 17);
     }
@@ -1108,19 +1120,19 @@ fn bsm_sc_rx(ci: i64, code: u32, f: mut ref i64, off: i64, n: i64) -> i64 {
       if (sm_b(ci, SM_METHOD) == (2 as u32)) && (bsm_g(BSM_AUTOCONFIRM) != (1 as u32)) { return bsm_fail(ci, 0x0C as u32); }
       // Ea = f6(MacKey, Na, Nb, rb, IOcapA, A, B); r = 0, or the passkey (method 3)
       let ro: i64 = if sm_b(ci, SM_METHOD) == (3 as u32) { SM_TK } else { 0 };
-      let rr: mut ref i64 = if sm_b(ci, SM_METHOD) == (3 as u32) { s } else { z };
-      let _ = bsc_f6(sc, SC_MAC, s, SM_PRAND, s, SM_RAND, rr, ro, addr_ref(BSC_IOA), 0, addr_ref(BSC_A), 0, addr_ref(BSC_B), 0, sc, SC_TMP);
+      let rs: ref [u8] = if sm_b(ci, SM_METHOD) == (3 as u32) { slice(ss, SM_TK, SM_TK + 16) } else { zs };
+      let _ = bsc_f6(slice(scs, SC_MAC, SC_MAC + 16), slice(ss, SM_PRAND, SM_PRAND + 16), slice(ss, SM_RAND, SM_RAND + 16), rs, slice(addr_slice(BSC_IOA, 4), 0, 3), slice(addr_slice(BSC_A, 8), 0, 7), slice(addr_slice(BSC_B, 8), 0, 7), slice(scs, SC_TMP, SC_TMP + 16));
       if !bsm_eq(sc, SC_TMP, f, off + 1, 16) { return bsm_fail(ci, 0x0B as u32); }   // DHKey Check Failed
       // Eb = f6(MacKey, Nb, Na, ra, IOcapB, B, A)
       let _ = buf_write_byte(t, 0 as u32, 0x0D as u32);
-      let _ = bsc_f6(sc, SC_MAC, s, SM_RAND, s, SM_PRAND, rr, ro, addr_ref(BSC_IOB), 0, addr_ref(BSC_B), 0, addr_ref(BSC_A), 0, t, 1);
+      let _ = bsc_f6(slice(scs, SC_MAC, SC_MAC + 16), slice(ss, SM_RAND, SM_RAND + 16), slice(ss, SM_PRAND, SM_PRAND + 16), rs, slice(addr_slice(BSC_IOB, 4), 0, 3), slice(addr_slice(BSC_B, 8), 0, 7), slice(addr_slice(BSC_A, 8), 0, 7), slice(ts, 1, 17));
       let _ = sm_bs(ci, SM_STATE, SMS_R_SC_WENC);
       return bsm_send(ci, 17);
     }
     if st == SMS_I_SC_WCHECK {
       let ro2: i64 = if sm_b(ci, SM_METHOD) == (3 as u32) { SM_TK } else { 0 };
-      let rr2: mut ref i64 = if sm_b(ci, SM_METHOD) == (3 as u32) { s } else { z };
-      let _ = bsc_f6(sc, SC_MAC, s, SM_PRAND, s, SM_RAND, rr2, ro2, addr_ref(BSC_IOB), 0, addr_ref(BSC_B), 0, addr_ref(BSC_A), 0, sc, SC_TMP);
+      let rs2: ref [u8] = if sm_b(ci, SM_METHOD) == (3 as u32) { slice(ss, SM_TK, SM_TK + 16) } else { zs };
+      let _ = bsc_f6(slice(scs, SC_MAC, SC_MAC + 16), slice(ss, SM_PRAND, SM_PRAND + 16), slice(ss, SM_RAND, SM_RAND + 16), rs2, slice(addr_slice(BSC_IOB, 4), 0, 3), slice(addr_slice(BSC_B, 8), 0, 7), slice(addr_slice(BSC_A, 8), 0, 7), slice(scs, SC_TMP, SC_TMP + 16));
       if !bsm_eq(sc, SC_TMP, f, off + 1, 16) { return bsm_fail(ci, 0x0B as u32); }
       let _ = sm_bs(ci, SM_STATE, SMS_I_SC_WENC);
       let _ = sm_bs(ci, SM_PEND, 4 as u32);                           // LE_Start_Encryption with the LTK, deferred
@@ -1150,11 +1162,14 @@ fn bsm_sc_pk_bit(ci: i64) -> u32 {
 // SC passkey, initiator: commit for the current round (Nai, Cai)
 fn bsm_sc_pk_commit(ci: i64) -> i64 {
   let s: mut ref i64 = bsm_s(ci);
+  let ss: mut ref [u8] = bsm_ss(ci);
   let sc: mut ref i64 = bth_conn_sc_ref(ci);
+  let scs: mut ref [u8] = bsm_scs(ci);
   let t: mut ref i64 = addr_ref(BSM_TX);
+  let ts: mut ref [u8] = addr_slice(BSM_TX, 80);
   let _ = bsm_random16(s, SM_RAND);                                  // Nai
   let _ = buf_write_byte(t, 0 as u32, 0x03 as u32);
-  let _ = bsc_f4(sc, SC_PUB, sc, SC_PPUB, s, SM_RAND, bsm_sc_pk_bit(ci), t, 1);   // Cai = f4(PKax, PKbx, Nai, rai)
+  let _ = bsc_f4(slice(scs, SC_PUB, SC_PUB + 32), slice(scs, SC_PPUB, SC_PPUB + 32), slice(ss, SM_RAND, SM_RAND + 16), bsm_sc_pk_bit(ci), slice(ts, 1, 17));   // Cai = f4(PKax, PKbx, Nai, rai)
   let _ = sm_bs(ci, SM_STATE, SMS_I_SC_PK_WCONF);
   return bsm_send(ci, 17);
 }
