@@ -1289,7 +1289,11 @@ fn task_e() -> i64 {
     // its timer-driven duties then: DHCP lease, keepalive, stall check)
     let wifi_poll_bg: i64 = if (wifi_bg == 1) && (usb_rxq_want_get() == (0 as u32)) { 1 } else { 0 };
     let task_e_sleep_ticks: i64 = (if wifi_poll_bg == 1 { sched_ms_to_ticks(100) } else { if wifi_bg == 1 { sched_ms_to_ticks(500) } else { if (dharafs_recovery_active_get() == (1 as u32)) || (gc_urgent == 1) { sched_ms_to_ticks(500) } else { sched_ms_to_ticks(10000) } } }) as i64;
-    let _ = task_sleep_ticks(task_e_sleep_ticks);
+    // 2026-12-24: no longer than the next multicast report / mDNS probe
+    // (net/mcast.vani wakes this task when one is scheduled)
+    let mc_ms: u32 = if netif_link_up() { net_mc_next_ms() } else { 0xFFFFFFFF as u32 };
+    let mc_ticks: i64 = if mc_ms < (10000 as u32) { (sched_ms_to_ticks(mc_ms as i64) as i64) + 1 } else { task_e_sleep_ticks };
+    let _ = task_sleep_ticks(if mc_ticks < task_e_sleep_ticks { mc_ticks } else { task_e_sleep_ticks });
     // 2026-10-23 (real-HW kernelupload-stream stall ROOT CAUSE, user
     // request: "scheduler should be smart enough to know precedence
     // processes... maintenance mode during OTA or UART update"):
@@ -1489,6 +1493,7 @@ fn task_e() -> i64 {
       let _ = wifi_fw_prefetch();
       let _ = net_config_load();    // 2026-12-22: `net prefer`, `net dns`, `hostname` (net/uplink.vani)
       let _ = ip6_init();           // 2026-12-23: `ip6 on|off` (net/ipv6.vani)
+      let _ = mdns_init();          // 2026-12-24: `mdns on|off` (net/mdns.vani)
       let _ = fs_unlock();
     }
     let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
@@ -1561,6 +1566,8 @@ fn task_e() -> i64 {
     // to the wired port (net/uplink.vani)
     let _ = net_uplink_service(dhcp_my_mac);
     let _ = ip6_service();                      // 2026-12-23: IPv6 addresses, DAD, router solicitation, lifetimes (net/ipv6.vani)
+    let _ = mcast_service();                    // 2026-12-24: IGMP / MLD reports (net/mcast.vani)
+    let _ = mdns_service();                     // 2026-12-24: mDNS probing / announcing (net/mdns.vani)
     let _ = ktrial_net_service(dhcp_my_mac);   // 2026-12-22: a trial kernel asks the router (services/update.vani)
     // 2026-11-26: the netif's MAC is no longer fixed for the life of
     // the board -- it becomes the WiFi adapter's own once `wifi join`
@@ -2367,7 +2374,8 @@ fn task_custom_demo() -> i64 {
 // 2026-12-23: 463902 -> 1350018: assembly primitives now carry their real cost (tools/asm_wcet.py; an extern used to cost 0 cycles + the call)
 // 2026-12-23: 1350018 -> 1349932: interrupt-handler prints moved out (core/irqnote.vani, uart_putc_irq); vanic charges a guard clause's `return` path once instead of adding every branch
 // 2026-12-23: 1349932 -> 1185291: task console prints send whole strings (line SWI #12) and numbers 8 bytes per SWI (#17), costed statically
-#[wcet(cycles = 1185291)]
+// 2026-12-24: 1185291 -> 1186393: the mutex/sleep SWIs reach sched_pick_next, which carries the `trace` hook (core/trace.vani)
+#[wcet(cycles = 1186393)]
 fn task_mutex_demo_low_wake_body() -> i64 {
   // BUG FIX (2026-11-07, real-HW kernelupload throughput investigation):
   // the 2026-10-23 round below only ever gated this demo's PRINTS behind
@@ -2486,7 +2494,8 @@ fn task_mutex_demo_low() -> i64 {
 // 2026-12-23: 360398 -> 451294: assembly primitives now carry their real cost (tools/asm_wcet.py; an extern used to cost 0 cycles + the call)
 // 2026-12-23: 451294 -> 1542966: assembly primitives now carry their real cost (tools/asm_wcet.py; an extern used to cost 0 cycles + the call)
 // 2026-12-23: 1542966 -> 1356055: task console prints send whole strings (line SWI #12) and numbers 8 bytes per SWI (#17), costed statically
-#[wcet(cycles = 1356055)]
+// 2026-12-24: 1356055 -> 1356606: the mutex/sleep SWIs reach sched_pick_next, which carries the `trace` hook (core/trace.vani)
+#[wcet(cycles = 1356606)]
 fn task_mutex_demo_high_wake_body() -> i64 {
   // 2026-10-23 (real-HW kernelupload-stream stall investigation, user
   // request): a `kernelupload stream` in progress claims the UART line

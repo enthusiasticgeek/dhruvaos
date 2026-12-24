@@ -277,5 +277,9 @@ arm-none-eabi-gcc -nostdlib -ffreestanding \
 python3 "${ROOT}/test/asm_task_table_check.py" "${BUILD_DIR}/dhruva.elf" "${MAX_TASKS}" \
   "${ROOT}"/kernel/arch/armv6/*.S "${ROOT}"/kernel/drivers/*/*.S || exit 1
 
+# 2026-12-24: software bill of materials (SPDX 2.3 JSON): every vendored kosh
+# package (checked identical to its repo), libgcc, the WiFi firmware, the tools
+python3 "${ROOT}/tools/sbom.py" || exit 1
+
 echo "Built ${BUILD_DIR}/dhruva.elf"
 echo "Run under QEMU: python3 ${ROOT}/test/qemu_run.py ${BUILD_DIR}/dhruva.elf"

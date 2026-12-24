@@ -14,7 +14,7 @@ import subprocess
 
 FULL = "FULL"
 
-NET = ["qemu_sshd_test", "qemu_tcpsink_test", "qemu_net_icmp_test", "qemu_netfuzz_test", "qemu_ipv6_test",
+NET = ["qemu_mdns_test", "qemu_sshd_test", "qemu_tcpsink_test", "qemu_net_icmp_test", "qemu_netfuzz_test", "qemu_ipv6_test",
        "qemu_router_test", "qemu_protodemo_test", "qemu_kernel_upload_net_test", "qemu_time_test"]
 TLS = ["qemu_mqtt_test", "qemu_mqtt_qos_test", "qemu_clientfuzz_test", "qemu_tlsc_deep_fuzz_test"]
 SSH = ["qemu_sshd_test", "qemu_console_login_test", "qemu_kernel_update_ssh_test", "qemu_heap_soak_test"]
@@ -43,6 +43,7 @@ RULES = [
     ("kernel/core/util", FULL), ("boot/", FULL), ("build.sh", FULL), ("tools/", FULL), ("linker", FULL),
     ("kernel/kernel_main_rpi4.vani", []), ("kernel/core/runtime_rpi4.vani", []),
     # networking (QEMU's network is CDC-ECM over USB)
+    ("kernel/net/mcast", NET), ("kernel/net/mdns", NET),
     ("kernel/net/ipv6", NET), ("kernel/net/router", NET), ("kernel/net/uplink", NET),
     ("kernel/net/dns", NET), ("kernel/net/ntp", ["qemu_time_test", "qemu_ipv6_test"]),
     ("kernel/net/tls", NET + TLS), ("kernel/net/pki", NET + TLS), ("kernel/net/mqtt", NET + TLS),

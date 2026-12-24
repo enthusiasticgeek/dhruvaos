@@ -159,7 +159,9 @@ the running kernel can always be replaced over UART or the network.
 | `net` | Host name, preference, which network carries the traffic and the address, whether the internet answered (or only the local network), DNS servers, the cable's link, WiFi. |
 | `net prefer wifi\|wired` | Prefer WiFi (default; the cable is the fallback) or the Ethernet port whenever it has a link (WiFi is left and joins again when the cable goes). Kept across reboots. |
 | `net dns auto\|<ip> [<ip>]` | DNS servers: from DHCP (`auto`, default) or the ones given (the second is tried when the first does not answer). Kept across reboots. |
-| `hostname [name]` | The board's name (default `dhruvaos`; letters, digits, `-`): sent to the router with DHCP so it lists the board by name. Kept across reboots. |
+| `hostname [name]` | The board's name (default `dhruvaos`; letters, digits, `-`): sent to the router with DHCP so it lists the board by name. Kept across reboots. It is also the mDNS name: `<name>.local`. |
+| `mdns` / `mdns on\|off` / `mdns selftest` | Multicast DNS (on by default, kept): the board answers as `<hostname>.local` (IPv4 and IPv6 addresses) and advertises its SSH server (`_ssh._tcp`, DNS-SD), on whatever network it is on. Probes the name first; on a conflict it becomes `<name>-2.local`. `off` sends goodbyes. `selftest`: crafted messages through the receive path. |
+| `mcast` | Multicast groups (IPv4 and IPv6, incl. the solicited-node groups) the board reports with IGMPv3/MLDv2, the querier version heard, counters. |
 | `netlog` | The network log: every change of the connection (network used, address, router, DNS, wired link, internet reachable or local network only, kernel trial boots). The last 16 lines; all of them in `/logs/netlog-*.log` (rotating, 4 KB x 4). |
 | `mqtt pub <broker-ip>[:port] plain\|tls\|mtls [q0\|q1\|q2] <topic> <message>` | Publish to an MQTT broker at QoS 0, 1 (default) or 2: plain TCP (1883), TLS 1.3 with the broker's certificate checked against the trusted CA, or mutual TLS with the board's certificate (8883). Reports "acknowledged" (q1) / "delivered exactly once" (q2) only after the PUBACK / PUBCOMP, else UNCONFIRMED. Console only (takes the network). |
 | `mqtt sub <broker-ip>[:port] plain\|tls\|mtls [q0\|q1\|q2] <topic> [seconds]` | Subscribe and print each message (`mqtt: <topic> <payload>`) for the given time (default 30 s); QoS 2 delivered exactly once (retransmissions suppressed). Ends with the count per QoS. |
@@ -251,6 +253,7 @@ purpose.
 | `rxdiag` | UART receive diagnosis after a stalled `kernelupload stream`: time since the last received byte, overrun count. |
 | `fault alloc\|write\|irqburst\|netdrop\|stuck\|stuckceiling\|stuckmutex <n>` | Inject a fault. `alloc` halts the system on purpose. |
 | `fault contain [on\|off]` / `fault spawn <n>` / `fault conline <1-16>` | Fault containment and console stress tests. |
+| `trace on [seconds]` / `trace off` / `trace` / `trace save [path]` | Record every task switch and interrupt (with start time and duration) for 1-60 s (default 2) into an 8192-event RAM ring; `save` writes it as a Chrome / Perfetto trace (JSON, default `/trace.json`, a stream: fetch with `scp`) -- open it in ui.perfetto.dev: one lane per task, one for interrupts. Off: no cost but one load per switch. |
 | `fault canary` | Clear the shell task's own stack canary for 100 ms, then restore it: the timer tick must note the breach and the maintenance task print `CANARY <mask> <tick>` and log it (core/irqnote.vani). Harmless. |
 | `sdcheck <block> [reads]` | Repeated reads of one SD block (root). |
 | `sdclock <hz>` | SD clock (100 kHz-50 MHz; default 25 MHz). |

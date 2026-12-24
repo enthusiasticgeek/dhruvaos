@@ -101,6 +101,50 @@ PT27.914709S [CRITICAL] stack canary breached, task mask=0x00000020
 `00006591` the tick.) A canary stays breached until reboot, so the tick
 notes it once per new set of breached tasks, not 1000 times a second.
 
+## Seeing the schedule: `trace`
+
+`latency` gives worst cases. `trace` shows what actually happened: every
+task switch and every interrupt, with microsecond times, as a timeline you
+open in [ui.perfetto.dev](https://ui.perfetto.dev) (or `chrome://tracing`).
+This is from the real board:
+
+```text
+dhruva> trace on 2
+trace: recording task switches and interrupts for 2 s (`trace` shows progress, `trace save` writes the file)
+dhruva> trace
+trace: stopped, 2614 events (of 8192), 0 dropped when full
+dhruva> trace save
+trace: 2614 events -> 162244 bytes of JSON; open it in ui.perfetto.dev (scp it to the PC first)
+```
+
+```text
+$ scp -O root@dhruvaos.local:/trace.json .
+```
+
+Drag `trace.json` into ui.perfetto.dev: one lane per task (named as in
+`tasks`), one lane "interrupts". What those 2 s contained:
+
+```text
+  interrupts  2347 slices     11.1 ms     (2346 USB = WiFi receive, 1 UART; the longest 12 us)
+  idle          94 slices   1977.7 ms
+  sshd          68 slices     20.4 ms
+  wifi-rx       67 slices      0.9 ms
+  ble           20 slices      1.3 ms
+```
+
+The board was idle 98.9% of the time. Each USB interrupt took a few
+microseconds, and the WiFi receive task ran briefly after them.
+
+- Recording costs nothing while off (one load per task switch) and a few
+  stores per event while on. The events go to an 8192-entry RAM ring.
+  Nothing is printed while recording, so the trace doesn't disturb what it
+  measures.
+- `trace on [seconds]`: 1 to 60 s (default 2). The ring stops when full and
+  counts what it had to drop; it never overwrites.
+- `trace save [path]` writes standard Chrome trace-event JSON (default
+  `/trace.json`) through the JSON writer (the `json` kosh package), 4 KB at
+  a time, so the file can be far larger than any buffer.
+
 ## A regression gate on the board
 
 QEMU is not cycle-accurate, so latency limits are checked on the real board:

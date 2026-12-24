@@ -1,0 +1,930 @@
+// json v0.1.0 -- bounded, heap-free JSON (RFC 8259) pull parser and
+// writer, plus NDJSON line framing. Pure vani, hardware-agnostic.
+//
+// Design (for real-time and hostile input):
+// - A PULL parser: json_next returns one token at a time (object/array
+//   begin and end, key, string, number, true/false/null). The caller
+//   decides what to keep; nothing is built in memory.
+// - No recursion: nesting is an explicit stack in a caller-provided state
+//   buffer (JSON_STATE_BYTES), depth limited (at most JSON_MAX_DEPTH, or
+//   less if the caller asks).
+// - No heap: the document, the state and any decoded output are caller
+//   buffers, read and written through the byte-accessor contract below.
+// - Every loop has a constant bound (a token, or a run of whitespace, is
+//   at most JSON_MAX_TOKEN bytes), so every call has a static WCET.
+// - Strict: RFC 8259 numbers; no control characters in strings; only the
+//   defined escapes; UTF-8 validated (no overlong forms, no surrogates,
+//   nothing above U+10FFFF); \u escapes must pair surrogates correctly
+//   (I-JSON, RFC 7493); nothing after the top-level value but whitespace.
+//   Errors are sticky: once json_next returns an error it keeps returning
+//   it.
+// - Not checked: duplicate object keys (RFC 8259 leaves their meaning
+//   open; a consumer that cares compares keys itself).
+//
+// Numbers: json_num_i64 gives an integer token's value (with an overflow
+// check); a fraction or exponent is reported as a number token whose raw
+// text the caller can read (json_tok_start/len) -- no floating point here.
+
+// ---- the consumer's byte accessors --------------------------------------
+// Supplied by the consumer (DhruvaOS: kernel/core/dharafs_buf.vani; the host
+// test: test/host_test.vani). Contract: at most 40 cycles and 64 bytes of
+// stack each (vanic checks a definition against the cycle bound).
+#[stack_cost(bytes=64)]
+#[wcet(cycles=40)]
+extern "C" fn buf_write_byte(buf: mut ref i64, offset: u32, value: u32) -> u32;
+#[stack_cost(bytes=64)]
+#[wcet(cycles=40)]
+extern "C" fn buf_read_byte(buf: mut ref i64, offset: u32) -> u32;
+
+// ---- limits, tokens, errors ----------------------------------------------
+const JSON_MAX_DEPTH: i64 = 64;
+const JSON_MAX_TOKEN: i64 = 4096;      // bytes in one token or whitespace run
+const JSON_STATE_BYTES: i64 = 96;      // parser state (json_init)
+const JSON_WSTATE_BYTES: i64 = 96;     // writer state (json_w_init)
+
+const JSON_END: i64 = 0;               // the document is complete
+const JSON_OBJ_BEGIN: i64 = 1;
+const JSON_OBJ_END: i64 = 2;
+const JSON_ARR_BEGIN: i64 = 3;
+const JSON_ARR_END: i64 = 4;
+const JSON_KEY: i64 = 5;               // json_tok_start/len: between the quotes, escapes raw
+const JSON_STRING: i64 = 6;            // likewise
+const JSON_NUMBER: i64 = 7;            // json_tok_start/len: the number's text
+const JSON_TRUE: i64 = 8;
+const JSON_FALSE: i64 = 9;
+const JSON_NULL: i64 = 10;
+
+const JSON_ERR_SYNTAX: i64 = 0 - 1;    // not JSON at this position
+const JSON_ERR_DEPTH: i64 = 0 - 2;     // nested deeper than allowed
+const JSON_ERR_UTF8: i64 = 0 - 3;      // invalid UTF-8 or \u surrogate use
+const JSON_ERR_TRUNCATED: i64 = 0 - 4; // the document ended inside a value
+const JSON_ERR_TOO_LONG: i64 = 0 - 5;  // a token or whitespace run over JSON_MAX_TOKEN
+const JSON_ERR_TRAILING: i64 = 0 - 6;  // something after the top-level value
+const JSON_ERR_RANGE: i64 = 0 - 7;     // an integer outside i64 (json_num_i64)
+
+// ---- small helpers ---------------------------------------------------------
+#[bounded_stack(bytes=120)]
+#[wcet(cycles=54)]
+#[inline]
+fn jb(src: mut ref i64, p: i64) -> i64 {
+  return buf_read_byte(src, p as u32) as i64;
+}
+#[bounded_stack(bytes=128)]
+#[wcet(cycles=261)]
+#[inline]
+fn js_get(st: mut ref i64, off: i64) -> i64 {
+  let v: i64 = (buf_read_byte(st, off as u32) as i64) | ((buf_read_byte(st, (off + 1) as u32) as i64) << 8)
+      | ((buf_read_byte(st, (off + 2) as u32) as i64) << 16) | ((buf_read_byte(st, (off + 3) as u32) as i64) << 24);
+  return if v >= 0x80000000 { v - 0x100000000 } else { v };
+}
+#[bounded_stack(bytes=136)]
+#[wcet(cycles=283)]
+#[inline]
+fn js_set(st: mut ref i64, off: i64, v: i64) -> i64 {
+  let u: i64 = v & 0xFFFFFFFF;
+  let _ = buf_write_byte(st, off as u32, (u & 0xFF) as u32);
+  let _ = buf_write_byte(st, (off + 1) as u32, ((u >> 8) & 0xFF) as u32);
+  let _ = buf_write_byte(st, (off + 2) as u32, ((u >> 16) & 0xFF) as u32);
+  let _ = buf_write_byte(st, (off + 3) as u32, ((u >> 24) & 0xFF) as u32);
+  return 0;
+}
+#[bounded_stack(bytes=41)]
+#[wcet(cycles=48)]
+fn json_is_ws(c: i64) -> bool {
+  return (c == 32) || (c == 9) || (c == 10) || (c == 13);
+}
+#[bounded_stack(bytes=41)]
+#[wcet(cycles=24)]
+fn json_is_digit(c: i64) -> bool {
+  return (c >= 48) && (c <= 57);
+}
+#[bounded_stack(bytes=72)]
+#[wcet(cycles=72)]
+fn json_hex_val(c: i64) -> i64 {
+  if (c >= 48) && (c <= 57) { return c - 48; }
+  if (c >= 97) && (c <= 102) { return c - 87; }
+  if (c >= 65) && (c <= 70) { return c - 55; }
+  return 0 - 1;
+}
+
+// ---- parser state ------------------------------------------------------------
+// +0 pos, +4 depth, +8 max depth, +12 expect, +16 token start, +20 token
+// length, +24 error (0 none, else the sticky error), +28 error position,
+// +32.. one byte per open container (1 object, 2 array).
+const JS_POS: i64 = 0;
+const JS_DEPTH: i64 = 4;
+const JS_MAXD: i64 = 8;
+const JS_EXP: i64 = 12;
+const JS_TS: i64 = 16;
+const JS_TL: i64 = 20;
+const JS_ERR: i64 = 24;
+const JS_ERRPOS: i64 = 28;
+const JS_STACK: i64 = 32;
+
+// what the next token may be
+const JE_VALUE: i64 = 0;          // the top-level value
+const JE_DONE: i64 = 1;           // only whitespace may follow
+const JE_KEY_OR_END: i64 = 2;     // just after '{'
+const JE_KEY: i64 = 3;            // after ',' in an object
+const JE_COLON: i64 = 4;          // after a key
+const JE_VALUE_OR_END: i64 = 5;   // just after '['
+const JE_VALUE_IN: i64 = 6;       // after ':' or after ',' in an array
+const JE_COMMA_OR_END: i64 = 7;   // after a value inside a container
+
+// Start parsing the document src[start .. n) (n is passed to json_next).
+// max_depth: 1 .. JSON_MAX_DEPTH (anything else means JSON_MAX_DEPTH).
+#[bounded_stack(bytes=168)]
+#[wcet(cycles=2371)]
+fn json_init(st: mut ref i64, start: i64, max_depth: i64) -> i64 {
+  let _ = js_set(st, JS_POS, start);
+  let _ = js_set(st, JS_DEPTH, 0);
+  let _ = js_set(st, JS_MAXD, if (max_depth >= 1) && (max_depth <= JSON_MAX_DEPTH) { max_depth } else { JSON_MAX_DEPTH });
+  let _ = js_set(st, JS_EXP, JE_VALUE);
+  let _ = js_set(st, JS_TS, start);
+  let _ = js_set(st, JS_TL, 0);
+  let _ = js_set(st, JS_ERR, 0);
+  let _ = js_set(st, JS_ERRPOS, 0);
+  return 0;
+}
+
+// the last token's text (strings and keys: between the quotes)
+#[bounded_stack(bytes=144)]
+#[wcet(cycles=273)]
+fn json_tok_start(st: mut ref i64) -> i64 { return js_get(st, JS_TS); }
+#[bounded_stack(bytes=144)]
+#[wcet(cycles=273)]
+fn json_tok_len(st: mut ref i64) -> i64 { return js_get(st, JS_TL); }
+// current nesting depth (0 at the top level)
+#[bounded_stack(bytes=144)]
+#[wcet(cycles=273)]
+fn json_depth(st: mut ref i64) -> i64 { return js_get(st, JS_DEPTH); }
+// where an error was found (byte offset in src)
+#[bounded_stack(bytes=144)]
+#[wcet(cycles=273)]
+fn json_err_pos(st: mut ref i64) -> i64 { return js_get(st, JS_ERRPOS); }
+// position after the last token
+#[bounded_stack(bytes=144)]
+#[wcet(cycles=273)]
+fn json_pos(st: mut ref i64) -> i64 { return js_get(st, JS_POS); }
+
+#[bounded_stack(bytes=168)]
+#[wcet(cycles=592)]
+fn json_fail(st: mut ref i64, err: i64, at: i64) -> i64 {
+  let _ = js_set(st, JS_ERR, err);
+  let _ = js_set(st, JS_ERRPOS, at);
+  return err;
+}
+
+// skip whitespace from p; the new position, or -1 if the run is too long
+#[bounded_stack(bytes=177)]
+#[wcet(cycles=585879)]
+fn json_skip_ws(src: mut ref i64, n: i64, p: i64) -> i64 {
+  let q: i64 = p;
+  let go: bool = true;
+  for k from 0 to JSON_MAX_TOKEN {
+    if go && (q < n) && json_is_ws(jb(src, q)) {
+      q = q + 1;
+    } else {
+      go = false;
+    }
+  }
+  if go && (q < n) && json_is_ws(jb(src, q)) { return 0 - 1; }
+  return q;
+}
+
+// Validate one UTF-8 sequence starting at p (first byte >= 0x80); its
+// length, or 0 if invalid. Rejects overlong forms, surrogates (U+D800-
+// U+DFFF) and anything above U+10FFFF (RFC 3629).
+#[bounded_stack(bytes=240)]
+#[wcet(cycles=510)]
+fn json_utf8_len(src: mut ref i64, n: i64, p: i64) -> i64 {
+  let c: i64 = jb(src, p);
+  let len: i64 = if (c >= 0xC2) && (c <= 0xDF) { 2 } else { if (c >= 0xE0) && (c <= 0xEF) { 3 } else { if (c >= 0xF0) && (c <= 0xF4) { 4 } else { 0 } } };
+  if (len == 0) || ((p + len) > n) { return 0; }
+  let c1: i64 = jb(src, p + 1);
+  if (c1 & 0xC0) != 0x80 { return 0; }
+  if (c == 0xE0) && (c1 < 0xA0) { return 0; }   // overlong 3-byte
+  if (c == 0xED) && (c1 > 0x9F) { return 0; }   // surrogates
+  if (c == 0xF0) && (c1 < 0x90) { return 0; }   // overlong 4-byte
+  if (c == 0xF4) && (c1 > 0x8F) { return 0; }   // above U+10FFFF
+  if len >= 3 {
+    if (jb(src, p + 2) & 0xC0) != 0x80 { return 0; }
+  }
+  if len == 4 {
+    if (jb(src, p + 3) & 0xC0) != 0x80 { return 0; }
+  }
+  return len;
+}
+
+// the 4 hex digits at p as a number, or -1
+#[bounded_stack(bytes=184)]
+#[wcet(cycles=762)]
+fn json_hex4(src: mut ref i64, n: i64, p: i64) -> i64 {
+  if (p + 4) > n { return 0 - 1; }
+  let v: i64 = 0;
+  for k from 0 to 4 {
+    let h: i64 = json_hex_val(jb(src, p + k));
+    if (h < 0) || (v < 0) { v = 0 - 1; } else { v = v * 16 + h; }
+  }
+  return v;
+}
+
+// Scan a string whose opening quote is at p. Sets the token to its
+// contents; returns the position after the closing quote, or an error (< 0;
+// the error position goes to *errat via the state).
+#[bounded_stack(bytes=385)]
+#[wcet(cycles=8487560)]
+fn json_scan_string(st: mut ref i64, src: mut ref i64, n: i64, p: i64) -> i64 {
+  let q: i64 = p + 1;
+  let res: i64 = 0;          // 0 scanning, 1 closed, < 0 error
+  for k from 0 to JSON_MAX_TOKEN {
+    if res == 0 {
+      if q >= n {
+        res = JSON_ERR_TRUNCATED;
+      } else {
+        let c: i64 = jb(src, q);
+        if c == 34 {
+          res = 1;
+        } else if c == 92 {
+          if (q + 1) >= n {
+            res = JSON_ERR_TRUNCATED;
+          } else {
+            let e: i64 = jb(src, q + 1);
+            if (e == 34) || (e == 92) || (e == 47) || (e == 98) || (e == 102) || (e == 110) || (e == 114) || (e == 116) {
+              q = q + 2;
+            } else if e == 117 {
+              let u: i64 = json_hex4(src, n, q + 2);
+              if u < 0 {
+                res = if (q + 6) > n { JSON_ERR_TRUNCATED } else { JSON_ERR_SYNTAX };
+              } else if (u >= 0xD800) && (u <= 0xDBFF) {
+                // a high surrogate: \uDC00-\uDFFF must follow
+                if ((q + 12) <= n) && (jb(src, q + 6) == 92) && (jb(src, q + 7) == 117) {
+                  let lo: i64 = json_hex4(src, n, q + 8);
+                  if (lo >= 0xDC00) && (lo <= 0xDFFF) { q = q + 12; } else { res = JSON_ERR_UTF8; }
+                } else {
+                  // truncated only if the document ends inside a possible "\uXXXX"
+                  let more: i64 = n - (q + 6);
+                  let partial: bool = (more == 0) || ((more == 1) && (jb(src, q + 6) == 92)) || ((more >= 2) && (more < 6) && (jb(src, q + 6) == 92) && (jb(src, q + 7) == 117));
+                  res = if partial { JSON_ERR_TRUNCATED } else { JSON_ERR_UTF8 };
+                }
+              } else if (u >= 0xDC00) && (u <= 0xDFFF) {
+                res = JSON_ERR_UTF8;   // a lone low surrogate
+              } else {
+                q = q + 6;
+              }
+            } else {
+              res = JSON_ERR_SYNTAX;
+            }
+          }
+        } else if c < 32 {
+          res = JSON_ERR_SYNTAX;       // control characters must be escaped
+        } else if c >= 128 {
+          let ul: i64 = json_utf8_len(src, n, q);
+          if ul == 0 { res = JSON_ERR_UTF8; } else { q = q + ul; }
+        } else {
+          q = q + 1;
+        }
+      }
+    }
+  }
+  if res == 0 { return json_fail(st, JSON_ERR_TOO_LONG, p); }
+  if res < 0 { return json_fail(st, res, q); }
+  let _ = js_set(st, JS_TS, p + 1);
+  let _ = js_set(st, JS_TL, q - p - 1);
+  return q + 1;
+}
+
+// Scan a number starting at p (RFC 8259: -?(0|[1-9][0-9]*)(.[0-9]+)?
+// ([eE][+-]?[0-9]+)?). Returns the position after it or an error.
+#[bounded_stack(bytes=371)]
+#[wcet(cycles=1463735)]
+fn json_scan_number(st: mut ref i64, src: mut ref i64, n: i64, p: i64) -> i64 {
+  let q: i64 = p;
+  if (q < n) && (jb(src, q) == 45) { q = q + 1; }
+  if q >= n { return json_fail(st, JSON_ERR_TRUNCATED, q); }
+  let c0: i64 = jb(src, q);
+  if c0 == 48 {
+    q = q + 1;
+  } else if (c0 >= 49) && (c0 <= 57) {
+    let go: bool = true;
+    for k from 0 to JSON_MAX_TOKEN {
+      if go && (q < n) && json_is_digit(jb(src, q)) { q = q + 1; } else { go = false; }
+    }
+    if go { return json_fail(st, JSON_ERR_TOO_LONG, p); }
+  } else {
+    return json_fail(st, JSON_ERR_SYNTAX, q);
+  }
+  if (q < n) && (jb(src, q) == 46) {
+    q = q + 1;
+    if (q >= n) || !json_is_digit(jb(src, q)) { return json_fail(st, if q >= n { JSON_ERR_TRUNCATED } else { JSON_ERR_SYNTAX }, q); }
+    let go2: bool = true;
+    for k from 0 to JSON_MAX_TOKEN {
+      if go2 && (q < n) && json_is_digit(jb(src, q)) { q = q + 1; } else { go2 = false; }
+    }
+    if go2 { return json_fail(st, JSON_ERR_TOO_LONG, p); }
+  }
+  if (q < n) && ((jb(src, q) == 101) || (jb(src, q) == 69)) {
+    q = q + 1;
+    if (q < n) && ((jb(src, q) == 43) || (jb(src, q) == 45)) { q = q + 1; }
+    if (q >= n) || !json_is_digit(jb(src, q)) { return json_fail(st, if q >= n { JSON_ERR_TRUNCATED } else { JSON_ERR_SYNTAX }, q); }
+    let go3: bool = true;
+    for k from 0 to JSON_MAX_TOKEN {
+      if go3 && (q < n) && json_is_digit(jb(src, q)) { q = q + 1; } else { go3 = false; }
+    }
+    if go3 { return json_fail(st, JSON_ERR_TOO_LONG, p); }
+  }
+  if (q - p) > JSON_MAX_TOKEN { return json_fail(st, JSON_ERR_TOO_LONG, p); }
+  let _ = js_set(st, JS_TS, p);
+  let _ = js_set(st, JS_TL, q - p);
+  return q;
+}
+
+// the literal `word` (true/false/null) at p: the position after it, or an error
+#[bounded_stack(bytes=272)]
+#[wcet(cycles=4188)]
+fn json_scan_lit(st: mut ref i64, src: mut ref i64, n: i64, p: i64, word: Str) -> i64 {
+  let wl: i64 = str_len_bytes(word);
+  for k from 0 to 5 {
+    if k < wl {
+      if (p + k) >= n { return json_fail(st, JSON_ERR_TRUNCATED, p + k); }
+      if jb(src, p + k) != str_byte_at(word, k) { return json_fail(st, JSON_ERR_SYNTAX, p + k); }
+    }
+  }
+  let _ = js_set(st, JS_TS, p);
+  let _ = js_set(st, JS_TL, wl);
+  return p + wl;
+}
+
+#[bounded_stack(bytes=152)]
+#[wcet(cycles=572)]
+fn json_after_value(st: mut ref i64) -> i64 {
+  return js_set(st, JS_EXP, if js_get(st, JS_DEPTH) == 0 { JE_DONE } else { JE_COMMA_OR_END });
+}
+
+#[bounded_stack(bytes=160)]
+#[wcet(cycles=345)]
+fn json_top(st: mut ref i64) -> i64 {
+  let d: i64 = js_get(st, JS_DEPTH);
+  if d == 0 { return 0; }
+  return buf_read_byte(st, (JS_STACK + d - 1) as u32) as i64;
+}
+
+// a value starting at p (c = its first byte): the token, or an error
+#[bounded_stack(bytes=529)]
+#[wcet(cycles=8488498)]
+fn json_value(st: mut ref i64, src: mut ref i64, n: i64, p: i64, c: i64) -> i64 {
+  if (c == 123) || (c == 91) {
+    let d: i64 = js_get(st, JS_DEPTH);
+    if d >= js_get(st, JS_MAXD) { return json_fail(st, JSON_ERR_DEPTH, p); }
+    let _ = buf_write_byte(st, (JS_STACK + d) as u32, if c == 123 { 1 as u32 } else { 2 as u32 });
+    let _ = js_set(st, JS_DEPTH, d + 1);
+    let _ = js_set(st, JS_POS, p + 1);
+    let _ = js_set(st, JS_TS, p);
+    let _ = js_set(st, JS_TL, 1);
+    let _ = js_set(st, JS_EXP, if c == 123 { JE_KEY_OR_END } else { JE_VALUE_OR_END });
+    return if c == 123 { JSON_OBJ_BEGIN } else { JSON_ARR_BEGIN };
+  }
+  let q: i64 = 0;
+  let tok: i64 = 0;
+  if c == 34 {
+    q = json_scan_string(st, src, n, p);
+    tok = JSON_STRING;
+  } else if (c == 45) || json_is_digit(c) {
+    q = json_scan_number(st, src, n, p);
+    tok = JSON_NUMBER;
+  } else if c == 116 {
+    q = json_scan_lit(st, src, n, p, "true");
+    tok = JSON_TRUE;
+  } else if c == 102 {
+    q = json_scan_lit(st, src, n, p, "false");
+    tok = JSON_FALSE;
+  } else if c == 110 {
+    q = json_scan_lit(st, src, n, p, "null");
+    tok = JSON_NULL;
+  } else {
+    return json_fail(st, JSON_ERR_SYNTAX, p);
+  }
+  if q < 0 { return q; }
+  let _ = js_set(st, JS_POS, q);
+  let _ = json_after_value(st);
+  return tok;
+}
+
+// a closing bracket at p for the open container
+#[bounded_stack(bytes=216)]
+#[wcet(cycles=2037)]
+fn json_close(st: mut ref i64, p: i64, tok: i64) -> i64 {
+  let _ = js_set(st, JS_DEPTH, js_get(st, JS_DEPTH) - 1);
+  let _ = js_set(st, JS_POS, p + 1);
+  let _ = js_set(st, JS_TS, p);
+  let _ = js_set(st, JS_TL, 1);
+  let _ = json_after_value(st);
+  return tok;
+}
+
+// The next token of src[.. n): a JSON_* token (>= 0), JSON_END once the
+// document is complete, or a JSON_ERR_* (< 0, sticky).
+#[bounded_stack(bytes=713)]
+#[wcet(cycles=18150794)]
+fn json_next(st: mut ref i64, src: mut ref i64, n: i64) -> i64 {
+  let err: i64 = js_get(st, JS_ERR);
+  if err != 0 { return err; }
+  let p: i64 = js_get(st, JS_POS);
+  // at most one ',' or ':' before the token
+  for step from 0 to 2 {
+    p = json_skip_ws(src, n, p);
+    if p < 0 { return json_fail(st, JSON_ERR_TOO_LONG, js_get(st, JS_POS)); }
+    let exp: i64 = js_get(st, JS_EXP);
+    if p >= n {
+      if exp == JE_DONE { let _ = js_set(st, JS_POS, p); return JSON_END; }
+      return json_fail(st, JSON_ERR_TRUNCATED, p);
+    }
+    let c: i64 = jb(src, p);
+    if exp == JE_DONE { return json_fail(st, JSON_ERR_TRAILING, p); }
+    if exp == JE_COLON {
+      if (c != 58) || (step != 0) { return json_fail(st, JSON_ERR_SYNTAX, p); }
+      p = p + 1;
+      let _ = js_set(st, JS_POS, p);
+      let _ = js_set(st, JS_EXP, JE_VALUE_IN);
+    } else if exp == JE_COMMA_OR_END {
+      let top: i64 = json_top(st);
+      if (c == 125) && (top == 1) { return json_close(st, p, JSON_OBJ_END); }
+      if (c == 93) && (top == 2) { return json_close(st, p, JSON_ARR_END); }
+      if (c != 44) || (step != 0) { return json_fail(st, JSON_ERR_SYNTAX, p); }
+      p = p + 1;
+      let _ = js_set(st, JS_POS, p);
+      let _ = js_set(st, JS_EXP, if top == 1 { JE_KEY } else { JE_VALUE_IN });
+    } else if (exp == JE_KEY_OR_END) || (exp == JE_KEY) {
+      if (c == 125) && (exp == JE_KEY_OR_END) { return json_close(st, p, JSON_OBJ_END); }
+      if c != 34 { return json_fail(st, JSON_ERR_SYNTAX, p); }
+      let q: i64 = json_scan_string(st, src, n, p);
+      if q < 0 { return q; }
+      let _ = js_set(st, JS_POS, q);
+      let _ = js_set(st, JS_EXP, JE_COLON);
+      return JSON_KEY;
+    } else if exp == JE_VALUE_OR_END {
+      if c == 93 { return json_close(st, p, JSON_ARR_END); }
+      return json_value(st, src, n, p, c);
+    } else {
+      return json_value(st, src, n, p, c);   // JE_VALUE, JE_VALUE_IN
+    }
+  }
+  return json_fail(st, JSON_ERR_SYNTAX, p);
+}
+
+// Skip the value whose first token json_next just returned (tok): for an
+// object or array, everything up to its closing bracket. 0, or an error.
+// At most JSON_MAX_TOKEN tokens are skipped (a larger value is an error).
+#[bounded_stack(bytes=833)]
+#[wcet(cycles=74349364383)]
+fn json_skip(st: mut ref i64, src: mut ref i64, n: i64, tok: i64) -> i64 {
+  if (tok != JSON_OBJ_BEGIN) && (tok != JSON_ARR_BEGIN) { return if tok < 0 { tok } else { 0 }; }
+  let target: i64 = js_get(st, JS_DEPTH) - 1;
+  let res: i64 = 1;
+  for k from 0 to JSON_MAX_TOKEN {
+    if res == 1 {
+      let t: i64 = json_next(st, src, n);
+      if t < 0 { res = t; }
+      else if t == JSON_END { res = json_fail(st, JSON_ERR_TRUNCATED, js_get(st, JS_POS)); }
+      else if ((t == JSON_OBJ_END) || (t == JSON_ARR_END)) && (js_get(st, JS_DEPTH) == target) { res = 0; }
+    }
+  }
+  if res == 1 { return json_fail(st, JSON_ERR_TOO_LONG, js_get(st, JS_POS)); }
+  return res;
+}
+
+// Read the whole document and check it (tokens are discarded): 0 if it is
+// valid JSON, else the error. At most JSON_MAX_TOKEN x 4 tokens.
+#[bounded_stack(bytes=825)]
+#[wcet(cycles=297383267523)]
+fn json_validate(st: mut ref i64, src: mut ref i64, start: i64, n: i64, max_depth: i64) -> i64 {
+  let _ = json_init(st, start, max_depth);
+  let res: i64 = 1;
+  for k from 0 to 16384 {
+    if res == 1 {
+      let t: i64 = json_next(st, src, n);
+      if t < 0 { res = t; } else if t == JSON_END { res = 0; }
+    }
+  }
+  if res == 1 { return json_fail(st, JSON_ERR_TOO_LONG, js_get(st, JS_POS)); }
+  return res;
+}
+
+// The integer value of the last JSON_NUMBER token. JSON_ERR_RANGE in
+// *ok* terms: json_num_is_int tells whether it is an integer at all, and
+// json_num_i64 returns 0 with json_num_fits false when it overflows i64.
+#[bounded_stack(bytes=171)]
+#[wcet(cycles=3449)]
+fn json_num_is_int(st: mut ref i64, src: mut ref i64) -> bool {
+  let s: i64 = js_get(st, JS_TS);
+  let l: i64 = js_get(st, JS_TL);
+  let ok: bool = l > 0;
+  for k from 0 to 24 {
+    if (k < l) && ok {
+      let c: i64 = jb(src, s + k);
+      if (c == 46) || (c == 101) || (c == 69) { ok = false; }
+    }
+  }
+  return ok && (l <= 20);
+}
+// value (0 if it does not fit or is not an integer -- check json_num_fits)
+#[bounded_stack(bytes=309)]
+#[wcet(cycles=7333)]
+fn json_num_i64(st: mut ref i64, src: mut ref i64) -> i64 {
+  if !json_num_is_int(st, src) { return 0; }
+  let s: i64 = js_get(st, JS_TS);
+  let l: i64 = js_get(st, JS_TL);
+  let neg: bool = jb(src, s) == 45;
+  let v: i64 = 0;        // accumulated as a negative number: i64 min fits
+  let ok: bool = true;
+  for k from 0 to 20 {
+    let i: i64 = (if neg { 1 } else { 0 }) + k;
+    if ok && (i < l) {
+      let d: i64 = jb(src, s + i) - 48;
+      // v * 10 - d >= i64 min  <=>  v >= (min + d) / 10
+      if v < (0 - 922337203685477580) { ok = false; }
+      else if (v == (0 - 922337203685477580)) && (d > 8) { ok = false; }
+      else { v = v * 10 - d; }
+    }
+  }
+  if !ok { return 0; }
+  if neg { return v; }
+  if v == (0 - 9223372036854775807 - 1) { return 0; }   // +9223372036854775808 does not fit
+  return 0 - v;
+}
+#[bounded_stack(bytes=384)]
+#[wcet(cycles=11596)]
+fn json_num_fits(st: mut ref i64, src: mut ref i64) -> bool {
+  if !json_num_is_int(st, src) { return false; }
+  let v: i64 = json_num_i64(st, src);
+  if v != 0 { return true; }
+  // 0 is a real value only for the text "0" / "-0"
+  let s: i64 = js_get(st, JS_TS);
+  let l: i64 = js_get(st, JS_TL);
+  return ((l == 1) && (jb(src, s) == 48)) || ((l == 2) && (jb(src, s) == 45) && (jb(src, s + 1) == 48));
+}
+
+// Is the last KEY/STRING token's raw text exactly `s`? (Raw: a key
+// written with escapes does not match its unescaped form -- decode it with
+// json_str_decode first if that matters.)
+#[bounded_stack(bytes=172)]
+#[wcet(cycles=406069)]
+fn json_tok_is(st: mut ref i64, src: mut ref i64, s: Str) -> bool {
+  let ts: i64 = js_get(st, JS_TS);
+  let l: i64 = js_get(st, JS_TL);
+  if l != str_len_bytes(s) { return false; }
+  let ok: bool = true;
+  for k from 0 to JSON_MAX_TOKEN {
+    if ok && (k < l) {
+      if jb(src, ts + k) != str_byte_at(s, k) { ok = false; }
+    }
+  }
+  return ok;
+}
+
+// Decode the last KEY/STRING token (escapes resolved, \u as UTF-8) into
+// out[0 ..); the decoded length, or -1 if it does not fit in `cap`. The
+// token was validated when it was read.
+#[bounded_stack(bytes=362)]
+#[wcet(cycles=8905270)]
+fn json_str_decode(st: mut ref i64, src: mut ref i64, out: mut ref i64, cap: i64) -> i64 {
+  let p: i64 = js_get(st, JS_TS);
+  let e: i64 = p + js_get(st, JS_TL);
+  let o: i64 = 0;
+  let bad: bool = false;
+  for k from 0 to JSON_MAX_TOKEN {
+    if (p < e) && !bad {
+      let c: i64 = jb(src, p);
+      let cp: i64 = 0 - 1;     // a code point to write as UTF-8, or -1: copy byte c
+      if c == 92 {
+        let x: i64 = jb(src, p + 1);
+        if x == 117 {
+          let u: i64 = json_hex4(src, e, p + 2);
+          if (u >= 0xD800) && (u <= 0xDBFF) {
+            let lo: i64 = json_hex4(src, e, p + 8);
+            cp = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
+            p = p + 12;
+          } else {
+            cp = u;
+            p = p + 6;
+          }
+        } else {
+          c = if x == 98 { 8 } else { if x == 102 { 12 } else { if x == 110 { 10 } else { if x == 114 { 13 } else { if x == 116 { 9 } else { x } } } } };
+          p = p + 2;
+        }
+      } else {
+        p = p + 1;
+      }
+      if cp < 0 {
+        if o >= cap { bad = true; } else { let _ = buf_write_byte(out, o as u32, c as u32); o = o + 1; }
+      } else {
+        let need: i64 = if cp < 0x80 { 1 } else { if cp < 0x800 { 2 } else { if cp < 0x10000 { 3 } else { 4 } } };
+        if (o + need) > cap {
+          bad = true;
+        } else if need == 1 {
+          let _ = buf_write_byte(out, o as u32, cp as u32);
+        } else if need == 2 {
+          let _ = buf_write_byte(out, o as u32, (0xC0 | (cp >> 6)) as u32);
+          let _ = buf_write_byte(out, (o + 1) as u32, (0x80 | (cp & 0x3F)) as u32);
+        } else if need == 3 {
+          let _ = buf_write_byte(out, o as u32, (0xE0 | (cp >> 12)) as u32);
+          let _ = buf_write_byte(out, (o + 1) as u32, (0x80 | ((cp >> 6) & 0x3F)) as u32);
+          let _ = buf_write_byte(out, (o + 2) as u32, (0x80 | (cp & 0x3F)) as u32);
+        } else {
+          let _ = buf_write_byte(out, o as u32, (0xF0 | (cp >> 18)) as u32);
+          let _ = buf_write_byte(out, (o + 1) as u32, (0x80 | ((cp >> 12) & 0x3F)) as u32);
+          let _ = buf_write_byte(out, (o + 2) as u32, (0x80 | ((cp >> 6) & 0x3F)) as u32);
+          let _ = buf_write_byte(out, (o + 3) as u32, (0x80 | (cp & 0x3F)) as u32);
+        }
+        if !bad { o = o + need; }
+      }
+    }
+  }
+  if bad { return 0 - 1; }
+  return o;
+}
+
+// ---- NDJSON ---------------------------------------------------------------
+// The end of the line starting at p in src[.. n): the position of its '\n'
+// (or n). Lines longer than JSON_MAX_TOKEN x 16 bytes: -1. Parse each line
+// with json_init(st, p, ..) and json_next(st, src, end); a blank line holds
+// no value (skip it: json_next returns JSON_ERR_TRUNCATED on it).
+#[bounded_stack(bytes=177)]
+#[wcet(cycles=6094880)]
+fn ndjson_line_end(src: mut ref i64, n: i64, p: i64) -> i64 {
+  let q: i64 = p;
+  let go: bool = true;
+  for k from 0 to 65536 {
+    if go && (q < n) {
+      if jb(src, q) == 10 { go = false; } else { q = q + 1; }
+    }
+  }
+  if go && (q < n) { return 0 - 1; }
+  return q;
+}
+// is src[p .. e) only whitespace (a blank NDJSON line)?
+#[bounded_stack(bytes=242)]
+#[wcet(cycles=585901)]
+fn ndjson_blank(src: mut ref i64, p: i64, e: i64) -> bool {
+  let q: i64 = json_skip_ws(src, e, p);
+  return q == e;
+}
+
+// ---- writer ---------------------------------------------------------------
+// +0 length, +4 capacity, +8 depth, +12 error (1 = out of room or misuse,
+// sticky), +16 a key was just written (the next value takes no comma),
+// +20.. one byte per open container: 1 = no element yet.
+const JW_LEN: i64 = 0;
+const JW_CAP: i64 = 4;
+const JW_DEPTH: i64 = 8;
+const JW_ERR: i64 = 12;
+const JW_AFTERKEY: i64 = 16;
+const JW_FIRST: i64 = 20;
+
+#[bounded_stack(bytes=160)]
+#[wcet(cycles=1471)]
+fn json_w_init(w: mut ref i64, cap: i64) -> i64 {
+  let _ = js_set(w, JW_LEN, 0);
+  let _ = js_set(w, JW_CAP, cap);
+  let _ = js_set(w, JW_DEPTH, 0);
+  let _ = js_set(w, JW_ERR, 0);
+  let _ = js_set(w, JW_AFTERKEY, 0);
+  return 0;
+}
+// bytes written so far
+#[bounded_stack(bytes=144)]
+#[wcet(cycles=273)]
+fn json_w_len(w: mut ref i64) -> i64 { return js_get(w, JW_LEN); }
+// false once anything did not fit (or the calls were out of order)
+#[bounded_stack(bytes=137)]
+#[wcet(cycles=279)]
+fn json_w_ok(w: mut ref i64) -> bool { return js_get(w, JW_ERR) == 0; }
+
+#[bounded_stack(bytes=184)]
+#[wcet(cycles=903)]
+fn jw_byte(w: mut ref i64, out: mut ref i64, c: i64) -> i64 {
+  let l: i64 = js_get(w, JW_LEN);
+  if l >= js_get(w, JW_CAP) { let _ = js_set(w, JW_ERR, 1); return 0 - 1; }
+  let _ = buf_write_byte(out, l as u32, c as u32);
+  let _ = js_set(w, JW_LEN, l + 1);
+  return 0;
+}
+#[bounded_stack(bytes=48)]
+#[wcet(cycles=21)]
+fn jw_hexdig(v: i64) -> i64 { return if v < 10 { 48 + v } else { 87 + v }; }
+
+// a comma before a value or key when this container already has one
+#[bounded_stack(bytes=272)]
+#[wcet(cycles=1540)]
+fn jw_sep(w: mut ref i64, out: mut ref i64) -> i64 {
+  if js_get(w, JW_AFTERKEY) == 1 { let _ = js_set(w, JW_AFTERKEY, 0); return 0; }
+  let d: i64 = js_get(w, JW_DEPTH);
+  if d == 0 { return 0; }
+  if buf_read_byte(w, (JW_FIRST + d - 1) as u32) == (1 as u32) {
+    let _ = buf_write_byte(w, (JW_FIRST + d - 1) as u32, 0 as u32);
+    return 0;
+  }
+  return jw_byte(w, out, 44);
+}
+
+#[bounded_stack(bytes=352)]
+#[wcet(cycles=3101)]
+fn jw_open(w: mut ref i64, out: mut ref i64, c: i64) -> i64 {
+  let _ = jw_sep(w, out);
+  let d: i64 = js_get(w, JW_DEPTH);
+  if d >= JSON_MAX_DEPTH { let _ = js_set(w, JW_ERR, 1); return 0 - 1; }
+  let _ = buf_write_byte(w, (JW_FIRST + d) as u32, 1 as u32);
+  let _ = js_set(w, JW_DEPTH, d + 1);
+  return jw_byte(w, out, c);
+}
+#[bounded_stack(bytes=264)]
+#[wcet(cycles=1773)]
+fn jw_close(w: mut ref i64, out: mut ref i64, c: i64) -> i64 {
+  let d: i64 = js_get(w, JW_DEPTH);
+  if (d == 0) || (js_get(w, JW_AFTERKEY) == 1) { let _ = js_set(w, JW_ERR, 1); return 0 - 1; }
+  let _ = js_set(w, JW_DEPTH, d - 1);
+  return jw_byte(w, out, c);
+}
+#[bounded_stack(bytes=408)]
+#[wcet(cycles=3114)]
+fn json_w_obj_begin(w: mut ref i64, out: mut ref i64) -> i64 { return jw_open(w, out, 123); }
+#[bounded_stack(bytes=320)]
+#[wcet(cycles=1786)]
+fn json_w_obj_end(w: mut ref i64, out: mut ref i64) -> i64 { return jw_close(w, out, 125); }
+#[bounded_stack(bytes=408)]
+#[wcet(cycles=3114)]
+fn json_w_arr_begin(w: mut ref i64, out: mut ref i64) -> i64 { return jw_open(w, out, 91); }
+#[bounded_stack(bytes=320)]
+#[wcet(cycles=1786)]
+fn json_w_arr_end(w: mut ref i64, out: mut ref i64) -> i64 { return jw_close(w, out, 93); }
+
+// one byte of string content, escaped as needed
+#[bounded_stack(bytes=288)]
+#[wcet(cycles=5602)]
+fn jw_str_byte(w: mut ref i64, out: mut ref i64, c: i64) -> i64 {
+  if (c == 34) || (c == 92) { let _ = jw_byte(w, out, 92); return jw_byte(w, out, c); }
+  if c == 10 { let _ = jw_byte(w, out, 92); return jw_byte(w, out, 110); }
+  if c == 13 { let _ = jw_byte(w, out, 92); return jw_byte(w, out, 114); }
+  if c == 9 { let _ = jw_byte(w, out, 92); return jw_byte(w, out, 116); }
+  if c < 32 {
+    let _ = jw_byte(w, out, 92);
+    let _ = jw_byte(w, out, 117);
+    let _ = jw_byte(w, out, 48);
+    let _ = jw_byte(w, out, 48);
+    let _ = jw_byte(w, out, jw_hexdig(c >> 4));
+    return jw_byte(w, out, jw_hexdig(c & 15));
+  }
+  return jw_byte(w, out, c);
+}
+// a quoted string from a Str (UTF-8 assumed: Str literals are)
+#[bounded_stack(bytes=360)]
+#[wcet(cycles=23050333)]
+fn jw_quoted_str(w: mut ref i64, out: mut ref i64, s: Str) -> i64 {
+  let _ = jw_byte(w, out, 34);
+  let l: i64 = str_len_bytes(s);
+  for k from 0 to JSON_MAX_TOKEN {
+    if k < l { let _ = jw_str_byte(w, out, str_byte_at(s, k)); }
+  }
+  if l > JSON_MAX_TOKEN { let _ = js_set(w, JW_ERR, 1); }
+  return jw_byte(w, out, 34);
+}
+// a quoted string from src[p .. p+len); invalid UTF-8 is refused (error)
+#[bounded_stack(bytes=408)]
+#[wcet(cycles=23357537)]
+fn jw_quoted_buf(w: mut ref i64, out: mut ref i64, src: mut ref i64, p: i64, len: i64) -> i64 {
+  let _ = jw_byte(w, out, 34);
+  let q: i64 = p;
+  let e: i64 = p + len;
+  for k from 0 to JSON_MAX_TOKEN {
+    if q < e {
+      let c: i64 = jb(src, q);
+      if c >= 128 {
+        let ul: i64 = json_utf8_len(src, e, q);
+        if ul == 0 {
+          let _ = js_set(w, JW_ERR, 1);
+          q = e;
+        } else {
+          for j from 0 to 4 {
+            if j < ul { let _ = jw_byte(w, out, jb(src, q + j)); }
+          }
+          q = q + ul;
+        }
+      } else {
+        let _ = jw_str_byte(w, out, c);
+        q = q + 1;
+      }
+    }
+  }
+  if q < e { let _ = js_set(w, JW_ERR, 1); }
+  return jw_byte(w, out, 34);
+}
+
+#[bounded_stack(bytes=145)]
+#[wcet(cycles=561)]
+fn jw_key_check(w: mut ref i64) -> bool {
+  let d: i64 = js_get(w, JW_DEPTH);
+  // a key only directly inside an object, and not twice in a row
+  return (d > 0) && (js_get(w, JW_AFTERKEY) == 0);
+}
+#[bounded_stack(bytes=432)]
+#[wcet(cycles=23053671)]
+fn json_w_key(w: mut ref i64, out: mut ref i64, k: Str) -> i64 {
+  if !jw_key_check(w) { let _ = js_set(w, JW_ERR, 1); return 0 - 1; }
+  let _ = jw_sep(w, out);
+  let _ = jw_quoted_str(w, out, k);
+  let _ = jw_byte(w, out, 58);
+  return js_set(w, JW_AFTERKEY, 1);
+}
+#[bounded_stack(bytes=496)]
+#[wcet(cycles=23360877)]
+fn json_w_key_buf(w: mut ref i64, out: mut ref i64, src: mut ref i64, p: i64, len: i64) -> i64 {
+  if !jw_key_check(w) { let _ = js_set(w, JW_ERR, 1); return 0 - 1; }
+  let _ = jw_sep(w, out);
+  let _ = jw_quoted_buf(w, out, src, p, len);
+  let _ = jw_byte(w, out, 58);
+  return js_set(w, JW_AFTERKEY, 1);
+}
+#[bounded_stack(bytes=424)]
+#[wcet(cycles=23051895)]
+fn json_w_str(w: mut ref i64, out: mut ref i64, s: Str) -> i64 {
+  let _ = jw_sep(w, out);
+  return jw_quoted_str(w, out, s);
+}
+#[bounded_stack(bytes=488)]
+#[wcet(cycles=23359101)]
+fn json_w_str_buf(w: mut ref i64, out: mut ref i64, src: mut ref i64, p: i64, len: i64) -> i64 {
+  let _ = jw_sep(w, out);
+  return jw_quoted_buf(w, out, src, p, len);
+}
+#[bounded_stack(bytes=386)]
+#[wcet(cycles=24059)]
+fn json_w_i64(w: mut ref i64, out: mut ref i64, v: i64) -> i64 {
+  let _ = jw_sep(w, out);
+  if v == 0 { return jw_byte(w, out, 48); }
+  if v < 0 { let _ = jw_byte(w, out, 45); }
+  // digits of |v|, most significant first, without negating i64 min
+  let started: bool = false;
+  let div: i64 = 1000000000000000000;
+  for k from 0 to 19 {
+    let d: i64 = (v / div) % 10;
+    let dd: i64 = if d < 0 { 0 - d } else { d };
+    if started || (dd != 0) {
+      started = true;
+      let _ = jw_byte(w, out, 48 + dd);
+    }
+    div = div / 10;
+    if div == 0 { div = 1; }
+  }
+  return 0;
+}
+// a literal of at most 5 bytes (true/false/null): its own short loop
+#[bounded_stack(bytes=344)]
+#[wcet(cycles=6205)]
+fn jw_lit(w: mut ref i64, out: mut ref i64, s: Str) -> i64 {
+  let _ = jw_sep(w, out);
+  let l: i64 = str_len_bytes(s);
+  for k from 0 to 5 {
+    if k < l { let _ = jw_byte(w, out, str_byte_at(s, k)); }
+  }
+  return 0;
+}
+#[bounded_stack(bytes=401)]
+#[wcet(cycles=6221)]
+fn json_w_bool(w: mut ref i64, out: mut ref i64, b: bool) -> i64 {
+  return jw_lit(w, out, if b { "true" } else { "false" });
+}
+#[bounded_stack(bytes=400)]
+#[wcet(cycles=6218)]
+fn json_w_null(w: mut ref i64, out: mut ref i64) -> i64 {
+  return jw_lit(w, out, "null");
+}
+// pre-encoded JSON text (a number with a fraction, a nested document the
+// caller already built): written as is
+#[bounded_stack(bytes=344)]
+#[wcet(cycles=3802955)]
+fn json_w_raw_str(w: mut ref i64, out: mut ref i64, s: Str) -> i64 {
+  let _ = jw_sep(w, out);
+  let l: i64 = str_len_bytes(s);
+  for k from 0 to JSON_MAX_TOKEN {
+    if k < l { let _ = jw_byte(w, out, str_byte_at(s, k)); }
+  }
+  if l > JSON_MAX_TOKEN { let _ = js_set(w, JW_ERR, 1); }
+  return 0;
+}
+// Streaming (0.1.1): once the caller has taken out[0 .. json_w_len(w)) --
+// written it to a file or socket -- start filling `out` from offset 0 again.
+// Nesting, commas and the error state carry on, so a document of any size
+// goes out through a small buffer. Check json_w_len before each call: a
+// single call can add up to 6 x JSON_MAX_TOKEN bytes (an escaped string).
+#[bounded_stack(bytes=152)]
+#[wcet(cycles=296)]
+fn json_w_drain(w: mut ref i64) -> i64 {
+  return js_set(w, JW_LEN, 0);
+}
+// NDJSON: end the current top-level value with '\n' (only at depth 0)
+#[bounded_stack(bytes=248)]
+#[wcet(cycles=1471)]
+fn json_w_newline(w: mut ref i64, out: mut ref i64) -> i64 {
+  if (js_get(w, JW_DEPTH) != 0) || (js_get(w, JW_AFTERKEY) == 1) { let _ = js_set(w, JW_ERR, 1); return 0 - 1; }
+  return jw_byte(w, out, 10);
+}

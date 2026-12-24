@@ -28,6 +28,7 @@
 - [The board as a WiFi access point](intermediate/06_access_point.md)
 - [MQTT: publish and subscribe with a broker](intermediate/08_mqtt.md)
 - [IPv6: the board on both kinds of network](intermediate/09_ipv6.md)
+- [Finding the board by name: mDNS and multicast](intermediate/10_mdns.md)
 - [When something goes wrong: diagnosis](intermediate/07_diagnosis.md)
 
 # Advanced
@@ -42,6 +43,7 @@
 - [Message queues and event flags: tasks working together](advanced/08_message_queues.md)
 - [Many tasks: 32, 48 and more, while keeping deadlines](advanced/09_many_tasks.md)
 - [Shared data under stress: critical sections without deadlock](advanced/10_shared_data.md)
+- [Shipping a product: the software bill of materials](advanced/11_sbom.md)
 
 ---
 

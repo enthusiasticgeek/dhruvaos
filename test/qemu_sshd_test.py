@@ -22,6 +22,7 @@ Needs ssh/ssh-keygen (OpenSSH >= 9.9 for mlkem768x25519-sha256).
 Usage: python3 test/qemu_sshd_test.py build/dhruva.elf
 """
 import base64
+import json
 import os
 import re
 import select
@@ -208,6 +209,36 @@ def main():
         check(rc == 0 and same, f"scp -O download returns the same 50000 bytes (rc={rc})")
         if not same:
             print("---- scp down ----\n" + so[-800:])
+        # 2026-12-24: `trace` (core/trace.vani): record 2 s, save as a
+        # Perfetto / Chrome trace, fetch it with scp, check it is valid JSON
+        # with task lanes, run stretches and interrupts (vani-json writer)
+        out = cmd("trace on 2", "trace:", 10)
+        check("recording" in out, "trace on 2: recording")
+        time.sleep(3)
+        out = cmd("trace save", "trace:", 60)
+        m = re.search(r"trace: (\d+) events -> (\d+) bytes of JSON", out)
+        check(m is not None and int(m.group(1)) > 50, "trace save: events written as JSON")
+        if m is None:
+            print(out[-300:])
+        tj = os.path.join(tmp, "trace.json")
+        rc, so = scp("root@127.0.0.1:/trace.json", tj)
+        tr = None
+        try:
+            tr = json.load(open(tj))
+        except Exception as e:
+            so += f"\n{e}"
+        check(rc == 0 and tr is not None and m is not None and os.path.getsize(tj) == int(m.group(2)),
+              "scp the trace back: it parses as JSON (Python), same size as reported")
+        if tr is None:
+            print(so[-400:])
+        if tr:
+            ev = tr.get("traceEvents", [])
+            lanes = {e["args"]["name"] for e in ev if e.get("name") == "thread_name"}
+            runs = [e for e in ev if e.get("ph") == "X" and e.get("name") == "run"]
+            irqs = [e for e in ev if e.get("ph") == "X" and e.get("tid") == 64]
+            check("interrupts" in lanes and len(lanes) >= 3, f"trace: task lanes and an interrupt lane ({sorted(lanes)[:6]})")
+            check(len(runs) > 20 and all(e["dur"] > 0 and e["ts"] >= 0 for e in runs), f"trace: {len(runs)} run stretches, positive durations")
+            check(len(irqs) > 10, f"trace: {len(irqs)} interrupts recorded")
         os.makedirs(os.path.join(tmp, "d"), exist_ok=True)
         rc, so = scp("-r", os.path.join(tmp, "d"), "root@127.0.0.1:/")
         check(rc != 0 and "not supported" in so, "scp -r (directories) is refused with a message")

@@ -27,6 +27,7 @@ minutes are the fallback for a test with no measurement yet).
 import argparse
 import concurrent.futures
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -83,6 +84,7 @@ TESTS = [
     ("qemu_shared_stress_test", [], 2.5),  # 2026-12-22: `app start bank`: 4 workers + auditor, nested ceiling sections, no lost update / deadlock; racy run caught
     ("qemu_many_tasks_test", [], 1.5),     # 2026-12-22: `app start swarm 48`: slots 16-63 all used, rate-monotonic bands, no misses, 49th refused
     ("qemu_ipv6_test", [], 1.5),           # 2026-12-23: IPv6: SLAAC/DAD/router, ping6, hostile frames, firewall decisions (selftest)
+    ("qemu_mdns_test", [], 1.5),    # 2026-12-24: mDNS/DNS-SD + IGMP/MLD on a raw segment (dgram netdev hubbed with slirp)
 
     ("qemu_tasks_test", [], 3.0),          # 2026-12-22: message queues + event flags (ipc selftest), the tutorial's apps, /config/startup
     ("qemu_router_test", [], 0.6),         # 2026-12-22: internet through the board: forwarding + NAT (`router test`), UDP/TCP to the PC
@@ -155,13 +157,18 @@ def run_one(name, extra, elf, logdir, timeout_s):
     else:
         argv = [elf] + extra
     log = os.path.join(logdir, name + ".log")
+    # 2026-12-24: everything the test creates with tempfile (SD images,
+    # 11-64 MB each) goes into one directory, removed after a pass (kept
+    # after a failure, for debugging). Before, every run left them in /tmp
+    # -- a RAM-backed tmpfs here -- until it filled up.
+    ttmp = tempfile.mkdtemp(prefix=name + "_")
     t0 = time.time()
     with open(log, "wb") as f:
         # own process group: on a timeout the test's QEMU dies with it (an
         # orphaned QEMU kept its host port and broke the next run's test)
         p = subprocess.Popen([sys.executable, os.path.join("test", name + ".py")] + argv, cwd=ROOT,
                              stdout=f, stderr=subprocess.STDOUT, start_new_session=True,
-                             env=dict(os.environ, DHRUVA_TEST_TMP=tempfile.mkdtemp(prefix=name + "_"),
+                             env=dict(os.environ, DHRUVA_TEST_TMP=ttmp, TMPDIR=ttmp,
                                       **{k: os.path.join(logdir, name + ".guest.log") for k in GUESTLOG_VARS}))
         RUNNING.add(p.pid)
         try:
@@ -192,6 +199,10 @@ def run_one(name, extra, elf, logdir, timeout_s):
                 if rc == 0:
                     rc = 98
                 break
+    if rc == 0:
+        shutil.rmtree(ttmp, ignore_errors=True)
+    else:
+        fails.append(f"[INFO] the test's temporary files are kept in {ttmp}")
     return name, rc, took, fails, log
 
 

@@ -1,0 +1,508 @@
+// kernel/net/mcast.vani -- multicast group membership (2026-12-24)
+//
+// The board's IPv4 and IPv6 multicast groups, reported to the network so
+// that switches with IGMP/MLD snooping forward the groups' traffic to it:
+//
+// - IPv4: IGMPv3 (RFC 3376) membership reports; IGMPv2 (RFC 2236) reports
+//   and leaves while an IGMPv2 querier is present (the host compatibility
+//   mode, 400 s). 224.0.0.1 is implied and never reported.
+// - IPv6: MLDv2 (RFC 3810) reports; MLDv1 (RFC 2710) while an MLDv1
+//   querier is present. Reported: the solicited-node group of each of our
+//   addresses (neighbor discovery behind a snooping switch) and the
+//   groups joined here (ff02::fb for mDNS). ff02::1 is never reported.
+//
+// Joining sends an unsolicited report twice, 1 s apart (robustness 2); a
+// query is answered after a random delay within its maximum response time.
+// Reception: the IPv4 group test (mc4_member) gates frames to multicast
+// addresses; IPv6 uses v6_mc_mine (net/ipv6.vani), which asks mc6_member.
+// The NICs pass all multicast (CDC-ECM ALL_MULTICAST, LAN9512 MCPAS, the
+// WiFi chip's MAR all ones) and the groups are filtered here.
+
+static MC4: [u8; 64];         // 8 x (group 4, flags 4: 1 = in use)
+static MC6: [u8; 136];        // 4 x 16 groups + 4 x 4 in use + 8 spare
+static MCS: [u8; 64];         // state, below
+static MCTX: [u8; 256];       // frames built here
+
+const MC4_MAX: i64 = 8;
+const MC6_MAX: i64 = 4;
+const MCS_V2Q: i64 = 0;       // ms: an IGMPv2 querier was heard (0: none)
+const MCS_V1L: i64 = 4;       // ms: an MLDv1 querier was heard (0: none)
+const MCS_DUE4: i64 = 8;      // ms: send IGMP reports then (0: nothing due)
+const MCS_DUE6: i64 = 12;     // ms: send MLD reports then (0: nothing due)
+const MCS_REP4: i64 = 16;     // unsolicited IGMP reports left to send
+const MCS_REP6: i64 = 20;     // unsolicited MLD reports left to send
+const MCS_TX4: i64 = 24;      // counters: IGMP reports sent
+const MCS_TX6: i64 = 28;      //           MLD reports sent
+const MCS_Q4: i64 = 32;       //           IGMP queries heard
+const MCS_Q6: i64 = 36;       //           MLD queries heard
+const MCS_BAD: i64 = 40;      //           malformed IGMP/MLD refused
+const MCS_RND: i64 = 44;      // jitter state
+const MCS_SVC: i64 = 48;      // the task running mcast_service, + 1 (woken when something falls due)
+
+fn mcs_get(o: i64) -> u32 { return mmio_read_u32(MCS + o); }
+fn mcs_set(o: i64, v: u32) -> i64 { return mmio_write_u32(MCS + o, v); }
+fn mcs_inc(o: i64) -> i64 { return mcs_set(o, wrapping_add(mcs_get(o), 1 as u32)); }
+fn mc_now() -> u32 { let t: u32 = (uptime_ms() & 0xFFFFFFFF) as u32; return if t == (0 as u32) { 1 as u32 } else { t }; }
+fn mc_due(o: i64) -> bool {
+  let d: u32 = mcs_get(o);
+  return (d != (0 as u32)) && (wrapping_sub(mc_now(), d) < (0x80000000 as u32));
+}
+// a delay in [0, max_ms)
+fn mc_jitter(max_ms: u32) -> u32 {
+  let x: u32 = wrapping_add(wrapping_mul(mcs_get(MCS_RND), 1103515245 as u32), wrapping_add(12345 as u32, timer_now_us()));
+  let _ = mcs_set(MCS_RND, x);
+  if max_ms <= (1 as u32) { return 0 as u32; }
+  return (x >> (8 as u32)) % max_ms;
+}
+// schedule a report no later than delay ms from now (an earlier one stands)
+fn mc_schedule(o: i64, delay: u32) -> i64 {
+  let at: u32 = wrapping_add(mc_now(), delay);
+  let at1: u32 = if at == (0 as u32) { 1 as u32 } else { at };
+  let d: u32 = mcs_get(o);
+  if (d == (0 as u32)) || (wrapping_sub(at1, d) >= (0x80000000 as u32)) { return 0; }   // keep the earlier
+  return mcs_set(o, at1);
+}
+fn mc_schedule_any(o: i64, delay: u32) -> i64 {
+  if mcs_get(o) == (0 as u32) {
+    let at: u32 = wrapping_add(mc_now(), delay);
+    let _ = mcs_set(o, if at == (0 as u32) { 1 as u32 } else { at });
+  } else {
+    let _ = mc_schedule(o, delay);
+  }
+  return net_mc_wake();
+}
+// wake the service task (task_e sleeps up to 10 s when idle; a report or
+// probe due sooner must not wait for that)
+fn net_mc_wake() -> i64 {
+  let t: u32 = mcs_get(MCS_SVC);
+  if t != (0 as u32) { let _ = dhruva_wake_task(t - (1 as u32)); }
+  return 0;
+}
+// ms until the next multicast / mDNS deadline (0xFFFFFFFF: none); task_e
+// sleeps no longer than this
+fn net_mc_next_ms() -> u32 {
+  let now: u32 = mc_now();
+  let best: u32 = 0xFFFFFFFF as u32;
+  for k from 0 to 3 {
+    let d: u32 = if k == 0 { mcs_get(MCS_DUE4) } else { if k == 1 { mcs_get(MCS_DUE6) } else { mdns_due_ms() } };
+    if d != (0 as u32) {
+      let left: u32 = wrapping_sub(d, now);
+      let l2: u32 = if left >= (0x80000000 as u32) { 0 as u32 } else { left };
+      if l2 < best { best = l2; }
+    }
+  }
+  return best;
+}
+
+// ---- IPv4 groups --------------------------------------------------------------
+fn mc4_is_mc(a: u32) -> bool { return (a >> (28 as u32)) == (14 as u32); }
+fn mc4_member(g: u32) -> bool {
+  if g == (0xE0000001 as u32) { return true; }            // all-hosts
+  for i from 0 to 8 {
+    if (mmio_read_u32(MC4 + (i as i64) * 8 + 4) == (1 as u32)) && (mmio_read_u32(MC4 + (i as i64) * 8) == g) { return true; }
+  }
+  return false;
+}
+// join an IPv4 group (224.0.0.0/4, not 224.0.0.1): 0, or -1 (table full / not a group)
+fn mc4_join(g: u32) -> i64 {
+  if !mc4_is_mc(g) || (g == (0xE0000001 as u32)) { return 0 - 1; }
+  if mc4_member(g) { return 0; }
+  for i from 0 to 8 {
+    if mmio_read_u32(MC4 + (i as i64) * 8 + 4) != (1 as u32) {
+      let _ = mmio_write_u32(MC4 + (i as i64) * 8, g);
+      let _ = mmio_write_u32(MC4 + (i as i64) * 8 + 4, 1 as u32);
+      let _ = mcs_set(MCS_REP4, 2 as u32);
+      return mc_schedule_any(MCS_DUE4, 0 as u32);
+    }
+  }
+  return 0 - 1;
+}
+fn mc4_leave(g: u32) -> i64 {
+  for i from 0 to 8 {
+    if (mmio_read_u32(MC4 + (i as i64) * 8 + 4) == (1 as u32)) && (mmio_read_u32(MC4 + (i as i64) * 8) == g) {
+      let _ = mmio_write_u32(MC4 + (i as i64) * 8 + 4, 0 as u32);
+      let tk: bool = usb_hc_hold();
+      let _ = mc4_send_leave(g);
+      let _ = usb_hc_release(tk);
+    }
+  }
+  return 0;
+}
+
+// ---- IPv6 groups (joined here; solicited-node groups come from net/ipv6.vani) --
+fn mc6_slot(i: i64) -> i64 { return MC6 + i * 16; }
+fn mc6_used(i: i64) -> bool { return mmio_read_u32(MC6 + 64 + i * 4) == (1 as u32); }
+fn mc6_member(a: mut ref i64, ao: i64) -> bool {
+  for i from 0 to 4 {
+    if mc6_used(i as i64) && a6_eq(addr_ref(mc6_slot(i as i64)), 0, a, ao) { return true; }
+  }
+  return false;
+}
+fn mc6_join(a: mut ref i64, ao: i64) -> i64 {
+  if !a6_is_mc(a, ao) { return 0 - 1; }
+  if mc6_member(a, ao) { return 0; }
+  for i from 0 to 4 {
+    if !mc6_used(i as i64) {
+      let _ = a6_copy(addr_ref(mc6_slot(i as i64)), 0, a, ao);
+      let _ = mmio_write_u32(MC6 + 64 + (i as i64) * 4, 1 as u32);
+      let _ = mcs_set(MCS_REP6, 2 as u32);
+      return mc_schedule_any(MCS_DUE6, 0 as u32);
+    }
+  }
+  return 0 - 1;
+}
+fn mc6_leave(a: mut ref i64, ao: i64) -> i64 {
+  for i from 0 to 4 {
+    if mc6_used(i as i64) && a6_eq(addr_ref(mc6_slot(i as i64)), 0, a, ao) {
+      let _ = mmio_write_u32(MC6 + 64 + (i as i64) * 4, 0 as u32);
+      let tk: bool = usb_hc_hold();
+      let _ = mld_send_done(a, ao);
+      let _ = usb_hc_release(tk);
+    }
+  }
+  return 0;
+}
+// the addresses changed (new link-local / SLAAC address): report the new
+// solicited-node groups
+fn mc6_addresses_changed() -> i64 {
+  let _ = mcs_set(MCS_REP6, 2 as u32);
+  return mc_schedule_any(MCS_DUE6, mc_jitter(1000 as u32));
+}
+
+// ---- IGMP -----------------------------------------------------------------------
+fn mc_ones_sum(f: mut ref i64, off: i64, n: i64) -> u32 {
+  return (v6_sum(f, off, n, 0 as u32) ^ (0xFFFF as u32)) & (0xFFFF as u32);
+}
+// an IPv4 header with the Router Alert option (RFC 2113) at f[14..38),
+// TTL 1, protocol 2; total = 24 + igmp_len
+fn mc4_ip_hdr(f: mut ref i64, igmp_len: i64, src: u32, dst: u32) -> i64 {
+  let _ = buf_write_u16_be(f, 12, 0x0800 as u32);
+  let _ = buf_write_byte(f, 14 as u32, 0x46 as u32);
+  let _ = buf_write_byte(f, 15 as u32, 0xC0 as u32);       // DSCP CS6 (network control), as Linux
+  let _ = buf_write_u16_be(f, 16, (24 + igmp_len) as u32);
+  let _ = buf_write_u32_be(f, 18, 0 as u32);               // id 0, don't-fragment off
+  let _ = buf_write_byte(f, 22 as u32, 1 as u32);          // TTL 1
+  let _ = buf_write_byte(f, 23 as u32, 2 as u32);          // IGMP
+  let _ = buf_write_u16_be(f, 24, 0 as u32);
+  let _ = buf_write_u32_be(f, 26, src);
+  let _ = buf_write_u32_be(f, 30, dst);
+  let _ = buf_write_u32_be(f, 34, 0x94040000 as u32);      // Router Alert
+  let _ = buf_write_u16_be(f, 24, mc_ones_sum(f, 14, 24));
+  // Ethernet: the group's MAC (01:00:5e + low 23 bits), ours
+  let _ = buf_write_u32_be(f, 0, (0x01005E00 as u32) | ((dst >> (16 as u32)) & (0x7F as u32)));
+  let _ = buf_write_u16_be(f, 4, dst & (0xFFFF as u32));
+  return netif_get_mac(addr_ref(ref_addr(f) + 6));
+}
+fn mc4_v2_mode() -> bool {
+  let t: u32 = mcs_get(MCS_V2Q);
+  return (t != (0 as u32)) && (wrapping_sub(mc_now(), t) < (400000 as u32));
+}
+fn mc4_send_report_v2(g: u32, leave: bool) -> i64 {
+  let my_ip: u32 = dhcp_state_get_leased_ip();
+  if my_ip == (0 as u32) { return 0; }
+  let f: mut ref i64 = addr_ref(MCTX);
+  let _ = mc4_ip_hdr(f, 8, my_ip, if leave { 0xE0000002 as u32 } else { g });
+  let _ = buf_write_byte(f, 38 as u32, if leave { 0x17 as u32 } else { 0x16 as u32 });
+  let _ = buf_write_byte(f, 39 as u32, 0 as u32);
+  let _ = buf_write_u16_be(f, 40, 0 as u32);
+  let _ = buf_write_u32_be(f, 42, g);
+  let _ = buf_write_u16_be(f, 40, mc_ones_sum(f, 38, 8));
+  let _ = mcs_inc(MCS_TX4);
+  return netif_send_frame(f, 46);
+}
+// one IGMPv3 report with a record per group (rtype 2 MODE_IS_EXCLUDE for
+// a query answer, 4 CHANGE_TO_EXCLUDE when joining, 3 CHANGE_TO_INCLUDE
+// with no sources = leaving `only`)
+fn mc4_send_report_v3(rtype: u32, only: u32) -> i64 {
+  let my_ip: u32 = dhcp_state_get_leased_ip();
+  if my_ip == (0 as u32) { return 0; }
+  let f: mut ref i64 = addr_ref(MCTX);
+  let n: i64 = 0;
+  for i from 0 to 8 {
+    let use_it: bool = if only != (0 as u32) { i == 0 } else { mmio_read_u32(MC4 + (i as i64) * 8 + 4) == (1 as u32) };
+    if use_it {
+      let r: i64 = 46 + n * 8;
+      let _ = buf_write_byte(f, r as u32, rtype);
+      let _ = buf_write_byte(f, (r + 1) as u32, 0 as u32);
+      let _ = buf_write_u16_be(f, r + 2, 0 as u32);
+      let _ = buf_write_u32_be(f, r + 4, if only != (0 as u32) { only } else { mmio_read_u32(MC4 + (i as i64) * 8) });
+      n = n + 1;
+    }
+  }
+  if n == 0 { return 0; }
+  let ilen: i64 = 8 + n * 8;
+  let _ = mc4_ip_hdr(f, ilen, my_ip, 0xE0000016 as u32);   // 224.0.0.22
+  let _ = buf_write_byte(f, 38 as u32, 0x22 as u32);
+  let _ = buf_write_byte(f, 39 as u32, 0 as u32);
+  let _ = buf_write_u16_be(f, 40, 0 as u32);
+  let _ = buf_write_u16_be(f, 42, 0 as u32);
+  let _ = buf_write_u16_be(f, 44, n as u32);
+  let _ = buf_write_u16_be(f, 40, mc_ones_sum(f, 38, ilen));
+  let _ = mcs_inc(MCS_TX4);
+  return netif_send_frame(f, 38 + ilen);
+}
+fn mc4_send_leave(g: u32) -> i64 {
+  if mc4_v2_mode() { return mc4_send_report_v2(g, true); }
+  return mc4_send_report_v3(3 as u32, g);
+}
+fn mc4_send_reports(unsolicited: bool) -> i64 {
+  if mc4_v2_mode() {
+    for i from 0 to 8 {
+      if mmio_read_u32(MC4 + (i as i64) * 8 + 4) == (1 as u32) { let _ = mc4_send_report_v2(mmio_read_u32(MC4 + (i as i64) * 8), false); }
+    }
+    return 0;
+  }
+  return mc4_send_report_v3(if unsolicited { 4 as u32 } else { 2 as u32 }, 0 as u32);
+}
+
+// An IGMP frame (IPv4 protocol 2) for the board: a query is answered
+// (scheduled), reports from other hosts are ignored (no report suppression
+// in IGMPv3). 1 = consumed.
+fn mc4_igmp_input(f: mut ref i64, n: i64) -> i64 {
+  if (n < 34) || (buf_read_u16_be(f, 12) != (0x0800 as u32)) || (buf_read_byte(f, 23 as u32) != (2 as u32)) { return 0; }
+  let ihl: i64 = ((buf_read_byte(f, 14 as u32) & (0x0F as u32)) as i64) * 4;
+  let total: i64 = buf_read_u16_be(f, 16) as i64;
+  if (ihl < 20) || (total < ihl + 8) || ((14 + total) > n) { let _ = mcs_inc(MCS_BAD); return 1; }
+  let dst: u32 = buf_read_u32_be(f, 30);
+  if !mc4_is_mc(dst) || !mc4_member(dst) { return 1; }
+  let p: i64 = 14 + ihl;
+  let ilen: i64 = total - ihl;
+  if mc_ones_sum(f, p, ilen) != (0 as u32) { let _ = mcs_inc(MCS_BAD); return 1; }
+  if buf_read_byte(f, p as u32) != (0x11 as u32) { return 1; }         // only queries matter
+  let _ = mcs_inc(MCS_Q4);
+  let mrc: u32 = buf_read_byte(f, (p + 1) as u32);
+  let grp: u32 = buf_read_u32_be(f, p + 4);
+  if (grp != (0 as u32)) && !mc4_member(grp) { return 1; }            // a group we are not in
+  let max_ms: u32 = 0 as u32;
+  if ilen == 8 {
+    // IGMPv1 (code 0: 10 s) or IGMPv2: compatibility mode for 400 s
+    max_ms = if mrc == (0 as u32) { 10000 as u32 } else { mrc * (100 as u32) };
+    let _ = mcs_set(MCS_V2Q, mc_now());
+  } else if ilen >= 12 {
+    // IGMPv3: codes >= 128 are a floating-point encoding (RFC 3376 4.1.1)
+    let tenths: u32 = if mrc < (128 as u32) { mrc } else { ((mrc & (0x0F as u32)) | (0x10 as u32)) << (((mrc >> (4 as u32)) & (7 as u32)) + (3 as u32)) };
+    max_ms = tenths * (100 as u32);
+  } else {
+    let _ = mcs_inc(MCS_BAD);
+    return 1;
+  }
+  return mc_schedule_any(MCS_DUE4, mc_jitter(if max_ms == (0 as u32) { 100 as u32 } else { max_ms }));
+}
+
+// ---- MLD ------------------------------------------------------------------------
+// an IPv6 header + Hop-by-Hop Router Alert (RFC 2711) for MLD at f[14..62);
+// hop limit 1, from our link-local
+fn mld_hdr(f: mut ref i64, icmp_len: i64, dst: mut ref i64, dof: i64) -> i64 {
+  let _ = v6_hdr(f, 8 + icmp_len, 0 as u32, 1 as u32, addr_ref(V6_LL), 0, dst, dof);
+  let _ = buf_write_u32_be(f, 54, 0x3A000502 as u32);     // next 58, len 0, Router Alert (5, 2)
+  return buf_write_u32_be(f, 58, 0x00000100 as u32);       // value 0 (MLD), PadN 0
+}
+fn mld_ready() -> bool {
+  return ip6_enabled() && (v6_get(V6_INIT) == (1 as u32)) && (v6_get(V6_LLSTATE) == (2 as u32));
+}
+fn mc6_v1_mode() -> bool {
+  let t: u32 = mcs_get(MCS_V1L);
+  return (t != (0 as u32)) && (wrapping_sub(mc_now(), t) < (400000 as u32));
+}
+// the k-th group to report (0..): the solicited-node groups of our
+// addresses, then the joined ones; false when there is no k-th
+fn mc6_group_at(k: i64, out: mut ref i64, oo: i64) -> bool {
+  let n: i64 = 0;
+  if v6_get(V6_LLSTATE) != (0 as u32) {
+    if n == k { let _ = a6_solicited(out, oo, addr_ref(V6_LL), 0); return true; }
+    n = n + 1;
+  }
+  for i from 0 to 2 {
+    if v6_ga_state(i as i64) != (0 as u32) {
+      if n == k { let _ = a6_solicited(out, oo, addr_ref(v6_ga(i as i64)), 0); return true; }
+      n = n + 1;
+    }
+  }
+  for i from 0 to 4 {
+    if mc6_used(i as i64) {
+      if n == k { let _ = a6_copy(out, oo, addr_ref(mc6_slot(i as i64)), 0); return true; }
+      n = n + 1;
+    }
+  }
+  return false;
+}
+fn mld_send_v1(kind: u32, grp: mut ref i64, gof: i64, dst: mut ref i64, dof: i64) -> i64 {
+  let f: mut ref i64 = addr_ref(MCTX);
+  let _ = a6_copy(f, 86, grp, gof);   // the group, before the header overwrites nothing at 70+
+  let _ = mld_hdr(f, 24, dst, dof);
+  let _ = buf_write_u32_be(f, 62, kind << (24 as u32));
+  let _ = buf_write_u32_be(f, 66, 0 as u32);
+  let _ = a6_copy(f, 70, f, 86);
+  let _ = buf_write_u16_be(f, 64, v6_l4_csum(f, 62, 24, 58 as u32));
+  let _ = mcs_inc(MCS_TX6);
+  return v6_xmit(f, 86);
+}
+// one MLDv2 report (type 143) to ff02::16, a record per group
+fn mld_send_v2(rtype: u32) -> i64 {
+  let f: mut ref i64 = addr_ref(MCTX);
+  let n: i64 = 0;
+  for k from 0 to 7 {
+    let r: i64 = 70 + n * 20;
+    if mc6_group_at(k as i64, f, r + 4) {
+      let _ = buf_write_u32_be(f, r, rtype << (24 as u32));   // type, aux 0, no sources
+      n = n + 1;
+    }
+  }
+  if n == 0 { return 0; }
+  let ilen: i64 = 8 + n * 20;
+  let _ = a6_zero(addr_ref(V6_TMP), 0);
+  let _ = buf_write_byte(addr_ref(V6_TMP), 0 as u32, 0xFF as u32);
+  let _ = buf_write_byte(addr_ref(V6_TMP), 1 as u32, 2 as u32);
+  let _ = buf_write_byte(addr_ref(V6_TMP), 15 as u32, 0x16 as u32);   // ff02::16
+  let _ = mld_hdr(f, ilen, addr_ref(V6_TMP), 0);
+  let _ = buf_write_u32_be(f, 62, 0x8F000000 as u32);                  // type 143
+  let _ = buf_write_u32_be(f, 66, n as u32);                           // reserved 0, record count
+  let _ = buf_write_u16_be(f, 64, v6_l4_csum(f, 62, ilen, 58 as u32));
+  let _ = mcs_inc(MCS_TX6);
+  return v6_xmit(f, 62 + ilen);
+}
+fn mld_send_done(a: mut ref i64, ao: i64) -> i64 {
+  if !mld_ready() { return 0; }
+  if mc6_v1_mode() {
+    let _ = a6_zero(addr_ref(V6_TMP), 16);
+    let _ = buf_write_byte(addr_ref(V6_TMP), 16 as u32, 0xFF as u32);
+    let _ = buf_write_byte(addr_ref(V6_TMP), 17 as u32, 2 as u32);
+    let _ = buf_write_byte(addr_ref(V6_TMP), 31 as u32, 2 as u32);    // ff02::2
+    return mld_send_v1(132 as u32, a, ao, addr_ref(V6_TMP), 16);
+  }
+  // MLDv2: CHANGE_TO_INCLUDE with no sources for that one group
+  let f: mut ref i64 = addr_ref(MCTX);
+  let _ = buf_write_u32_be(f, 70, 0x03000000 as u32);
+  let _ = a6_copy(f, 74, a, ao);
+  let _ = a6_zero(addr_ref(V6_TMP), 0);
+  let _ = buf_write_byte(addr_ref(V6_TMP), 0 as u32, 0xFF as u32);
+  let _ = buf_write_byte(addr_ref(V6_TMP), 1 as u32, 2 as u32);
+  let _ = buf_write_byte(addr_ref(V6_TMP), 15 as u32, 0x16 as u32);
+  let _ = mld_hdr(f, 28, addr_ref(V6_TMP), 0);
+  let _ = buf_write_u32_be(f, 62, 0x8F000000 as u32);
+  let _ = buf_write_u32_be(f, 66, 1 as u32);
+  let _ = buf_write_u16_be(f, 64, v6_l4_csum(f, 62, 28, 58 as u32));
+  let _ = mcs_inc(MCS_TX6);
+  return v6_xmit(f, 90);
+}
+fn mld_send_reports(unsolicited: bool) -> i64 {
+  if !mld_ready() { return 0; }
+  if mc6_v1_mode() {
+    for k from 0 to 7 {
+      if mc6_group_at(k as i64, addr_ref(V6_TMP), 32) { let _ = mld_send_v1(131 as u32, addr_ref(V6_TMP), 32, addr_ref(V6_TMP), 32); }
+    }
+    return 0;
+  }
+  return mld_send_v2(if unsolicited { 4 as u32 } else { 2 as u32 });
+}
+
+// An MLD query (ICMPv6 130) at f[l4 ..), already checksum-checked by
+// net/ipv6.vani. Hop limit must be 1 and the source link-local (RFC 3810
+// 5.1.14); answered after a random delay within its maximum response time.
+fn mld_query_input(f: mut ref i64, l4: i64, l4n: i64) -> i64 {
+  if (buf_read_byte(f, 21 as u32) != (1 as u32)) || !a6_is_ll(f, 22) || (l4n < 24) { let _ = mcs_inc(MCS_BAD); return 0; }
+  let _ = mcs_inc(MCS_Q6);
+  let mrc: u32 = buf_read_u16_be(f, l4 + 4);
+  let general: bool = a6_is_unspec(f, l4 + 8);
+  if !general {
+    // a group-specific query: only for a group we report
+    let ours: bool = false;
+    for k from 0 to 7 {
+      if !ours && mc6_group_at(k as i64, addr_ref(V6_TMP), 32) && a6_eq(addr_ref(V6_TMP), 32, f, l4 + 8) { ours = true; }
+    }
+    if !ours { return 0; }
+  }
+  let max_ms: u32 = 0 as u32;
+  if l4n == 24 {
+    max_ms = mrc;                                   // MLDv1: milliseconds
+    let _ = mcs_set(MCS_V1L, mc_now());
+  } else if l4n >= 28 {
+    // MLDv2: codes >= 32768 are floating point (RFC 3810 5.1.3)
+    max_ms = if mrc < (32768 as u32) { mrc } else { ((mrc & (0x0FFF as u32)) | (0x1000 as u32)) << (((mrc >> (12 as u32)) & (7 as u32)) + (3 as u32)) };
+  } else {
+    let _ = mcs_inc(MCS_BAD);
+    return 0;
+  }
+  return mc_schedule_any(MCS_DUE6, mc_jitter(if max_ms == (0 as u32) { 100 as u32 } else { max_ms }));
+}
+
+// ---- service ------------------------------------------------------------------
+// from the network service loop (core/sched.vani), after ip6_service
+fn mcast_service() -> i64 {
+  let _ = mcs_set(MCS_SVC, current_task_get() + (1 as u32));
+  if !netif_link_up() { return 0; }
+  let tk0: bool = usb_hc_hold();
+  let r: i64 = mcast_service_body();
+  let _ = usb_hc_release(tk0);
+  return r;
+}
+fn mcast_service_body() -> i64 {
+  if mc_due(MCS_DUE4) {
+    let rep: u32 = mcs_get(MCS_REP4);
+    let _ = mc4_send_reports(rep != (0 as u32));
+    if rep > (1 as u32) {
+      let _ = mcs_set(MCS_REP4, rep - (1 as u32));
+      let _ = mcs_set(MCS_DUE4, 0 as u32);
+      let _ = mc_schedule_any(MCS_DUE4, 1000 as u32);
+    } else {
+      let _ = mcs_set(MCS_REP4, 0 as u32);
+      let _ = mcs_set(MCS_DUE4, 0 as u32);
+    }
+  }
+  if mc_due(MCS_DUE6) {
+    let tk: bool = usb_hc_hold();
+    let rep6: u32 = mcs_get(MCS_REP6);
+    let _ = mld_send_reports(rep6 != (0 as u32));
+    let _ = usb_hc_release(tk);
+    if rep6 > (1 as u32) {
+      let _ = mcs_set(MCS_REP6, rep6 - (1 as u32));
+      let _ = mcs_set(MCS_DUE6, 0 as u32);
+      let _ = mc_schedule_any(MCS_DUE6, 1000 as u32);
+    } else {
+      let _ = mcs_set(MCS_REP6, 0 as u32);
+      let _ = mcs_set(MCS_DUE6, 0 as u32);
+    }
+  }
+  return 0;
+}
+
+// `mcast` -- the groups and counters
+fn mcast_print() -> i64 {
+  let _ = uart_puts("mcast: IPv4 groups 224.0.0.1");
+  for i from 0 to 8 {
+    if mmio_read_u32(MC4 + (i as i64) * 8 + 4) == (1 as u32) {
+      let _ = uart_puts(" ");
+      let _ = net_put_addr(mmio_read_u32(MC4 + (i as i64) * 8));
+    }
+  }
+  let _ = uart_puts(if mc4_v2_mode() { " (IGMPv2 querier: v2 reports)\n" } else { " (IGMPv3)\n" });
+  let _ = uart_puts("mcast: IPv6 groups ff02::1");
+  for k from 0 to 7 {
+    if mc6_group_at(k as i64, addr_ref(V6_TMP), 32) {
+      let _ = uart_puts(" ");
+      let _ = ip6_print(addr_ref(V6_TMP), 32);
+    }
+  }
+  let _ = uart_puts(if mc6_v1_mode() { " (MLDv1 querier: v1 reports)\n" } else { " (MLDv2)\n" });
+  let _ = uart_puts("mcast: reports sent IGMP ");
+  let _ = uart_put_i64(mcs_get(MCS_TX4) as i64);
+  let _ = uart_puts(" MLD ");
+  let _ = uart_put_i64(mcs_get(MCS_TX6) as i64);
+  let _ = uart_puts(", queries heard IGMP ");
+  let _ = uart_put_i64(mcs_get(MCS_Q4) as i64);
+  let _ = uart_puts(" MLD ");
+  let _ = uart_put_i64(mcs_get(MCS_Q6) as i64);
+  let _ = uart_puts(", malformed refused ");
+  let _ = uart_put_i64(mcs_get(MCS_BAD) as i64);
+  return uart_puts("\n");
+}
+
+// An IPv4 frame off the device (filtered): IGMP for our groups, mDNS.
+// 1 = consumed (net/core.vani).
+fn netif_maybe_mcast4(f: mut ref i64, n: i64) -> i64 {
+  if (n < 34) || (buf_read_u16_be(f, 12) != (0x0800 as u32)) { return 0; }
+  let proto: u32 = buf_read_byte(f, 23 as u32);
+  if proto == (2 as u32) { return mc4_igmp_input(f, n); }
+  if proto == (17 as u32) { return mdns_input4(f, n); }
+  return 0;
+}

@@ -1,0 +1,194 @@
+// kernel/services/trace_export.vani -- `trace` command and trace export
+// (2026-12-24)
+//
+// `trace save [path]` writes what core/trace.vani recorded as a Chrome
+// trace-event file (JSON, the format ui.perfetto.dev and chrome://tracing
+// open): one lane ("thread") per task, named by its slot name, with a
+// complete event ("X") for every stretch it ran; one lane "interrupts" with
+// an event per interrupt, named by its sources. Times in microseconds from
+// the start of the recording. Written through a DharaFS stream in 4 KB
+// pieces by the vani-json writer (vendor/json), so the file can be far
+// larger than any buffer; `scp` fetches it.
+
+static TXW: [u8; 96];         // the JSON writer's state
+static TXO: [u8; 4608];       // its output buffer (drained at 3584)
+static TXP: [u8; 40];         // the path
+static TXST: [u8; 16];        // +0 stream handle, +4 error, +8 bytes written
+
+const TX_IRQ_LANE: i64 = 64;
+
+fn tx_flush(force: bool) -> i64 {
+  let l: i64 = json_w_len(addr_ref(TXW));
+  if (l == 0) || (!force && (l < 3584)) { return 0; }
+  let h: i64 = mmio_read_u32(TXST) as i64;
+  let off: i64 = 0;
+  for k from 0 to 4 {
+    if off < l {
+      let r: i64 = dstream_write(h, addr_ref(TXO), off, l - off);
+      if r <= 0 { let _ = mmio_write_u32(TXST + 4, 1 as u32); off = l; } else { off = off + r; }
+    }
+  }
+  let _ = mmio_write_u32(TXST + 8, wrapping_add(mmio_read_u32(TXST + 8), l as u32));
+  return json_w_drain(addr_ref(TXW));
+}
+// {"name":n,"ph":"X","pid":1,"tid":tid,"ts":ts,"dur":dur}
+fn tx_slice(name: Str, tid: i64, ts: i64, dur: i64) -> i64 {
+  let w: mut ref i64 = addr_ref(TXW);
+  let o: mut ref i64 = addr_ref(TXO);
+  let _ = json_w_obj_begin(w, o);
+  let _ = json_w_key(w, o, "name"); let _ = json_w_str(w, o, name);
+  let _ = json_w_key(w, o, "ph"); let _ = json_w_str(w, o, "X");
+  let _ = json_w_key(w, o, "pid"); let _ = json_w_i64(w, o, 1);
+  let _ = json_w_key(w, o, "tid"); let _ = json_w_i64(w, o, tid);
+  let _ = json_w_key(w, o, "ts"); let _ = json_w_i64(w, o, ts);
+  let _ = json_w_key(w, o, "dur"); let _ = json_w_i64(w, o, dur);
+  let _ = json_w_obj_end(w, o);
+  return tx_flush(false);
+}
+// {"name":"thread_name","ph":"M","pid":1,"tid":tid,"args":{"name":n}}
+fn tx_lane(tid: i64, name: Str) -> i64 {
+  let w: mut ref i64 = addr_ref(TXW);
+  let o: mut ref i64 = addr_ref(TXO);
+  let _ = json_w_obj_begin(w, o);
+  let _ = json_w_key(w, o, "name"); let _ = json_w_str(w, o, if tid < 0 { "process_name" } else { "thread_name" });
+  let _ = json_w_key(w, o, "ph"); let _ = json_w_str(w, o, "M");
+  let _ = json_w_key(w, o, "pid"); let _ = json_w_i64(w, o, 1);
+  if tid >= 0 { let _ = json_w_key(w, o, "tid"); let _ = json_w_i64(w, o, tid); }
+  let _ = json_w_key(w, o, "args");
+  let _ = json_w_obj_begin(w, o);
+  let _ = json_w_key(w, o, "name"); let _ = json_w_str(w, o, name);
+  let _ = json_w_obj_end(w, o);
+  let _ = json_w_obj_end(w, o);
+  return tx_flush(false);
+}
+fn tx_irq_name(src: u32) -> Str {
+  if src == (1 as u32) { return "usb"; }
+  if src == (2 as u32) { return "hrtimer"; }
+  if src == (4 as u32) { return "uart"; }
+  if src == (3 as u32) { return "usb+hrtimer"; }
+  if src == (5 as u32) { return "usb+uart"; }
+  if src == (6 as u32) { return "hrtimer+uart"; }
+  if src == (7 as u32) { return "usb+hrtimer+uart"; }
+  return "irq";
+}
+
+// write the recording to path (the caller holds the DharaFS mutex); its size in bytes, or < 0
+fn trace_export(path: mut ref i64, plen: i64) -> i64 {
+  let n: u32 = trace_stat(1 as u32);
+  if n == (0 as u32) { return 0 - 1; }
+  let h: i64 = dstream_open_write(path, plen);
+  if h < 0 { return 0 - 2; }
+  let _ = mmio_write_u32(TXST, h as u32);
+  let _ = mmio_write_u32(TXST + 4, 0 as u32);
+  let _ = mmio_write_u32(TXST + 8, 0 as u32);
+  let w: mut ref i64 = addr_ref(TXW);
+  let o: mut ref i64 = addr_ref(TXO);
+  let _ = json_w_init(w, 4608);
+  let _ = json_w_obj_begin(w, o);
+  let _ = json_w_key(w, o, "displayTimeUnit"); let _ = json_w_str(w, o, "ms");
+  let _ = json_w_key(w, o, "traceEvents");
+  let _ = json_w_arr_begin(w, o);
+  let _ = tx_lane(0 - 1, "DhruvaOS");
+  // lanes: every task that appears, and the interrupts
+  let seen_lo: u32 = 0 as u32;
+  let seen_hi: u32 = 0 as u32;
+  let first: u32 = trace_stat(5 as u32) & (63 as u32);
+  if first < (32 as u32) { seen_lo = seen_lo | ((1 as u32) << first); } else { seen_hi = seen_hi | ((1 as u32) << (first - (32 as u32))); }
+  for k from 0 to 8192 {
+    if (k as u32) < n {
+      let w1: u32 = trace_event_w1(k as u32);
+      if (w1 >> (28 as u32)) == TR_SWITCH {
+        let nxt: u32 = (w1 >> (16 as u32)) & (63 as u32);
+        if nxt < (32 as u32) { seen_lo = seen_lo | ((1 as u32) << nxt); } else { seen_hi = seen_hi | ((1 as u32) << (nxt - (32 as u32))); }
+      }
+    }
+  }
+  for t from 0 to 64 {
+    let bit: bool = if t < 32 { (seen_lo & ((1 as u32) << (t as u32))) != (0 as u32) } else { (seen_hi & ((1 as u32) << ((t - 32) as u32))) != (0 as u32) };
+    if bit { let _ = tx_lane(t as i64, task_slot_name(t as i64)); }
+  }
+  let _ = tx_lane(TX_IRQ_LANE, "interrupts");
+  // events: run stretches between switches, interrupts
+  let t0: u32 = trace_stat(3 as u32);
+  let cur: i64 = first as i64;
+  let since: i64 = 0;
+  for k from 0 to 8192 {
+    if (k as u32) < n {
+      let ts: i64 = wrapping_sub(trace_event_w0(k as u32), t0) as i64;
+      let w1: u32 = trace_event_w1(k as u32);
+      let kind: u32 = w1 >> (28 as u32);
+      if kind == TR_SWITCH {
+        let prev: i64 = ((w1 >> (22 as u32)) & (63 as u32)) as i64;
+        if ts > since { let _ = tx_slice("run", prev, since, ts - since); }
+        cur = ((w1 >> (16 as u32)) & (63 as u32)) as i64;
+        since = ts;
+      } else if kind == TR_IRQ {
+        let src: u32 = (w1 >> (22 as u32)) & (63 as u32);
+        let d: i64 = (w1 & (0xFFFF as u32)) as i64;
+        let _ = tx_slice(tx_irq_name(src), TX_IRQ_LANE, ts, if d == 0 { 1 } else { d });
+      }
+    }
+  }
+  let endt: u32 = trace_stat(4 as u32);
+  let end_ts: i64 = if endt == (0 as u32) { since } else { wrapping_sub(endt, t0) as i64 };
+  if end_ts > since { let _ = tx_slice("run", cur, since, end_ts - since); }
+  let _ = json_w_arr_end(w, o);
+  let _ = json_w_obj_end(w, o);
+  let _ = json_w_newline(w, o);
+  let ok: bool = json_w_ok(w);
+  let _ = tx_flush(true);
+  let r: i64 = dstream_close(h);
+  for k from 0 to 64 { if r == 1 { r = dstream_close(h); } }
+  if !ok || (mmio_read_u32(TXST + 4) != (0 as u32)) || (r < 0) { return 0 - 3; }
+  return mmio_read_u32(TXST + 8) as i64;
+}
+
+// `trace [on [seconds] | off | save [path]]`
+fn trace_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  if cmd_end + 1 < line_len {
+    let a: i64 = cmd_end + 1;
+    let ae: i64 = shell_find_space(line_buf, a, line_len);
+    if shell_word_matches(line_buf, a, ae, "on") == 1 {
+      let secs: i64 = if ae + 1 < line_len { shell_parse_decimal(line_buf, ae + 1, shell_find_space(line_buf, ae + 1, line_len)) } else { 2 };
+      let _ = trace_start(if secs > 0 { secs as u32 } else { 2 as u32 });
+      let _ = uart_puts("trace: recording task switches and interrupts for ");
+      let _ = uart_put_i64(if secs > 60 { 60 } else { if secs > 0 { secs } else { 2 } });
+      return uart_puts(" s (`trace` shows progress, `trace save` writes the file)\n");
+    }
+    if shell_word_matches(line_buf, a, ae, "off") == 1 {
+      let _ = trace_stop();
+    } else if shell_word_matches(line_buf, a, ae, "save") == 1 {
+      let _ = trace_stop();
+      let pb: mut ref i64 = addr_ref(TXP);
+      let pl: i64 = 0;
+      if (ae + 1) < line_len {
+        let pe: i64 = shell_find_space(line_buf, ae + 1, line_len);
+        pl = pe - ae - 1;
+        if (pl < 2) || (pl > 26) { return uart_puts("trace: path 2..26 characters\n"); }
+        let _ = buf_copy_bytes(pb, 0 as u32, line_buf, (ae + 1) as u32, pl as u32);
+      } else {
+        let d: Str = "/trace.json";
+        pl = str_len_bytes(d);
+        for k from 0 to 11 { let _ = buf_write_byte(pb, k as u32, str_byte_at(d, k as i64) as u32); }
+      }
+      // the shell already holds the DharaFS mutex around this command (not in
+      // shell_cmd_fs_free): taking it again here deadlocked (not recursive)
+      let r: i64 = trace_export(pb, pl);
+      if r == (0 - 1) { return uart_puts("trace: nothing recorded (`trace on [seconds]` first)\n"); }
+      if r < 0 { return uart_puts("trace: could not write the file (DharaFS full, or the path is not allowed)\n"); }
+      let _ = uart_puts("trace: ");
+      let _ = uart_put_i64(trace_stat(1 as u32) as i64);
+      let _ = uart_puts(" events -> ");
+      let _ = uart_put_i64(r);
+      let _ = uart_puts(" bytes of JSON; open it in ui.perfetto.dev (scp it to the PC first)\n");
+      return 0;
+    } else if shell_word_matches(line_buf, a, ae, "status") != 1 {
+      return uart_puts("usage: trace [on [seconds] | off | save [path] | status]\n");
+    }
+  }
+  let _ = uart_puts(if trace_on_get() { "trace: recording, " } else { "trace: stopped, " });
+  let _ = uart_put_i64(trace_stat(1 as u32) as i64);
+  let _ = uart_puts(" events (of 8192), ");
+  let _ = uart_put_i64(trace_stat(2 as u32) as i64);
+  return uart_puts(" dropped when full\n");
+}
