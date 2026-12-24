@@ -21,7 +21,7 @@ SSH = ["qemu_sshd_test", "qemu_console_login_test", "qemu_kernel_update_ssh_test
 FS = ["phase4_milestone", "qemu_dharafs_compact_crash_test", "qemu_dharafs_index_eviction_test",
       "qemu_dharafs_sustained_write_test", "qemu_dharafs_tier1_test", "qemu_dharafs_gc_test",
       "qemu_dharafs_tombstone_test", "qemu_bulk_test", "qemu_dstream_test", "qemu_sd_multiblock_test",
-      "qemu_critconfig_cache_test", "qemu_boot_count_test", "qemu_flight_recorder_test", "qemu_time_test"]
+      "qemu_critconfig_cache_test", "qemu_critconfig_banks_test", "qemu_boot_count_test", "qemu_flight_recorder_test", "qemu_time_test"]
 CONSOLE = ["qemu_console_line_test", "qemu_console_login_test", "qemu_shell_input_queue_test", "qemu_tasks_test",
            "qemu_sched_test", "qemu_flight_recorder_test"]
 SCHED = ["qemu_sched_test", "qemu_tasks_test", "qemu_many_tasks_test", "qemu_shared_stress_test",
@@ -30,7 +30,7 @@ UPDATE = ["qemu_kernel_upload_net_test", "qemu_kernel_upload_resumable_test", "q
           "qemu_stage0_ota_test", "qemu_stage0_fallback_test", "qemu_devkey_test"]
 BT = ["qemu_ble_loop_test", "qemu_ble_bonds_test", "qemu_bt_a2dp_test", "qemu_sbc_test"]
 SECURITY = ["qemu_security_test", "qemu_protect_test", "qemu_console_login_test", "qemu_devkey_test",
-            "qemu_critconfig_cache_test"]
+            "qemu_critconfig_cache_test", "qemu_critconfig_banks_test"]
 
 # (path prefix, tests or FULL); first match wins
 RULES = [

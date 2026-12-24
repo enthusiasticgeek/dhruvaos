@@ -82,7 +82,7 @@ The port defaults to 1883. This is from the QEMU test
 ```text
 dhruva> mqtt ha 10.0.2.2:11897 hauser Ha-pw-2026
 critconfig: refusing to store a secret -- no device key (`devkey provision`); the legacy key is a public constant
-mqtt ha: the password is used until reboot but not kept (no device key: `devkey provision`)
+mqtt ha: the password is used until reboot but not kept (critical-config store: -3)
 mqtt ha: on, broker 10.0.2.2:11897 (with a login) -- not connected
 mqtt ha: sessions 0, messages published 0, failed attempts 0
 dhruva> mqtt ha
@@ -97,8 +97,8 @@ configs, `online` and the first state. sshd is still running beside it.
 
 The two warnings are about storage. The setting is kept, and after a
 reboot the task starts by itself. The password is stored encrypted with the
-board's device key. The QEMU board has none, so it uses the password until
-the next reboot and says so. On a provisioned board (`devkey status`) the
+board's device key. The QEMU board has none (`-3`), so it uses the password
+until the next reboot and says so. On a provisioned board (`devkey status`) the
 password is kept.
 
 The subscriber on the PC sees (one of the four configs; a line is wrapped
@@ -193,11 +193,6 @@ reconnects with the kept settings.
 - **Sensors only.** Nothing comes back from Home Assistant, so there are no
   switches or buttons yet.
 - **One broker.**
-- **"no device key" can be wrong.** The settings live in the board's
-  critical-config table, which holds 31 entries. On a board that has used
-  every one (WiFi, access point, SSH keys and passwords, Bluetooth link keys
-  ...), the setting can't be kept, and today the message wrongly blames the
-  device key. A larger table is next on the roadmap.
 
 Under the hood: `kernel/services/mqtt_ha.vani` (the task),
 `kernel/net/tlsd.vani` `stream_ctx_use` (a connection of its own for a

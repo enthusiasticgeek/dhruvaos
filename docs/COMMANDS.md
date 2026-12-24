@@ -146,7 +146,7 @@ the running kernel can always be replaced over UART or the network.
 
 | Command | What it does |
 |---|---|
-| `critconfig list` / `get <key>` / `set <key> <value> [--encrypted]` | The critical config store: settings that must survive a reboot. `--encrypted` seals the value with the device key. |
+| `critconfig list` / `get <key>` / `set <key> <value> [--encrypted]` | The critical config store: settings that must survive a reboot, outside the filesystem, two copies of everything. `--encrypted` seals the value with the device key. Holds 62 entries in two banks (31 before 2026-12-24); `list` ends with how many are in use, and a full table says so. |
 | `devkey status` / `devkey migrate` | The per-device key (provisioned from the PC with `test/devkey_provision.py`). |
 | `wificreds` | Check that the stored WiFi credentials decrypt and match (prints hashes, never the secrets). |
 | `wifikey begin <len>` / `chunk <hex>` / `commit <len> <sha256>` / `abort` | Load the WiFi firmware/key blob over the UART. |

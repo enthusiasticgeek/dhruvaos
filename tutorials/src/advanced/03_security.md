@@ -34,6 +34,51 @@ once into the chip's one-time-programmable memory from your PC
 `devkey migrate` re-seals secrets stored before the key existed. Burning is
 permanent -- keep the PC-side copy of the secret safe and private.
 
+## Where settings are kept: the critical-config store
+
+Settings that must survive anything live outside the filesystem, in the
+**critical-config store**: raw blocks on the SD card, two copies of
+everything, each entry with its own checksum. This holds the WiFi and access
+point credentials, the SSH key and password tables, Bluetooth link keys, the
+`mqtt ha` broker and login, and so on. A crash in the middle of a write
+leaves the other copy intact. Secrets in it are sealed with the device key.
+
+`critconfig list` shows every entry (names and sizes, never the values) and
+how full the store is. From the real board, after `mqtt ha` saved its
+broker and password:
+
+```text
+dhruva> critconfig list
+  wifi_ssid (plain, 18 bytes)
+  wifi_password (encrypted, 10 bytes)
+  ...
+  ble_service (plain, 3 bytes)
+  mqtt_ha (plain, 14 bytes)
+  mqtt_ha_pw (encrypted, 13 bytes)
+critconfig: 33 of 62 entries in use
+dhruva> devkey status
+devkey: provisioned, root fingerprint 28B9B0EBB31798FD, keys derived
+devkey: encrypted critconfig entries: 15 under the device key, 0 under the legacy key
+```
+
+The store holds **62 entries in two banks**. Until 2026-12-24 it held 31,
+and this board had used every one of them, so new settings were silently
+not kept. The second bank uses blocks of its own, so:
+
+- an older kernel (after a rollback to the other slot) still reads the
+  first 31 entries and never touches the second bank. It can change its own
+  entries but can't add new ones, and nothing is lost when the newer kernel
+  boots again;
+- a write only rewrites the bank that holds the entry, so writes take no
+  longer than before;
+- a full store now says so: `critconfig: table full (62 entries in use) --
+  not stored`, and commands like `mqtt ha` report that their setting is
+  "used until reboot but not kept".
+
+`test/qemu_critconfig_banks_test.py` fills the store past 31, reboots,
+corrupts one and then both copies of the second bank, and (with `--old-elf`)
+boots a kernel from before the change on the same card.
+
 ## Memory protection
 
 On by default: `memprot` (kernel memory), `pagetables` (a page table per

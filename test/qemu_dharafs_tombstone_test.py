@@ -49,6 +49,18 @@ def main() -> int:
     def start():
         q, st = ev.boot(elf, sd)
         state["q"], state["st"], state["cmd"] = q, st, ev.make_cmd(q, st)
+        # 2026-12-24: wait for DharaFS's background recovery scan. Until it
+        # completes, a read of a path it has not reached yet may say "not
+        # found" (by design: dharafs_find_latest_block_raw); verifying before
+        # it finished failed once, with the scan's completion line arriving
+        # in the middle of a `cat`.
+        # A boot that used the Tier 1 checkpoint runs no scan (and prints no
+        # marker); one that says "Tier 1 not used" or "recovery is running in
+        # the background" does.
+        marker = b"background recovery scan complete"
+        scanning = (b"Tier 1 not used" in st["buf"]) or (b"recovery is running in the background" in st["buf"])
+        if scanning and marker not in st["buf"]:
+            state["cmd"]("", marker, 180)
         return state["cmd"]
 
     def stop(clean=False):

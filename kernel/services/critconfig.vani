@@ -65,11 +65,37 @@ fn critical_config_base_block_copy_b() -> i64 { return SDL_CRITCONFIG_B_BASE; }
 
 fn critical_config_blocks_per_copy() -> i64 { return 16; }
 
-fn critical_config_slot_count() -> i64 { return 32; } // includes header slot 0
+// 2026-12-24: TWO BANKS. Bank 0 is the original table (slots 0-31: header +
+// 31 entries, blocks 8224/8240). A board filled it -- WiFi, access point,
+// SSH key and password tables, Bluetooth link keys... (31 of 31 in use, and
+// every new key failed with "table full"). Bank 1 has the same format, its
+// own A/B copies (SDL_CRITCONFIG2_*), its own magic and its own
+// generation, and holds slots 32-63 (32 = its header, 33-63 entries).
+// Slot numbers stay global and stable, as an encrypted entry's nonce and
+// AAD include its slot. A write flushes only the bank that holds its slot,
+// so a write costs the same SD time as before. Kernels from before the
+// change read bank 0 only and never touch bank 1, so a rollback loses
+// nothing and keeps working with the 31 entries it knows.
+fn critical_config_slot_count() -> i64 { return 64; } // both banks, headers 0 and 32 included
 
 fn critical_config_slot_size() -> i64 { return 256; }
 
 fn critical_config_magic() -> u32 { return 0x43524346 as u32; } // "CRCF"
+fn critical_config_bank_magic(bank: i64) -> u32 { return if bank == 0 { critical_config_magic() } else { 0x43524332 as u32 }; } // "CRC2"
+fn critical_config_bank_base(bank: i64, copy_b: bool) -> i64 {
+  if bank == 0 { return if copy_b { SDL_CRITCONFIG_B_BASE } else { SDL_CRITCONFIG_A_BASE }; }
+  return if copy_b { SDL_CRITCONFIG2_B_BASE } else { SDL_CRITCONFIG2_A_BASE };
+}
+static CRITCFG_T1: [u8; 8192];   // bank 1's in-RAM table (bank 0's is critical_config_table_scratch)
+static CRITCFG_GEN1: [u8; 4];    // bank 1's loaded generation + 1 (0 = fresh: never written)
+fn critical_config_bank_table(bank: i64) -> mut ref i64 {
+  return if bank == 0 { critical_config_table_scratch_get() } else { addr_ref(CRITCFG_T1) };
+}
+// where slot `slot`'s 256-byte record lives: its bank's table + this offset
+fn critical_config_slot_table(slot: i64) -> mut ref i64 { return critical_config_bank_table(if slot >= 32 { 1 } else { 0 }); }
+fn critical_config_slot_off(slot: i64) -> i64 { return (slot & 31) * critical_config_slot_size(); }
+// a key/value slot (not a bank header, in range)
+fn critical_config_slot_usable(slot: i64) -> bool { return (slot > 0) && (slot < 64) && (slot != 32); }
 
 // Reads one copy's header block (slot 0 only, 512 bytes) into a fresh
 // scratch buffer and returns its generation if magic+crc32 both check
@@ -77,14 +103,14 @@ fn critical_config_magic() -> u32 { return 0x43524346 as u32; } // "CRCF"
 // read) specifically so critical_config_table_load can compare both
 // copies' generations before committing to a full 16-block read of
 // the chosen one.
-fn critical_config_header_generation(base_block: i64) -> i64 {
+fn critical_config_header_generation(base_block: i64, magic_want: u32) -> i64 {
   let hdr_buf: mut ref i64 = dhruva_scratch_slot(2, 512)   ;  // persistent slot 2 (was a per-call leak)
   let rd_status: i64 = blockdev_read(base_block, hdr_buf);
   if rd_status != 0 {
     return 0 - 1;
   }
   let magic: u32 = buf_read_u32_be(hdr_buf, 0);
-  if magic != critical_config_magic() {
+  if magic != magic_want {
     return 0 - 1;
   }
   let generation: u32 = buf_read_u32_be(hdr_buf, 4);
@@ -111,20 +137,40 @@ fn critical_config_table_load() -> i64 {
   if critconfig_cache_valid_get() == (1 as u32) {
     return critconfig_cache_gen_get();
   }
-  let gen_a: i64 = critical_config_header_generation(critical_config_base_block_copy_a());
-  let gen_b: i64 = critical_config_header_generation(critical_config_base_block_copy_b());
+  let g0: i64 = critical_config_bank_load(0);
+  if g0 == (0 - 2) { return 0 - 2; }
+  let g1: i64 = critical_config_bank_load(1);
+  if g1 == (0 - 2) { return 0 - 2; }   // never act on a partial table, either bank
+  let _ = mmio_write_u32(CRITCFG_GEN1, (g1 + 1) as u32);
+  let _ = critconfig_cache_gen_set(g0);
+  let _ = critconfig_cache_valid_set(1 as u32);
+  return g0;
+}
+// bank 1's generation as critical_config_table_load returns bank 0's (-1 fresh);
+// valid after a load
+fn critical_config_bank1_gen() -> i64 { return (mmio_read_u32(CRITCFG_GEN1) as i64) - 1; }
+
+// One bank: both copies compared, the higher valid generation wins, into
+// the bank's table. Returns its generation, -1 if fresh (table zeroed), -2
+// if unreadable.
+fn critical_config_bank_load(bank: i64) -> i64 {
+  let magic: u32 = critical_config_bank_magic(bank);
+  let base_a: i64 = critical_config_bank_base(bank, false);
+  let base_b: i64 = critical_config_bank_base(bank, true);
+  let gen_a: i64 = critical_config_header_generation(base_a, magic);
+  let gen_b: i64 = critical_config_header_generation(base_b, magic);
   let chosen_base: i64 = 0 - 1;
   let chosen_gen: i64 = 0 - 1;
   if (gen_a >= 0) && (gen_a >= gen_b) {
-    chosen_base = critical_config_base_block_copy_a();
+    chosen_base = base_a;
     chosen_gen = gen_a;
   } else {
     if gen_b >= 0 {
-      chosen_base = critical_config_base_block_copy_b();
+      chosen_base = base_b;
       chosen_gen = gen_b;
     }
   }
-  let table: mut ref i64 = critical_config_table_scratch_get();
+  let table: mut ref i64 = critical_config_bank_table(bank);
   if chosen_base < 0 {
     let z: i64 = 0;
     while z < 8192 {
@@ -135,40 +181,16 @@ fn critical_config_table_load() -> i64 {
   }
   // sdhost_read_block always fills a bare, offset-0 buffer -- read
   // each block into a throwaway 512-byte scratch, then ssh_copy it
-  // into the right spot inside the full table (same (dst,dst_off,
-  // src,src_off,len) shape this codebase already uses everywhere
-  // else a sub-buffer-at-an-offset is needed, e.g. dharafs_read_raw's
-  // own multi-block assembly).
+  // into the right spot inside the full table.
   let block_scratch: mut ref i64 = dhruva_scratch_slot(3, 512)   ;  // persistent slot 3 (was a per-call leak)
   let fallback_from: i64 = 0 - 1;
   let blk: i64 = 0;
   while blk < critical_config_blocks_per_copy() {
-    // 2026-11-08 (real-HW watchdog reset investigation): sdhost_write_
-    // block/sdhost_read_block's own per-ATTEMPT kick (see either one's
-    // header comment) only fires if a block actually needs a retry --
-    // on a healthy run it's silent, and this whole function's own
-    // caller (critical_config_write_raw) chains table_load (here, up
-    // to 18 raw block reads) directly into table_flush (32 more raw
-    // writes) with nothing else in between. Measured live on this
-    // exact card: a single critconfig write already costs ~10.2s of
-    // real SD time on its own (see docs/TODO.md), comfortably within
-    // the 15s real-HW watchdog window on a healthy run -- but with no
-    // margin left for the FIRST `--encrypted` write in a boot session,
-    // which also pays a one-time, uncached PBKDF2-10000-iteration key
-    // derivation (critical_config_crypto_key_ensure) on top: live-
-    // confirmed to tip the real total past 15s and trigger a genuine
-    // hardware watchdog reset (survived safely -- the two-copy ping-
-    // pong design means a torn write from exactly this reset still
-    // read back correctly on the next boot -- but real nonetheless).
-    // Not a missed-kick bug in the strict sense (the FIQ-driven timer-
-    // tick kick keeps firing throughout; this is a genuine real-time
-    // MARGIN problem, confirmed by direct measurement, not a masked-
-    // interrupt blind spot) -- an explicit kick here, matching every
-    // other multi-block SD loop in this codebase's own established
-    // self-attestation pattern, removes the margin problem directly
-    // rather than just hoping no future caller ever adds enough extra
-    // work (a slower card, a larger value, more AEAD overhead) to
-    // cross 15s again.
+    // 2026-11-08 (real-HW watchdog reset investigation): a critconfig
+    // write chains a load (up to 18 reads per bank) into a flush (32
+    // writes); measured ~10 s of real SD time, and the first encrypted
+    // write of a boot once crossed the 15 s watchdog. Explicit kick per
+    // block, like every multi-block SD loop here.
     if hardware_is_real_hw_get() == (1 as u32) {
       let _ = watchdog_kick();
     }
@@ -176,8 +198,8 @@ fn critical_config_table_load() -> i64 {
     // block's bytes into this part of the table (and a later write would
     // commit that to both copies). Fall back to the other copy once.
     if blockdev_read(chosen_base + blk, block_scratch) != 0 {
-      let other_base: i64 = if chosen_base == critical_config_base_block_copy_a() { critical_config_base_block_copy_b() } else { critical_config_base_block_copy_a() };
-      let other_gen: i64 = if chosen_base == critical_config_base_block_copy_a() { gen_b } else { gen_a };
+      let other_base: i64 = if chosen_base == base_a { base_b } else { base_a };
+      let other_gen: i64 = if chosen_base == base_a { gen_b } else { gen_a };
       if (other_gen < 0) || (other_base == fallback_from) {
         let _ = uart_puts("critconfig: table unreadable (both copies) -- not loaded\n");
         return 0 - 2;
@@ -192,8 +214,6 @@ fn critical_config_table_load() -> i64 {
       blk = blk + 1;
     }
   }
-  let _ = critconfig_cache_gen_set(chosen_gen);
-  let _ = critconfig_cache_valid_set(1 as u32);
   return chosen_gen;
 }
 
@@ -201,8 +221,8 @@ fn critical_config_table_load() -> i64 {
 // ONE on-disk copy: data slots (1-31) first, header (slot 0, with
 // new_generation stamped in) LAST -- see this section's own "torn-
 // write safety" comment above for why that order matters.
-fn critical_config_table_flush_one_copy(base_block: i64, new_generation: u32) -> i64 {
-  let table: mut ref i64 = critical_config_table_scratch_get();
+fn critical_config_table_flush_one_copy(bank: i64, base_block: i64, new_generation: u32) -> i64 {
+  let table: mut ref i64 = critical_config_bank_table(bank);
   let block_scratch: mut ref i64 = dhruva_scratch_slot(4, 512)   ;  // persistent slot 4 (was a per-call leak)
   let blk: i64 = 1;
   while blk < critical_config_blocks_per_copy() {
@@ -225,7 +245,7 @@ fn critical_config_table_flush_one_copy(base_block: i64, new_generation: u32) ->
   if hardware_is_real_hw_get() == (1 as u32) {
     let _ = watchdog_kick();
   }
-  let _ = buf_write_u32_be(table, 0, critical_config_magic());
+  let _ = buf_write_u32_be(table, 0, critical_config_bank_magic(bank));
   let _ = buf_write_u32_be(table, 4, new_generation);
   let header_scratch: mut ref i64 = dhruva_scratch_slot(5, 512)   ;  // persistent slot 5 (was a per-call leak)
   let _ = ssh_copy(header_scratch, 0, table, 0, 512);
@@ -240,16 +260,23 @@ fn critical_config_table_flush_one_copy(base_block: i64, new_generation: u32) ->
 // correctness, since each copy is independently made crash-safe by
 // critical_config_table_flush_one_copy's own data-then-header
 // ordering.
-fn critical_config_table_flush(new_generation: u32) -> i64 {
-  let status_a: i64 = critical_config_table_flush_one_copy(critical_config_base_block_copy_a(), new_generation);
+fn critical_config_table_flush(bank: i64, new_generation: u32) -> i64 {
+  let status_a: i64 = critical_config_table_flush_one_copy(bank, critical_config_bank_base(bank, false), new_generation);
   if status_a != 0 {
     return status_a;
   }
-  return critical_config_table_flush_one_copy(critical_config_base_block_copy_b(), new_generation);
+  return critical_config_table_flush_one_copy(bank, critical_config_bank_base(bank, true), new_generation);
+}
+// the bank holding `slot`, flushed with its next generation
+fn critical_config_flush_slot_bank(slot: i64, loaded_gen0: i64) -> i64 {
+  let bank: i64 = if slot >= 32 { 1 } else { 0 };
+  let g: i64 = if bank == 0 { loaded_gen0 } else { critical_config_bank1_gen() };
+  let next_gen: u32 = (if g >= 0 { g as u32 } else { 0 as u32 }) + (1 as u32);
+  return critical_config_table_flush(bank, next_gen);
 }
 
-// Linear scan of the 31 usable slots (1-31) for a matching, occupied
-// key. Returns the slot index (1-31) or -1 if not found -- same
+// Linear scan of the usable slots (1-31, then 33-63) for a matching,
+// occupied key. Returns the slot index or -1 if not found -- same
 // first-fit-lookup shape as this codebase's own suspect-table find_
 // slot. Assumes critical_config_table_scratch already holds the
 // loaded table (caller's job, via critical_config_table_load).
@@ -257,12 +284,12 @@ fn critical_config_find_slot(key_buf: mut ref i64, key_len: i64) -> i64 {
   if (key_len <= 0) || (key_len > 24) {
     return 0 - 1;
   }
-  let table: mut ref i64 = critical_config_table_scratch_get();
   let slot: i64 = 1;
   while slot < critical_config_slot_count() {
-    let slot_off: i64 = slot * critical_config_slot_size();
+    let table: mut ref i64 = critical_config_slot_table(slot);
+    let slot_off: i64 = critical_config_slot_off(slot);
     let flags: u32 = buf_read_u32_be(table, slot_off + 24);
-    if (flags & (1 as u32)) != (0 as u32) {
+    if critical_config_slot_usable(slot) && ((flags & (1 as u32)) != (0 as u32)) {
       let matches_mut: i64 = 1;
       let i: i64 = 0;
       while i < 24 {
@@ -282,17 +309,15 @@ fn critical_config_find_slot(key_buf: mut ref i64, key_len: i64) -> i64 {
   return 0 - 1;
 }
 
-// Finds the first UNOCCUPIED usable slot (1-31), or -1 if the table
-// is full (31 distinct keys already in use -- raise critical_config_
-// slot_count if this is ever genuinely hit; today's ~5 real keys
-// leave wide headroom).
+// Finds the first UNOCCUPIED usable slot, bank 0 first (an older kernel
+// sees those) then bank 1, or -1 if all 62 are in use.
 fn critical_config_find_free_slot() -> i64 {
-  let table: mut ref i64 = critical_config_table_scratch_get();
   let slot: i64 = 1;
   while slot < critical_config_slot_count() {
-    let slot_off: i64 = slot * critical_config_slot_size();
+    let table: mut ref i64 = critical_config_slot_table(slot);
+    let slot_off: i64 = critical_config_slot_off(slot);
     let flags: u32 = buf_read_u32_be(table, slot_off + 24);
-    if (flags & (1 as u32)) == (0 as u32) {
+    if critical_config_slot_usable(slot) && ((flags & (1 as u32)) == (0 as u32)) {
       return slot;
     }
     slot = slot + 1;
@@ -367,8 +392,8 @@ fn critical_config_read_raw(key_buf: mut ref i64, key_len: i64, out_buf: mut ref
   if slot < 0 {
     return 0 - 1;
   }
-  let table: mut ref i64 = critical_config_table_scratch_get();
-  let slot_off: i64 = slot * critical_config_slot_size();
+  let table: mut ref i64 = critical_config_slot_table(slot);
+  let slot_off: i64 = critical_config_slot_off(slot);
   let stored_crc: u32 = buf_read_u32_be(table, slot_off + 52);
   let crc_scratch: mut ref i64 = dhruva_scratch_slot(6, 52)   ;  // persistent slot 6 (was a per-call leak)
   let _ = ssh_copy(crc_scratch, 0, table, slot_off, 52);
@@ -452,11 +477,13 @@ fn critical_config_write_raw(key_buf: mut ref i64, key_len: i64, value_buf: mut 
   if slot < 0 {
     slot = critical_config_find_free_slot();
     if slot < 0 {
+      // 2026-12-24: said nothing before; callers guessed (wrongly) at a cause
+      let _ = uart_puts("critconfig: table full (62 entries in use) -- not stored; `critconfig list`\n");
       return 0 - 2;
     }
   }
-  let table: mut ref i64 = critical_config_table_scratch_get();
-  let slot_off: i64 = slot * critical_config_slot_size();
+  let table: mut ref i64 = critical_config_slot_table(slot);
+  let slot_off: i64 = critical_config_slot_off(slot);
   let i: i64 = 0;
   while i < 24 {
     let b: u32 = if i < key_len { buf_read_byte(key_buf, i as u32) } else { 0 as u32 };
@@ -497,12 +524,11 @@ fn critical_config_write_raw(key_buf: mut ref i64, key_len: i64, value_buf: mut 
   let _ = ssh_copy(crc_scratch, 0, table, slot_off, 52);
   let record_crc: u32 = kernelslot_crc32(crc_scratch, 52);
   let _ = buf_write_u32_be(table, slot_off + 52, record_crc);
-  let next_gen: u32 = (if loaded_gen >= 0 { loaded_gen as u32 } else { 0 as u32 }) + (1 as u32);
-  return critical_config_table_flush(next_gen);
+  return critical_config_flush_slot_bank(slot, loaded_gen);
 }
 
 // 2026-12-14: removes a key and frees its slot (no-op, no flush, when the
-// key is absent). The table has 31 slots; the BLE bond store used to keep
+// key is absent). The table had 31 slots then (62 since 2026-12-24); the BLE bond store used to keep
 // every empty bond slot as a 0-byte entry (12 slots), which filled the
 // board's table and made every new key (bt_classic, br_lkN) fail.
 // Returns 0, or < 0 as critical_config_write_raw.
@@ -517,12 +543,11 @@ fn critical_config_delete_raw(key_buf: mut ref i64, key_len: i64) -> i64 {
   if slot < 0 { return 0; }
   let _ = critconfig_cache_valid_set(0 as u32);
   let _ = wifi_pw_loaded_set(0 as u32);
-  let table: mut ref i64 = critical_config_table_scratch_get();
-  let slot_off: i64 = slot * critical_config_slot_size();
+  let table: mut ref i64 = critical_config_slot_table(slot);
+  let slot_off: i64 = critical_config_slot_off(slot);
   let i: i64 = 0;
   while i < critical_config_slot_size() { let _ = buf_write_byte(table, (slot_off + i) as u32, 0 as u32); i = i + 1; }
-  let next_gen: u32 = (if loaded_gen >= 0 { loaded_gen as u32 } else { 0 as u32 }) + (1 as u32);
-  return critical_config_table_flush(next_gen);
+  return critical_config_flush_slot_bank(slot, loaded_gen);
 }
 // write when there is a value, delete when there is none
 fn critical_config_put_or_delete(key_buf: mut ref i64, key_len: i64, value_buf: mut ref i64, value_len: i64, encrypted: u32, present: bool) -> i64 {

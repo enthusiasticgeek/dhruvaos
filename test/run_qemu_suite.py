@@ -58,6 +58,7 @@ TESTS = [
     ("qemu_stage0_ota_test", ["build/stage0.img"], 1.5),
     ("qemu_kernel_upload_net_test", [], 1.4),
     ("qemu_critconfig_cache_test", [], 1.4),
+    ("qemu_critconfig_banks_test", [], 4.5),   # 2026-12-24: config store bank 1 (62 entries): fill, reboot, corrupt copies; run with --old-elf by hand for the rollback check
     ("qemu_boot_count_test", [], 1.3),
     ("qemu_protect_test", [], 1.3),
     ("qemu_devkey_test", [], 1.0),
