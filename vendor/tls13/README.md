@@ -164,22 +164,30 @@ struct fields (confirmed via `crypto_hash`'s own standalone test), not
 something introduced by this package. See
 `vani-compiler/docs/DHRUVAOS_ERGONOMICS_TODO.md` gap #5.
 
-The heap-pointer API has no standalone `test/host_test.vani` coverage
-of its own: `buf_read_byte`/`buf_write_byte` are `extern "C"` with no
-implementation in this package (a real consumer supplies them), so
-neither the LLVM JIT (`vanic run`, default) nor the C backend (blocked
-by gap #5 above regardless) can link a self-contained test. Verified
-instead via a standalone host probe (LLVM IR emission → `llc` → `cc`
-→ native execution, bypassing both blockers) cross-checking every
-`_heap` function against its array-API counterpart for identical
-inputs, plus a 1200-byte record round trip and tamper-rejection check
-beyond the array API's own 512-byte reach -- not committed to this
-repo (host-specific scratch, not portable), but reproducible the same
-way. Real, permanent verification is DhruvaOS's own Pi 1 kernel
-consuming this API directly, exercised by its live `tlsecho`/
-`httpecho`/`mqttecho` traffic under `test/phase4_milestone.py`.
+`test/host_test.vani` supplies the two accessors itself, as `#[inline]
+#[no_mangle]` vani functions (a consumer, like DhruvaOS), so `vanic run
+test/host_test.vani` links and runs `lib.vani` -- the heap-pointer API
+included. (Before 0.2.2 it could not link: an `extern "C"` declaration
+could not be satisfied by a vani definition.) DhruvaOS's Pi 1 kernel
+exercises the same API live (`tlsecho`/`httpecho`/`mqttecho`, MQTT over
+TLS 1.3 on IPv4 and IPv6).
+
+**WCET contract for the accessors (0.2.2).** `src/lib.vani` declares
+`#[wcet(cycles=40)] extern "C" fn buf_read_byte/buf_write_byte`: every
+`#[wcet]` budget in the package is computed with that cost, and vanic
+checks a consumer's own definition against it. A consumer written in vani
+supplies them as `#[no_mangle]` functions next to `lib.vani` (vanic
+>= 2026-12-23 accepts an extern declaration plus a matching `#[no_mangle]`
+definition). Before 0.2.2 an extern cost nothing in the estimate, so the
+per-byte parsers' budgets were too low (up to 2x).
+
 
 ## Changelog
+
+- **0.2.2 (2026-12-23)** -- the accessors carry a declared WCET cost
+  (`#[wcet(cycles=40)] extern`), and the package's budgets were
+  re-baselined with it (15 raised: an extern used to cost nothing);
+  `test/host_test.vani` supplies the accessors and now links and passes.
 
 - **0.2.0 (2026-12-12)** -- `src/core.vani` no longer declares
   `buf_read_byte`/`buf_write_byte` (`extern "C"`): the consumer supplies

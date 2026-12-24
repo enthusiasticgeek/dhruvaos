@@ -106,7 +106,21 @@ length, bad padding, output too small).
 - `src/lib.vani` -- `core.vani` plus those two declarations, using the
   vendored packages' `lib.vani`; the package entry.
 
+**WCET contract for the accessors (0.2.2).** `src/lib.vani` declares
+`#[wcet(cycles=40)] extern "C" fn buf_read_byte/buf_write_byte`: every
+`#[wcet]` budget in the package is computed with that cost, and vanic
+checks a consumer's own definition against it. A consumer written in vani
+supplies them as `#[no_mangle]` functions next to `lib.vani` (vanic
+>= 2026-12-23 accepts an extern declaration plus a matching `#[no_mangle]`
+definition). Before 0.2.2 an extern cost nothing in the estimate, so the
+per-byte parsers' budgets were too low (up to 2x).
+
 ## Changelog
+
+- **0.2.2 (2026-12-23)** -- the accessors carry a declared WCET cost
+  (`#[wcet(cycles=40)] extern`); 65 budgets re-baselined with it (the
+  per-byte readers, e.g. `ssh_read_u32` 94 -> 190 cycles: an extern used
+  to cost nothing). `test/host_test.vani` supplies the accessors and links.
 
 - **0.2.0 (2026-12-12)** -- peer-data parsers bounds-checked (API change:
   length/capacity parameters, `ok` fields); `ssh_parse_ed25519_blob`

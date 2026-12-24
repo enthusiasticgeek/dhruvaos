@@ -7,6 +7,20 @@ self-test + `phase4_milestone.py` battery, `heap_stress.py`/
 `power_yank.py`, commit). S/M/L/XL below is sized against that unit,
 not calendar time.
 
+## WCET follow-ups found 2026-12-23 (docs/HARD_REALTIME_PLAN.md, "WCET of the assembly primitives")
+
+- [ ] Console prints inside interrupt paths -> deferred kernlog; then lower
+  `irq_dispatch` (now 1.94M cycles static) and `timer_tick_dispatch`
+  (272k) budgets toward the measured 43 us tick dispatch.
+- [ ] Polled-mode console (`TXQ_READY` = 0): separate the boot-only drain
+  from the run-time path so `uart_txq_swi_push/puts` get static costs
+  (today: measured, labelled in tools/asm_wcet.py).
+- [ ] PC eno1 did not form the board's ULA address although its kernel
+  counted 249 valid router advertisements: unplug/replug eno1 (NM solicits;
+  the board answers at once), or `sudo ./test/capture_ra_eno1.sh`.
+- [ ] Phone on the board's access point: IPv6 address from the board's
+  ULA prefix, SSH to `<prefix>:1::1`.
+
 ## Scope line for the Pi 1B — 2026-12-19 (read this first)
 
 Target: low-cost DIY hardware ($20-$100) for startups. Limited scope, robust.

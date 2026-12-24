@@ -110,6 +110,13 @@ mkdir -p "${BUILD_DIR}"
 python3 "${ROOT}/test/asm_safety_audit.py" \
   --boot-dir "${ROOT}/boot" --boot-dir "${ROOT}/kernel" --vani "${ROOT}/kernel"
 
+# 2026-12-23: WCET of the assembly primitives. vanic now treats an extern
+# without a declared cost as UNBOUNDED (it used to cost 0 cycles + the
+# call); tools/asm_wcet.py computes each primitive's longest path and the
+# declared #[wcet(cycles=N)] must still cover it (after an .S edit: run
+# `python3 tools/asm_wcet.py --write`). ~1 min (one vanic estimate pass).
+python3 "${ROOT}/tools/asm_wcet.py" --check
+
 # Layering gate (docs/ARCHITECTURE.md, 2026-12-02): portable layers (net,
 # wifi, bt, fs, core, services, app, crypto) may reach hardware only
 # through the HAL contract names in kernel/hal/*.vani, every contract

@@ -44,3 +44,9 @@ already include `crypto_hash`.
 ## Dependencies
 
 - [`crypto_hash`](https://github.com/enthusiasticgeek/vani-crypto-hash) — SHA-256 (vendored at `./vendor/crypto_hash`).
+
+## WCET contract for the accessors (0.1.2)
+
+`src/lib.vani` declares `#[wcet(cycles=40)] extern "C" fn
+buf_read_byte/buf_write_byte`; vanic checks a consumer's own definition
+against that cost (none of this package's budgets changed).

@@ -210,6 +210,50 @@ Done 2026-12-07, as two parts:
   only when a real workload needs it; the 420 MB of unused RAM makes that
   unlikely for this board.
 
+
+### WCET of the assembly primitives (2026-12-23)
+
+vanic's estimator costs vani code; an `extern "C" fn` (an assembly
+primitive) used to cost its empty body -- 0 cycles plus the call. Fourteen
+budgets were therefore proven with free primitives, among them
+`irq_dispatch`, `timer_tick_dispatch`, `sched_pick_o1`/`_linear` and
+`hrtimer_irq`. Now (vanic 22abe994) an undeclared extern makes a budget
+UNBOUNDED, and `tools/asm_wcet.py` declares each primitive's cost from its
+assembly: the longest path to its return (instruction-class costs; `bl` adds
+the callee, a vani one through vanic's own estimate; `swi` follows the real
+dispatch path to that syscall's handler; a backward branch means no bound).
+The build checks every declared cost still covers its assembly.
+
+- 61 primitives costed statically; `uart_txq_swi_push`/`_puts` by
+  measurement (`latency show`), labelled as such.
+- Excluded, each with its reason in the tool: the corrupted-state reports
+  (`resume_mode_bad`, `resume_pc_sentinel_bad`, `swi_return_bad_mode`,
+  `swi_from_privileged`, and the diagnostic prints they reach) and the
+  DEBUG-category sleep diagnostic -- paths a correct kernel in production
+  configuration never takes.
+- Budgets re-baselined to the honest estimates (each with a dated comment),
+  e.g. `irq_dispatch` 616,622 -> 1,943,399 cycles, `timer_tick_dispatch`
+  136,836 -> 272,517, `uart_puts_bounded` 54,000 -> 224,140,
+  `hrtimer_irq` 43,000 -> 73,079.
+
+Follow-ups this exposed (real, not modelling artefacts):
+
+1. **Console output in interrupt paths dominates the IRQ WCET.** Most of
+   `irq_dispatch`'s ~2.8 ms worst case (at 700 MHz) is console prints on
+   rare paths inside handlers, charged at their real cost. Move them to the
+   deferred kernel log (kernlog queue) and lower the budgets again. The
+   measured worst timer-tick dispatch is 43 us; the static bound must come
+   down toward it.
+2. **The console in polled mode is unbounded.** With the interrupt-driven
+   TX queue not ready (`TXQ_READY` = 0), `txq_wait_room` waits up to 50 ms
+   per call and `txq_kick` repeats it up to 100,000 times. The static
+   analysis cannot separate that boot-only mode from run time, which is why
+   the two console SWIs carry measured costs. Split the polled drain out of
+   the run-time path (or bound it) so they can be costed statically.
+3. Cache-range maintenance, the SD FIFO bursts and the task-stack builders
+   loop over their argument and stay unbounded (correctly); no budget
+   reaches them today.
+
 ## Status
 
 | Step | State |
