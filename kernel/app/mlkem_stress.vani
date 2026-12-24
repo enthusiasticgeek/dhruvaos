@@ -1,0 +1,92 @@
+// kernel/app/mlkem_stress.vani -- `crypto mlkem [seconds]` (2026-12-24)
+//
+// Proof that ML-KEM is safe to run from two tasks at once. ML-KEM-768 works
+// in static scratch (crypto/glue.vani MLKEM3_*), so since background network
+// clients appeared (a TLS client beside sshd) keygen/encaps/decaps take
+// mlkem_lock. Two helper tasks at the same priority (3) run complete round
+// trips -- keygen, encaps, decaps, the two shared secrets compared -- each
+// in its own buffers with its own inputs, for the given time. Equal
+// priorities share the CPU round-robin (10 ms), so one is preempted in the
+// middle of an operation and the other then has to wait for the lock: the
+// lock's wait counter must grow. Without the lock the shared scratch mixes
+// the two computations and secrets stop matching.
+//
+// The helpers are created on the first run and then sleep between runs
+// (a task cannot end; a new pair per run would use up task slots).
+
+static MKS: [u8; 64];   // +0 helpers started, +4 run until (ms, 0 = idle), +8/+12 round trips, +16/+20 wrong, +24/+28 buffers
+const MKS_BUF: i64 = 4832;   // d z m K1 K2 (32 each, 160) + ek 1184 + dk 2400 + ct 1088
+
+fn mks_get(o: i64) -> u32 { return mmio_read_u32(MKS + o); }
+fn mks_set(o: i64, v: u32) -> i64 { return mmio_write_u32(MKS + o, v); }
+fn mks_now() -> u32 { return (uptime_ms() & 0xFFFFFFFF) as u32; }
+
+// one round trip in helper i's buffers; true = the secrets match
+fn mks_round(i: i64, n: u32) -> bool {
+  let b: mut ref i64 = addr_ref(mks_get(24 + i * 4) as i64);
+  // inputs differ per helper and per round
+  for k from 0 to 96 { let _ = buf_write_byte(b, k as u32, ((k * 37 + (n as i64) * 13 + i * 101 + 11) & 255) as u32); }
+  let ek: mut ref i64 = addr_ref(mks_get(24 + i * 4) as i64 + 160);
+  let dk: mut ref i64 = addr_ref(mks_get(24 + i * 4) as i64 + 1344);
+  let ct: mut ref i64 = addr_ref(mks_get(24 + i * 4) as i64 + 3744);
+  let k1: mut ref i64 = addr_ref(mks_get(24 + i * 4) as i64 + 96);
+  let k2: mut ref i64 = addr_ref(mks_get(24 + i * 4) as i64 + 128);
+  if mlkem768_keygen(b, addr_ref(mks_get(24 + i * 4) as i64 + 32), ek, dk) != 0 { return false; }
+  if mlkem768_encaps(ek, addr_ref(mks_get(24 + i * 4) as i64 + 64), k1, ct) != 0 { return false; }
+  if mlkem768_decaps(dk, ct, k2) != 0 { return false; }
+  return keccak_bytes_equal(k1, k2, 32) == 1;
+}
+
+fn mks_loop(i: i64) -> i64 {
+  let n: u32 = 0 as u32;
+  while true {
+    let until: u32 = mks_get(4);
+    if (until != (0 as u32)) && (wrapping_sub(until, mks_now()) < (0x80000000 as u32)) {
+      let ok: bool = mks_round(i, n);
+      n = wrapping_add(n, 1 as u32);
+      let _ = mks_set(8 + i * 4, wrapping_add(mks_get(8 + i * 4), 1 as u32));
+      if !ok { let _ = mks_set(16 + i * 4, wrapping_add(mks_get(16 + i * 4), 1 as u32)); }
+    } else {
+      let _ = task_sleep_ms(50);
+    }
+  }
+  return 0;
+}
+fn task_mks0() -> i64 { return mks_loop(0); }
+fn task_mks1() -> i64 { return mks_loop(1); }
+
+fn mlkem_stress_cmd(seconds: i64) -> i64 {
+  let secs: i64 = if (seconds < 1) || (seconds > 30) { 5 } else { seconds };
+  if mks_get(0) == (0 as u32) {
+    let _ = mks_set(24, ref_addr(dhruva_alloc_bytes(MKS_BUF)) as u32);
+    let _ = mks_set(28, ref_addr(dhruva_alloc_bytes(MKS_BUF)) as u32);
+    let a: u32 = task_spawn_usr(task_mks0, 8192 as u32, 16384 as u32, 3 as u32);
+    let c: u32 = task_spawn_usr(task_mks1, 8192 as u32, 16384 as u32, 3 as u32);
+    if (a == (0xFFFFFFFF as u32)) || (c == (0xFFFFFFFF as u32)) { return uart_puts("crypto mlkem: no task slot free\n"); }
+    let _ = mks_set(0, 1 as u32);
+  }
+  let _ = mlkem_init();
+  for k from 0 to 4 { let _ = mks_set(8 + k * 4, 0 as u32); }
+  let w0: u32 = mlkem_lock_waits();
+  let _ = uart_puts("crypto mlkem: two tasks running ML-KEM-768 round trips for ");
+  let _ = uart_put_i64(secs);
+  let _ = uart_puts(" s...\n");
+  let _ = mks_set(4, wrapping_add(mks_now(), (secs * 1000) as u32));
+  let _ = task_sleep_ms(secs * 1000 + 300);
+  let _ = mks_set(4, 0 as u32);
+  let _ = task_sleep_ms(2000);   // a round trip in progress finishes
+  let r0: u32 = mks_get(8);
+  let r1: u32 = mks_get(12);
+  let bad: u32 = mks_get(16) + mks_get(20);
+  let waits: u32 = wrapping_sub(mlkem_lock_waits(), w0);
+  let _ = uart_puts("crypto mlkem: round trips ");
+  let _ = uart_put_i64(r0 as i64);
+  let _ = uart_puts(" + ");
+  let _ = uart_put_i64(r1 as i64);
+  let _ = uart_puts(", wrong secrets ");
+  let _ = uart_put_i64(bad as i64);
+  let _ = uart_puts(", lock waits ");
+  let _ = uart_put_i64(waits as i64);
+  let pass: bool = (r0 > (0 as u32)) && (r1 > (0 as u32)) && (bad == (0 as u32)) && (waits > (0 as u32));
+  return uart_puts(if pass { " -- both ran, took turns, every secret matched (PASS)\n" } else { " -- (FAIL)\n" });
+}

@@ -15,6 +15,7 @@ Usage: python3 test/qemu_mqtt_ha_test.py build/dhruva.elf
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -29,6 +30,7 @@ from qemu_shared_stress_test import Guest  # noqa: E402
 
 MOSQ = "/usr/sbin/mosquitto"
 PORT = 11897   # its own port: qemu_clientfuzz_test uses 11893 and may run beside it
+TLSP, MTLSP, ANON = 18897, 18898, 18899   # TLS + login, mutual TLS + login, TLS anonymous (for the console's `mqtt pub`)
 USER, PW = "hauser", "Ha-pw-2026"
 
 
@@ -49,10 +51,24 @@ def main():
 
     pwf = os.path.join(tmp, "passwd")
     subprocess.run(["mosquitto_passwd", "-c", "-b", pwf, USER, PW], check=True, capture_output=True)
+    # a throwaway CA (test/tls_pki.py) for the broker's and the board's certificates
+    py = [sys.executable, "-I"]
+    run_ = lambda *a: subprocess.run(list(a), check=True, capture_output=True, text=True).stdout
+    pki = os.path.join(tmp, "pki")
+    run_(*py, f"{REPO}/test/tls_pki.py", "init", "--dir", pki)
+    run_(*py, f"{REPO}/test/tls_pki.py", "server", "broker", "--dir", pki)
+    ca_pub = run_(*py, f"{REPO}/test/tls_pki.py", "ca-pubkey", "--dir", pki).strip()
+    j = os.path.join
+    cert = f"certfile {j(pki, 'server_broker_cert.pem')}\nkeyfile {j(pki, 'server_broker_key.pem')}\ntls_version tlsv1.3\n"
+    login = f"allow_anonymous false\npassword_file {pwf}\n"
     conf = os.path.join(tmp, "mosquitto.conf")
     with open(conf, "w") as f:
-        f.write(f"per_listener_settings false\nlog_dest stdout\nlog_type all\nallow_anonymous false\npassword_file {pwf}\n"
-                f"listener {PORT} 127.0.0.1\nlistener {PORT} ::1\n")
+        f.write("per_listener_settings true\nlog_dest stdout\nlog_type all\n")
+        for host in ("127.0.0.1", "::1"):
+            f.write(f"listener {PORT} {host}\n{login}")
+            f.write(f"listener {TLSP} {host}\n{login}{cert}")
+            f.write(f"listener {MTLSP} {host}\n{login}{cert}cafile {j(pki, 'ca_cert.pem')}\nrequire_certificate true\n")
+            f.write(f"listener {ANON} {host}\nallow_anonymous true\n{cert}")
     mlog = open(os.path.join(tmp, "broker.log"), "w")
     broker = subprocess.Popen([MOSQ, "-c", conf], stdout=mlog, stderr=subprocess.STDOUT)
     time.sleep(1)
@@ -173,13 +189,86 @@ def main():
         out = g.cmd(f"mqtt ha [fec0::2]:{PORT} {USER} {PW}", "mqtt ha:", 15)
         for _ in range(30):
             st = g.cmd("mqtt ha", "sessions", 8)
-            if "connected, publishing (to [fec0::2])" in st:
+            if f"connected, publishing (to [fec0::2]:{PORT} plain)" in st:
                 break
             time.sleep(1)
-        check("connected, publishing (to [fec0::2])" in st, "over IPv6: the session itself is to [fec0::2] (not the old IPv4 one)", st)
+        check(f"connected, publishing (to [fec0::2]:{PORT} plain)" in st, "over IPv6: the session itself is to [fec0::2] (not the old IPv4 one)", st)
         t2 = time.time()   # from here on, only the IPv6 session publishes
         st6 = wait_for(t2, lambda m: m.startswith("dhruvaos/dhruvaos/state "), 40)
         check(st6 is not None, "state published over the IPv6 connection", since(t2)[-3:])
+
+        # ---- TLS (2026-12-24): the board's CA key and its own certificate
+        import qemu_devkey_stub
+
+        def more(sec):   # what the guest printed in the next `sec` seconds
+            m = g.mark()
+            time.sleep(sec)
+            return g.since(m)
+
+        def scmd(c, until, t=30):   # the stub passes bytes markers; Guest takes str
+            return g.cmd(c, until.decode(errors="replace") if isinstance(until, bytes) else until, t)
+        qemu_devkey_stub.provision_stub(scmd, more=more)
+        out = g.cmd("tlsd keygen", "tlsd pubkey ", 60)
+        board_pub = re.findall(r"tlsd pubkey ([0-9A-Fa-f]{64})", g.since(0))[-1].lower()
+        prov = ""
+        for line in run_(*py, f"{REPO}/test/tls_pki.py", "board", board_pub, "--dir", pki).splitlines():
+            if line.startswith("tlsd "):
+                prov += g.cmd(line, "ok, " if not line.endswith("certend") else "certificate", 30)
+        check("certificate saved" in prov, "board certificate (from the test CA) saved", prov[-300:])
+        out = g.cmd(f"mqtt ca {ca_pub}", "mqtt ca:", 30)
+        check("trusted CA key set" in out, "`mqtt ca` stores the CA key", out)
+        # two tasks running ML-KEM round trips at once: they take turns on the
+        # lock (it waited), and every shared secret matches (no mixed scratch)
+        out = g.cmd("crypto mlkem 3", "crypto mlkem: round trips", 90)
+        check("(PASS)" in out, "crypto mlkem: two tasks, round trips interleaved on the lock, every secret matched", out[-300:])
+        out = g.cmd("diagnose", "ML-KEM lock waits", 30)
+        m = re.search(r"ML-KEM lock waits (\d+)", out)
+        check(m is not None and int(m.group(1)) > 0, f"diagnose: ML-KEM lock waits {m.group(1) if m else '?'}", out[-300:])
+
+        def ha_until(want, secs):
+            st = ""
+            end = time.time() + secs
+            while time.time() < end:
+                st = g.cmd("mqtt ha", "sessions", 8)
+                if want in st:
+                    break
+                time.sleep(1)
+            return st
+
+        # TLS from the background task, and at the SAME time a TLS handshake
+        # from the console (`mqtt pub ... tls`): two ML-KEM key exchanges and
+        # two TLS client states at once (the lock and the per-connection arena)
+        t4 = time.time()
+        g.cmd(f"mqtt ha 10.0.2.2:{TLSP} tls {USER} {PW}", "mqtt ha:", 15)
+        out = g.cmd(f"mqtt pub 10.0.2.2:{ANON} tls q1 console/x hello-console", "mqtt:", 120)
+        check("TLS 1.3 up" in out and "acknowledged" in out, "console `mqtt pub ... tls` during the background TLS handshake: delivered", out[-400:])
+        st = ha_until(f"connected, publishing (to 10.0.2.2:{TLSP} tls)", 60)
+        check(f"connected, publishing (to 10.0.2.2:{TLSP} tls)" in st, "mqtt ha over TLS 1.3 (broker certificate checked)", st)
+        stt = wait_for(t4, lambda m: m.startswith("dhruvaos/dhruvaos/state "), 40)
+        check(stt is not None, "state published over the TLS session", since(t4)[-3:])
+        out = g.cmd("sshd", "sessions this boot", 10)
+        check("running" in out, "sshd still running", out)
+
+        # TLS to the mutual-TLS listener without presenting a certificate: refused, reported
+        g.cmd(f"mqtt ha 10.0.2.2:{MTLSP} tls {USER} {PW}", "mqtt ha:", 15)
+        st = ha_until("(last: TLS handshake", 60)
+        if "(last: TLS handshake" not in st:
+            st = ha_until("refused or did not answer CONNECT", 30)
+        check("not connected" in st and ("TLS handshake" in st or "refused or did not answer CONNECT" in st),
+              "TLS without a client certificate at an mTLS listener: refused and reported", st)
+
+        # mutual TLS: the board's certificate
+        t5 = time.time()
+        g.cmd(f"mqtt ha 10.0.2.2:{MTLSP} mtls {USER} {PW}", "mqtt ha:", 15)
+        st = ha_until(f"connected, publishing (to 10.0.2.2:{MTLSP} mtls)", 90)
+        check(f"connected, publishing (to 10.0.2.2:{MTLSP} mtls)" in st, "mqtt ha over mutual TLS (the board's certificate)", st)
+        stm = wait_for(t5, lambda m: m.startswith("dhruvaos/dhruvaos/state "), 40)
+        check(stm is not None, "state published over the mutual-TLS session", since(t5)[-3:])
+
+        # TLS over IPv6
+        g.cmd(f"mqtt ha [fec0::2]:{TLSP} tls {USER} {PW}", "mqtt ha:", 15)
+        st = ha_until(f"connected, publishing (to [fec0::2]:{TLSP} tls)", 90)
+        check(f"connected, publishing (to [fec0::2]:{TLSP} tls)" in st, "mqtt ha over TLS to an IPv6 broker", st)
 
         # off: "offline"
         t3 = time.time()

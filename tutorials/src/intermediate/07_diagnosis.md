@@ -56,6 +56,30 @@ $ fw status      # the firewall's drop counters
 answers or only the local network; `netlog` shows every change of the
 connection since boot (and earlier ones in `/logs/netlog-*.log`).
 
+**Up on the console, gone on the network.** If the board answers on the
+UART but nothing reaches it over WiFi (no ping, `ip neigh` on the PC says
+FAILED), look at `wifi link`. A `replay_drop` counter that keeps climbing
+means the board is dropping the access point's broadcasts. That includes
+ARP and IPv6 neighbour discovery, so nothing can find it, although its
+unicast link still works. This is what the real board did on 2026-12-24
+after the access point changed its group key twice:
+
+```text
+wifi: group key rekey handled (keyid=1, reply 2/2 sent)
+wifi: group key rekey handled (keyid=2, reply 2/2 sent)
+wifi: replay drop GROUP pn=000000000001 stored=000000001D31 fc0=0x08 retry=0
+...
+wifi link: UP bssid=C8:A7:0A:C6:DD:78 own=80:1F:02:AA:14:60
+  tx=321 rx_ok=12598 keepalives=0 replay_drop=1394 mic_fail=1 ...
+```
+
+The cause was one replay counter shared by every group key. Frames still
+sent under the old key, with high numbers, made every frame under the new
+key look old. Each key ID has its own counter now (`wifi selftest`:
+"group replay per key ID"). If you ever see this pattern again,
+`wifi drop` on the console re-joins with fresh keys; automatic re-join
+takes it from there.
+
 ## File system trouble
 
 ```text

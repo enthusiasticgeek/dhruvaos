@@ -84,9 +84,13 @@ def main():
         out = c("gpio bb set 17; sample 17; clr 17; sample 17", b"us\n")
         check("ok, 2 sample(s)" in out and "s0=0x00020000" in out and "s1=0x00000000" in out,
               "bit-bang: set/sample/clr/sample -> 0x00020000, 0", out)
-        out = c("gpio bb loop 20; set 17; delay 1us; clr 17; delay 1us; end; sample 17", b"us\n")
+        # 2026-12-24: 5 pulses, was 20. Under QEMU the 20-pulse program took
+        # 349-457 us of the 500 us hard cap (emulation overhead, 40 us
+        # nominal), and on a loaded PC it crossed the cap ("aborted at the
+        # hard time cap" -- the cap working as designed) in two full runs.
+        out = c("gpio bb loop 5; set 17; delay 1us; clr 17; delay 1us; end; sample 17", b"us\n")
         m = re.search(r"ok, 1 sample\(s\), (\d+) us", out)
-        check(m is not None, f"bit-bang: loop of 20 pulses runs ({m.group(0) if m else out[-80:]})", out)
+        check(m is not None, f"bit-bang: loop of 5 pulses runs ({m.group(0) if m else out[-80:]})", out)
         out = c("gpio bb precise set 17; delay 2us; clr 17", b"us\n")
         check("ok, 0 sample(s)" in out, "precise mode (FIQ masked) runs a short program", out)
 

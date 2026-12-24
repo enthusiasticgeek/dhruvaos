@@ -4260,7 +4260,7 @@ fn mlkem768_ek_modulus_ok(ek: mut ref i64) -> i64 {
 // ek: 1184 bytes, m: 32 bytes of fresh randomness; writes the 32-byte
 // shared secret to out_k and the 1088-byte ciphertext to out_c.
 // Returns 0, or 0 - 1 if ek fails the modulus check.
-fn mlkem768_encaps(ek: mut ref i64, m: mut ref i64, out_k: mut ref i64, out_c: mut ref i64) -> i64 {
+fn mlkem768_encaps_locked(ek: mut ref i64, m: mut ref i64, out_k: mut ref i64, out_c: mut ref i64) -> i64 {
   if mlkem768_ek_modulus_ok(ek) == 0 { return 0 - 1; }
   let h: mut ref i64 = mlkem_h_buf_get();
   let _ = mlkem_h(ek, MLKEM3_EK_LEN, h);
@@ -4362,12 +4362,75 @@ fn mlkem768_pke_encrypt(ek: mut ref i64, m: mut ref i64, r: mut ref i64, out_c: 
 // ciphertext. FIPS 203 Algorithms 13/16 (keygen) and 15/18 (decaps, with
 // the implicit-rejection substitution), k = 3, eta1 = eta2 = 2.
 const MLKEM3_DK_LEN: i64 = 2400;           // dk_pke 1152 || ek 1184 || H(ek) 32 || z 32
+// 2026-12-24: ML-KEM-768 works in static scratch (MLKEM3_* here, the
+// mlkem_*_buf state module), so two tasks must not run it at once. Until
+// now they could not: every caller (sshd's key exchange, the TLS client and
+// server) needed the network ownership. Background clients (net/tlsd.vani
+// stream_ctx_use) run beside sshd, so keygen, encaps and decaps take this
+// lock. A sleeping lock, not a scheduler mutex (all 4 slots are used):
+// every caller is a best-effort user task at priority 3 (sshd, the console,
+// `mqtt ha`, kernelupload), so there is no priority inversion for
+// inheritance to fix. A higher-priority ML-KEM user would need a real
+// mutex.
+// 2026-12-24: a TICKET lock -- first come, first served. The first version
+// (test-and-set, a waiter sleeping 2 ms between tries) was unfair: a task
+// releasing and re-taking it in a loop won almost every time (`crypto
+// mlkem`: 15 round trips against 1), so a busy user could starve sshd's
+// key exchange. Each caller takes the next ticket and waits until it is
+// served. A privileged caller never sleeps (boot self-tests run before the
+// scheduler, so it never finds the lock held).
+static MLKEM_LOCK: [u8; 8];    // +0 next ticket, +4 now serving
+static MLKEM_WAITS: [u8; 4];   // acquisitions that found it held (`diagnose`)
+fn mlkem_lock_waits() -> u32 { return mmio_read_u32(MLKEM_WAITS); }
+fn mlkem_lock() -> i64 {
+  // from the ticket to the unlock this task must not be stopped by fault
+  // containment: a ticket nobody redeems blocks every later key exchange
+  // (sshd's included)
+  let _ = task_nostop_enter();
+  let t: u32 = dhruva_crit_enter();
+  let mine: u32 = mmio_read_u32(MLKEM_LOCK);
+  let _ = mmio_write_u32(MLKEM_LOCK, wrapping_add(mine, 1 as u32));
+  let _ = dhruva_crit_exit(t);
+  if mmio_read_u32(MLKEM_LOCK + 4) == mine { return 0; }
+  let _ = mmio_write_u32(MLKEM_WAITS, wrapping_add(mmio_read_u32(MLKEM_WAITS), 1 as u32));
+  let usr: bool = (cpu_cpsr_get() & (0x1F as u32)) == (0x10 as u32);
+  while mmio_read_u32(MLKEM_LOCK + 4) != mine {
+    if usr { let _ = task_sleep_ms(1); }   // the holder finishes one operation (tens of ms on a Pi 1)
+  }
+  let _ = memory_barrier();
+  return 0;
+}
+fn mlkem_unlock() -> i64 {
+  let _ = memory_barrier();
+  let t: u32 = dhruva_crit_enter();
+  let _ = mmio_write_u32(MLKEM_LOCK + 4, wrapping_add(mmio_read_u32(MLKEM_LOCK + 4), 1 as u32));
+  let _ = dhruva_crit_exit(t);
+  return task_nostop_exit();
+}
+fn mlkem768_keygen(d: mut ref i64, z: mut ref i64, out_ek: mut ref i64, out_dk: mut ref i64) -> i64 {
+  if mlkem_lock() != 0 { return 0 - 1; }
+  let r: i64 = mlkem768_keygen_locked(d, z, out_ek, out_dk);
+  let _ = mlkem_unlock();
+  return r;
+}
+fn mlkem768_encaps(ek: mut ref i64, m: mut ref i64, out_k: mut ref i64, out_c: mut ref i64) -> i64 {
+  if mlkem_lock() != 0 { return 0 - 1; }
+  let r: i64 = mlkem768_encaps_locked(ek, m, out_k, out_c);
+  let _ = mlkem_unlock();
+  return r;
+}
+fn mlkem768_decaps(dk: mut ref i64, c: mut ref i64, out_k: mut ref i64) -> i64 {
+  if mlkem_lock() != 0 { return 0 - 1; }
+  let r: i64 = mlkem768_decaps_locked(dk, c, out_k);
+  let _ = mlkem_unlock();
+  return r;
+}
 static MLKEM3_TMPB: [u8; 1152];            // z || c (1120) and d || k (33)
 static MLKEM3_EKB: [u8; 1184];
 static MLKEM3_CPB: [u8; 1088];             // the re-encrypted ciphertext
 
 // d, z: 32 random bytes each; out_ek 1184, out_dk 2400
-fn mlkem768_keygen(d: mut ref i64, z: mut ref i64, out_ek: mut ref i64, out_dk: mut ref i64) -> i64 {
+fn mlkem768_keygen_locked(d: mut ref i64, z: mut ref i64, out_ek: mut ref i64, out_dk: mut ref i64) -> i64 {
   let tmp: mut ref i64 = addr_ref(MLKEM3_TMPB);
   let _ = mlkem_buf_copy(d, 0, tmp, 0, 32);
   let _ = buf_write_byte(tmp, 32 as u32, MLKEM3_K as u32);      // G(d || k)
@@ -4438,7 +4501,7 @@ fn mlkem768_keygen(d: mut ref i64, z: mut ref i64, out_ek: mut ref i64, out_dk: 
 
 // dk 2400, c 1088 -> the 32-byte shared secret (J(z||c) if c does not
 // re-encrypt: implicit rejection, never an error the peer could probe)
-fn mlkem768_decaps(dk: mut ref i64, c: mut ref i64, out_k: mut ref i64) -> i64 {
+fn mlkem768_decaps_locked(dk: mut ref i64, c: mut ref i64, out_k: mut ref i64) -> i64 {
   let w: mut ref i64 = mlkem3_p(MLKEM3_W);
   let i: i64 = 0;
   while i < MLKEM3_K {

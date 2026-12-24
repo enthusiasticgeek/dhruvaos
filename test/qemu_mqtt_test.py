@@ -200,6 +200,10 @@ tls_version tlsv1.3
         check("certificate saved" in prov, "board certificate (from the test CA) saved", prov[-400:])
         out = cmd("wifi selftest", "round trip (", 180)
         check("ML-KEM-768 keygen/encaps/decaps round trip (PASS)" in out, "ML-KEM-768 key generation + decapsulation round trip", out[-400:])
+        # 2026-12-24: WiFi CCMP data path, and group replay per key ID (the
+        # real board went deaf after a group rekey: one shared counter)
+        check("CCMP data path" in out and re.search(r"CCMP data path[^\n]*\(PASS\)", out) is not None, "wifi selftest: CCMP data path", out[-400:])
+        check(re.search(r"group replay per key ID[^\n]*\(PASS\)", out) is not None, "wifi selftest: group replay state per key ID (rekey overlap)", out[-400:])
         out = cmd(f"mqtt ca {ca_pub}", "mqtt ca:", 30)
         check("trusted CA key set" in out, "`mqtt ca` stores the CA key", out)
 

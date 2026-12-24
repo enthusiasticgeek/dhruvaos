@@ -73,27 +73,28 @@ pc$ mosquitto_sub -h localhost -u hauser -P <password> -v -t 'homeassistant/#' -
 ## 2. Turn it on
 
 ```text
-$ mqtt ha <broker>[:port] [<user> <password>]
+$ mqtt ha <broker>[:port] [plain|tls|mtls] [<user> <password>]
 ```
 
-The port defaults to 1883. This is from the QEMU test
+`plain` is the default (port 1883); for `tls` and `mtls` see section 6. This is from the QEMU test
 (`test/qemu_mqtt_ha_test.py`, broker on the PC at 10.0.2.2, port 11897):
 
 ```text
 dhruva> mqtt ha 10.0.2.2:11897 hauser Ha-pw-2026
 critconfig: refusing to store a secret -- no device key (`devkey provision`); the legacy key is a public constant
 mqtt ha: the password is used until reboot but not kept (critical-config store: -3)
-mqtt ha: on, broker 10.0.2.2:11897 (with a login) -- not connected
+mqtt ha: on, broker 10.0.2.2:11897 plain (with a login) -- not connected
 mqtt ha: sessions 0, messages published 0, failed attempts 0
 dhruva> mqtt ha
-mqtt ha: on, broker 10.0.2.2:11897 (with a login) -- connected, publishing (to 10.0.2.2)
-mqtt ha: sessions 1, messages published 6, failed attempts 0
+mqtt ha: on, broker 10.0.2.2:11897 plain (with a login) -- connected, publishing (to 10.0.2.2:11897 plain)
+mqtt ha: sessions 1, messages published 2, failed attempts 0 (last: publishing)
 dhruva> sshd
 sshd: running, port 22, 0 sessions this boot -- usage: sshd start|stop|status
 ```
 
-The task connects within a second or two: the 6 messages are the 4
-configs, `online` and the first state. sshd is still running beside it.
+The task connects within a second or two and is still sending its first
+messages here (4 configs, `online`, the first state). `(to ...)` is the
+session's own broker, port and mode. sshd is still running beside it.
 
 The two warnings are about storage. The setting is kept, and after a
 reboot the task starts by itself. The password is stored encrypted with the
@@ -133,19 +134,21 @@ survive board reboots.
 ```text
 dhruva> mqtt ha 10.0.2.2:11897 hauser wrongpw
 ...
-mqtt ha: on, broker 10.0.2.2:11897 (with a login) -- connected, publishing (to 10.0.2.2)
+mqtt ha: on, broker 10.0.2.2:11897 plain (with a login) -- connected, publishing (to 10.0.2.2:11897 plain)
 mqtt ha: sessions 1, messages published 7, failed attempts 0
 dhruva> mqtt ha
-mqtt ha: on, broker 10.0.2.2:11897 (with a login) -- not connected
-mqtt ha: sessions 1, messages published 8, failed attempts 0 (last: the broker refused or did not answer CONNECT -- login?)
+mqtt ha: on, broker 10.0.2.2:11897 plain (with a login) -- not connected
+mqtt ha: sessions 1, messages published 8, failed attempts 1 (last: the broker refused or did not answer CONNECT -- login?)
 ```
 
-Right after the command, the old session is still connected (message 8 is
-its `offline`). A moment later the new login has been tried and refused.
+Right after the command, the old session is still connected. A moment
+later it has said `offline` (message 8) and the new login has been tried
+and refused.
 
 | Last step | Meaning |
 |---|---|
 | `TCP connect` | no broker at that address and port (or a firewall) |
+| `TLS handshake -- certificate, \`mqtt ca\`, or mTLS identity?` | the broker's certificate isn't from your CA, or the broker wanted the board's certificate (`mtls`) |
 | `sending CONNECT` | the connection dropped right after opening |
 | `the broker refused or did not answer CONNECT -- login?` | wrong user or password, or the broker requires a login you didn't give |
 | `publishing` | the connection broke while publishing |
@@ -162,22 +165,89 @@ Brackets around the address, as everywhere on the board:
 dhruva> mqtt ha [fec0::2]:11897 hauser Ha-pw-2026
 ...
 dhruva> mqtt ha
-mqtt ha: on, broker [fec0::2]:11897 (with a login) -- not connected
+mqtt ha: on, broker [fec0::2]:11897 plain (with a login) -- not connected
 mqtt ha: sessions 1, messages published 8, failed attempts 1 (last: TCP connect)
 dhruva> mqtt ha
-mqtt ha: on, broker [fec0::2]:11897 (with a login) -- connected, publishing (to [fec0::2])
+mqtt ha: on, broker [fec0::2]:11897 plain (with a login) -- connected, publishing (to [fec0::2]:11897 plain)
 mqtt ha: sessions 2, messages published 14, failed attempts 1
 ```
 
 `(to ...)` is the broker the running session is connected to. Right after a
 change it can still be the old one for a moment.
 
-## 6. Turn it off
+## 6. TLS and mutual TLS
+
+The login and the readings cross the network in clear text with `plain`.
+With `tls` the connection is TLS 1.3, and the board checks the broker's
+certificate against the CA key you gave it with `mqtt ca` (as for `mqtt
+pub ... tls`, see [MQTT](08_mqtt.md)). With `mtls` the broker also checks
+the board's own certificate (`tlsd keygen`, then the certificate from your
+CA). The key exchange is the post-quantum hybrid X25519MLKEM768 when the
+broker offers it. The port defaults to 8883.
+
+From the QEMU test (a broker with TLS on 18897 and mutual TLS on 18898):
+
+```text
+dhruva> mqtt ca 5d3e51b969a38aecf34d89003f0d28f1e784820852bff2eae8d2a501cf5dea04
+mqtt ca: trusted CA key set (servers must present a certificate it signed)
+dhruva> mqtt ha 10.0.2.2:18897 tls hauser Ha-pw-2026
+...
+dhruva> mqtt ha
+mqtt ha: on, broker 10.0.2.2:18897 tls (with a login) -- connected, publishing (to 10.0.2.2:18897 tls)
+mqtt ha: sessions 3, messages published 22, failed attempts 1
+dhruva> mqtt ha 10.0.2.2:18898 mtls hauser Ha-pw-2026
+...
+mqtt ha: on, broker 10.0.2.2:18898 mtls (with a login) -- connected, publishing (to 10.0.2.2:18898 mtls)
+mqtt ha: sessions 4, messages published 29, failed attempts 3
+```
+
+A broker that wants a certificate the board doesn't send (`tls` at a
+mutual-TLS port) refuses it, and the status says so:
+
+```text
+mqtt ha: on, broker 10.0.2.2:18898 tls (with a login) -- not connected
+mqtt ha: sessions 3, messages published 23, failed attempts 2 (last: TLS handshake -- certificate, `mqtt ca`, or mTLS identity?)
+```
+
+**Two TLS connections at once.** The background task's handshake runs
+beside anything else: in the test, the console publishes over TLS while
+the task's own handshake is under way, and both work:
+
+```text
+dhruva> mqtt pub 10.0.2.2:18899 tls q1 console/x hello-console
+mqtt: TLS 1.3 up (X25519MLKEM768 post-quantum hybrid, CHACHA20_POLY1305, broker certificate checked) in 274 ms
+mqtt: published 13 bytes, acknowledged by the broker (QoS 1)
+```
+
+This works because each connection keeps its own TLS state, and the
+ML-KEM key exchange (which works in shared scratch memory) is taken in
+turns, first come first served. `crypto mlkem` shows it: two tasks run
+ML-KEM key exchanges for a few seconds, each checking that both sides
+derived the same secret:
+
+```text
+dhruva> crypto mlkem 3
+crypto mlkem: two tasks running ML-KEM-768 round trips for 3 s...
+crypto mlkem: round trips 7 + 7, wrong secrets 0, lock waits 41 -- both ran, took turns, every secret matched (PASS)
+```
+
+On the real board (a Pi 1 is much slower than QEMU, so fewer round trips
+and more waiting):
+
+```text
+dhruva> crypto mlkem 10
+crypto mlkem: two tasks running ML-KEM-768 round trips for 10 s...
+crypto mlkem: round trips 52 + 52, wrong secrets 0, lock waits 311 -- both ran, took turns, every secret matched (PASS)
+```
+
+`diagnose` counts the waits since boot (`crypto: ML-KEM lock waits ...`).
+
+## 7. Turn it off
 
 ```text
 dhruva> mqtt ha off
-mqtt ha: off, broker [fec0::2]:11897 (with a login) -- saying goodbye ("offline") to [fec0::2]
-mqtt ha: sessions 2, messages published 15, failed attempts 1
+mqtt ha: off, broker [fec0::2]:18897 tls (with a login) -- saying goodbye ("offline") to [fec0::2]:18897 tls
+mqtt ha: sessions 5, messages published 36, failed attempts 3
 ```
 
 The board publishes `offline` itself, disconnects cleanly, and stays off
@@ -186,15 +256,12 @@ reconnects with the kept settings.
 
 ## Limits (for now)
 
-- **No TLS to the broker yet.** The login and the readings cross the network
-  in clear text, so use it on your own network. The TLS client needs scratch
-  memory per connection first (on the roadmap). For TLS today, use
-  `mqtt pub ... tls` from the console.
 - **Sensors only.** Nothing comes back from Home Assistant, so there are no
   switches or buttons yet.
 - **One broker.**
 
 Under the hood: `kernel/services/mqtt_ha.vani` (the task),
 `kernel/net/tlsd.vani` `stream_ctx_use` (a connection of its own for a
-background task), `vendor/mqtt` (`mqtt_build_connect_full`: will, login) and
+background task; TLS state per connection), `kernel/crypto/glue.vani`
+`mlkem_lock` (the ML-KEM ticket lock), `vendor/mqtt` (`mqtt_build_connect_full`: will, login) and
 `vendor/json` (the writer).

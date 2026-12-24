@@ -1,7 +1,7 @@
 // kernel/net/tlsd.vani -- TLS server daemon (kernel upload, services)
 // (moved verbatim 2026-12-01 by tools/split_kernel.py; see docs/ARCHITECTURE.md)
 
-const TLSD_MEM_SIZE: i64 = 84480;
+const TLSD_MEM_SIZE: i64 = 86912;   // 2026-12-24: + the TLS client's state (TLSD_CLI_OFF), was 84480
 
 const TLSD_RX_OFF: i64 = 0;          // TCP byte stream, 24576
 
@@ -36,6 +36,10 @@ const TLSD_STAGE_OFF: i64 = 66560;   // one outgoing TCP segment payload, 1536
 const TLSD_SND_OFF: i64 = 68096;     // send ring: sent, not yet acknowledged bytes, 16384
 
 const TLSD_SND_CAP: i64 = 16384;     // power of two: byte at seq s lives at s & (CAP - 1)
+// 2026-12-24: the TLS client's per-connection state (was three statics:
+// TLSC, TLSC_DK and TLS_ROLE -- one handshake at a time for the whole
+// kernel). In the arena, a background client (stream_ctx_use) has its own.
+const TLSD_CLI_OFF: i64 = 84480;     // +0 TLSC words (asked for our cert, last error step, group), +16 role, +32 ML-KEM dk (2400)
 
 // 2026-12-18: the session connection has its own slot (was 1, shared with
 // the loopback demos' server slot: a `tcpecho` inside an SSH session
@@ -63,7 +67,7 @@ fn stream_ctx_mine() -> bool {
 fn stream_ctx_use(arena: mut ref i64, slot: u32) -> i64 {
   let t: u32 = current_task_get();
   if (t >= (64 as u32)) || (slot < (2 as u32)) || (slot > (5 as u32)) { return 0 - 1; }
-  for k from 0 to 21120 { let _ = buf_write_u32_le(arena, (k * 4) as i64, 0 as u32); }   // TLSD_MEM_SIZE / 4
+  for k from 0 to 21728 { let _ = buf_write_u32_le(arena, (k * 4) as i64, 0 as u32); }   // TLSD_MEM_SIZE / 4
   let _ = mmio_write_u32(STCTX + (t as i64) * 8 + 4, slot + (1 as u32));
   let _ = mmio_write_u32(STCTX + (t as i64) * 8, ref_addr(arena) as u32);
   return 0;
@@ -668,7 +672,15 @@ fn tlsd_cert_ed25519_key(cert: mut ref i64, cert_off: i64, cert_len: i64, out: m
 
 // Loads identity seed, derives its public key, loads the certificate and
 // checks it carries that key, loads the authorized client key. 0 ok.
+// 2026-12-24: under the DharaFS mutex (critconfig + the certificate file),
+// taken here unless the caller (a shell command) already holds it
 fn tlsd_load_identity() -> i64 {
+  let took: bool = fs_lock_unless_held();
+  let r: i64 = tlsd_load_identity_held();
+  let _ = fs_unlock_if(took);
+  return r;
+}
+fn tlsd_load_identity_held() -> i64 {
   if critical_config_read("tlsd_id", tlsd_s(TS_ID_SEED)) != 32 {
     let _ = uart_puts("tlsd: no identity key (run 'tlsd keygen')\n");
     return 0 - 1;
@@ -1086,9 +1098,9 @@ fn stream_accept_gap_check() -> i64 {
 }
 
 // 2026-12-22: which end of the TLS connection we are (record keys)
-static TLS_ROLE: [u8; 4];
-fn tls_role_is_client() -> bool { return mmio_read_u32(TLS_ROLE) == (1 as u32); }
-fn tls_role_set_client(c: bool) -> i64 { return mmio_write_u32(TLS_ROLE, if c { 1 as u32 } else { 0 as u32 }); }
+// client or server, per connection (the arena; was one static)
+fn tls_role_is_client() -> bool { return buf_read_u32_le(tlsd_p(TLSD_CLI_OFF), 16) == (1 as u32); }
+fn tls_role_set_client(c: bool) -> i64 { return buf_write_u32_le(tlsd_p(TLSD_CLI_OFF), 16, if c { 1 as u32 } else { 0 as u32 }); }
 
 fn stream_accept(my_mac: mut ref i64, port: u32, accept_timeout_us: u32) -> i64 {
   let _ = tls_role_set_client(false);

@@ -147,6 +147,25 @@ fn task_spawn_usr_impl(entry_fn: fn() -> i64, kbytes: u32, ubytes: u32, priority
 // network endpoints released, console capture/route cleared. The slot can
 // be reused (region stacks sit at fixed offsets).
 static TASK_KILLABLE: [u8; TASK_TABLE_BYTES];
+// 2026-12-24: a task inside a section other tasks depend on (holding or
+// queued for a lock that is not a scheduler mutex, e.g. crypto/glue.vani's
+// ML-KEM ticket lock) must not be stopped half-way: the others would wait
+// forever. Nested enter/exit; fault containment refuses while > 0 (the
+// fault then halts as before and the watchdog resets the board).
+static TASK_NOSTOP: [u8; TASK_TABLE_BYTES];
+fn task_nostop_enter() -> i64 {
+  let t: u32 = current_task_get();
+  if t >= TASK_SLOTS_U { return 0; }
+  let _ = mmio_write_u32(st_slot(TASK_NOSTOP, t), wrapping_add(mmio_read_u32(st_slot(TASK_NOSTOP, t)), 1 as u32));
+  return 0;   // always 0: callers return it as their own success
+}
+fn task_nostop_exit() -> i64 {
+  let t: u32 = current_task_get();
+  if t >= TASK_SLOTS_U { return 0; }
+  let v: u32 = mmio_read_u32(st_slot(TASK_NOSTOP, t));
+  let _ = mmio_write_u32(st_slot(TASK_NOSTOP, t), if v > (0 as u32) { v - (1 as u32) } else { 0 as u32 });
+  return 0;
+}
 static FAULT_CONTAIN: [u8; 16];   // +0 1 = containment OFF, +4 tasks stopped, +8 last task, +12 last address
 fn task_fault_contain_set(on: bool) -> i64 {
   return mmio_write_u32(FAULT_CONTAIN, if on { 0 as u32 } else { 1 as u32 });
@@ -161,6 +180,7 @@ fn task_fault_contain(t: u32, spsr: u32, addr: u32) -> bool {
   if (spsr & (0x1F as u32)) != (0x10 as u32) { return false; }
   if mmio_read_u32(st_slot(TASK_KILLABLE, t)) != (1 as u32) { return false; }
   if ceiling_depth_table_get_at(t) != (0 as u32) { return false; }
+  if mmio_read_u32(st_slot(TASK_NOSTOP, t)) != (0 as u32) { return false; }
   for m from 0 to SCHED_MUTEXES {
     if mutex_owner_get_at(m as u32) == t { return false; }
   }
