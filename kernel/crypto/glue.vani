@@ -1911,7 +1911,21 @@ fn csprng_reseed_heap(state: mut ref i64, entropy: mut ref i64) -> i64 {
   return 0;
 }
 
+// 2026-12-24: one generator, many tasks (sshd's key exchange, the TLS
+// client, BLE pairing in its own task, ...): reading the state and counter,
+// generating and writing them back was unlocked, so two tasks could read the
+// same state and counter and get the SAME bytes (nonce / ephemeral key
+// reuse). The whole read-generate-write now runs under the reentrant USB host
+// lock, the lock the network and Bluetooth paths already hold for their
+// shared buffers (no new mutex slot; MAX_MUTEXES is 4, all used). Before the
+// scheduler runs there is one thread and no lock is needed.
 fn csprng_generate_heap(state: mut ref i64, counter: mut ref i64, out: mut ref i64, n: i64) -> i64 {
+  let took: bool = if sched_started() { usb_hc_hold() } else { false };
+  let r: i64 = csprng_generate_heap_locked(state, counter, out, n);
+  let _ = usb_hc_release(took);
+  return r;
+}
+fn csprng_generate_heap_locked(state: mut ref i64, counter: mut ref i64, out: mut ref i64, n: i64) -> i64 {
   let state_arr: [u8; 32] = zero32_bytes_heap();
   let i: i64 = 0;
   while i < 32 { state_arr[i] = buf_read_byte(state, i as u32) as u8; i = i + 1; }

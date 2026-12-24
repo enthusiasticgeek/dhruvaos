@@ -2,7 +2,7 @@
 //
 // The board connecting OUT over TLS: MQTT to a broker (net/mqttc.vani).
 // It reuses tlsd's byte-stream transport and record layer (one stream at a
-// time on TLSD_CONN; the record keys follow tls_role_is_client) and adds:
+// time on tlsd_conn(); the record keys follow tls_role_is_client) and adds:
 //   stream_connect     -- an active TCP open (ARP of the next hop, SYN
 //                         retries, refused / no-route reported)
 //   tlsc_handshake     -- ClientHello (TLS_CHACHA20_POLY1305_SHA256,
@@ -45,11 +45,19 @@ fn stream_connect(my_mac: mut ref i64, rip: u32, rport: u32, tmo_us: u32) -> i64
   let _ = tlsd_snd_reset();
   let lport: u32 = (49152 as u32) + (timer_now_us() & (0x3FFF as u32));
   let _ = tlsd_st_set(TST_PORT, lport as i64);
-  let _ = tcp_delack_set(TLSD_CONN, tlsd_rxtune_get());
-  let _ = tcp_ooo_en_set(TLSD_CONN, tlsd_rxtune_get());
+  // 2026-12-24: a background client receives through its own endpoint,
+  // bound before the SYN so the SYN-ACK is already queued for it
+  if stream_ctx_mine() {
+    let _ = stream_ep_release();
+    let ep: i64 = netep_bind(NETEP_PROTO_TCP, lport);
+    if ep < 0 { return 0 - 4; }
+    let _ = mmio_write_u32(STEP + (current_task_get() as i64) * 4, (ep + 1) as u32);
+  }
+  let _ = tcp_delack_set(tlsd_conn(), tlsd_rxtune_get());
+  let _ = tcp_ooo_en_set(tlsd_conn(), tlsd_rxtune_get());
   let _ = tlsd_ooo_reset();
-  let _ = tcp_ackpend_set(TLSD_CONN, 0 as u32);
-  let _ = tcp_rcvwin_override_clear(TLSD_CONN);
+  let _ = tcp_ackpend_set(tlsd_conn(), 0 as u32);
+  let _ = tcp_rcvwin_override_clear(tlsd_conn());
   let rb: mut ref i64 = tlsd_s(TS_TMP);
   let _ = tlsd_random(rb, 4);
   let isn: u32 = buf_read_u32_le(rb, 0);
@@ -58,20 +66,21 @@ fn stream_connect(my_mac: mut ref i64, rip: u32, rport: u32, tmo_us: u32) -> i64
   while wrapping_sub(timer_now_us(), t0) < tmo_us {
     // a SYN now and again every second (a lost SYN, or ARP still settling)
     let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
-    let _ = tcp_conn_active_open(TLSD_CONN, my_mac, dmac, lip, rip, lport, rport, isn);
+    let _ = tcp_conn_active_open(tlsd_conn(), my_mac, dmac, lip, rip, lport, rport, isn);
     let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
     tries = tries + 1;
     let ts: u32 = timer_now_us();
     while wrapping_sub(timer_now_us(), ts) < (1000000 as u32) {
       let _ = watchdog_kick();
       if tlsd_pump_once(my_mac) < 0 { return 0 - 4; }
-      let st: u32 = tcp_conn_get_state(TLSD_CONN);
+      let st: u32 = tcp_conn_get_state(tlsd_conn());
       if st == tcp_state_established() { return 0; }
       if (st == tcp_state_closed()) || (st == tcp_state_closed_final()) { return 0 - 2; }
     }
   }
-  let _ = tcp_conn_set_state(TLSD_CONN, tcp_state_closed());
-  let _ = tcp_conn_set_local_port(TLSD_CONN, 0 as u32);
+  let _ = tcp_conn_set_state(tlsd_conn(), tcp_state_closed());
+  let _ = tcp_conn_set_local_port(tlsd_conn(), 0 as u32);
+  let _ = stream_ep_release();
   return 0 - 4;
 }
 

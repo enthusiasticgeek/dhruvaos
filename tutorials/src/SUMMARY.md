@@ -29,6 +29,7 @@
 - [MQTT: publish and subscribe with a broker](intermediate/08_mqtt.md)
 - [IPv6: the board on both kinds of network](intermediate/09_ipv6.md)
 - [Finding the board by name: mDNS and multicast](intermediate/10_mdns.md)
+- [Home Assistant: the board appears by itself](intermediate/11_home_assistant.md)
 - [When something goes wrong: diagnosis](intermediate/07_diagnosis.md)
 
 # Advanced

@@ -694,6 +694,97 @@ fn mqtt_build_connect_b(buf: mut ref [u8; 512], client_id: ref [u8; 128], cid_le
   return mqtt_write_field(buf, p, client_id, cid_len);
 }
 
+// 0.4.0 (2026-12-24): CONNECT with a will and credentials (MQTT 3.1.1
+// section 3.1) -- what a broker with a login (Home Assistant's) and an
+// availability topic needs. A length of 0 leaves that field out: no will
+// (wt_len = 0), no user name (u_len = 0), no password (p_len = 0; a password
+// needs a user name). will_qos 0..2. Clean Session always. The packet length
+// on success, -1 for an invalid combination or a packet over 512 bytes.
+#[bounded_stack(bytes=481)]
+fn mqtt_build_connect_full(buf: mut ref [u8; 512], client_id: ref [u8; 128], cid_len: i64, keep_alive: i64,
+                           will_topic: ref [u8; 128], wt_len: i64, will_msg: ref [u8; 128], wm_len: i64,
+                           will_qos: i64, will_retain: i64,
+                           user: ref [u8; 128], u_len: i64, pass: ref [u8; 128], p_len: i64) -> i64 {
+  if (cid_len < 1) || (cid_len > 128) { return 0 - 1; }
+  if (wt_len < 0) || (wt_len > 128) || (wm_len < 0) || (wm_len > 128) || (u_len < 0) || (u_len > 128) || (p_len < 0) || (p_len > 128) { return 0 - 1; }
+  if (will_qos < 0) || (will_qos > 2) { return 0 - 1; }
+  if (p_len > 0) && (u_len == 0) { return 0 - 1; }          // 3.1.2.9: a password needs a user name
+  let has_will: bool = wt_len > 0;
+  let rem: i64 = 10 + 2 + cid_len;
+  if has_will { rem = rem + 2 + wt_len + 2 + wm_len; }
+  if u_len > 0 { rem = rem + 2 + u_len; }
+  if p_len > 0 { rem = rem + 2 + p_len; }
+  if (rem + 3) > 512 { return 0 - 1; }
+  let flags: i64 = 0x02;                                   // Clean Session
+  if has_will { flags = flags | 0x04 | (will_qos << 3) | (if will_retain != 0 { 0x20 } else { 0 }); }
+  if u_len > 0 { flags = flags | 0x80; }
+  if p_len > 0 { flags = flags | 0x40; }
+  buf[0] = ((mqtt_packet_type_connect() << 4) & 255) as u8;
+  let p: i64 = mqtt_encode_remaining_length(buf, 1, rem);
+  p = mqtt_write_string(buf, p, "MQTT");
+  buf[p] = 4 as u8;                                        // MQTT v3.1.1
+  buf[p + 1] = (flags & 255) as u8;
+  p = mqtt_write_u16(buf, p + 2, keep_alive);
+  p = mqtt_write_field(buf, p, client_id, cid_len);
+  if has_will {
+    p = mqtt_write_field(buf, p, will_topic, wt_len);
+    p = mqtt_write_field(buf, p, will_msg, wm_len);
+  }
+  if u_len > 0 { p = mqtt_write_field(buf, p, user, u_len); }
+  if p_len > 0 { p = mqtt_write_field(buf, p, pass, p_len); }
+  return p;
+}
+
+// the Connect Flags byte of a CONNECT (for a broker, or a test)
+#[bounded_stack(bytes=120)]
+#[wcet(cycles=58)]
+fn mqtt_connect_flags(buf: ref [u8; 512], variable_header_start: i64) -> i64 {
+  return mqtt_byte_at(buf, variable_header_start + 7);   // "MQTT" string (6) + level (1)
+}
+
+#[bounded_stack(bytes=3432)]
+fn mqtt_connect_full_self_test() -> i64 {
+  let ok: i64 = 1;
+  let cid: [u8; 128] = [0 as u8; 128];
+  let wt: [u8; 128] = [0 as u8; 128];
+  let wm: [u8; 128] = [0 as u8; 128];
+  let us: [u8; 128] = [0 as u8; 128];
+  let pw: [u8; 128] = [0 as u8; 128];
+  cid[0] = 100 as u8; cid[1] = 104 as u8;                                    // "dh"
+  wt[0] = 100 as u8; wt[1] = 47 as u8; wt[2] = 97 as u8;                     // "d/a"
+  wm[0] = 111 as u8; wm[1] = 102 as u8; wm[2] = 102 as u8;                   // "off"
+  us[0] = 104 as u8; us[1] = 97 as u8;                                       // "ha"
+  pw[0] = 115 as u8; pw[1] = 51 as u8; pw[2] = 99 as u8; pw[3] = 114 as u8;  // "s3cr"
+  let b: [u8; 512] = mqtt_zero512_bytes();
+  let n: i64 = mqtt_build_connect_full(mut ref b, ref cid, 2, 60, ref wt, 3, ref wm, 3, 1, 1, ref us, 2, ref pw, 4);
+  // remaining = 10 + (2+2) + (2+3) + (2+3) + (2+2) + (2+4) = 34; total 36
+  if n != 36 { ok = 0; }
+  if (b[0] as i64) != 0x10 { ok = 0; }
+  if (b[1] as i64) != 34 { ok = 0; }
+  if mqtt_connect_flags(ref b, 2) != (0x80 | 0x40 | 0x20 | 0x08 | 0x04 | 0x02) { ok = 0; }
+  if mqtt_read_u16(ref b, 10) != 60 { ok = 0; }
+  // payload order: client ID, will topic, will message, user name, password
+  if (mqtt_read_u16(ref b, 12) != 2) || ((b[14] as i64) != 100) { ok = 0; }
+  if (mqtt_read_u16(ref b, 16) != 3) || ((b[18] as i64) != 100) || ((b[20] as i64) != 97) { ok = 0; }
+  if (mqtt_read_u16(ref b, 21) != 3) || ((b[23] as i64) != 111) { ok = 0; }
+  if (mqtt_read_u16(ref b, 26) != 2) || ((b[28] as i64) != 104) { ok = 0; }
+  if (mqtt_read_u16(ref b, 30) != 4) || ((b[32] as i64) != 115) || ((b[35] as i64) != 114) { ok = 0; }
+  // the plain form equals mqtt_build_connect_b
+  let b2: [u8; 512] = mqtt_zero512_bytes();
+  let b3: [u8; 512] = mqtt_zero512_bytes();
+  let n2: i64 = mqtt_build_connect_full(mut ref b2, ref cid, 2, 30, ref wt, 0, ref wm, 0, 0, 0, ref us, 0, ref pw, 0);
+  let n3: i64 = mqtt_build_connect_b(mut ref b3, ref cid, 2, 30);
+  if n2 != n3 { ok = 0; }
+  for i from 0 to 16 { if b2[i] != b3[i] { ok = 0; } }
+  // refused: a password without a user name, will QoS 3
+  if mqtt_build_connect_full(mut ref b2, ref cid, 2, 30, ref wt, 0, ref wm, 0, 0, 0, ref us, 0, ref pw, 4) != (0 - 1) { ok = 0; }
+  if mqtt_build_connect_full(mut ref b2, ref cid, 2, 30, ref wt, 3, ref wm, 3, 3, 0, ref us, 0, ref pw, 0) != (0 - 1) { ok = 0; }
+  // a will without retain, QoS 0: flags Will | Clean only
+  let n4: i64 = mqtt_build_connect_full(mut ref b2, ref cid, 2, 30, ref wt, 3, ref wm, 3, 0, 0, ref us, 0, ref pw, 0);
+  if (n4 <= 0) || (mqtt_connect_flags(ref b2, 2) != 0x06) { ok = 0; }
+  return ok;
+}
+
 // as mqtt_build_publish; the caller appends payload_len bytes after the result
 #[bounded_stack(bytes=352)]
 fn mqtt_build_publish_b(buf: mut ref [u8; 512], topic: ref [u8; 128], topic_len: i64, qos: i64, packet_id: i64, dup_flag: i64, retain_flag: i64, payload_len: i64) -> i64 {

@@ -1,0 +1,410 @@
+// kernel/services/mqtt_ha.vani -- Home Assistant MQTT discovery (2026-12-24)
+//
+// The board appears in Home Assistant by itself: a background task keeps an
+// MQTT connection to the broker (plain TCP; IPv4 or IPv6 -- an IPv6 broker
+// is reached through the translator) and publishes
+//
+//   homeassistant/sensor/<host>/<obj>/config   retained discovery config (JSON)
+//   dhruvaos/<host>/availability               "online" (retained); the will says "offline"
+//   dhruvaos/<host>/state                      {"uptime":..,"temp_mc":..,"cpu":..,"heap":..} every 30 s
+//
+// for four sensors: uptime, CPU temperature, CPU busy %, heap used. The
+// task has its own stream context (net/tlsd.vani stream_ctx_use: own arena,
+// TCP slot 5, its own endpoint queue), so it runs beside sshd and the
+// console without taking the network. Reconnects with a backoff (5 s up to
+// 60 s). Not yet: TLS to the broker (needs per-context TLS/crypto scratch),
+// commands from Home Assistant (switches).
+//
+//   mqtt ha <broker>[:port] [<user> <password>]   set (kept; the password encrypted) and start
+//   mqtt ha on|off|status
+
+static HAC: [u8; 192];        // config: +0 on, +4 broker ip, +8 port, +12 user len, +16 pass len, +20 user (64), +84 pass (64)
+static HAS: [u8; 64];         // +0 task slot + 1, +4 connected, +8 connects, +12 publishes, +16 failures, +20 last step failed, +24 next state (ms), +28 next ping (ms), +32 backoff (s), +36 header length, +40 config generation, +44 the session's broker
+static HAP: [u8; 2048];       // a payload being built (JSON) -- then sent
+static HAW: [u8; 96];         // the JSON writer's state
+static HAH: [u8; 520];        // an MQTT packet header / small packet being sent
+static HAR: [u8; 1100];       // received bytes
+static HAN: [u8; 64];         // the host name
+static HAK: [u8; 16];         // the task's MAC scratch
+static HAA: [u8; 8];          // the task's stream arena (pointer)
+
+const HA_STATE_MS: u32 = 30000 as u32;
+const HA_SLOT: u32 = 5 as u32;
+
+fn ha_get(o: i64) -> u32 { return mmio_read_u32(HAS + o); }
+fn ha_set(o: i64, v: u32) -> i64 { return mmio_write_u32(HAS + o, v); }
+fn ha_inc(o: i64) -> i64 { return ha_set(o, wrapping_add(ha_get(o), 1 as u32)); }
+fn hac_get(o: i64) -> u32 { return mmio_read_u32(HAC + o); }
+fn ha_now() -> u32 { return (uptime_ms() & 0xFFFFFFFF) as u32; }
+fn ha_due(t: u32) -> bool { return wrapping_sub(ha_now(), t) < (0x80000000 as u32); }
+
+// ---- building names and topics -----------------------------------------------
+fn ha_host_len() -> i64 {
+  let n: i64 = net_hostname_copy(addr_ref(HAN), 0);
+  return if n > 32 { 32 } else { n };
+}
+// t[0 ..) = prefix + host + suffix (Str pieces); its length
+fn ha_topic(t: mut ref [u8; 128], pre: Str, mid: Str, suf: Str) -> i64 {
+  let n: i64 = 0;
+  let hl: i64 = ha_host_len();
+  for k from 0 to 64 { if k < str_len_bytes(pre) { t[n] = str_byte_at(pre, k) as u8; n = n + 1; } }
+  for k from 0 to 32 { if k < hl { t[n] = mmio_read_u8(HAN + k) as u8; n = n + 1; } }
+  for k from 0 to 24 { if k < str_len_bytes(mid) { t[n] = str_byte_at(mid, k) as u8; n = n + 1; } }
+  for k from 0 to 24 { if k < str_len_bytes(suf) { t[n] = str_byte_at(suf, k) as u8; n = n + 1; } }
+  return n;
+}
+// a JSON string value "<host><suffix>" (e.g. "dhruvaos_uptime")
+fn ha_w_host_str(w: mut ref i64, o: mut ref i64, pre: Str, suf: Str) -> i64 {
+  let t: [u8; 128] = [0 as u8; 128];
+  let n: i64 = ha_topic(mut ref t, pre, suf, "");
+  for k from 0 to 128 { if k < n { let _ = mmio_write_u8(HAH + 400 + k, t[k]); } }
+  return json_w_str_buf(w, o, addr_ref(HAH + 400), 0, n);
+}
+
+// ---- sending -------------------------------------------------------------------
+fn ha_send_local(mac: mut ref i64, b: ref [u8; 512], n: i64) -> i64 {
+  if (n <= 0) || (n > 512) { return 0 - 1; }
+  for k from 0 to 512 { if k < n { let _ = mmio_write_u8(HAH + k, b[k]); } }
+  return if stream_send(mac, addr_ref(HAH), 0, n) == 0 { 0 } else { 0 - 1 };   // stream_send: 0 = all sent
+}
+// PUBLISH topic (QoS 0) with HAP[0 .. plen) as payload
+fn ha_publish(mac: mut ref i64, t: ref [u8; 128], tl: i64, retain: bool, plen: i64) -> i64 {
+  let h: [u8; 512] = mqtt_zero512_bytes();
+  let hn: i64 = mqtt_build_publish_b(mut ref h, t, tl, 0, 0, 0, if retain { 1 } else { 0 }, plen);
+  if hn <= 0 { return 0 - 1; }
+  if ha_send_local(mac, ref h, hn) != 0 { return 0 - 1; }
+  if (plen > 0) && (stream_send(mac, addr_ref(HAP), 0, plen) != 0) { return 0 - 1; }
+  let _ = ha_inc(12);
+  return 0;
+}
+fn ha_publish_str(mac: mut ref i64, t: ref [u8; 128], tl: i64, retain: bool, s: Str) -> i64 {
+  let l: i64 = str_len_bytes(s);
+  for k from 0 to 32 { if k < l { let _ = mmio_write_u8(HAP + k, str_byte_at(s, k) as u8); } }
+  return ha_publish(mac, t, tl, retain, l);
+}
+
+// ---- receiving: one whole packet into HAR, its type; 0 none yet, < 0 closed ----
+fn ha_next_packet(mac: mut ref i64, timeout_us: u32) -> i64 {
+  if stream_wait(mac, 2, timeout_us) == 0 { return if stream_closed() { 0 - 1 } else { 0 }; }
+  // fixed header: type byte, remaining length (varint, at most 4 bytes)
+  let rem: i64 = 0;
+  let mul: i64 = 1;
+  let hl: i64 = 1;
+  let done: bool = false;
+  for k from 0 to 4 {
+    if !done {
+      if stream_wait(mac, hl + 1, 2000000 as u32) == 0 { return 0 - 1; }
+      let b: i64 = stream_byte(hl) as i64;
+      rem = rem + (b & 127) * mul;
+      mul = mul * 128;
+      hl = hl + 1;
+      if (b & 128) == 0 { done = true; }
+    }
+  }
+  if !done || (rem > 1000) { return 0 - 1; }   // more than we expect from a broker here: drop the connection
+  if stream_wait(mac, hl + rem, 5000000 as u32) == 0 { return 0 - 1; }
+  let ty: i64 = (stream_byte(0) >> (4 as u32)) as i64;
+  let _ = stream_take(addr_ref(HAR), 0, hl + rem);
+  let _ = mmio_write_u32(HAS + 36, hl as u32);
+  return ty;
+}
+
+// ---- discovery -------------------------------------------------------------------
+// the discovery config for sensor k (0 uptime, 1 temperature, 2 CPU busy, 3 heap) into HAP; its length
+fn ha_config_json(k: i64) -> i64 {
+  let w: mut ref i64 = addr_ref(HAW);
+  let o: mut ref i64 = addr_ref(HAP);
+  let obj: Str = if k == 0 { "uptime" } else { if k == 1 { "temp" } else { if k == 2 { "cpu" } else { "heap" } } };
+  let _ = json_w_init(w, 2048);
+  let _ = json_w_obj_begin(w, o);
+  let _ = json_w_key(w, o, "name");
+  let _ = json_w_str(w, o, if k == 0 { "Uptime" } else { if k == 1 { "CPU temperature" } else { if k == 2 { "CPU busy" } else { "Heap used" } } });
+  let _ = json_w_key(w, o, "unique_id");
+  let _ = ha_w_host_str(w, o, "dhruvaos_", if k == 0 { "_uptime" } else { if k == 1 { "_temp" } else { if k == 2 { "_cpu" } else { "_heap" } } });
+  let _ = json_w_key(w, o, "state_topic");
+  let _ = ha_w_host_str(w, o, "dhruvaos/", "/state");
+  let _ = json_w_key(w, o, "availability_topic");
+  let _ = ha_w_host_str(w, o, "dhruvaos/", "/availability");
+  let _ = json_w_key(w, o, "value_template");
+  let _ = json_w_str(w, o, if k == 0 { "{{ value_json.uptime }}" } else { if k == 1 { "{{ (value_json.temp_mc / 1000) | round(1) }}" } else { if k == 2 { "{{ value_json.cpu }}" } else { "{{ value_json.heap }}" } } });
+  let _ = json_w_key(w, o, "unit_of_measurement");
+  let _ = json_w_str(w, o, if k == 0 { "s" } else { if k == 1 { "°C" } else { if k == 2 { "%" } else { "B" } } });
+  if k != 2 {
+    let _ = json_w_key(w, o, "device_class");
+    let _ = json_w_str(w, o, if k == 0 { "duration" } else { if k == 1 { "temperature" } else { "data_size" } });
+  }
+  let _ = json_w_key(w, o, "state_class");
+  let _ = json_w_str(w, o, if k == 0 { "total_increasing" } else { "measurement" });
+  let _ = json_w_key(w, o, "expire_after");
+  let _ = json_w_i64(w, o, 120);
+  let _ = json_w_key(w, o, "device");
+  let _ = json_w_obj_begin(w, o);
+  let _ = json_w_key(w, o, "identifiers");
+  let _ = json_w_arr_begin(w, o);
+  let _ = ha_w_host_str(w, o, "dhruvaos_", "");
+  let _ = json_w_arr_end(w, o);
+  let _ = json_w_key(w, o, "name");
+  let _ = ha_w_host_str(w, o, "", "");
+  let _ = json_w_key(w, o, "manufacturer");
+  let _ = json_w_str(w, o, "DhruvaOS");
+  let _ = json_w_key(w, o, "model");
+  let _ = json_w_str(w, o, "Raspberry Pi 1B");
+  let _ = json_w_obj_end(w, o);
+  let _ = json_w_obj_end(w, o);
+  return if json_w_ok(w) { json_w_len(w) } else { 0 - 1 };
+}
+fn ha_state_json() -> i64 {
+  let w: mut ref i64 = addr_ref(HAW);
+  let o: mut ref i64 = addr_ref(HAP);
+  let _ = json_w_init(w, 2048);
+  let _ = json_w_obj_begin(w, o);
+  let _ = json_w_key(w, o, "uptime"); let _ = json_w_i64(w, o, uptime_ms() / 1000);
+  let _ = json_w_key(w, o, "temp_mc"); let _ = json_w_i64(w, o, soc_temp_millic());
+  let _ = json_w_key(w, o, "cpu"); let _ = json_w_i64(w, o, gov_util_busy_pct_get() as i64);
+  let _ = json_w_key(w, o, "heap"); let _ = json_w_i64(w, o, dhruva_heap_used_bytes());
+  let _ = json_w_obj_end(w, o);
+  return if json_w_ok(w) { json_w_len(w) } else { 0 - 1 };
+}
+
+// ---- one session: connect, announce, publish state until the connection ends ----
+fn ha_session(mac: mut ref i64) -> i64 {
+  // the generation first, then the fields: a session that starts while
+  // `mqtt ha` is rewriting them sees the bump that follows and reconnects
+  let gen: u32 = ha_get(40);
+  let ip: u32 = hac_get(4);
+  let port: u32 = hac_get(8);
+  let _ = ha_set(44, ip);
+  let _ = ha_set(20, 1 as u32);
+  if stream_connect(mac, ip, port, 10000000 as u32) != 0 { return 0 - 1; }
+  let _ = ha_set(20, 2 as u32);
+  // CONNECT: client ID "dhruvaos-<host>", keep-alive 60 s, will "offline" (QoS 1, retained), login
+  let cid: [u8; 128] = [0 as u8; 128];
+  let cl: i64 = ha_topic(mut ref cid, "dhruvaos-", "", "");
+  let wt: [u8; 128] = [0 as u8; 128];
+  let wtl: i64 = ha_topic(mut ref wt, "dhruvaos/", "/availability", "");
+  let wm: [u8; 128] = [0 as u8; 128];
+  wm[0] = 111 as u8; wm[1] = 102 as u8; wm[2] = 102 as u8; wm[3] = 108 as u8; wm[4] = 105 as u8; wm[5] = 110 as u8; wm[6] = 101 as u8;   // "offline"
+  let us: [u8; 128] = [0 as u8; 128];
+  let pw: [u8; 128] = [0 as u8; 128];
+  let ul: i64 = hac_get(12) as i64;
+  let pl: i64 = hac_get(16) as i64;
+  for k from 0 to 64 { if k < ul { us[k] = mmio_read_u8(HAC + 20 + k) as u8; } }
+  for k from 0 to 64 { if k < pl { pw[k] = mmio_read_u8(HAC + 84 + k) as u8; } }
+  let pkt: [u8; 512] = mqtt_zero512_bytes();
+  let n: i64 = mqtt_build_connect_full(mut ref pkt, ref cid, cl, 60, ref wt, wtl, ref wm, 7, 1, 1, ref us, ul, ref pw, pl);
+  if (n <= 0) || (ha_send_local(mac, ref pkt, n) != 0) { return 0 - 1; }
+  let _ = ha_set(20, 3 as u32);
+  let ty: i64 = ha_next_packet(mac, 10000000 as u32);
+  let hl: i64 = mmio_read_u32(HAS + 36) as i64;
+  if (ty != 2) || (mmio_read_u8(HAR + hl + 1) != (0 as u8)) { return 0 - 1; }   // CONNACK, return code 0
+  let _ = ha_set(4, 1 as u32);
+  let _ = ha_inc(8);
+  let _ = ha_set(20, 4 as u32);
+  // discovery configs (retained), availability, a first state
+  for k from 0 to 4 {
+    let t: [u8; 128] = [0 as u8; 128];
+    let tl: i64 = ha_topic(mut ref t, "homeassistant/sensor/", "/", if k == 0 { "uptime/config" } else { if k == 1 { "temp/config" } else { if k == 2 { "cpu/config" } else { "heap/config" } } });
+    let jl: i64 = ha_config_json(k as i64);
+    if (jl <= 0) || (ha_publish(mac, ref t, tl, true, jl) != 0) { return 0 - 1; }
+  }
+  if ha_publish_str(mac, ref wt, wtl, true, "online") != 0 { return 0 - 1; }
+  let st: [u8; 128] = [0 as u8; 128];
+  let stl: i64 = ha_topic(mut ref st, "dhruvaos/", "/state", "");
+  let _ = ha_set(24, ha_now());
+  let _ = ha_set(28, wrapping_add(ha_now(), 30000 as u32));
+  let _ = ha_set(20, 0 as u32);
+  let _ = ha_set(32, 5 as u32);   // a good session resets the backoff
+  while (hac_get(0) == (1 as u32)) && (ha_get(40) == gen) && netif_link_up() {
+    if ha_due(ha_get(24)) {
+      let jl2: i64 = ha_state_json();
+      if (jl2 <= 0) || (ha_publish(mac, ref st, stl, true, jl2) != 0) { return 0 - 1; }
+      let _ = ha_set(24, wrapping_add(ha_now(), HA_STATE_MS));
+    }
+    if ha_due(ha_get(28)) {
+      let pr: [u8; 512] = mqtt_zero512_bytes();
+      let pn: i64 = mqtt_build_pingreq(mut ref pr);
+      if ha_send_local(mac, ref pr, pn) != 0 { return 0 - 1; }
+      let _ = ha_set(28, wrapping_add(ha_now(), 30000 as u32));
+    }
+    // anything from the broker (PINGRESP; nothing else is subscribed); sleeps meanwhile
+    let r: i64 = ha_next_packet(mac, 1000000 as u32);
+    if r < 0 { return 0 - 1; }
+    let _ = watchdog_kick();
+  }
+  // switched off or reconfigured: say so before leaving
+  let _ = ha_publish_str(mac, ref wt, wtl, true, "offline");
+  let dc: [u8; 512] = mqtt_zero512_bytes();
+  let dn: i64 = mqtt_build_disconnect(mut ref dc);
+  let _ = ha_send_local(mac, ref dc, dn);
+  return 0;
+}
+
+fn task_mqtt_ha() -> i64 {
+  let arena: mut ref i64 = addr_ref(mmio_read_u32(HAA) as i64);
+  let _ = stream_ctx_use(arena, HA_SLOT);
+  let mac: mut ref i64 = addr_ref(HAK);
+  // no capabilities: it only talks to the broker (as idle sshd does)
+  let _ = cred_drop_caps(CAP_ALL);
+  let _ = ha_set(32, 5 as u32);
+  while true {
+    if (hac_get(0) != (1 as u32)) || !netif_link_up() || (dhcp_state_get_leased_ip() == (0 as u32)) {
+      let _ = task_sleep_ms(2000);
+    } else {
+      let _ = netif_get_mac(mac);
+      let r: i64 = ha_session(mac);
+      let _ = ha_set(4, 0 as u32);
+      let _ = stream_close(mac);
+      if r < 0 {
+        let _ = ha_inc(16);
+        let b: u32 = ha_get(32);
+        // the backoff, in 1 s steps: a new configuration retries at once
+        let g: u32 = ha_get(40);
+        for k from 0 to 60 { if (k < (b as i64)) && (ha_get(40) == g) { let _ = task_sleep_ms(1000); } }
+        let _ = ha_set(32, if b >= (60 as u32) { 60 as u32 } else { b * (2 as u32) });
+      }
+    }
+  }
+  return 0;
+}
+
+// start the task once (boot when configured, or `mqtt ha ...`). A user-mode
+// task from task_spawn_usr, like any task started after the scheduler: a
+// kernel-mode (SVC) frame may only resume inside the supervisor-call
+// handlers once multitasking runs (context_switch.S
+// resume_pc_sentinel_check), so task_create is boot-only. Priority 3, the
+// best-effort band of sshd and the shell (task_spawn_usr refuses 0 after
+// boot and anything above 3, the idle band).
+fn mqtt_ha_start() -> i64 {
+  if ha_get(0) != (0 as u32) { return 0; }
+  if mmio_read_u32(HAA) == (0 as u32) {
+    let a: mut ref i64 = dhruva_alloc_bytes(TLSD_MEM_SIZE);
+    let _ = mmio_write_u32(HAA, ref_addr(a) as u32);
+  }
+  let slot: u32 = task_spawn_usr(task_mqtt_ha, 16384 as u32, 16384 as u32, 3 as u32);
+  if slot == (0xFFFFFFFF as u32) {
+    let _ = uart_puts("mqtt ha: no task slot free -- not started\n");
+    return 0 - 1;
+  }
+  return ha_set(0, slot + (1 as u32));
+}
+
+// boot (task_e, FS lock held): the kept configuration
+fn mqtt_ha_init() -> i64 {
+  let b: mut ref i64 = addr_ref(HAP);
+  let n: i64 = critical_config_read("mqtt_ha", b);
+  if n < 13 { return 0; }
+  let _ = mmio_write_u32(HAC + 4, buf_read_u32_be(b, 0));
+  let _ = mmio_write_u32(HAC + 8, buf_read_u16_be(b, 4));
+  let on: u32 = buf_read_byte(b, 6 as u32);
+  let ul: i64 = buf_read_byte(b, 7 as u32) as i64;
+  if (ul > 64) || (n < 8 + ul) { return 0; }
+  for k from 0 to 64 { if k < ul { let _ = mmio_write_u8(HAC + 20 + k, buf_read_byte(b, (8 + k) as u32) as u8); } }
+  let _ = mmio_write_u32(HAC + 12, ul as u32);
+  let pn: i64 = critical_config_read("mqtt_ha_pw", b);
+  // a password only with a user (MQTT 3.1.1 3.1.2.9; an older login's
+  // password may still be kept after a broker without one was set)
+  let pl: i64 = if (ul > 0) && (pn > 0) && (pn <= 64) { pn } else { 0 };
+  for k from 0 to 64 { if k < pl { let _ = mmio_write_u8(HAC + 84 + k, buf_read_byte(b, k as u32) as u8); } }
+  let _ = mmio_write_u32(HAC + 16, pl as u32);
+  let _ = mmio_write_u32(HAC, if on == (1 as u32) { 1 as u32 } else { 0 as u32 });
+  if on == (1 as u32) { let _ = mqtt_ha_start(); }
+  return 0;
+}
+// with_pw: also keep the password (only when `mqtt ha <broker> <user> <pw>` set it)
+fn mqtt_ha_save(with_pw: bool) -> i64 {
+  let b: mut ref i64 = addr_ref(HAP);
+  let _ = buf_write_u32_be(b, 0, hac_get(4));
+  let _ = buf_write_u16_be(b, 4, hac_get(8));
+  let _ = buf_write_byte(b, 6 as u32, hac_get(0));
+  let ul: i64 = hac_get(12) as i64;
+  let _ = buf_write_byte(b, 7 as u32, ul as u32);
+  for k from 0 to 64 { if k < ul { let _ = buf_write_byte(b, (8 + k) as u32, mmio_read_u8(HAC + 20 + k) as u32); } }
+  let r: i64 = critical_config_write("mqtt_ha", b, 8 + ul, 0 as u32);
+  let pl: i64 = hac_get(16) as i64;
+  if with_pw && (pl > 0) {
+    for k from 0 to 64 { if k < pl { let _ = buf_write_byte(b, k as u32, mmio_read_u8(HAC + 84 + k) as u32); } }
+    if critical_config_write("mqtt_ha_pw", b, pl, 1 as u32) != 0 {
+      let _ = uart_puts("mqtt ha: the password is used until reboot but not kept (no device key: `devkey provision`)\n");
+    }
+  }
+  return r;
+}
+
+fn mqtt_ha_status() -> i64 {
+  let _ = uart_puts(if hac_get(0) == (1 as u32) { "mqtt ha: on, broker " } else { "mqtt ha: off, broker " });
+  if hac_get(4) == (0 as u32) { let _ = uart_puts("(none: `mqtt ha <broker>[:port] [<user> <password>]`)"); }
+  else {
+    let v6: bool = v6x_is_alias(hac_get(4));   // an IPv6 broker: [addr]:port
+    if v6 { let _ = uart_puts("["); }
+    let _ = net_put_addr(hac_get(4));
+    let _ = uart_puts(if v6 { "]:" } else { ":" });
+    let _ = uart_put_i64(hac_get(8) as i64);
+    if hac_get(12) > (0 as u32) { let _ = uart_puts(" (with a login)"); }
+  }
+  if ha_get(4) == (1 as u32) {
+    let sip: u32 = ha_get(44);   // the broker this session is connected to (the configured one may be newer)
+    let v6s: bool = v6x_is_alias(sip);
+    let _ = uart_puts(if hac_get(0) == (1 as u32) { " -- connected, publishing (to " } else { " -- saying goodbye (\"offline\") to " });
+    if v6s { let _ = uart_puts("["); }
+    let _ = net_put_addr(sip);
+    let _ = uart_puts(if v6s { "]" } else { "" });
+    let _ = uart_puts(if hac_get(0) == (1 as u32) { ")\n" } else { "\n" });
+  } else {
+    let _ = uart_puts(" -- not connected\n");
+  }
+  let _ = uart_puts("mqtt ha: sessions ");
+  let _ = uart_put_i64(ha_get(8) as i64);
+  let _ = uart_puts(", messages published ");
+  let _ = uart_put_i64(ha_get(12) as i64);
+  let _ = uart_puts(", failed attempts ");
+  let _ = uart_put_i64(ha_get(16) as i64);
+  let st: u32 = ha_get(20);
+  if st != (0 as u32) {
+    let _ = uart_puts(if st == (1 as u32) { " (last: TCP connect)" } else { if st == (2 as u32) { " (last: sending CONNECT)" } else { if st == (3 as u32) { " (last: the broker refused or did not answer CONNECT -- login?)" } else { " (last: publishing)" } } });
+  }
+  return uart_puts("\n");
+}
+
+// `mqtt ha ...` (from mqtt_cmd)
+fn mqtt_ha_cmd(line_buf: mut ref i64, s: i64, line_len: i64) -> i64 {
+  if s >= line_len { return mqtt_ha_status(); }
+  let e: i64 = shell_find_space(line_buf, s, line_len);
+  if shell_word_matches(line_buf, s, e, "status") == 1 { return mqtt_ha_status(); }
+  if shell_word_matches(line_buf, s, e, "off") == 1 {
+    let _ = mmio_write_u32(HAC, 0 as u32);
+    let _ = ha_inc(40);
+    let _ = mqtt_ha_save(false);
+    return mqtt_ha_status();
+  }
+  if shell_word_matches(line_buf, s, e, "on") == 1 {
+    if hac_get(4) == (0 as u32) { return uart_puts("mqtt ha: set a broker first: mqtt ha <broker>[:port] [<user> <password>]\n"); }
+    let _ = mmio_write_u32(HAC, 1 as u32);
+    let _ = ha_inc(40);
+    let _ = mqtt_ha_save(false);
+    let _ = mqtt_ha_start();
+    return mqtt_ha_status();
+  }
+  let hp: HostPort = net_host_port_parse(line_buf, s, e);
+  if hp.ip <= 0 { return uart_puts("usage: mqtt ha <broker>[:port] [<user> <password>] | on | off | status\n"); }
+  let _ = mmio_write_u32(HAC + 4, hp.ip as u32);
+  let _ = mmio_write_u32(HAC + 8, (if hp.port > 0 { hp.port } else { 1883 }) as u32);
+  let _ = mmio_write_u32(HAC + 12, 0 as u32);
+  let _ = mmio_write_u32(HAC + 16, 0 as u32);
+  if e + 1 < line_len {
+    let us: i64 = e + 1;
+    let ue: i64 = shell_find_space(line_buf, us, line_len);
+    if (ue - us < 1) || (ue - us > 64) || (ue + 1 >= line_len) { return uart_puts("mqtt ha: user and password, 1..64 characters each\n"); }
+    let ps: i64 = ue + 1;
+    let pe: i64 = shell_find_space(line_buf, ps, line_len);
+    if (pe - ps < 1) || (pe - ps > 64) { return uart_puts("mqtt ha: user and password, 1..64 characters each\n"); }
+    for k from 0 to 64 { if k < (ue - us) { let _ = mmio_write_u8(HAC + 20 + k, buf_read_byte(line_buf, (us + k) as u32) as u8); } }
+    for k from 0 to 64 { if k < (pe - ps) { let _ = mmio_write_u8(HAC + 84 + k, buf_read_byte(line_buf, (ps + k) as u32) as u8); } }
+    let _ = mmio_write_u32(HAC + 12, (ue - us) as u32);
+    let _ = mmio_write_u32(HAC + 16, (pe - ps) as u32);
+  }
+  let _ = mmio_write_u32(HAC, 1 as u32);
+  let _ = ha_inc(40);
+  let _ = mqtt_ha_save(hac_get(16) > (0 as u32));
+  let _ = mqtt_ha_start();
+  return mqtt_ha_status();
+}

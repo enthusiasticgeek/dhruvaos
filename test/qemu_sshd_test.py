@@ -214,7 +214,15 @@ def main():
         # with task lanes, run stretches and interrupts (vani-json writer)
         out = cmd("trace on 2", "trace:", 10)
         check("recording" in out, "trace on 2: recording")
-        time.sleep(3)
+        # a known interrupt load inside the window: under QEMU the only
+        # traced interrupts are the UART's (its USB model raises none here),
+        # so without console bytes the count was chance (4..18 on the same
+        # build). The UART's receive FIFO bundles bytes, so what is certain
+        # is one RX interrupt per command at least: each waits for its echo
+        # before the next is typed. Six commands, so at least 6 interrupts.
+        for _ in range(6):
+            cmd("uptime", "uptime", 5)
+        time.sleep(2)
         out = cmd("trace save", "trace:", 60)
         m = re.search(r"trace: (\d+) events -> (\d+) bytes of JSON", out)
         check(m is not None and int(m.group(1)) > 50, "trace save: events written as JSON")
@@ -238,7 +246,7 @@ def main():
             irqs = [e for e in ev if e.get("ph") == "X" and e.get("tid") == 64]
             check("interrupts" in lanes and len(lanes) >= 3, f"trace: task lanes and an interrupt lane ({sorted(lanes)[:6]})")
             check(len(runs) > 20 and all(e["dur"] > 0 and e["ts"] >= 0 for e in runs), f"trace: {len(runs)} run stretches, positive durations")
-            check(len(irqs) > 10, f"trace: {len(irqs)} interrupts recorded")
+            check(len(irqs) >= 6, f"trace: {len(irqs)} interrupts recorded (6 console commands typed during the window)")
         os.makedirs(os.path.join(tmp, "d"), exist_ok=True)
         rc, so = scp("-r", os.path.join(tmp, "d"), "root@127.0.0.1:/")
         check(rc != 0 and "not supported" in so, "scp -r (directories) is refused with a message")

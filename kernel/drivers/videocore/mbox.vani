@@ -291,14 +291,12 @@ fn clock_describe() -> i64 {
 // VideoCore property mailbox users
 // ---------------------------------------------------------------------
 // Generic call on the 16-aligned buffer at A_VC_BUF (channel 8). 0 = ok.
-fn rt_vc_prop_call() -> i64 {
-  // 2026-12-02: same lock as vc_mbox_call (one shared reply FIFO); keeps
-  // its own longer waits (OTP writes)
-  if vc_mbox_lock() != 0 { return 0 - 1; }
-  let r: i64 = rt_vc_prop_call_locked();
-  let _ = vc_mbox_unlock();
-  return r;
-}
+// 2026-12-24: the caller holds vc_mbox_lock for the WHOLE request -- filling
+// A_VC_BUF, the call and reading the reply. (rt_vc_prop_call used to take
+// the lock only around the call, so two tasks could fill the one buffer at
+// once; that relied on every caller holding the DharaFS mutex, which the
+// background MQTT task does not.) Each user below is a lock-taking wrapper
+// around its _locked body.
 fn rt_vc_prop_call_locked() -> i64 {
   // 2026-12-04: through the never-cached bounce buffer (fb_state.vani)
   let n: u32 = vc_mbox_bounce_in(rt_addr(A_VC_BUF) as i64);
@@ -333,6 +331,12 @@ fn rt_vc_w(word: i64, v: u32) -> i64 { return rt_w(A_VC_BUF + word * 4, v); }
 
 // out: 8 bytes (board serial, little-endian words). QEMU: fixed stand-in.
 fn devkey_serial_read(out: mut ref i64) -> i64 {
+  if vc_mbox_lock() != 0 { return 0 - 1; }
+  let r: i64 = devkey_serial_read_locked(out);
+  let _ = vc_mbox_unlock();
+  return r;
+}
+fn devkey_serial_read_locked(out: mut ref i64) -> i64 {
   let w0: u32 = 0x12345678 as u32;
   let w1: u32 = 0x9abcdef0 as u32;
   if hardware_is_real_hw_get() == (1 as u32) {
@@ -341,7 +345,7 @@ fn devkey_serial_read(out: mut ref i64) -> i64 {
     let _ = rt_vc_w(2, 0x00010004 as u32);
     let _ = rt_vc_w(3, 8 as u32);
     for k from 4 to 8 { let _ = rt_vc_w(k as i64, 0 as u32); }
-    if rt_vc_prop_call() != 0 { return 0 - 1; }
+    if rt_vc_prop_call_locked() != 0 { return 0 - 1; }
     w0 = rt_r(A_VC_BUF + 20);
     w1 = rt_r(A_VC_BUF + 24);
   }
@@ -355,13 +359,19 @@ fn devkey_serial_read(out: mut ref i64) -> i64 {
 // 0x00010003 -- the address Raspberry Pi OS gives the on-board LAN9512).
 // 0 = read, -1 = not real hardware / no answer.
 fn board_mac_read(out: mut ref i64) -> i64 {
+  if vc_mbox_lock() != 0 { return 0 - 1; }
+  let r: i64 = board_mac_read_locked(out);
+  let _ = vc_mbox_unlock();
+  return r;
+}
+fn board_mac_read_locked(out: mut ref i64) -> i64 {
   if hardware_is_real_hw_get() != (1 as u32) { return 0 - 1; }
   let _ = rt_vc_w(0, 32 as u32);
   let _ = rt_vc_w(1, 0 as u32);
   let _ = rt_vc_w(2, 0x00010003 as u32);
   let _ = rt_vc_w(3, 8 as u32);
   for k from 4 to 8 { let _ = rt_vc_w(k as i64, 0 as u32); }
-  if rt_vc_prop_call() != 0 { return 0 - 1; }
+  if rt_vc_prop_call_locked() != 0 { return 0 - 1; }
   if (rt_r(A_VC_BUF + 16) & (0x80000000 as u32)) == (0 as u32) { return 0 - 1; }   // no response bit
   let w0: u32 = rt_r(A_VC_BUF + 20);
   let w1: u32 = rt_r(A_VC_BUF + 24);
@@ -377,6 +387,12 @@ fn board_mac_read(out: mut ref i64) -> i64 {
 // 0x00030006, id 0) in thousandths of a degree C; -1 if the firmware gives
 // none. QEMU's model answers a fixed value.
 fn soc_temp_millic() -> i64 {
+  if vc_mbox_lock() != 0 { return 0 - 1; }
+  let r: i64 = soc_temp_millic_locked();
+  let _ = vc_mbox_unlock();
+  return r;
+}
+fn soc_temp_millic_locked() -> i64 {
   let _ = rt_vc_w(0, 32 as u32);
   let _ = rt_vc_w(1, 0 as u32);
   let _ = rt_vc_w(2, 0x00030006 as u32);
@@ -385,7 +401,7 @@ fn soc_temp_millic() -> i64 {
   let _ = rt_vc_w(5, 0 as u32);
   let _ = rt_vc_w(6, 0 as u32);
   let _ = rt_vc_w(7, 0 as u32);
-  if rt_vc_prop_call() != 0 { return 0 - 1; }
+  if rt_vc_prop_call_locked() != 0 { return 0 - 1; }
   if (rt_r(A_VC_BUF + 16) & (0x80000000 as u32)) == (0 as u32) { return 0 - 1; }
   let v: u32 = rt_r(A_VC_BUF + 24);
   return if (v == (0 as u32)) || (v > (150000 as u32)) { 0 - 1 } else { v as i64 };
@@ -393,6 +409,12 @@ fn soc_temp_millic() -> i64 {
 
 // out: 32 bytes (customer OTP rows 0..7). QEMU: RAM stand-in.
 fn devkey_otp_read(out: mut ref i64) -> i64 {
+  if vc_mbox_lock() != 0 { return 0 - 1; }
+  let r: i64 = devkey_otp_read_locked(out);
+  let _ = vc_mbox_unlock();
+  return r;
+}
+fn devkey_otp_read_locked(out: mut ref i64) -> i64 {
   let o: u32 = ptr_to_u32(out);
   if hardware_is_real_hw_get() != (1 as u32) {
     for k from 0 to 8 { let _ = mmio_write_u32((o as i64) + (k as i64) * 4, rt_r(A_FAKE_OTP + (k as i64) * 4)); }
@@ -406,7 +428,7 @@ fn devkey_otp_read(out: mut ref i64) -> i64 {
   let _ = rt_vc_w(5, 0 as u32);
   let _ = rt_vc_w(6, 8 as u32);
   for k from 7 to 16 { let _ = rt_vc_w(k as i64, 0 as u32); }
-  if rt_vc_prop_call() != 0 { return 0 - 1; }
+  if rt_vc_prop_call_locked() != 0 { return 0 - 1; }
   for k from 0 to 8 { let _ = mmio_write_u32((o as i64) + (k as i64) * 4, rt_r(A_VC_BUF + 28 + (k as i64) * 4)); }
   return 0;
 }
@@ -414,6 +436,12 @@ fn devkey_otp_read(out: mut ref i64) -> i64 {
 // PERMANENT on real hardware. inp: 32 bytes. The caller reads back
 // all-zero rows first and re-reads afterwards to verify.
 fn devkey_otp_write(inp: mut ref i64) -> i64 {
+  if vc_mbox_lock() != 0 { return 0 - 1; }
+  let r: i64 = devkey_otp_write_locked(inp);
+  let _ = vc_mbox_unlock();
+  return r;
+}
+fn devkey_otp_write_locked(inp: mut ref i64) -> i64 {
   let s: u32 = ptr_to_u32(inp);
   if hardware_is_real_hw_get() != (1 as u32) {
     for k from 0 to 8 { let _ = rt_w(A_FAKE_OTP + (k as i64) * 4, mmio_read_u32((s as i64) + (k as i64) * 4)); }
@@ -428,7 +456,7 @@ fn devkey_otp_write(inp: mut ref i64) -> i64 {
   let _ = rt_vc_w(6, 8 as u32);
   for k from 0 to 8 { let _ = rt_vc_w(7 + (k as i64), mmio_read_u32((s as i64) + (k as i64) * 4)); }
   let _ = rt_vc_w(15, 0 as u32);
-  return rt_vc_prop_call();
+  return rt_vc_prop_call_locked();
 }
 
 // Clock readback (the firmware owns every clock). Slot -> id: ARM 3,

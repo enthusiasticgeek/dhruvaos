@@ -16,7 +16,7 @@ FULL = "FULL"
 
 NET = ["qemu_mdns_test", "qemu_sshd_test", "qemu_tcpsink_test", "qemu_net_icmp_test", "qemu_netfuzz_test", "qemu_ipv6_test",
        "qemu_router_test", "qemu_protodemo_test", "qemu_kernel_upload_net_test", "qemu_time_test"]
-TLS = ["qemu_mqtt_test", "qemu_mqtt_qos_test", "qemu_clientfuzz_test", "qemu_tlsc_deep_fuzz_test"]
+TLS = ["qemu_mqtt_test", "qemu_mqtt_ha_test", "qemu_mqtt_qos_test", "qemu_clientfuzz_test", "qemu_tlsc_deep_fuzz_test"]
 SSH = ["qemu_sshd_test", "qemu_console_login_test", "qemu_kernel_update_ssh_test", "qemu_heap_soak_test"]
 FS = ["phase4_milestone", "qemu_dharafs_compact_crash_test", "qemu_dharafs_index_eviction_test",
       "qemu_dharafs_sustained_write_test", "qemu_dharafs_tier1_test", "qemu_dharafs_gc_test",
@@ -48,10 +48,11 @@ RULES = [
     ("kernel/net/dns", NET), ("kernel/net/ntp", ["qemu_time_test", "qemu_ipv6_test"]),
     ("kernel/net/tls", NET + TLS), ("kernel/net/pki", NET + TLS), ("kernel/net/mqtt", NET + TLS),
     ("kernel/net/ssh", NET + SSH), ("kernel/net/scp", NET + SSH),
-    ("kernel/net/", NET + ["qemu_mqtt_test", "qemu_clientfuzz_test"]),
+    ("kernel/net/", NET + ["qemu_mqtt_test", "qemu_mqtt_ha_test", "qemu_clientfuzz_test"]),
     ("kernel/drivers/net/", NET), ("kernel/drivers/usb/", NET + BT + ["qemu_ui_hid_test"]),
     ("kernel/wifi/", ["qemu_router_test", "qemu_sshd_test"]),
     ("kernel/crypto/", ["qemu_media_crypto_test", "qemu_devkey_test"] + SSH + TLS),
+    ("kernel/services/mqtt_ha", NET + TLS),
     ("kernel/bt/", BT), ("kernel/services/audio", BT + ["qemu_audio_test"]), ("kernel/drivers/audio", ["qemu_audio_test"]),
     # storage
     ("kernel/fs/", FS), ("kernel/drivers/sd/", FS + ["qemu_stage0_fallback_test"]), ("kernel/core/dharafs_buf", FS),

@@ -8,7 +8,8 @@ prints one line per test plus the failing checks.
 
 Every test uses its own temp directory and its own fixed host ports
 (sshd 22222/22224, heap soak 22223, tcpsink 5555, kernelupload 4433, stage0
-OTA 4434, NTP 12301/12302/12311), so they can run side by side. A new test
+OTA 4434, NTP 12301/12302/12311, MQTT 11893/18893 clientfuzz, 11897 Home
+Assistant), so they can run side by side. A new test
 with a fixed host port must not reuse one of these.
 
 Usage:
@@ -77,6 +78,7 @@ TESTS = [
     ("qemu_protodemo_test", [], 0.6),      # 2026-12-21: `protodemo` -- the custom TCP protocol template the tutorial walks through
     ("qemu_busdemo_test", [], 0.6),        # 2026-12-21: SPI / I2C by bit-banging (`busdemo`, float/low), the tutorial's shell + vani forms
     ("qemu_kernel_update_ssh_test", [], 8.0),   # 2026-12-22: update with no serial: SSH-started upload, window, trial boot confirm + revert
+    ("qemu_mqtt_ha_test", [], 2.0),        # 2026-12-24: Home Assistant discovery from a background task (own stream context) beside sshd; IPv4+IPv6, login, retained, offline will
     ("qemu_mqtt_test", [], 2.0),           # 2026-12-22: MQTT to a real broker (Mosquitto on the PC): plain, TLS 1.3, mTLS; SKIP without mosquitto
     ("qemu_clientfuzz_test", [], 3.0),     # 2026-12-22: hostile MQTT broker + TLS server answer the board's `mqtt` client; no fault
     ("qemu_tlsc_deep_fuzz_test", [], 4.0), # 2026-12-23: TLS client vs a server holding a TRUSTED cert: post-signature stages fuzzed, each refused at its stage
@@ -153,7 +155,7 @@ EXPECTS_FAULTS = {"qemu_protect_test", "qemu_pagetables_test", "qemu_security_te
 def run_one(name, extra, elf, logdir, timeout_s):
     timeout_s = max(timeout_s, LONG_TIMEOUT.get(name, 0) * 60)
     if name in ("qemu_stage0_fallback_test", "qemu_kernel_update_ssh_test"):
-        argv = ["build/stage0.elf", "build/dhruva_real_hw.img"]
+        argv = ["build/stage0.elf", os.path.join(logdir, "dhruva_real_hw.img")]
     else:
         argv = [elf] + extra
     log = os.path.join(logdir, name + ".log")
@@ -242,10 +244,14 @@ def main():
         return 2
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, _stop_all)
-    logdir = a.logs or tempfile.mkdtemp(prefix="qemu_suite_")
+    logdir = os.path.abspath(a.logs or tempfile.mkdtemp(prefix="qemu_suite_"))
     os.makedirs(logdir, exist_ok=True)
-    # the stage0 fallback test boots the raw kernel image: keep it current
-    subprocess.run(["arm-none-eabi-objcopy", "-O", "binary", a.elf, "build/dhruva_real_hw.img"], cwd=ROOT, check=True)
+    # the stage0 fallback and SSH update tests boot the raw image of the ELF
+    # under test. 2026-12-24: made in the log directory -- it used to
+    # overwrite build/dhruva_real_hw.img, the image the board deploy sends,
+    # so `--elf <another build>` silently swapped the deploy image.
+    subprocess.run(["arm-none-eabi-objcopy", "-O", "binary", a.elf, os.path.join(logdir, "dhruva_real_hw.img")],
+                   cwd=ROOT, check=True)
     print(f"{len(sel)} tests, {a.jobs} at a time, logs in {logdir}", flush=True)
     t0 = time.time()
     results = []
