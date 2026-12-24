@@ -61,6 +61,46 @@ carries a `#[wcet(cycles = ...)]` bound and stack bounds
 (`#[bounded_stack(bytes = ...)]`); the build fails if new code breaks them.
 Work that does not fit goes into a task.
 
+The bound covers everything the handler can reach, assembly included. The
+compiler costs vani code, and `tools/asm_wcet.py` costs each assembly
+primitive from its instructions (the longest path to its return) and
+writes the result next to its declaration:
+
+```text
+// asm_wcet: 13 cycles, longest path of the assembly (tools/asm_wcet.py)
+#[wcet(cycles=13)]
+extern "C" fn cpu_mask_if() -> u32;
+```
+
+The build re-checks every such line; an assembly primitive without a cost
+makes any bound that calls it fail as UNBOUNDED, naming the primitive.
+
+### Reporting from an interrupt handler
+
+An interrupt handler must not format text: printing "stack canary
+breached, mask 00000020 at tick 6591" byte by byte costs far more than the
+check that found it. Handlers post a **note** instead -- a code and three
+numbers, a handful of stores (`kernel/core/irqnote.vani`). Posting wakes
+the maintenance task, which formats the note, prints it and, for a
+canary breach, keeps it in the kernel log.
+
+`fault canary` shows the whole path: it clears the shell task's own canary
+word for 100 ms, the timer tick notices on its next check, and the note
+comes out of the maintenance task:
+
+```text
+dhruva> fault canary
+CANARY 00000020 00006591
+fault canary: noted by the tick, restored -- OK
+dhruva> cat /logs/kernlog-0001.log
+...
+PT27.914709S [CRITICAL] stack canary breached, task mask=0x00000020
+```
+
+(`00000020` is the mask of breached tasks -- bit 5, the shell -- and
+`00006591` the tick.) A canary stays breached until reboot, so the tick
+notes it once per new set of breached tasks, not 1000 times a second.
+
 ## A regression gate on the board
 
 QEMU is not cycle-accurate, so latency limits are checked on the real board:

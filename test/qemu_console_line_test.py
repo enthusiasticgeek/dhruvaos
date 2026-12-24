@@ -61,6 +61,12 @@ def main():
         # a short command right after: output and the next reply stay intact
         out = cmd("pagetables", b"pagetables: on", 10) + cmd("", b"zz", 1)
         check("pagetables: on" in out, "console still answers normally", out)
+        # 2026-12-23: a report from the tick is a note (core/irqnote.vani),
+        # printed by task_e -- once per new breach, not every tick
+        out = cmd("fault canary", b"fault canary:", 10) + cmd("", b"zz", 1)
+        check("noted by the tick, restored -- OK" in out, "fault canary: the tick noted the breach", out)
+        check(len(re.findall(r"^CANARY [0-9A-F]{8} [0-9A-F]{8}$", out.replace("\r", ""), re.M)) == 1,
+              "task_e printed one CANARY line for the breach", out)
         # kernel-log lines are queued in RAM and persisted by a holder of the
         # DharaFS lock (services/kernlog.vani): QEMU has no USB device, so
         # boot logs "USB dwc2_init status" -- it must reach the card

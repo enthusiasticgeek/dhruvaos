@@ -251,6 +251,7 @@ purpose.
 | `rxdiag` | UART receive diagnosis after a stalled `kernelupload stream`: time since the last received byte, overrun count. |
 | `fault alloc\|write\|irqburst\|netdrop\|stuck\|stuckceiling\|stuckmutex <n>` | Inject a fault. `alloc` halts the system on purpose. |
 | `fault contain [on\|off]` / `fault spawn <n>` / `fault conline <1-16>` | Fault containment and console stress tests. |
+| `fault canary` | Clear the shell task's own stack canary for 100 ms, then restore it: the timer tick must note the breach and the maintenance task print `CANARY <mask> <tick>` and log it (core/irqnote.vani). Harmless. |
 | `sdcheck <block> [reads]` | Repeated reads of one SD block (root). |
 | `sdclock <hz>` | SD clock (100 kHz-50 MHz; default 25 MHz). |
 | `sdmb on\|off\|status\|test [batch]` | SD multi-block transfers: mode and a write/read-back test. |

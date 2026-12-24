@@ -788,7 +788,10 @@ fn timer_c1_program(target: u32) -> i64 {
 // 2026-12-01: 130000 -> 136836: honest estimate: scheduler state accessors are vani now (core/state/sched_state.vani, inline, bounds-checked) instead of flat-10-cycle asm stubs (scheduler port phase 1)
 // 2026-12-23: 136836 -> 271888: assembly primitives now carry their real cost (tools/asm_wcet.py; an extern used to cost 0 cycles + the call)
 // 2026-12-23: 271888 -> 272517: assembly primitives now carry their real cost (tools/asm_wcet.py; an extern used to cost 0 cycles + the call)
-#[wcet(cycles = 272517)]
+// 2026-12-23: 272517 -> 73833: interrupt-handler prints moved out (core/irqnote.vani, uart_putc_irq); vanic charges a guard clause's `return` path once instead of adding every branch
+// 2026-12-23: 73833 -> 68479: callees' budgets lowered (usb_hq_service, irq_note)
+// 2026-12-23: 68479 -> 72408: irq_note wakes the draining task (task_e sleeps up to 10 s when idle)
+#[wcet(cycles = 72408)]
 fn timer_tick_dispatch() -> i64 {
   // Real measured full timer-FIQ-dispatch cost -- see irq_tick_worst_
   // us's own header comment in context_switch.S. Task #243's own
@@ -946,56 +949,7 @@ fn timer_tick_dispatch() -> i64 {
         if kernelupload_watchdog_stall_reported_get() == (0 as u32) {
           let _ = kernelupload_watchdog_stall_reported_set(1 as u32);
           let wd_cur_task: u32 = current_task_get();
-          let _ = uart_putc_nonblocking(10);
-          let _ = uart_putc_nonblocking(70);  // F
-          let _ = uart_putc_nonblocking(73);  // I
-          let _ = uart_putc_nonblocking(81);  // Q
-          let _ = uart_putc_nonblocking(87);  // W
-          let _ = uart_putc_nonblocking(68);  // D
-          let _ = uart_putc_nonblocking(32);  // ' '
-          let _ = uart_putc_nonblocking(83);  // S
-          let _ = uart_putc_nonblocking(84);  // T
-          let _ = uart_putc_nonblocking(65);  // A
-          let _ = uart_putc_nonblocking(76);  // L
-          let _ = uart_putc_nonblocking(76);  // L
-          let _ = uart_putc_nonblocking(32);  // ' '
-          let _ = uart_putc_nonblocking(116); // t
-          let _ = uart_putc_nonblocking(111); // o
-          let _ = uart_putc_nonblocking(116); // t
-          let _ = uart_putc_nonblocking(97);  // a
-          let _ = uart_putc_nonblocking(108); // l
-          let _ = uart_putc_nonblocking(61);  // =
-          let _ = uart_put_hex32_irq(wd_total_len);
-          let _ = uart_putc_nonblocking(32);  // ' '
-          let _ = uart_putc_nonblocking(116); // t
-          let _ = uart_putc_nonblocking(97);  // a
-          let _ = uart_putc_nonblocking(115); // s
-          let _ = uart_putc_nonblocking(107); // k
-          let _ = uart_putc_nonblocking(61);  // =
-          let _ = uart_put_hex32_irq(wd_cur_task);
-          let _ = uart_putc_nonblocking(32);  // ' '
-          let _ = uart_putc_nonblocking(99);  // c
-          let _ = uart_putc_nonblocking(101); // e
-          let _ = uart_putc_nonblocking(105); // i
-          let _ = uart_putc_nonblocking(108); // l
-          let _ = uart_putc_nonblocking(61);  // =
-          let _ = uart_put_hex32_irq(ceiling_depth_table_get_at(wd_cur_task));
-          // TRIMMED (2026-11-07, sibling of the TEMPDIAG2 ring-overflow
-          // find this round): this print had grown back to ~140 bytes
-          // (9 full 32-bit hex fields alone are 72 bytes, more than the
-          // 64-byte TX ring, before any label text) despite the SAME
-          // function's own 2026-10-23 comment already once trimming it
-          // for this exact reason and declaring "keeping this print
-          // short is now the priority" -- ep/irq/rxgap/overr/ctx/tick
-          // were added back afterward and blew back through that
-          // budget. Cut back to the 3 fields that most directly answer
-          // "why is kernelupload stalled" (total/task/ceil: is the
-          // transfer stuck, which task was running, is it holding a
-          // lock) -- rather than re-trim-and-hope, since this
-          // diagnostic only ever gets ONE shot (one-shot latch) and
-          // needs to survive intact exactly when a real stall happens.
-          let _ = uart_putc_nonblocking(13);
-          let _ = uart_putc_nonblocking(10);
+          let _ = irq_note(IRQN_FIQWD_STALL, wd_total_len, wd_cur_task, ceiling_depth_table_get_at(wd_cur_task));   // 2026-12-23: printed by task_e (core/irqnote.vani)
         }
       }
     }
@@ -1021,7 +975,7 @@ fn timer_tick_dispatch() -> i64 {
   // own #[wcet(cycles=130000)] budget. Only the VISIBLE character is
   // gated here; the ring-drain pump above runs regardless (task #323).
   if boot_debug_enabled() == 1 {
-    let _ = uart_putc_nonblocking(46);
+    let _ = uart_putc_irq(46);
   }
 
   // Round 62 (fault injection): `fault irqburst <n>` -- see
@@ -1078,31 +1032,11 @@ fn timer_tick_dispatch() -> i64 {
   // construction.
   let _ = dacr_open_all();
   let canary_breach: u32 = stack_canary_check_all();
-  if canary_breach != (0 as u32) {
-    // Fixed, unrolled sequence of single-byte non-blocking putc
-    // calls -- not uart_puts (blocking `while`, unbounded under
-    // #[wcet(...)], see uart_put_hex32_irq's own comment above for
-    // why) -- printing "CANARY mask=<hex> tick=<hex>\n" one
-    // hardcoded byte at a time.
-    let _ = uart_putc_nonblocking(67); // C
-    let _ = uart_putc_nonblocking(65); // A
-    let _ = uart_putc_nonblocking(78); // N
-    let _ = uart_putc_nonblocking(65); // A
-    let _ = uart_putc_nonblocking(82); // R
-    let _ = uart_putc_nonblocking(89); // Y
-    let _ = uart_putc_nonblocking(32); // ' '
-    let _ = uart_put_hex32_irq(canary_breach);
-    let _ = uart_putc_nonblocking(32); // ' '
-    let _ = uart_put_hex32_irq(scheduler_get_tick_count());
-    let _ = uart_putc_nonblocking(13); // '\r' -- see uart_putc_nonblocking's
-                                        // own comment: raw LF alone
-                                        // staircases on a live terminal,
-                                        // hand-added here to match the
-                                        // shell-echo path's own explicit
-                                        // CR+LF pattern a few hundred
-                                        // lines above, not centralized.
-    let _ = uart_putc_nonblocking(10); // '\n'
-  }
+  // 2026-12-23: a note, printed by task_e as "CANARY <mask> <tick>" and
+  // kept in the kernel log, once per new set of breached tasks
+  // (core/irqnote.vani; called every tick so an intact set re-arms it).
+  // It was ~20 bytes formatted here on every tick.
+  let _ = irq_note_canary(canary_breach, scheduler_get_tick_count());
 
   // 2026-12-01: tickless idle -- push the next tick out while only idle runs
   let skip: u32 = tickless_idle_ticks();

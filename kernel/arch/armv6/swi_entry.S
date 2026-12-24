@@ -258,6 +258,8 @@ swi_entry_skip_usr_sp_capture:
     beq swi_do_stack_scan
     cmp r7, #16
     beq swi_do_task_spawn
+    cmp r7, #17
+    beq swi_do_uart_txq_put8       /* 2026-12-23: up to 8 console bytes in registers */
     b swi_return_to_usr        /* unknown syscall number -- no-op,
                                * fall straight through to the restore
                                * rather than doing anything undefined */
@@ -459,6 +461,10 @@ swi_do_uart_tx_ring:
 
 swi_do_uart_txq_puts:
     bl con_line_puts_swi           /* r0 = string, r1 = offset -> r0 = new offset (line-buffered) */
+    b swi_return_to_usr
+
+swi_do_uart_txq_put8:
+    bl con_line_put8_swi           /* r0/r1 = bytes 0-3/4-7 (low byte first), r2 = count (<= 8) -> r0 = bytes taken */
     b swi_return_to_usr
 
 /* Task #253 Phase 3 instrumentation round (2026-09-19): real,
@@ -998,6 +1004,19 @@ uart_txq_swi_puts:
     push {r4, r7}
     mov r4, lr
     mov r7, #12
+    swi #0
+    mov lr, r4
+    pop {r4, r7}
+    bx lr
+
+/* u32 uart_txq_swi_put8(u32 lo, u32 hi, u32 n): USR-mode console write of
+ * up to 8 bytes packed in registers -- no task memory is read
+ * (2026-12-23; con_line_put8_swi). Logic-free: r0-r2 pass through. */
+.global uart_txq_swi_put8
+uart_txq_swi_put8:
+    push {r4, r7}
+    mov r4, lr
+    mov r7, #17
     swi #0
     mov lr, r4
     pop {r4, r7}

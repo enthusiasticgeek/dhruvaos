@@ -4,8 +4,68 @@
 
 ```sh
 pc$ python3 test/run_qemu_suite.py --quick     # smoke tier, ~5 min
-pc$ python3 test/run_qemu_suite.py -j 3        # everything, ~20 min
+pc$ python3 test/run_qemu_suite.py --changed   # the tests that cover what you changed
+pc$ python3 test/run_qemu_suite.py -j 3        # everything, ~45 min: before every push
 ```
+
+### Only the tests that matter while you work
+
+`--changed` looks at the files that differ from a git reference (default
+`HEAD`, including uncommitted and new files) and runs the tests that cover
+them, plus the smoke tier. `--list` shows the choice without running it:
+
+```text
+pc$ python3 test/run_qemu_suite.py --changed --list     # after editing kernel/core/console.vani
+  kernel/core/console.vani: 6 tests
+--changed HEAD: 1 file(s) -> 12 tests
+    3.9 min  phase4_milestone
+    2.4 min  qemu_flight_recorder_test
+    1.4 min  qemu_console_login_test
+    1.4 min  qemu_security_test
+    1.3 min  qemu_tasks_test
+    1.0 min  qemu_sched_test
+    0.9 min  qemu_sshd_test
+    0.8 min  qemu_boot_count_test
+    0.8 min  qemu_shell_input_queue_test
+    0.6 min  qemu_protect_test
+    0.6 min  qemu_tcpsink_test
+    0.5 min  qemu_console_line_test
+12 tests, ~16 test-minutes, ~5 min at -j 3
+```
+
+(The 6 console tests, plus the smoke tier that any code change adds.)
+
+The table that maps files to tests is `test/suite_select.py`. It never
+trades coverage for speed silently:
+
+- a file under `kernel/arch/`, `kernel/board/`, `kernel/hal/`, the boot
+  sequence or the build tools selects the **whole** suite (everything runs
+  on that code);
+- a file no rule covers also selects the whole suite, and is named;
+- a changed test script runs itself and every test that imports it;
+- documentation alone runs nothing.
+
+Example: a change that touches the SWI entry runs everything:
+
+```text
+pc$ python3 test/run_qemu_suite.py --changed --list
+  docs/TODO.md: nothing
+  kernel/app/shell.vani: 8 tests
+  kernel/arch/armv6/kernel_asm.vani: whole-system code -> full suite
+--changed HEAD: 25 file(s) -> the full suite
+```
+
+A rebuilt compiler (vanic) is invisible to git here: run the full suite
+after one. And `--changed` is for the edit-build loop only -- the full
+suite runs before every push.
+
+### Longest first
+
+Each run records how long every passing test took in
+`test/qemu_suite_times.json`, and the next run starts the longest tests
+first, so a 15-minute fuzz test never starts last and runs alone. The full
+suite is about 130 test-minutes; at three at a time that is about 45
+minutes, close to the best the PC can do.
 
 Each test boots the kernel in QEMU with its own SD image and drives the
 shell: filesystem crash consistency, the network stack, SSH, TLS kernel

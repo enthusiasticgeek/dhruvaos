@@ -254,6 +254,56 @@ Follow-ups this exposed (real, not modelling artefacts):
    loop over their argument and stay unbounded (correctly); no budget
    reaches them today.
 
+Follow-ups 1 and 2 done (2026-12-23, same day):
+
+- **The estimator over-counted guard clauses** (vanic): `if c { ...;
+  return } rest` was charged cond + then + rest. It now tracks the paths
+  that fall through and the paths that returned separately. The shell's
+  RX echo, three guarded branches of which one runs per byte, went from
+  13,779 to 6,769 cycles per byte.
+- **Interrupt-only code queues bytes directly** (`uart_putc_irq`,
+  `uart_txq_push_irq`): `uart_putc_nonblocking` was charged its task-mode
+  SWI branch (2,100 cycles), which an interrupt handler never takes. The
+  echo is now 1,534 cycles per byte.
+- **Reports from the tick are notes** (core/irqnote.vani): the
+  upload-stall and stack-canary reports (~40 bytes and three hex numbers
+  formatted inside the tick) are a fixed four-word note. task_e prints
+  them on its next pass; a note wakes task_e (which sleeps up to 10 s when
+  the system is idle). The canary report is also kept
+  in the kernel log, once per new set of breached tasks instead of
+  every tick. A full ring drops the note and counts it.
+- **The task console path is bounded**: `uart_txq_kick_masked` (called
+  only once tasks exist, after the queue is interrupt-driven) no longer
+  reaches the polled drain. In polled mode it does one FIFO top-up. Each
+  line SWI (#12) does at most one line commit. A new SWI #17 sends up to
+  8 bytes packed in registers, so it reads no task memory.
+  `uart_puts_bounded` (a task) sends a string in at most two line SWIs,
+  and `uart_put_i64_bounded` sends a number in three 8-byte SWIs, from a
+  local array (the shared digit scratch could mix two tasks' digits). The
+  console SWIs are costed statically (push 14,993 = one possible
+  248-byte line commit; puts 76,899; put8 19,893). Nothing is costed by
+  measurement any more.
+
+| budget | before | after |
+|---|---|---|
+| irq_dispatch | 1,943,399 | 337,840 |
+| timer_tick_dispatch | 272,517 | 72,408 |
+| usb_rxq_irq | 22,759 | 11,744 |
+| usb_hq_service | 17,147 | 6,296 |
+| usb_hq_tick | 15,029 | 9,535 |
+| hrtimer_irq | 73,079 | 70,610 |
+| uart_puts_bounded | 224,140 | 188,726 |
+| uart_put_i64_bounded | 53,416 (measured SWI) | 66,324 (static) |
+| task_a_wake_body | 672,482 | 566,240 |
+| task_mutex_demo_high_wake_body | 1,542,966 | 1,356,055 |
+
+What is left in `irq_dispatch` (~0.5 ms at 700 MHz) is the UART RX
+loop: up to 128 bytes per interrupt, each one pushed into the line
+buffer and echoed. That is a real bound for a burst of one full line
+(QEMU delivers lines that way). On the board, the 16-byte FIFO at
+115200 baud gives about 17 bytes per interrupt. The measured worst
+tick is 43 us.
+
 ## Status
 
 | Step | State |

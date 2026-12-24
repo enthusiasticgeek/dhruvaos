@@ -59,15 +59,12 @@ INFEASIBLE = {
     "swi_from_privileged": "a SWI issued from a privileged mode after multitasking started (bug report, halts)",
     "resume_pc_sentinel_bad": "a task about to resume at a pc outside the kernel image (corruption report, SD crash record)",
 }
-# Declared by measurement, not by this tool's static path (the static
-# analysis cannot bound them yet -- see docs/HARD_REALTIME_PLAN.md
-# "console in polled mode"): {extern: (cycles, reason)}. 700 cycles/us.
-MEASURED = {
-    "uart_txq_swi_push": (2100, "interrupt-mode console: one byte into the TX queue; measured masked "
-                          "worst 0.33 us/byte (`latency show`: 32 us / 97 bytes), x3 margin + SWI round trip"),
-    "uart_txq_swi_puts": (60000, "interrupt-mode console, at most 256 bytes per call (uart_txq_puts_impl's "
-                          "bound): 256 x 0.33 us measured masked worst = 85 us = 59.1k cycles"),
-}
+# Declared by measurement, not by this tool's static path: {extern: (cycles,
+# reason)}. 700 cycles/us. Empty since 2026-12-23: the console SWIs
+# (uart_txq_swi_push/_puts) were here while the task console path could
+# reach the polled-mode drain; uart_txq_kick_masked is bounded now and both
+# are costed statically.
+MEASURED = {}
 ALU = {"mov", "mvn", "add", "adc", "sub", "sbc", "rsb", "rsc", "and", "orr", "eor", "bic", "cmp", "cmn", "tst", "teq",
        "lsl", "lsr", "asr", "ror", "clz", "uxtb", "uxth", "sxtb", "sxth", "rev", "nop", "adr", "uxtab", "uxtah", "rbit"}
 MUL = {"mul", "mla", "umull", "smull", "umlal", "smlal", "mls"}

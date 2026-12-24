@@ -14,9 +14,15 @@ with a fixed host port must not reuse one of these.
 Usage:
   python3 test/run_qemu_suite.py                 # full suite, 3 at a time
   python3 test/run_qemu_suite.py --quick         # smoke tier (~5 min) while iterating
+  python3 test/run_qemu_suite.py --changed       # tests covering files changed since HEAD (+ quick tier)
+  python3 test/run_qemu_suite.py --changed origin/master --list   # what would run, and why
   python3 test/run_qemu_suite.py -j 2 --logs DIR qemu_sshd_test qemu_time_test
-Exit status 0 only if every selected test passed. Run the full suite before
-a commit that changes the kernel; --quick is for the edit-build loop.
+Exit status 0 only if every selected test passed. Run the FULL suite before
+every push; --quick and --changed are for the edit-build loop
+(test/suite_select.py maps files to tests; an unmapped file runs everything).
+Tests start longest first, by the durations the last runs measured
+(test/qemu_suite_times.json, updated after each run; the table's own
+minutes are the fallback for a test with no measurement yet).
 """
 import argparse
 import concurrent.futures
@@ -25,7 +31,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+import json
 import time
+
+import suite_select
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -100,6 +109,25 @@ LONG_TIMEOUT = {"qemu_heap_soak_test": 40, "qemu_kernel_update_ssh_test": 30, "q
 
 
 RUNNING = set()   # process-group ids of tests in flight
+TIMES = os.path.join(ROOT, "test", "qemu_suite_times.json")
+
+
+def load_times():
+    try:
+        return json.load(open(TIMES))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_times(measured):
+    # passed tests only (a failure or timeout says nothing about the normal
+    # duration); kept per test, the newest measurement wins
+    t = load_times()
+    t.update({k: round(v, 2) for k, v in measured.items()})
+    with open(TIMES + ".tmp", "w") as f:
+        json.dump(dict(sorted(t.items())), f, indent=1)
+        f.write("\n")
+    os.replace(TIMES + ".tmp", TIMES)
 
 
 def _stop_all(signum, frame):
@@ -172,12 +200,31 @@ def main():
     ap.add_argument("tests", nargs="*", help="test names (default: all, or the --quick tier)")
     ap.add_argument("-j", "--jobs", type=int, default=3, help="tests at a time (default 3: leaves a core for the host side)")
     ap.add_argument("--quick", action="store_true", help="smoke tier only")
+    ap.add_argument("--changed", nargs="?", const="HEAD", default=None, metavar="REF",
+                    help="tests covering the files changed since REF (default HEAD, uncommitted + untracked included), plus the quick tier")
+    ap.add_argument("--list", action="store_true", help="print the selection (and with --changed, why) without running")
     ap.add_argument("--elf", default="build/dhruva.elf")
     ap.add_argument("--logs", default=None, help="directory for per-test logs (default: a new temp dir)")
     ap.add_argument("--timeout", type=int, default=1200, help="seconds per test (default 1200)")
     a = ap.parse_args()
 
     sel = [t for t in TESTS if (not a.tests or t[0] in a.tests or t[0] + ".py" in a.tests) and (not a.quick or t[0] in QUICK)]
+    if a.changed is not None:
+        files = suite_select.changed_files(a.changed)
+        pick, why = suite_select.tests_for(files, [t[0] for t in TESTS], QUICK, os.path.join(ROOT, "test"))
+        for f, r in why:
+            print(f"  {f}: {r}")
+        if pick is not None:
+            sel = [t for t in sel if t[0] in pick]
+        print(f"--changed {a.changed}: {len(files)} file(s) -> " + ("the full suite" if pick is None else f"{len(sel)} tests"))
+    times = load_times()
+    sel.sort(key=lambda t: -times.get(t[0], t[2]))   # longest first: no long test left running alone at the end
+    if a.list:
+        est = sum(times.get(n, m) for n, _, m in sel)
+        for n, _, m in sel:
+            print(f"  {times.get(n, m):5.1f} min  {n}")
+        print(f"{len(sel)} tests, ~{est:.0f} test-minutes, ~{est / a.jobs:.0f} min at -j {a.jobs}")
+        return 0
     unknown = set(x.removesuffix(".py") for x in a.tests) - set(t[0] for t in TESTS)
     if unknown:
         print("unknown test(s): " + ", ".join(sorted(unknown)))
@@ -191,15 +238,20 @@ def main():
     print(f"{len(sel)} tests, {a.jobs} at a time, logs in {logdir}", flush=True)
     t0 = time.time()
     results = []
+    measured = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=a.jobs) as ex:
         futs = [ex.submit(run_one, n, e, a.elf, logdir, a.timeout) for n, e, _ in sel]
         for fu in concurrent.futures.as_completed(futs):
             name, rc, took, fails, log = fu.result()
             results.append((name, rc))
+            if rc == 0:
+                measured[name] = took / 60
             print(f"{'PASS' if rc == 0 else 'FAIL'} {name} rc={rc} {took / 60:.1f} min", flush=True)
             for l in fails[:6]:
                 print("     " + l, flush=True)
     bad = [n for n, rc in results if rc != 0]
+    if measured:
+        save_times(measured)
     print(f"{len(results) - len(bad)}/{len(results)} passed in {(time.time() - t0) / 60:.1f} min" + (": FAILED " + " ".join(bad) if bad else ""))
     return 1 if bad else 0
 
