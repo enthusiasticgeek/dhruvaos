@@ -188,25 +188,18 @@ fn tcp_verify_checksum(src_ip: u32, dst_ip: u32, frame: mut ref i64, tcp_offset:
 // BUG (round 11 audit, 2026-08-27): same "derive from netif_get_mtu(),
 // don't hardcode a number that merely matches it today" fix as
 // ipv4_send's own comment explains in full.
-fn tcp_send_segment(my_mac: mut ref i64, dst_mac: mut ref i64, src_ip: u32, dst_ip: u32, src_port: u32, dst_port: u32, seq: u32, ack: u32, flags: u32, window: u32, payload: mut ref i64, payload_len: i64) -> i64 {
+fn tcp_send_segment(my_mac: ref i64, dst_mac: ref i64, src_ip: u32, dst_ip: u32, src_port: u32, dst_port: u32, seq: u32, ack: u32, flags: u32, window: u32, payload: mut ref i64, payload_len: i64) -> i64 {
   let tcp_max_payload: i64 = netif_get_mtu() - 20 - 20; // minus IP header, minus TCP header (no options)
   if (payload_len < 0) || (payload_len > tcp_max_payload) {
     return 0 - 1;
   }
   if !netep_send_allowed(NETEP_PROTO_TCP, src_port) { return 0 - 1; }   // 2026-12-18: another task's port
   let frame: mut ref i64 = net_send_scratch_get();
-  let i: i64 = 0;
-  while i < 6 {
-    let db: u32 = buf_read_byte(dst_mac, i as u32);
-    let _ = buf_write_byte(frame, i as u32, db);
-    i = i + 1;
-  }
-  let j: i64 = 0;
-  while j < 6 {
-    let sb: u32 = buf_read_byte(my_mac, j as u32);
-    let _ = buf_write_byte(frame, (6 + j) as u32, sb);
-    j = j + 1;
-  }
+  // 2026-12-25: the MACs are read-only (`ref`): the same buffer may be
+  // passed for both (loopback tests passed my_mac twice, which the
+  // compiler flags as aliasing when either is `mut ref`)
+  let _ = buf_copy_from(frame, 0, dst_mac, 0, 6);
+  let _ = buf_copy_from(frame, 6, my_mac, 0, 6);
   let _ = buf_write_u16_be(frame, 12, 0x0800 as u32); // ethertype: IPv4
   let tcp_len: i64 = tcp_build_header(frame, 34, src_port, dst_port, seq, ack, flags, window, payload, payload_len, src_ip, dst_ip);
   let total_len: i64 = 20 + tcp_len;
@@ -344,7 +337,7 @@ fn tcp_rtx_max_retries() -> u32 {
 // marks this as a bare-SYN retransmission (no payload buffer needed),
 // rtx_seq=initial_seq is what tcp_conn_check_retransmit resends if the
 // SYN-ACK never arrives.
-fn tcp_conn_active_open(conn_id: u32, my_mac: mut ref i64, dst_mac: mut ref i64, local_ip: u32, remote_ip: u32, local_port: u32, remote_port: u32, initial_seq: u32) -> i64 {
+fn tcp_conn_active_open(conn_id: u32, my_mac: ref i64, dst_mac: ref i64, local_ip: u32, remote_ip: u32, local_port: u32, remote_port: u32, initial_seq: u32) -> i64 {
   let _ = tcp_conn_set_local_ip(conn_id, local_ip);
   let _ = tcp_conn_set_remote_ip(conn_id, remote_ip);
   let _ = tcp_conn_set_local_port(conn_id, local_port);
@@ -409,7 +402,7 @@ fn tcp_conn_adv_window(conn_id: u32) -> u32 {
 
 // Send a pure ACK for everything received so far on conn_id (delayed-ACK
 // flush and window updates).
-fn tcp_conn_send_ack_now(conn_id: u32, my_mac: mut ref i64, dst_mac: mut ref i64) -> i64 {
+fn tcp_conn_send_ack_now(conn_id: u32, my_mac: ref i64, dst_mac: ref i64) -> i64 {
   let _ = tcp_ackpend_set(conn_id, 0 as u32);
   return tcp_send_segment(my_mac, dst_mac, tcp_conn_get_local_ip(conn_id), tcp_conn_get_remote_ip(conn_id), tcp_conn_get_local_port(conn_id), tcp_conn_get_remote_port(conn_id), tcp_conn_get_local_seq(conn_id), tcp_conn_get_remote_seq(conn_id), tcp_flag_ack(), tcp_conn_adv_window(conn_id), tcp_empty_payload_scratch_get(), 0);
 }
@@ -425,7 +418,7 @@ fn tcp_random_isn() -> u32 {
   return buf_read_u32_le(r, 0);
 }
 
-fn tcp_conn_handle_segment(conn_id: u32, frame: mut ref i64, recv_len: i64, my_mac: mut ref i64, dst_mac: mut ref i64, out_payload: mut ref i64, max_payload_len: i64) -> i64 {
+fn tcp_conn_handle_segment(conn_id: u32, frame: mut ref i64, recv_len: i64, my_mac: ref i64, dst_mac: ref i64, out_payload: mut ref i64, max_payload_len: i64) -> i64 {
   // BUG (round 8 audit, 2026-08-27): this function -- the live TCP
   // receive path -- never checked an incoming segment's checksum
   // against anything, despite tcp_checksum/tcp_verify_checksum both
@@ -746,7 +739,7 @@ fn tcp_conn_handle_segment(conn_id: u32, frame: mut ref i64, recv_len: i64, my_m
 // send is refused until a later incoming segment reopens it -- a
 // real, honest scope boundary (see this file's own TCP section header
 // comment), not silently ignored.
-fn tcp_conn_send_data(conn_id: u32, my_mac: mut ref i64, dst_mac: mut ref i64, payload: mut ref i64, payload_len: i64) -> i64 {
+fn tcp_conn_send_data(conn_id: u32, my_mac: ref i64, dst_mac: ref i64, payload: mut ref i64, payload_len: i64) -> i64 {
   if (payload_len < 0) || (payload_len > (64 as i64)) {
     return 0 - 1;
   }
@@ -777,7 +770,7 @@ fn tcp_conn_send_data(conn_id: u32, my_mac: mut ref i64, dst_mac: mut ref i64, p
 // peer's own FIN+ACK (or separate FIN) back into
 // tcp_conn_handle_segment and it in turn produces the final ACK this
 // side is waiting for.
-fn tcp_conn_close(conn_id: u32, my_mac: mut ref i64, dst_mac: mut ref i64) -> i64 {
+fn tcp_conn_close(conn_id: u32, my_mac: ref i64, dst_mac: ref i64) -> i64 {
   let empty_payload: mut ref i64 = tcp_empty_payload_scratch_get();
   let status: i64 = tcp_send_segment(my_mac, dst_mac, tcp_conn_get_local_ip(conn_id), tcp_conn_get_remote_ip(conn_id), tcp_conn_get_local_port(conn_id), tcp_conn_get_remote_port(conn_id), tcp_conn_get_local_seq(conn_id), tcp_conn_get_remote_seq(conn_id), tcp_flag_fin() | tcp_flag_ack(), TCP_RCV_WINDOW as u32, empty_payload, 0);
   let _ = tcp_conn_set_local_seq(conn_id, wrapping_add(tcp_conn_get_local_seq(conn_id), 1 as u32)); // FIN consumes one
@@ -801,7 +794,7 @@ fn tcp_conn_close(conn_id: u32, my_mac: mut ref i64, dst_mac: mut ref i64) -> i6
 // tcpecho's own shell command) will simply time out waiting for data
 // that never arrives, exactly the honest observable outcome for a
 // send that truly never got through.
-fn tcp_conn_check_retransmit(conn_id: u32, my_mac: mut ref i64, dst_mac: mut ref i64) -> i64 {
+fn tcp_conn_check_retransmit(conn_id: u32, my_mac: ref i64, dst_mac: ref i64) -> i64 {
   let deadline: u32 = tcp_conn_get_rtx_deadline(conn_id);
   if deadline == (0 as u32) {
     return 0;
@@ -911,7 +904,7 @@ fn tcp_port_in_use(port: u32) -> bool {
   }
   return false;
 }
-fn tcp_send_rst_for_unmatched(frame: mut ref i64, frame_len: i64, my_mac: mut ref i64) -> i64 {
+fn tcp_send_rst_for_unmatched(frame: mut ref i64, frame_len: i64, my_mac: ref i64) -> i64 {
   let seg_flags: u32 = tcp_get_flags(frame, 34);
   if (seg_flags & tcp_flag_rst()) != (0 as u32) {
     return 0; // never reset a reset
@@ -957,7 +950,7 @@ fn tcp_send_rst_for_unmatched(frame: mut ref i64, frame_len: i64, my_mac: mut re
   return tcp_send_segment(my_mac, peer_mac, my_ip, peer_ip, seg_dst_port, seg_src_port, rst_seq, rst_ack, rst_flags, 0 as u32, empty_payload, 0);
 }
 
-fn tcp_conn_poll(my_mac: mut ref i64, out_payload: mut ref i64, max_payload_len: i64) -> i64 {
+fn tcp_conn_poll(my_mac: ref i64, out_payload: mut ref i64, max_payload_len: i64) -> i64 {
   // 2026-10-23 (real-HW kernelupload-stream stall investigation, user
   // request "audit other functions codebase likely affected"): this
   // whole function -- the shared poll loop behind every live TCP-
