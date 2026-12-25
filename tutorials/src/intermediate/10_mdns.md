@@ -32,6 +32,14 @@ dhruva> hostname greenhouse
 `mdns off` stops answering and tells the network the name is gone. The
 choice is kept across reboots. `mdns on` starts again.
 
+Under QEMU mDNS starts **off** until you type `mdns on`. QEMU's user
+networking (`-netdev user`) sends the guest's multicast out of your PC's
+own network, so a QEMU guest would announce `dhruvaos.local` =
+`10.0.2.15` to every device at home. On 2026-12-24 test guests did that,
+and the real board renamed itself to `dhruvaos-2.local`, then
+`dhruvaos-3.local`. If you turn it on under QEMU, give the guest its own
+name first (`hostname qemu-test`).
+
 ## From your PC
 
 Linux (Avahi), macOS and Windows 10+ resolve `.local` names out of the box.

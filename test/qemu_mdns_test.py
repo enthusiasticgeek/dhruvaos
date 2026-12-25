@@ -8,7 +8,7 @@ local UDP. The script is then a second host on the same segment: it sees
 every frame the board sends and injects its own -- over IPv4 and IPv6.
 
 Checked: IGMPv3 / MLDv2 reports for the mDNS groups when joining; probing
-and announcing `dhruvaos.local`; answers to A, AAAA, PTR (DNS-SD) and SRV
+and announcing `qemu-mdns.local`; answers to A, AAAA, PTR (DNS-SD) and SRV
 questions over both families, with additional records; a one-shot (legacy)
 query answered by unicast with its ID; IGMPv3, IGMPv2 and MLDv2 queries
 answered with the right report version; a conflicting answer renames the
@@ -282,13 +282,20 @@ def main():
         # it is on); without it frames wait for task_e's next pass
         out = g.cmd("sshd start", "sessions this boot", 20)
         check("running" in out, "sshd running (the background reader of the wired NIC)", out)
+        # 2026-12-24: under QEMU mDNS is off until `mdns on` -- slirp sends
+        # guest multicast out of the PC's network, and test guests took the
+        # real board's name on the home LAN. This guest also uses its own
+        # name, so even its announcements cannot clash with a board.
+        out = g.cmd("mdns", "mdns:", 8)
+        check("mdns: off" in out, "QEMU: mDNS off by default (nothing announced on the PC's network)", out)
+        out = g.cmd("hostname qemu-mdns", "\n", 8) + g.cmd("mdns on", "mdns:", 8)
         out = ""
         for _ in range(30):
             out = g.cmd("mdns", "mdns:", 8)
             if "answering" in out:
                 break
             time.sleep(1)
-        check("dhruvaos.local -- answering" in out, "mdns: dhruvaos.local answering (probed, announced)", out)
+        check("qemu-mdns.local -- answering" in out, "mdns: qemu-mdns.local answering (probed, announced)", out)
         ip_out = g.cmd("ifconfig", "BOUND", 8)
         m = re.search(r"(10\.0\.2\.\d+)", ip_out)
         board_ip = m.group(1) if m else "10.0.2.15"
@@ -302,26 +309,26 @@ def main():
         check(m6 is not None and m6[2] == 1, "MLDv2 report for ff02::fb (Hop-by-Hop Router Alert, hop limit 1)", m6)
         check(m6 is not None and any(gr.startswith("ff0200000000000000000001ff") for _, gr in m6[1]),
               "MLDv2 report also lists a solicited-node group (neighbor discovery behind snooping switches)", m6)
-        is_probe = lambda r: r and r[2]["flags"] == 0 and any(qn == "dhruvaos.local" for qn, _, _ in r[2]["qs"])
+        is_probe = lambda r: r and r[2]["flags"] == 0 and any(qn == "qemu-mdns.local" for qn, _, _ in r[2]["qs"])
         probes = [r for r in map(mdns4, frames) if is_probe(r)]
         probes6 = [r for r in map(mdns6, frames) if is_probe(r)]
         # probing starts once either family can send; each probe goes out on every family ready then
         check(max(len(probes), len(probes6)) >= 3 and all(r[3] == 255 for r in probes + probes6) and (probes6 or probes)[0][2]["qs"][0][2] & 0x8000,
-              f"3 probes for dhruvaos.local (IPv4 {len(probes)}, IPv6 {len(probes6)}; the first with the unicast-response bit, TTL/hop limit 255)", (probes + probes6)[:1])
+              f"3 probes for qemu-mdns.local (IPv4 {len(probes)}, IPv6 {len(probes6)}; the first with the unicast-response bit, TTL/hop limit 255)", (probes + probes6)[:1])
         check(probes and any(rr[2] == 1 for rr in probes[-1][2]["rrs"] if rr[0] == "ns"), "probes carry our records in the authority section (for the tie-break)", probes[-1:])
         ann = [r for r in map(mdns4, frames) if r and r[2]["flags"] & 0x8000 and r[0] == "224.0.0.251"]
-        a_rec = [rr for r in ann for rr in r[2]["rrs"] if rr[2] == 1 and rr[1] == "dhruvaos.local"]
+        a_rec = [rr for r in ann for rr in r[2]["rrs"] if rr[2] == 1 and rr[1] == "qemu-mdns.local"]
         check(len(ann) >= 2 and a_rec and socket.inet_ntoa(a_rec[0][5]) == board_ip and a_rec[0][3] == 0x8001,
-              f"announced: A dhruvaos.local = {board_ip} (cache-flush), at least twice", ann[:1])
+              f"announced: A qemu-mdns.local = {board_ip} (cache-flush), at least twice", ann[:1])
         ann6 = [r for r in map(mdns6, frames) if r and r[2]["flags"] & 0x8000]
         check(len(ann6) >= 1, "announced over IPv6 too (to ff02::fb)", len(ann6))
 
         # a query from this host over IPv4: A, with AAAA as additional records
         mk = seg.mark()
-        msg = dns_query([("dhruvaos.local", 1, 1)])
+        msg = dns_query([("qemu-mdns.local", 1, 1)])
         seg.send(eth(mc_mac4("224.0.0.251"), 0x0800, ip4(HIP, "224.0.0.251", 17, udp4(HIP, "224.0.0.251", 5353, 5353, msg))))
         r = seg.wait(mk, lambda f: (lambda x: x if x and x[2]["flags"] & 0x8000 and any(rr[2] == 1 for rr in x[2]["rrs"] if rr[0] == "an") else None)(mdns4(f)), 5)
-        check(r is not None and r[0] == "224.0.0.251", "IPv4 query A dhruvaos.local: multicast answer", r)
+        check(r is not None and r[0] == "224.0.0.251", "IPv4 query A qemu-mdns.local: multicast answer", r)
         if r:
             ans = [rr for rr in r[2]["rrs"] if rr[0] == "an" and rr[2] == 1]
             addl6 = [rr for rr in r[2]["rrs"] if rr[0] == "ar" and rr[2] == 28]
@@ -329,11 +336,11 @@ def main():
             check(len(addl6) >= 1, "AAAA records as additional records", r[2]["rrs"])
         # over IPv6: AAAA
         mk = seg.mark()
-        msg = dns_query([("DhruvaOS.local", 28, 1)])         # case-insensitive
+        msg = dns_query([("QEMU-Mdns.local", 28, 1)])         # case-insensitive
         grp6 = bytes.fromhex("ff0200000000000000000000000000fb")
         seg.send(eth(bytes.fromhex("3333000000fb"), 0x86DD, ip6(HLL, grp6, 17, udp6(HLL, grp6, 5353, 5353, msg))))
         r = seg.wait(mk, lambda f: (lambda x: x if x and x[2]["flags"] & 0x8000 and any(rr[2] == 28 for rr in x[2]["rrs"] if rr[0] == "an") else None)(mdns6(f)), 5)
-        check(r is not None and r[0] == grp6, "IPv6 query AAAA DhruvaOS.local (any case): multicast answer to ff02::fb", r)
+        check(r is not None and r[0] == grp6, "IPv6 query AAAA QEMU-Mdns.local (any case): multicast answer to ff02::fb", r)
         if r:
             aaaa = [rr[5].hex() for rr in r[2]["rrs"] if rr[0] == "an" and rr[2] == 28]
             check(any(a.startswith("fe80") for a in aaaa) and any(a.startswith("fec0") for a in aaaa),
@@ -346,11 +353,11 @@ def main():
         r = seg.wait(mk, lambda f: (lambda x: x if x and any(rr[2] == 12 for rr in x[2]["rrs"]) else None)(mdns4(f)), 5)
         ptr = [rr for rr in (r[2]["rrs"] if r else []) if rr[2] == 12]
         srv = [rr for rr in (r[2]["rrs"] if r else []) if rr[2] == 33]
-        check(ptr and ptr[0][5] == "dhruvaos._ssh._tcp.local", "DNS-SD browse _ssh._tcp.local: PTR -> dhruvaos._ssh._tcp.local", r)
-        check(srv and srv[0][5][0][2] == 22 and srv[0][5][1] == "dhruvaos.local", "SRV (additional): port 22 on dhruvaos.local", srv)
+        check(ptr and ptr[0][5] == "qemu-mdns._ssh._tcp.local", "DNS-SD browse _ssh._tcp.local: PTR -> qemu-mdns._ssh._tcp.local", r)
+        check(srv and srv[0][5][0][2] == 22 and srv[0][5][1] == "qemu-mdns.local", "SRV (additional): port 22 on qemu-mdns.local", srv)
         # a one-shot query from port 40000: unicast to us, its ID, the question, TTL <= 10
         mk = seg.mark()
-        msg = dns_query([("dhruvaos.local", 1, 1)], qid=0xBEEF)
+        msg = dns_query([("qemu-mdns.local", 1, 1)], qid=0xBEEF)
         seg.send(eth(mc_mac4("224.0.0.251"), 0x0800, ip4(HIP, "224.0.0.251", 17, udp4(HIP, "224.0.0.251", 40000, 5353, msg))))
         r = seg.wait(mk, lambda f: (lambda x: x if x and x[1] == 40000 else None)(mdns4(f)), 5)
         check(r is not None and r[0] == HIP and r[2]["id"] == 0xBEEF and r[2]["qs"] and all(rr[4] <= 10 for rr in r[2]["rrs"]),
@@ -389,11 +396,11 @@ def main():
                 break
             time.sleep(1)
 
-        # a conflict: another host answers for dhruvaos.local with its own address
-        resp = struct.pack("!HHHHHH", 0, 0x8400, 0, 1, 0, 0) + dns_name("dhruvaos.local") + struct.pack("!HHIH", 1, 0x8001, 120, 4) + socket.inet_aton(HIP)
+        # a conflict: another host answers for qemu-mdns.local with its own address
+        resp = struct.pack("!HHHHHH", 0, 0x8400, 0, 1, 0, 0) + dns_name("qemu-mdns.local") + struct.pack("!HHIH", 1, 0x8001, 120, 4) + socket.inet_aton(HIP)
         mk = g.mark()
         seg.send(eth(mc_mac4("224.0.0.251"), 0x0800, ip4(HIP, "224.0.0.251", 17, udp4(HIP, "224.0.0.251", 5353, 5353, resp))))
-        check(g.wait(mk, "now dhruvaos-2.local", 10), "a conflicting answer renames the board: dhruvaos-2.local", g.since(mk))
+        check(g.wait(mk, "now qemu-mdns-2.local", 10), "a conflicting answer renames the board: qemu-mdns-2.local", g.since(mk))
         check(f"claimed by {HIP}: an A record with another address ({HIP})" in g.since(mk),
               "the conflict names its sender and the record", g.since(mk))
 
@@ -404,11 +411,11 @@ def main():
             if "answering" in g.cmd("mdns", "mdns:", 5):
                 break
             time.sleep(1)
-        own = struct.pack("!HHHHHH", 0, 0x8400, 0, 1, 0, 0) + dns_name("dhruvaos-2.local") + struct.pack("!HHIH", 1, 0x8001, 120, 4) + socket.inet_aton(board_ip)
+        own = struct.pack("!HHHHHH", 0, 0x8400, 0, 1, 0, 0) + dns_name("qemu-mdns-2.local") + struct.pack("!HHIH", 1, 0x8001, 120, 4) + socket.inet_aton(board_ip)
         mk = g.mark()
         seg.send(eth(mc_mac4("224.0.0.251"), 0x0800, ip4(board_ip, "224.0.0.251", 17, udp4(board_ip, "224.0.0.251", 5353, 5353, own))))
         time.sleep(3)
-        check("now dhruvaos-3.local" not in g.since(mk), "our own A record from our own address: no conflict, no rename", g.since(mk)[-300:])
+        check("now qemu-mdns-3.local" not in g.since(mk), "our own A record from our own address: no conflict, no rename", g.since(mk)[-300:])
 
         # 2026-12-24: RFC 826 merge -- a host that ARPs the board is cached
         nmac, nip = bytes.fromhex("020000000079"), "10.0.2.79"
