@@ -80,10 +80,9 @@ or listener, `fw`/`fw6` coverage, WCET budgets on receive paths.
    monitored centrally; today the logs live on the SD card and console only.
    Small; reuses the TLS client.
 10. [ ] **CBOR (RFC 8949)**, a generic kosh package (`vani-cbor`), same bounded design as JSON, deterministic encoding. Why: CoAP payloads, OSCORE/COSE, SenML and SUIT update manifests are CBOR.
-11. [ ] **CoAP** (RFC 7252), then OSCORE (RFC 8613) or DTLS for security;
-   multicast discovery (`/.well-known/core`) on item 1. Why: the standard
-   constrained-device protocol in Zephyr, RIOT and Contiki, request/response
-   next to MQTT's publish/subscribe. Medium.
+11. [x] **CoAP server** DONE 2026-12-25 (net/coap.vani): RFC 7252 over UDP 5683, its own task on a network endpoint (IPv4 and IPv6 through the translator); `/.well-known/core` (RFC 6690), `/sensors/temp`, `/sys/uptime`, `/sys/info`, read-only; CON piggybacked ACK / NON, an 8-entry duplicate cache (4.5), ping -> RST, malformed CON -> RST, 4.02 unknown critical option, 4.04, 4.05, 4.06 Accept, 5.05 proxy; multicast discovery on 224.0.1.187 (NON, Leisure 50-500 ms, no error answers to a group); `coap on|off`, kept across reboots. test/qemu_coap_test.py (28 checks, plus aiocoap when installed); verified on the real board with aiocoap over IPv4, IPv6 link-local and multicast. Open: OSCORE (RFC 8613, needs item 10 CBOR + COSE) or DTLS before any writable resource; Observe (RFC 7641); block-wise (RFC 7959); the IPv6 group ff02::fd.
+   Was: CoAP (RFC 7252), then OSCORE (RFC 8613) or DTLS for security;
+   multicast discovery (`/.well-known/core`) on item 1. Medium.
 12. [ ] **WPA3 (SAE) and management frame protection (802.11w).** SAE on the
    host with P-256 (vendor/p256); BIP-CMAC for protected management frames
    in software (the RTL8188CU does not). Why: new routers ship WPA3 or

@@ -33,6 +33,7 @@
 - [Home Assistant: the board appears by itself](intermediate/11_home_assistant.md)
 - [Remote syslog: the logs on your log server](intermediate/12_syslog.md)
 - [WireGuard: reach the board from anywhere](intermediate/13_wireguard.md)
+- [CoAP: the board's sensors over REST-on-UDP](intermediate/14_coap.md)
 - [When something goes wrong: diagnosis](intermediate/07_diagnosis.md)
 
 # Advanced

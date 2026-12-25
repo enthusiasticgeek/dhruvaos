@@ -1,0 +1,388 @@
+// kernel/net/coap.vani -- CoAP server (RFC 7252), 2026-12-25, docs/TODO.md
+// roadmap item 11
+//
+// The Constrained Application Protocol: REST over UDP (port 5683) for small
+// devices -- GET a resource, get its representation -- the request/response
+// counterpart of MQTT's publish/subscribe, spoken by Zephyr, RIOT, Contiki,
+// Home Assistant's CoAP integrations, libcoap and aiocoap clients.
+//
+// What the board serves (read-only):
+//   /.well-known/core   the resource list (CoRE Link Format, RFC 6690):
+//                       discovery, also on the All-CoAP-Nodes group
+//                       224.0.1.187
+//   /sensors/temp       the SoC temperature, degrees C (text)
+//   /sys/uptime         seconds since boot (text)
+//   /sys/info           the board's name and OS (text)
+// No resource can be changed: plain CoAP has no authentication, so a
+// writable resource (a GPIO pin, a setting) would be a remote control for
+// anyone on the network. Writes wait for OSCORE / DTLS.
+//
+// Messages (RFC 7252 section 3): a confirmable (CON) request gets its
+// response piggybacked in the ACK (same message ID and token); a
+// non-confirmable (NON) one a NON response (new message ID, same token);
+// an empty CON ("CoAP ping") a reset. A duplicate (same sender and message
+// ID within the recent ones) gets the very same response again, without
+// running the request twice (4.5). An unknown critical option (odd number)
+// answers 4.02, a proxy request 5.05, a method other than GET 4.05, an
+// Accept it cannot meet 4.06. A request to the multicast group gets an
+// answer only when it has something to say (no error responses, 8.1), as
+// NON, after a short random delay (8.2 Leisure).
+//
+// A task of its own (USR, priority 3) owns UDP 5683 as an endpoint and
+// sleeps until a datagram is queued for it, so IPv4 and IPv6 requests
+// (the IPv6 translator turns those into IPv4 from a stand-in address)
+// are handled the same way. `coap on|off|status`, kept across reboots.
+
+static CO: [u8; 96];
+const CO_ON: i64 = 0;
+const CO_TASK: i64 = 4;        // task started (+1)
+const CO_MID: i64 = 8;         // next message ID of our own (NON responses)
+const CO_NREQ: i64 = 12;
+const CO_NDUP: i64 = 16;       // duplicates answered from the cache
+const CO_NBAD: i64 = 20;       // malformed (reset or ignored)
+const CO_NRST: i64 = 24;       // resets sent (pings, malformed CON)
+const CO_NMC: i64 = 28;        // multicast requests
+const CO_TEMP: i64 = 32;       // cached SoC temperature (millidegrees + 1; 0 = none)
+const CO_TEMP_T: i64 = 36;     // when cached (s)
+const CO_INIT: i64 = 40;
+const CO_PORT: u32 = 5683;
+const CO_GROUP4: u32 = 0xE00001BB;   // 224.0.1.187, All CoAP Nodes
+static CO_RX: [u8; 1520];
+static CO_TX: [u8; 600];       // the response being built
+static CO_PATH: [u8; 80];      // the request's Uri-Path, joined with '/'
+static CO_MACS: [u8; 16];
+// duplicate cache: 8 recent requests -> their responses (RFC 7252 4.5)
+const CO_DUPS: i64 = 8;
+const CO_DUP_E: i64 = 336;     // +0 src ip, +4 src port, +8 message ID, +12 response length, +16 response (320)
+static CO_DUP: [u8; 2688];
+static CO_DUPW: [u8; 4];
+
+fn co_get(o: i64) -> u32 { return mmio_read_u32(CO + o); }
+fn co_set(o: i64, v: u32) -> i64 { return mmio_write_u32(CO + o, v); }
+fn co_inc(o: i64) -> i64 { return co_set(o, wrapping_add(co_get(o), 1 as u32)); }
+fn coap_enabled() -> bool { return co_get(CO_ON) == (1 as u32); }
+
+// ---- the response builder (on CO_TX) ----------------------------------------
+fn co_tx(o: i64) -> i64 { return ref_addr(addr_ref(CO_TX)) + o; }
+fn co_put8(o: i64, v: u32) -> i64 { let _ = mmio_write_u8(co_tx(o), (v & (255 as u32)) as u8); return o + 1; }
+fn co_put_str(o: i64, s: Str) -> i64 {
+  let n: i64 = str_len_bytes(s);
+  let k: i64 = 0;
+  while (k < n) && ((o + k) < 590) { let _ = mmio_write_u8(co_tx(o + k), str_byte_at(s, k) as u8); k = k + 1; }
+  return o + k;
+}
+fn co_put_dec(o: i64, v: i64) -> i64 {
+  let d: [u8; 20] = [0 as u8; 20];
+  let n: i64 = 0;
+  let x: i64 = if v < 0 { 0 - v } else { v };
+  let p: i64 = o;
+  if v < 0 { p = co_put8(p, 45 as u32); }
+  if x == 0 { d[0] = 48 as u8; n = 1; }
+  while (x > 0) && (n < 20) { d[n] = (48 + (x % 10)) as u8; x = x / 10; n = n + 1; }
+  let k: i64 = 0;
+  while k < n { p = co_put8(p, d[n - 1 - k] as u32); k = k + 1; }
+  return p;
+}
+// the header + token of a response to the request at `rq` (its token: TKL at rq[0] & 15)
+fn co_head(rq: i64, typ: u32, code: u32, mid: u32) -> i64 {
+  let tkl: i64 = (mmio_read_u8(rq) as i64) & 15;
+  let _ = co_put8(0, (0x40 as u32) | (typ << (4 as u32)) | (tkl as u32));
+  let _ = co_put8(1, code);
+  let _ = co_put8(2, mid >> (8 as u32));
+  let _ = co_put8(3, mid);
+  let k: i64 = 0;
+  while k < tkl { let _ = co_put8(4 + k, mmio_read_u8(rq + 4 + k) as u32); k = k + 1; }
+  return 4 + tkl;
+}
+// Content-Format (option 12) as the first option: delta 12, length 0 or 1
+fn co_cf(o: i64, cf: u32) -> i64 {
+  if cf == (0 as u32) { return co_put8(o, 0xC0 as u32); }
+  let p: i64 = co_put8(o, 0xC1 as u32);
+  return co_put8(p, cf);
+}
+
+// ---- the resources --------------------------------------------------------------
+fn co_path_is(n: i64, s: Str) -> bool {
+  let sn: i64 = str_len_bytes(s);
+  if n != sn { return false; }
+  let k: i64 = 0;
+  while k < n { if (mmio_read_u8(CO_PATH + k) as i64) != str_byte_at(s, k) { return false; } k = k + 1; }
+  return true;
+}
+// writes the payload after the options at `o`; returns the end, or -code
+// (an error the caller turns into an empty response with that code)
+fn co_resource(o: i64, pn: i64, accept: i64) -> i64 {
+  if co_path_is(pn, ".well-known/core") {
+    if (accept >= 0) && (accept != 40) { return 0 - (0x86 as i64); }   // 4.06 Not Acceptable
+    let p: i64 = co_put8(co_cf(o, 40 as u32), 0xFF as u32);
+    return co_put_str(p, "</sensors/temp>;rt=\"temperature-c\";if=\"sensor\";ct=0,</sys/uptime>;ct=0,</sys/info>;ct=0");
+  }
+  if co_path_is(pn, "sensors/temp") || co_path_is(pn, "sys/uptime") || co_path_is(pn, "sys/info") {
+    if (accept >= 0) && (accept != 0) { return 0 - (0x86 as i64); }
+    let p2: i64 = co_put8(co_cf(o, 0 as u32), 0xFF as u32);
+    if co_path_is(pn, "sys/uptime") { return co_put_dec(p2, (uptime_us64() / 1000000) as i64); }
+    if co_path_is(pn, "sys/info") {
+      let q: i64 = co_put_str(p2, "DhruvaOS on ");
+      let hn: i64 = net_hostname_copy(addr_ref(co_tx(0)), q);
+      return co_put_str(q + hn, " (Raspberry Pi 1 Model B)");
+    }
+    let t: u32 = co_get(CO_TEMP);
+    if t == (0 as u32) { return 0 - (0xA3 as i64); }                    // 5.03: no reading yet
+    let mc: i64 = (t as i64) - 1;
+    let q2: i64 = co_put_dec(p2, mc / 1000);
+    let q3: i64 = co_put8(q2, 46 as u32);
+    let frac: i64 = mc % 1000;
+    let q4: i64 = co_put8(q3, (48 + frac / 100) as u32);
+    let q5: i64 = co_put8(q4, (48 + (frac / 10) % 10) as u32);
+    return co_put8(q5, (48 + frac % 10) as u32);
+  }
+  return 0 - (0x84 as i64);                                              // 4.04 Not Found
+}
+
+// ---- one request -------------------------------------------------------------------
+// m[0..n): the CoAP message. Returns the response length in CO_TX, or 0 for
+// none (multicast with nothing to say, an ACK/RST from the client, garbage
+// in a NON). `mc`: it came to the multicast group.
+fn co_process(m: i64, n: i64, mc: bool) -> i64 {
+  if n < 4 { return 0; }
+  let b0: u32 = mmio_read_u8(m) as u32;
+  if (b0 >> (6 as u32)) != (1 as u32) { return 0; }                     // version 1 only (3: silently ignored)
+  let typ: u32 = (b0 >> (4 as u32)) & (3 as u32);
+  let tkl: i64 = (b0 & (15 as u32)) as i64;
+  let code: u32 = mmio_read_u8(m + 1) as u32;
+  let mid: u32 = ((mmio_read_u8(m + 2) as u32) << (8 as u32)) | (mmio_read_u8(m + 3) as u32);
+  if (typ == (2 as u32)) || (typ == (3 as u32)) { return 0; }           // ACK / RST from the client: nothing to answer
+  let con: bool = typ == (0 as u32);
+  // format errors (3, 4.2): a CON is rejected with a reset, a NON ignored
+  if (tkl > 8) || ((4 + tkl) > n) {
+    let _ = co_inc(CO_NBAD);
+    if con && !mc { let _ = co_inc(CO_NRST); let _ = co_put8(0, 0x70 as u32); let _ = co_put8(1, 0 as u32); let _ = co_put8(2, mid >> (8 as u32)); let _ = co_put8(3, mid); return 4; }
+    return 0;
+  }
+  if code == (0 as u32) {                                                // empty message
+    if con && (tkl == 0) && (n == 4) && !mc { let _ = co_inc(CO_NRST); let _ = co_put8(0, 0x70 as u32); let _ = co_put8(1, 0 as u32); let _ = co_put8(2, mid >> (8 as u32)); let _ = co_put8(3, mid); return 4; }   // CoAP ping -> RST
+    return 0;
+  }
+  if (code >> (5 as u32)) != (0 as u32) { return 0; }                    // a response, not a request
+  let _ = co_inc(CO_NREQ);
+  // options
+  let p: i64 = m + 4 + tkl;
+  let e: i64 = m + n;
+  let num: i64 = 0;
+  let pn: i64 = 0;
+  let accept: i64 = 0 - 1;
+  let bad_crit: bool = false;
+  let proxy: bool = false;
+  let malformed: bool = false;
+  while (p < e) && !malformed {
+    let ob: u32 = mmio_read_u8(p) as u32;
+    if ob == (0xFF as u32) { break; }                                    // payload marker
+    p = p + 1;
+    let d: i64 = (ob >> (4 as u32)) as i64;
+    let l: i64 = (ob & (15 as u32)) as i64;
+    if d == 13 { if p >= e { malformed = true; } else { d = 13 + (mmio_read_u8(p) as i64); p = p + 1; } }
+    else if d == 14 { if (p + 1) >= e { malformed = true; } else { d = 269 + (((mmio_read_u8(p) as i64) << 8) | (mmio_read_u8(p + 1) as i64)); p = p + 2; } }
+    else if d == 15 { malformed = true; }
+    if l == 13 { if p >= e { malformed = true; } else { l = 13 + (mmio_read_u8(p) as i64); p = p + 1; } }
+    else if l == 14 { if (p + 1) >= e { malformed = true; } else { l = 269 + (((mmio_read_u8(p) as i64) << 8) | (mmio_read_u8(p + 1) as i64)); p = p + 2; } }
+    else if l == 15 { malformed = true; }
+    if malformed || ((p + l) > e) { malformed = true; break; }
+    num = num + d;
+    if num == 11 {                                                       // Uri-Path: one segment
+      if (pn + l + 1) > 79 { bad_crit = true; }
+      else {
+        if pn > 0 { let _ = mmio_write_u8(CO_PATH + pn, 47 as u8); pn = pn + 1; }
+        let k: i64 = 0;
+        while k < l { let _ = mmio_write_u8(CO_PATH + pn + k, mmio_read_u8(p + k)); k = k + 1; }
+        pn = pn + l;
+      }
+    } else if num == 17 {                                                // Accept
+      accept = 0;
+      let k2: i64 = 0;
+      while k2 < l { accept = accept * 256 + (mmio_read_u8(p + k2) as i64); k2 = k2 + 1; }
+    } else if (num == 35) || (num == 39) {                               // Proxy-Uri / Proxy-Scheme
+      proxy = true;
+    } else if ((num & 1) == 1) && (num != 3) && (num != 7) && (num != 15) && (num != 23) && (num != 1) && (num != 5) && (num != 27) {
+      bad_crit = true;                                                   // an unknown critical option
+    }
+    p = p + l;
+  }
+  if malformed {
+    let _ = co_inc(CO_NBAD);
+    if con && !mc { let _ = co_inc(CO_NRST); let _ = co_put8(0, 0x70 as u32); let _ = co_put8(1, 0 as u32); let _ = co_put8(2, mid >> (8 as u32)); let _ = co_put8(3, mid); return 4; }
+    return 0;
+  }
+  // the response's type and message ID
+  let rtyp: u32 = if con { 2 as u32 } else { 1 as u32 };
+  let rmid: u32 = if con { mid } else { wrapping_add(co_get(CO_MID), 1 as u32) & (0xFFFF as u32) };
+  if !con { let _ = co_set(CO_MID, rmid); }
+  let o: i64 = co_head(m, rtyp, 0 as u32, rmid);
+  let rcode: u32 = 0x45 as u32;                                          // 2.05 Content
+  let end: i64 = o;
+  if bad_crit { rcode = 0x82 as u32; }                                    // 4.02 Bad Option
+  else if proxy { rcode = 0xA5 as u32; }                                  // 5.05 Proxying Not Supported
+  else if code != (1 as u32) { rcode = 0x85 as u32; }                     // 4.05 Method Not Allowed (GET only)
+  else {
+    let r: i64 = co_resource(o, pn, accept);
+    if r < 0 { rcode = (0 - r) as u32; } else { end = r; }
+  }
+  if mc && (rcode != (0x45 as u32)) { return 0; }                        // no error answers to a group (8.1)
+  let _ = co_put8(1, rcode);
+  return end;
+}
+
+// ---- the task -----------------------------------------------------------------------
+fn co_dup_find(ip: u32, port: u32, mid: u32) -> i64 {
+  let i: i64 = 0;
+  while i < CO_DUPS {
+    let e: i64 = CO_DUP + i * CO_DUP_E;
+    if (mmio_read_u32(e + 12) != (0 as u32)) && (mmio_read_u32(e) == ip) && (mmio_read_u32(e + 4) == port) && (mmio_read_u32(e + 8) == mid) { return e; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+fn co_dup_store(ip: u32, port: u32, mid: u32, len: i64) -> i64 {
+  if (len <= 0) || (len > 320) { return 0; }
+  let w: u32 = mmio_read_u32(CO_DUPW);
+  let _ = mmio_write_u32(CO_DUPW, wrapping_add(w, 1 as u32));
+  let e: i64 = CO_DUP + ((w % (CO_DUPS as u32)) as i64) * CO_DUP_E;
+  let _ = mmio_write_u32(e, ip);
+  let _ = mmio_write_u32(e + 4, port);
+  let _ = mmio_write_u32(e + 8, mid);
+  let k: i64 = 0;
+  while k < len { let _ = mmio_write_u8(e + 16 + k, mmio_read_u8(co_tx(k))); k = k + 1; }
+  return mmio_write_u32(e + 12, len as u32);
+}
+fn co_send(f: mut ref i64, len: i64) -> i64 {
+  // back to where the request came from: its MAC, address and port; from
+  // the address it was sent to (the translator's self address for IPv6)
+  let src: u32 = buf_read_u32_be(f, 26);
+  let dst: u32 = buf_read_u32_be(f, 30);
+  let ihl: i64 = ((buf_read_byte(f, 14 as u32) & (15 as u32)) as i64) * 4;
+  let sport: u32 = buf_read_u16_be(f, 14 + ihl);
+  let src_ip: u32 = if (dst == CO_GROUP4) || (dst == (0xFFFFFFFF as u32)) { dhcp_state_get_leased_ip() } else { dst };
+  let macs: mut ref i64 = addr_ref(CO_MACS);
+  let _ = netif_get_mac(macs);
+  let _ = buf_copy_bytes(addr_ref(CO_MACS + 8), 0 as u32, f, 6 as u32, 6 as u32);
+  let tk: bool = usb_hc_hold();
+  let r: i64 = udp_send(macs, addr_ref(CO_MACS + 8), src_ip, src, CO_PORT, sport, addr_ref(CO_TX), len);
+  let _ = usb_hc_release(tk);
+  return r;
+}
+fn co_handle(f: mut ref i64, n: i64) -> i64 {
+  if (n < 42) || (buf_read_u16_be(f, 12) != (0x0800 as u32)) || (buf_read_byte(f, 23 as u32) != (17 as u32)) { return 0; }
+  let ihl: i64 = ((buf_read_byte(f, 14 as u32) & (15 as u32)) as i64) * 4;
+  let u: i64 = 14 + ihl;
+  let ulen: i64 = buf_read_u16_be(f, u + 4) as i64;
+  if (ulen < 8) || ((u + ulen) > n) { let _ = co_inc(CO_NBAD); return 0; }
+  if !coap_enabled() { return 0; }
+  let dst: u32 = buf_read_u32_be(f, 30);
+  let mc: bool = dst == CO_GROUP4;
+  if mc { let _ = co_inc(CO_NMC); }
+  let src: u32 = buf_read_u32_be(f, 26);
+  let sport: u32 = buf_read_u16_be(f, u);
+  let m: i64 = ref_addr(f) + u + 8;
+  let mlen: i64 = ulen - 8;
+  // a duplicate: the same response again, the request not run twice
+  if (mlen >= 4) && !mc {
+    let mid: u32 = ((mmio_read_u8(m + 2) as u32) << (8 as u32)) | (mmio_read_u8(m + 3) as u32);
+    let de: i64 = co_dup_find(src, sport, mid);
+    if de >= 0 {
+      let dl: i64 = mmio_read_u32(de + 12) as i64;
+      let k: i64 = 0;
+      while k < dl { let _ = mmio_write_u8(co_tx(k), mmio_read_u8(de + 16 + k)); k = k + 1; }
+      let _ = co_inc(CO_NDUP);
+      return co_send(f, dl);
+    }
+  }
+  let rl: i64 = co_process(m, mlen, mc);
+  if rl <= 0 { return 0; }
+  if !mc && (mlen >= 4) {
+    let mid2: u32 = ((mmio_read_u8(m + 2) as u32) << (8 as u32)) | (mmio_read_u8(m + 3) as u32);
+    let _ = co_dup_store(src, sport, mid2, rl);
+  }
+  if mc { let _ = task_sleep_ms((50 + (tcp_random_isn() % (450 as u32))) as i64); }   // Leisure: answers from many nodes spread out
+  return co_send(f, rl);
+}
+fn task_coap() -> i64 {
+  let _ = netep_bind(NETEP_PROTO_UDP, CO_PORT);
+  let me: u32 = current_task_get();
+  let f: mut ref i64 = addr_ref(CO_RX);
+  while true {
+    let n: i64 = netep_pop_mine(me, f, 1514);
+    if n > 0 { let _ = co_handle(f, n); } else { let _ = netep_wait_ms(1000); }
+  }
+  return 0;
+}
+fn coap_start() -> i64 {
+  let _ = fw_udp_open(CO_PORT);
+  let tk: bool = usb_hc_hold();
+  let _ = mc4_join(CO_GROUP4);
+  let _ = usb_hc_release(tk);
+  if co_get(CO_TASK) != (0 as u32) { return 0; }
+  let t: u32 = task_spawn_usr(task_coap, 8192 as u32, 16384 as u32, 3 as u32);
+  if t != (0xFFFFFFFF as u32) { let _ = co_set(CO_TASK, wrapping_add(t, 1 as u32)); }
+  return 0;
+}
+
+// task_e's DharaFS section (DharaFS mutex held, no USB lock): the stored
+// setting once, then the temperature every 10 s while on (the firmware
+// mailbox is not touched from the receive path)
+fn coap_maintain() -> i64 {
+  if co_get(CO_INIT) == (0 as u32) {
+    if dharafs_recovery_active_get() != (0 as u32) { return 0; }
+    let _ = co_set(CO_INIT, 1 as u32);
+    let b: mut ref i64 = addr_ref(CO_TX);
+    if (critical_config_read("coap", b) == 1) && (buf_read_byte(b, 0 as u32) == (1 as u32)) {
+      let _ = co_set(CO_ON, 1 as u32);
+      let _ = co_set(CO_TEMP_T, 0 as u32);
+    }
+  }
+  if !coap_enabled() { return 0; }
+  if (co_get(CO_TASK) == (0 as u32)) && sched_started() { let _ = coap_start(); }
+  let now: u32 = (uptime_us64() / 1000000) as u32;
+  if (co_get(CO_TEMP) == (0 as u32)) || (wrapping_sub(now, co_get(CO_TEMP_T)) >= (10 as u32)) {
+    let t: i64 = soc_temp_millic();
+    if t >= 0 { let _ = co_set(CO_TEMP, (t + 1) as u32); }
+    let _ = co_set(CO_TEMP_T, now);
+  }
+  return 0;
+}
+
+// `coap [on | off | status]`
+fn coap_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  if cmd_end + 1 < line_len {
+    let a: i64 = cmd_end + 1;
+    let ae: i64 = shell_find_space(line_buf, a, line_len);
+    let b: mut ref i64 = addr_ref(CO_TX);
+    if shell_word_matches(line_buf, a, ae, "on") == 1 {
+      let _ = co_set(CO_ON, 1 as u32);
+      let _ = buf_write_byte(b, 0 as u32, 1 as u32);
+      let _ = critical_config_write("coap", b, 1, 0 as u32);
+      let _ = coap_start();
+    } else if shell_word_matches(line_buf, a, ae, "off") == 1 {
+      let _ = co_set(CO_ON, 0 as u32);
+      let _ = buf_write_byte(b, 0 as u32, 0 as u32);
+      let _ = critical_config_write("coap", b, 1, 0 as u32);
+      let _ = fw_udp_close(CO_PORT);
+      let tk: bool = usb_hc_hold();
+      let _ = mc4_leave(CO_GROUP4);
+      let _ = usb_hc_release(tk);
+    } else if shell_word_matches(line_buf, a, ae, "status") != 1 {
+      return uart_puts("usage: coap [on | off | status]\n");
+    }
+  }
+  let _ = uart_puts("coap: ");
+  if !coap_enabled() { return uart_puts("off (`coap on` to serve the board's resources on UDP 5683)\n"); }
+  let _ = uart_puts("serving on UDP 5683 (and the All-CoAP-Nodes group 224.0.1.187), read-only\n  requests ");
+  let _ = uart_put_i64(co_get(CO_NREQ) as i64);
+  let _ = uart_puts(", duplicates answered from the cache ");
+  let _ = uart_put_i64(co_get(CO_NDUP) as i64);
+  let _ = uart_puts(", multicast ");
+  let _ = uart_put_i64(co_get(CO_NMC) as i64);
+  let _ = uart_puts(", malformed ");
+  let _ = uart_put_i64(co_get(CO_NBAD) as i64);
+  let _ = uart_puts(", resets ");
+  let _ = uart_put_i64(co_get(CO_NRST) as i64);
+  return uart_puts("\n");
+}
