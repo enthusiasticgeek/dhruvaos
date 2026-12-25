@@ -62,6 +62,8 @@ fn dhcp_state_bound() -> u32 { return 3 as u32; }
 fn dhcp_state_renewing() -> u32 { return 4 as u32; }
 
 fn dhcp_state_rebinding() -> u32 { return 5 as u32; }
+// 2026-12-25: RFC 5227 -- the ACKed address is probed before use
+fn dhcp_state_checking() -> u32 { return 6 as u32; }
 
 fn dhcp_client_port() -> u32 { return 68 as u32; }
 
@@ -319,6 +321,7 @@ fn dhcp_client_start(my_mac: mut ref i64, xid: u32) -> i64 {
 // if a server genuinely never answers.
 fn dhcp_client_check_discover_retry(my_mac: mut ref i64) -> i64 {
   if wifi_ap_active() { return 0; }   // 2026-12-19: the access point's own address is static (wifi/ap_data.vani)
+  if dhcp_acd_service(my_mac) == 1 { return 1; }
   let client_state: u32 = dhcp_state_get_client_state();
   if (client_state != dhcp_state_selecting()) && (client_state != dhcp_state_requesting()) {
     return 0;
@@ -467,17 +470,22 @@ fn dhcp_client_handle_frame(my_mac: mut ref i64, frame: mut ref i64, frame_len: 
     if leased_ip == (0 as u32) {
       return 0;
     }
-    let _ = dhcp_state_set_leased_ip(leased_ip);
-    let _ = dhcp_state_set_client_state(dhcp_state_bound());
-    // 2026-12-19: the client itself reports a new lease (not renewals), so
-    // a bind is logged whichever task drove it -- the automatic re-join in
-    // task_wrx included. "BOUND ip=" is what realhw_deploy_net.py waits for.
-    if client_state == dhcp_state_requesting() {
-      let _ = uart_puts("DHCP: BOUND ip=");
-      let _ = uart_put_ip(leased_ip);
-      let _ = uart_puts(" server=");
-      let _ = uart_put_ip(dhcp_state_get_server_ip());
-      let _ = uart_puts("\n");
+    // 2026-12-25: a NEW address (from REQUESTING) is probed first (RFC
+    // 5227 2.1, RFC 2131 4.4.1 "the client SHOULD probe the newly received
+    // address"): CHECKING, the address not yet ours (no ARP answers, no
+    // use), until dhcp_acd_service finds it free (-> BOUND, announced) or
+    // in use (-> DHCPDECLINE). A renewal keeps an address already in use.
+    if (client_state == dhcp_state_requesting()) && acd_enabled() {
+      let _ = dhcp_state_set_offered_ip(leased_ip);
+      let _ = dhcp_state_set_client_state(dhcp_state_checking());
+      let _ = acd_begin(leased_ip);
+    } else {
+      let _ = dhcp_state_set_leased_ip(leased_ip);
+      let _ = dhcp_state_set_client_state(dhcp_state_bound());
+      // 2026-12-19: the client itself reports a new lease (not renewals), so
+      // a bind is logged whichever task drove it -- the automatic re-join in
+      // task_wrx included. "BOUND ip=" is what realhw_deploy_net.py waits for.
+      if client_state == dhcp_state_requesting() { let _ = dhcp_report_bound(leased_ip); }
     }
 
     // Round 22: arm (or refresh) the lease-renewal timer from option
@@ -638,6 +646,7 @@ fn dhcp_client_acquire_blocking(my_mac: mut ref i64, timeout_us: u32) -> i64 {
 }
 
 fn dhcp_client_check_lease(my_mac: mut ref i64) -> i64 {
+  if dhcp_acd_service(my_mac) == 1 { return 1; }
   if wifi_ap_active() { return 0; }   // 2026-12-19: no lease to renew while the access point runs
   let lease_time: u32 = dhcp_state_get_lease_time();
   if lease_time == (0 as u32) {
@@ -825,14 +834,37 @@ fn dhcp_self_test() -> i64 {
 
   let poll2: i64 = dhcp_client_poll(my_mac);
   if poll2 != 1 { ok = 0; }
+  // 2026-12-25: RFC 5227 -- the ACKed address is probed first: CHECKING,
+  // not yet ours (no leased address, nothing answered for it)
+  let afb: u32 = 0 as u32;
+  if acd_enabled() {
+    if dhcp_state_get_client_state() != dhcp_state_checking() { ok = 0; afb = afb | (1 as u32); }
+    if dhcp_state_get_leased_ip() != (0 as u32) { ok = 0; afb = afb | (2 as u32); }
+    if acd_get(ACD_IP) != offered_ip { ok = 0; afb = afb | (4 as u32); }
+    // the three probes went unanswered and ANNOUNCE_WAIT passed: bound
+    let _ = acd_set(ACD_PROBES, 3 as u32);
+    let _ = acd_set(ACD_NEXT, acd_now());
+    if dhcp_acd_service(my_mac) != 1 { ok = 0; afb = afb | (8 as u32); }
+    // the first announcement (sender = target = the address) is queued
+    let ann: mut ref i64 = dhcp_frame_scratch_get();
+    let an: i64 = netif_recv_frame(ann, netif_frame_slot_size());
+    if an < 42 { ok = 0; afb = afb | (16 as u32); }
+    else if (arp_is_arp_frame(ann) != 1) || (arp_get_sender_ip(ann) != offered_ip) || (arp_get_target_ip(ann) != offered_ip) { ok = 0; afb = afb | (32 as u32); }
+    let _ = acd_set(ACD_ANN, 0 as u32);   // the self-test's address is not announced again
+    let _ = acd_set(ACD_IP, 0 as u32);
+  }
   if dhcp_state_get_client_state() != dhcp_state_bound() { ok = 0; }
   if dhcp_state_get_leased_ip() != offered_ip { ok = 0; }
 
-  let _ = uart_puts("DHCP: client DISCOVER->OFFER->REQUEST->ACK->BOUND");
+  let _ = uart_puts("DHCP: client DISCOVER->OFFER->REQUEST->ACK->CHECKING->BOUND");
   if ok == 1 {
     let _ = uart_puts(" (PASS)\n");
   } else {
-    let _ = uart_puts(" (FAIL)\n");
+    let _ = uart_puts(" (FAIL) acd_bits=0x");
+    let _ = uart_put_hex32(afb);
+    let _ = uart_puts(" state=");
+    let _ = uart_put_i64(dhcp_state_get_client_state() as i64);
+    let _ = uart_puts("\n");
   }
   return 0;
 }
@@ -1532,3 +1564,295 @@ fn dhcp_server_self_test() -> i64 {
   return 0;
 }
 
+// ---- IPv4 address conflict detection (RFC 5227), 2026-12-25 ---------------
+// docs/TODO.md roadmap item 7. IPv6 already does duplicate address
+// detection; a duplicate IPv4 address used to fail silently (two hosts
+// answering ARP for one address, connections breaking at random).
+//  - Probe (2.1.1): after the DHCP ACK, wait 0-1 s (PROBE_WAIT), then 3 ARP
+//    probes (sender address 0.0.0.0, target the new address) 1-2 s apart,
+//    then 2 s (ANNOUNCE_WAIT). The address is not ours meanwhile: no ARP
+//    answers for it, no traffic from it.
+//  - Conflict while probing (2.1.1): any ARP whose sender address is the
+//    candidate, or another host's probe for it -> DHCPDECLINE (RFC 2131
+//    3.1.5), then a fresh DISCOVER after 10 s.
+//  - Announce (2.3): 2 ARP announcements (sender = target = the address)
+//    2 s apart once bound.
+//  - Defend (2.4): an ARP from another MAC claiming our address while bound
+//    is logged and answered with one announcement at most every 10 s
+//    (DEFEND_INTERVAL). We keep the address -- option (c), "a device that
+//    needs a stable address": the board must stay reachable for kernel
+//    updates, and giving the address up on a forged ARP would let anyone on
+//    the network take it off-line.
+// `acd` shows the state and counters; `acd off|on` (RAM) for networks
+// where probing is unwanted; `acd selftest` feeds crafted ARP frames.
+static ACD: [u8; 64];
+const ACD_IP: i64 = 0;          // candidate (CHECKING) address
+const ACD_PROBES: i64 = 4;      // probes sent
+const ACD_NEXT: i64 = 8;        // next action (ms, uptime low 32 bits)
+const ACD_CONFLICT: i64 = 12;   // 1 = conflict seen while probing
+const ACD_ANN: i64 = 16;        // announcements still to send
+const ACD_DEFEND_T: i64 = 20;   // last defence (ms); 0 = never
+const ACD_N_CONFLICT: i64 = 24; // conflicts while probing (declines)
+const ACD_N_DEFEND: i64 = 28;   // conflicts while bound
+const ACD_RESTART: i64 = 32;    // after a decline: DISCOVER again at this time (0 = none)
+const ACD_OFF: i64 = 36;        // 1 = probing disabled (`acd off`)
+const ACD_CMAC: i64 = 40;       // the conflicting host's MAC (6 bytes)
+const ACD_CIP: i64 = 48;        // the address of the last conflict
+const ACD_PROBE_WAIT_MS: u32 = 1000;
+const ACD_PROBE_MIN_MS: u32 = 1000;
+const ACD_PROBE_MAX_MS: u32 = 2000;
+const ACD_ANNOUNCE_WAIT_MS: u32 = 2000;
+const ACD_ANNOUNCE_INTERVAL_MS: u32 = 2000;
+const ACD_DEFEND_INTERVAL_MS: u32 = 10000;
+const ACD_DECLINE_WAIT_MS: u32 = 10000;
+static ACD_FRAME: [u8; 64];
+static ACD_MAC: [u8; 8];
+static ACD_PKT: [u8; 320];
+
+fn acd_get(o: i64) -> u32 { return mmio_read_u32(ACD + o); }
+fn acd_set(o: i64, v: u32) -> i64 { return mmio_write_u32(ACD + o, v); }
+fn acd_now() -> u32 { return (uptime_ms() & 0xFFFFFFFF) as u32; }
+fn acd_due(t: u32) -> bool { return wrapping_sub(acd_now(), t) < (0x80000000 as u32); }
+fn acd_enabled() -> bool { return acd_get(ACD_OFF) == (0 as u32); }
+fn acd_rand_ms(lo: u32, hi: u32) -> u32 {
+  if hi <= lo { return lo; }
+  return lo + (tcp_random_isn() % (hi - lo + (1 as u32)));
+}
+fn dhcp_report_bound(ip: u32) -> i64 {
+  let _ = uart_puts("DHCP: BOUND ip=");
+  let _ = uart_put_ip(ip);
+  let _ = uart_puts(" server=");
+  let _ = uart_put_ip(dhcp_state_get_server_ip());
+  return uart_puts("\n");
+}
+// ms until the next ACD action (0xFFFFFFFF: none); task_e sleeps no longer,
+// so probes and announcements keep the RFC's spacing even when it is idle
+fn acd_next_ms() -> u32 {
+  let st: u32 = dhcp_state_get_client_state();
+  let t: u32 = if (acd_get(ACD_RESTART) != (0 as u32)) && (st == dhcp_state_init()) { acd_get(ACD_RESTART) }
+               else { if (st == dhcp_state_checking()) || ((st == dhcp_state_bound()) && (acd_get(ACD_ANN) > (0 as u32))) { acd_get(ACD_NEXT) } else { 0 as u32 } };
+  if (t == (0 as u32)) && !((st == dhcp_state_checking()) || ((st == dhcp_state_bound()) && (acd_get(ACD_ANN) > (0 as u32)))) { return 0xFFFFFFFF as u32; }
+  if acd_due(t) { return 0 as u32; }
+  return wrapping_sub(t, acd_now());
+}
+fn acd_begin(ip: u32) -> i64 {
+  let _ = acd_set(ACD_IP, ip);
+  let _ = acd_set(ACD_PROBES, 0 as u32);
+  let _ = acd_set(ACD_CONFLICT, 0 as u32);
+  let _ = acd_set(ACD_ANN, 0 as u32);
+  let _ = acd_set(ACD_NEXT, wrapping_add(acd_now(), acd_rand_ms(0 as u32, ACD_PROBE_WAIT_MS)));
+  let _ = net_mc_wake();   // task_e runs the probes; it may be asleep for up to 10 s
+  let _ = uart_puts("DHCP: checking that ");
+  let _ = uart_put_ip(ip);
+  return uart_puts(" is free (ARP probes, RFC 5227)\n");
+}
+// one ARP request out: sender address `sip` (0 for a probe), target `tip`
+fn acd_send_arp(my_mac: mut ref i64, sip: u32, tip: u32) -> i64 {
+  let f: mut ref i64 = addr_ref(ACD_FRAME);
+  let n: i64 = arp_build_request(f, my_mac, sip, tip);
+  return netif_send_frame(f, n);
+}
+// DHCPDECLINE (RFC 2131 3.1.5, table 5: requested address and server
+// identifier, nothing else)
+fn acd_send_decline(my_mac: mut ref i64, ip: u32) -> i64 {
+  let b: mut ref i64 = addr_ref(ACD_PKT);
+  let _ = acd_build_decline(b, my_mac, ip, dhcp_state_get_server_ip());
+  let bm: mut ref i64 = dhcp_bcast_mac_scratch_get();
+  let _ = dhcp_broadcast_mac(bm);
+  return udp_send(my_mac, bm, 0 as u32, 0xFFFFFFFF as u32, dhcp_client_port(), dhcp_server_port(), b, 300);
+}
+fn acd_build_decline(b: mut ref i64, my_mac: mut ref i64, ip: u32, server: u32) -> i64 {
+  let i: i64 = 0;
+  while i < 300 { let _ = buf_write_byte(b, i as u32, 0 as u32); i = i + 1; }
+  let _ = dhcp_build_fixed_header(b, 0, my_mac, dhcp_state_get_xid(), dhcp_op_bootrequest(), 0 as u32, 0 as u32, 0 as u32);
+  let _ = buf_write_u32_be(b, 236, 0x63825363 as u32);
+  let o: i64 = 240;
+  let _ = buf_write_byte(b, o as u32, 53 as u32); let _ = buf_write_byte(b, (o + 1) as u32, 1 as u32); let _ = buf_write_byte(b, (o + 2) as u32, 4 as u32);
+  let _ = buf_write_byte(b, (o + 3) as u32, 50 as u32); let _ = buf_write_byte(b, (o + 4) as u32, 4 as u32); let _ = buf_write_u32_be(b, o + 5, ip);
+  let _ = buf_write_byte(b, (o + 9) as u32, 54 as u32); let _ = buf_write_byte(b, (o + 10) as u32, 4 as u32); let _ = buf_write_u32_be(b, o + 11, server);
+  let _ = buf_write_byte(b, (o + 15) as u32, 255 as u32);
+  return 300;
+}
+fn acd_put_mac(at: i64) -> i64 {
+  let k: i64 = 0;
+  while k < 6 {
+    if k > 0 { let _ = uart_puts(":"); }
+    let v: u32 = mmio_read_u8(ACD + at + k) as u32;
+    let hx: Str = "0123456789abcdef";
+    let _ = uart_putc(str_byte_at(hx, ((v >> (4 as u32)) & (15 as u32)) as i64) as i64);
+    let _ = uart_putc(str_byte_at(hx, (v & (15 as u32)) as i64) as i64);
+    k = k + 1;
+  }
+  return 0;
+}
+
+// Time-driven part: probes, the decision, announcements, the restart after
+// a decline. Called from the DHCP client's periodic checks. 1 = the state
+// changed.
+fn dhcp_acd_service(my_mac: mut ref i64) -> i64 {
+  let st: u32 = dhcp_state_get_client_state();
+  if (acd_get(ACD_RESTART) != (0 as u32)) && (st == dhcp_state_init()) && acd_due(acd_get(ACD_RESTART)) {
+    let _ = acd_set(ACD_RESTART, 0 as u32);
+    let _ = uart_puts("DHCP: asking for another address\n");
+    let _ = dhcp_client_start(my_mac, tcp_random_isn());
+    return 1;
+  }
+  if st == dhcp_state_checking() {
+    let ip: u32 = acd_get(ACD_IP);
+    if acd_get(ACD_CONFLICT) == (1 as u32) {
+      let _ = acd_send_decline(my_mac, ip);
+      let _ = uart_puts("DHCP: ");
+      let _ = uart_put_ip(ip);
+      let _ = uart_puts(" is already used by ");
+      let _ = acd_put_mac(ACD_CMAC);
+      let _ = uart_puts(" -- declined (DHCPDECLINE), new request in 10 s\n");
+      let _ = dhcp_state_set_client_state(dhcp_state_init());
+      let _ = dhcp_state_set_offered_ip(0 as u32);
+      let _ = dhcp_state_set_leased_ip(0 as u32);
+      let _ = dhcp_state_set_lease_time(0 as u32);
+      let r: u32 = wrapping_add(acd_now(), ACD_DECLINE_WAIT_MS);
+      let _ = acd_set(ACD_RESTART, if r == (0 as u32) { 1 as u32 } else { r });
+      return 1;
+    }
+    if !acd_due(acd_get(ACD_NEXT)) { return 0; }
+    let n: u32 = acd_get(ACD_PROBES);
+    if n < (3 as u32) {
+      let _ = acd_send_arp(my_mac, 0 as u32, ip);
+      let _ = acd_set(ACD_PROBES, n + (1 as u32));
+      let wait: u32 = if n < (2 as u32) { acd_rand_ms(ACD_PROBE_MIN_MS, ACD_PROBE_MAX_MS) } else { ACD_ANNOUNCE_WAIT_MS };
+      let _ = acd_set(ACD_NEXT, wrapping_add(acd_now(), wait));
+      return 0;
+    }
+    // three probes and ANNOUNCE_WAIT without an answer: the address is ours
+    let _ = dhcp_state_set_offered_ip(0 as u32);
+    let _ = dhcp_state_set_leased_ip(ip);
+    let _ = dhcp_state_set_client_state(dhcp_state_bound());
+    let _ = dhcp_state_set_lease_start_tick(scheduler_get_tick_count());   // the lease runs from when the address is used
+    let _ = dhcp_report_bound(ip);
+    let _ = acd_send_arp(my_mac, ip, ip);
+    let _ = acd_set(ACD_ANN, 1 as u32);
+    let _ = acd_set(ACD_NEXT, wrapping_add(acd_now(), ACD_ANNOUNCE_INTERVAL_MS));
+    return 1;
+  }
+  if (st == dhcp_state_bound()) && (acd_get(ACD_ANN) > (0 as u32)) && acd_due(acd_get(ACD_NEXT)) {
+    let _ = acd_send_arp(my_mac, dhcp_state_get_leased_ip(), dhcp_state_get_leased_ip());
+    let _ = acd_set(ACD_ANN, acd_get(ACD_ANN) - (1 as u32));
+    let _ = acd_set(ACD_NEXT, wrapping_add(acd_now(), ACD_ANNOUNCE_INTERVAL_MS));
+  }
+  return 0;
+}
+
+// The decision, kept pure for `acd selftest`. While probing `cand`: its
+// address as any ARP's sender (2.1.1 "the sender IP address is the
+// address being probed"), or another host's probe for it (sender 0.0.0.0,
+// target cand). While holding `mine`: another MAC sending as `mine` (2.4).
+// Not conflicts: our own frames; an ordinary request FOR the address from
+// a host with its own address (it is only looking it up); a probe for the
+// held address (we answer it, which is how the prober learns).
+fn acd_is_conflict(own: bool, op: u32, sip: u32, tip: u32, probing: bool, cand: u32, mine: u32) -> bool {
+  if own { return false; }
+  if probing { return (sip == cand) || ((sip == (0 as u32)) && (tip == cand) && (op == (1 as u32))); }
+  return (mine != (0 as u32)) && (sip == mine);
+}
+
+// Every received ARP frame passes here first (net/core.vani). Returns 1 if
+// it was a conflict.
+fn acd_observe(frame: mut ref i64, my_mac: mut ref i64) -> i64 {
+  let sip: u32 = arp_get_sender_ip(frame);
+  let tip: u32 = arp_get_target_ip(frame);
+  let smac: mut ref i64 = addr_ref(ACD_MAC);
+  let _ = arp_get_sender_mac(frame, smac);
+  let k: i64 = 0;
+  let own: bool = true;
+  while k < 6 { if buf_read_byte(smac, k as u32) != buf_read_byte(my_mac, k as u32) { own = false; } k = k + 1; }
+  let st: u32 = dhcp_state_get_client_state();
+  let cand: u32 = acd_get(ACD_IP);
+  let probing: bool = (st == dhcp_state_checking()) && (cand != (0 as u32));
+  let mine: u32 = dhcp_state_get_leased_ip();
+  if !acd_is_conflict(own, arp_get_operation(frame), sip, tip, probing, cand, mine) { return 0; }
+  k = 0;
+  while k < 6 { let _ = mmio_write_u8(ACD + ACD_CMAC + k, buf_read_byte(smac, k as u32) as u8); k = k + 1; }
+  let _ = acd_set(ACD_CIP, if probing { cand } else { mine });
+  if probing {
+    let _ = acd_set(ACD_CONFLICT, 1 as u32);
+    let _ = acd_set(ACD_N_CONFLICT, wrapping_add(acd_get(ACD_N_CONFLICT), 1 as u32));
+    return 1;
+  }
+  // bound: defend (at most one announcement per DEFEND_INTERVAL), keep it
+  let _ = acd_set(ACD_N_DEFEND, wrapping_add(acd_get(ACD_N_DEFEND), 1 as u32));
+  let last: u32 = acd_get(ACD_DEFEND_T);
+  if (last == (0 as u32)) || (wrapping_sub(acd_now(), last) >= ACD_DEFEND_INTERVAL_MS) {
+    let t: u32 = acd_now();
+    let _ = acd_set(ACD_DEFEND_T, if t == (0 as u32) { 1 as u32 } else { t });
+    let _ = acd_send_arp(my_mac, mine, mine);
+    let _ = uart_puts("ARP: address conflict: ");
+    let _ = acd_put_mac(ACD_CMAC);
+    let _ = uart_puts(" also claims ");
+    let _ = uart_put_ip(mine);
+    let _ = uart_puts(" -- defended (announcement sent), address kept\n");
+  }
+  return 1;
+}
+
+// `acd [on|off|selftest]`
+fn acd_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  if cmd_end + 1 < line_len {
+    let a: i64 = cmd_end + 1;
+    let ae: i64 = shell_find_space(line_buf, a, line_len);
+    if shell_word_matches(line_buf, a, ae, "off") == 1 { let _ = acd_set(ACD_OFF, 1 as u32); }
+    else if shell_word_matches(line_buf, a, ae, "on") == 1 { let _ = acd_set(ACD_OFF, 0 as u32); }
+    else if shell_word_matches(line_buf, a, ae, "selftest") == 1 { return acd_selftest(); }
+    else { return uart_puts("usage: acd [on|off|selftest]\n"); }
+  }
+  let _ = uart_puts("acd: address conflict detection (RFC 5227) ");
+  let _ = uart_puts(if acd_enabled() { "on" } else { "off (new addresses are used without probing)" });
+  let st: u32 = dhcp_state_get_client_state();
+  if st == dhcp_state_checking() { let _ = uart_puts(", probing "); let _ = uart_put_ip(acd_get(ACD_IP)); let _ = uart_puts(" ("); let _ = uart_put_i64(acd_get(ACD_PROBES) as i64); let _ = uart_puts(" of 3 probes sent)"); }
+  let _ = uart_puts("\n  declined (in use while probing): ");
+  let _ = uart_put_i64(acd_get(ACD_N_CONFLICT) as i64);
+  let _ = uart_puts(", conflicts while bound (defended): ");
+  let _ = uart_put_i64(acd_get(ACD_N_DEFEND) as i64);
+  if acd_get(ACD_CIP) != (0 as u32) {
+    let _ = uart_puts("\n  last conflict: ");
+    let _ = uart_put_ip(acd_get(ACD_CIP));
+    let _ = uart_puts(" claimed by ");
+    let _ = acd_put_mac(ACD_CMAC);
+  }
+  return uart_puts("\n");
+}
+
+// `acd selftest`: the conflict rules and the DHCPDECLINE layout, on fixed
+// values (the live DHCP state is not touched)
+static ACD_T: [u8; 320];
+fn acd_t(ok: bool, what: Str) -> i64 {
+  if !ok { let _ = uart_puts("acd selftest: FAIL "); let _ = uart_puts(what); let _ = uart_puts("\n"); return 1; }
+  return 0;
+}
+fn acd_selftest() -> i64 {
+  let bad: i64 = 0;
+  let c: u32 = 0xC0A8012A as u32;   // 192.168.1.42, the candidate / held address
+  let o: u32 = 0xC0A80107 as u32;   // another host's own address
+  bad = bad + acd_t(acd_is_conflict(false, 1 as u32, 0 as u32, c, true, c, 0 as u32), "probing: another host's probe for the same address");
+  bad = bad + acd_t(acd_is_conflict(false, 2 as u32, c, o, true, c, 0 as u32), "probing: a reply from the address being probed");
+  bad = bad + acd_t(acd_is_conflict(false, 1 as u32, c, c, true, c, 0 as u32), "probing: an announcement of the address");
+  bad = bad + acd_t(!acd_is_conflict(false, 1 as u32, o, c, true, c, 0 as u32), "probing: an ordinary request FOR the address is no conflict");
+  bad = bad + acd_t(!acd_is_conflict(true, 1 as u32, 0 as u32, c, true, c, 0 as u32), "probing: our own probe echoed back is no conflict");
+  bad = bad + acd_t(!acd_is_conflict(false, 2 as u32, 0 as u32, c, true, c, 0 as u32), "probing: a sender-0 REPLY is not a probe");
+  bad = bad + acd_t(acd_is_conflict(false, 2 as u32, c, o, false, 0 as u32, c), "bound: another MAC sending as our address");
+  bad = bad + acd_t(!acd_is_conflict(false, 1 as u32, 0 as u32, c, false, 0 as u32, c), "bound: a probe for our address is answered, not a conflict");
+  bad = bad + acd_t(!acd_is_conflict(false, 1 as u32, o, c, false, 0 as u32, c), "bound: a host asking for our address is no conflict");
+  bad = bad + acd_t(!acd_is_conflict(false, 2 as u32, o, c, false, 0 as u32, 0 as u32), "no address: nothing is a conflict");
+  // DHCPDECLINE: op 1, cookie, 53=4, 50=address, 54=server, end; no host name
+  let b: mut ref i64 = addr_ref(ACD_T);
+  let mac: mut ref i64 = addr_ref(ACD_MAC);
+  let k: i64 = 0;
+  while k < 6 { let _ = buf_write_byte(mac, k as u32, (0x10 + k) as u32); k = k + 1; }
+  let n: i64 = acd_build_decline(b, mac, c, 0xC0A80101 as u32);
+  bad = bad + acd_t((n == 300) && (buf_read_byte(b, 0 as u32) == (1 as u32)) && (buf_read_u32_be(b, 236) == (0x63825363 as u32)), "DHCPDECLINE: BOOTREQUEST, 300 bytes, magic cookie");
+  bad = bad + acd_t(dhcp_find_option_byte(b, 0, 300, 53 as u32) == 4, "DHCPDECLINE: message type 4");
+  bad = bad + acd_t((dhcp_find_option_u32(b, 0, 300, 50 as u32) == c) && (dhcp_find_option_u32(b, 0, 300, 54 as u32) == (0xC0A80101 as u32)), "DHCPDECLINE: requested address (50) and server identifier (54)");
+  bad = bad + acd_t((dhcp_option_at(b, 0, 300, 12 as u32, 1) < 0) && (dhcp_option_at(b, 0, 300, 55 as u32, 1) < 0) && (buf_read_u32_be(b, 12) == (0 as u32)), "DHCPDECLINE: no host name, no parameter list, ciaddr 0 (RFC 2131 table 5)");
+  bad = bad + acd_t((buf_read_byte(b, 28 as u32) == (0x10 as u32)) && (buf_read_byte(b, 33 as u32) == (0x15 as u32)), "DHCPDECLINE: our hardware address in chaddr");
+  if bad == 0 { return uart_puts("acd selftest: all passed (RFC 5227 conflict rules, DHCPDECLINE layout)\n"); }
+  return uart_puts("acd selftest: FAILED\n");
+}

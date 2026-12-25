@@ -32,6 +32,7 @@ const SCP_FBUF_MAX: i64 = 20480;      // an ordinary file (dharafs_file_max_len)
 // +40 source size (low 32 bits; see +320) +44 target (32) +76 file path
 // (32) +108 line (200) +312 bytes left (64-bit) +320 source size (64-bit)
 // +328 1 = the current file is in the bulk store (fs/bulk.vani)
+// +332 1 = a write failed: the rest of this file is read and dropped
 //
 // 2026-12-21: paths under /bulk/ go to the bulk store (docs/BULK_STORE.md):
 // any size the partition holds (sizes are 64-bit here), streamed one
@@ -115,6 +116,7 @@ fn scp_start(my_mac: mut ref i64, line: mut ref i64, n: i64) -> i64 {
   let _ = scp_w(28, 0);
   let _ = scp_w(32, 0);
   let _ = scp_w(328, 0);
+  let _ = scp_w(332, 0);
   let mode: i64 = 0;
   let recursive: bool = false;
   let p: i64 = shell_find_space(line, 0, n) + 1;
@@ -246,7 +248,7 @@ fn scp_sink_input(my_mac: mut ref i64, buf: mut ref i64, n: i64) -> i64 {
     if ph == 1 {                                                             // file bytes
       let left: i64 = scp_r64(312);
       let take: i64 = if (n - i) < left { n - i } else { left };
-      let done: i64 = 0;
+      let done: i64 = if scp_r(332) == 1 { take } else { 0 };   // dropping the rest after a failed write
       while done < take {
         // one call per lock hold: a bulk write moves at most one batch
         let _ = scp_lock();
@@ -254,7 +256,18 @@ fn scp_sink_input(my_mac: mut ref i64, buf: mut ref i64, n: i64) -> i64 {
         let _ = scp_unlock();
         if w <= 0 { done = take + 1; } else { done = done + w; }
       }
-      if done > take { let _ = scp_send_err(my_mac, "scp: write failed (file system full?)"); return scp_finish(my_mac); }
+      if done > take {
+        // 2026-12-25: as OpenSSH's sink does -- free what was written now,
+        // read and drop the rest of the file, and report the error where
+        // the client reads an answer (after the file's 0x00). Ending the
+        // session here made the client, still writing, print only "lost
+        // connection" (real board: a 2 MB upload into a full DharaFS).
+        let _ = scp_lock();
+        if scp_bulk() { let _ = bulk_abort(scp_r(12)); } else { let _ = dstream_abort(scp_r(12)); }
+        let _ = scp_unlock();
+        let _ = scp_w(12, 0 - 1);
+        let _ = scp_w(332, 1);
+      }
       let _ = scp_w64(312, left - take);
       i = i + take;
       if scp_r64(312) == 0 { let _ = scp_w(4, 2); }
@@ -262,6 +275,12 @@ fn scp_sink_input(my_mac: mut ref i64, buf: mut ref i64, n: i64) -> i64 {
       let c: u32 = buf_read_byte(buf, i as u32);
       i = i + 1;
       if c != (0 as u32) { let _ = scp_w(28, 1); return scp_finish(my_mac); }
+      if scp_r(332) == 1 {
+        let _ = scp_w(332, 0);
+        let _ = scp_w(4, 0);
+        let _ = scp_send_err(my_mac, "scp: write failed: no space left on the board (DharaFS full? large files go under /bulk/)");
+        return scp_finish(my_mac);
+      }
       let _ = scp_sink_commit(my_mac);
     } else {                                                                 // a control line
       let c: u32 = buf_read_byte(buf, i as u32);

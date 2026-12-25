@@ -209,6 +209,39 @@ def main():
         check(rc == 0 and same, f"scp -O download returns the same 50000 bytes (rc={rc})")
         if not same:
             print("---- scp down ----\n" + so[-800:])
+        # 2026-12-25 (real board): an upload that does not fit DharaFS. The
+        # client must get the board's reason, not "lost connection", and
+        # the space must come back (the abort removes what it wrote).
+        big = os.path.join(tmp, "big.bin")
+        with open(big, "wb") as f:
+            f.write(os.urandom(6 * 1024 * 1024))
+        rc, so = scp(big, "root@127.0.0.1:/scpbig")
+        check(rc != 0 and "no space left on the board" in so, f"6 MB into DharaFS refused with the reason (rc={rc}): {so.strip()[-120:]}")
+        # what the abort could not delete on the full card is finished in
+        # the background once compaction has made room (fs/dstream.vani)
+        pct = 100
+        for _ in range(8):
+            cmd("catchup", "dharafs catchup: finished", 300)
+            time.sleep(8)
+            out = cmd("fsstat", "bytes per block", 30)
+            m = re.search(r"\((\d+)%\)", out)
+            pct = int(m.group(1)) if m else 100
+            if pct < 90:
+                break
+        check(pct < 90, f"the failed upload's space comes back after compaction ({pct}% used)")
+        for _ in range(12):
+            if "cleanup pending" not in cmd("stream", "commits ", 15):
+                break
+            cmd("catchup", "dharafs catchup: finished", 300)
+            time.sleep(5)
+        out = cmd("stream", "commits ", 15)
+        ls = cmd("ls", "zz-never", 6)
+        left = sorted(set(re.findall(r"scpbig~[AB][0-9A-F]{3}", ls)))
+        check("cleanup pending" not in out and not left, "the background cleanup finished: no scpbig~ segments left, nothing pending")
+        if left or "cleanup pending" in out:
+            print("    stream: " + out.strip()[-300:])
+            print(f"    {len(left)} left: {left[:6]} ... {left[-3:]}")
+            print("    fsstat: " + cmd("fsstat", "bytes per block", 30).strip()[-300:])
         # 2026-12-24: `trace` (core/trace.vani): record 2 s, save as a
         # Perfetto / Chrome trace, fetch it with scp, check it is valid JSON
         # with task lanes, run stretches and interrupts (vani-json writer)
@@ -361,6 +394,9 @@ def main():
         with lock:
             log = state["buf"].decode(errors="replace")
         check("keys agreed (mlkem768x25519-sha256" in log, "board log: post-quantum KEX")
+        # `seclog` shows the newest ~25 events: make a fresh failure (the
+        # early ones can scroll out as the test grows)
+        ssh("root", keys["root"][0], "id", password="wrongpass99")
         out = cmd("seclog", "lost to ring overflow", 20)
         time.sleep(2)
         with lock:

@@ -10,7 +10,11 @@
      previous version reads back intact (the manifest is the commit point)
   4. the next write removes the orphaned segments of the killed one
   5. `stream rm` removes the stream and every segment; without a manifest
-     it removes leftover segments (a failed first write's)
+     it removes leftover segments (a failed first write's), also ones that
+     do not start at index 0 (an older kernel's)
+  7. a stream that fills the card fails; what its abort could not delete is
+     a run from index 0 (deleted downward), noted as pending, and removed
+     in the background once compaction makes room (no `stream rm`)
   6. the stream buffers are back in their pool, nothing refused
 
 Usage: python3 test/qemu_dstream_test.py build/dhruva.elf
@@ -39,9 +43,9 @@ def main():
             print("    " + "\n    ".join(str(detail).strip().splitlines()[-8:]))
         ok &= bool(cond)
 
-    def segments(cmd):
+    def segments(cmd, prefix="big"):
         out = cmd("ls", b"zz", 6)
-        return sorted(set(re.findall(r"big~[AB][0-9A-F]{3}", out)))
+        return sorted(set(re.findall(prefix + r"~[AB][0-9A-F]{3}", out)))
 
     q, st = ev.boot(elf, sd)
     cmd = ev.make_cmd(q, st)
@@ -97,6 +101,43 @@ def main():
         check("removed 3 leftover segment(s)" in out, "stream rm without a manifest removes leftover segments", out)
         out = cmd("ls", b"zz", 6)
         check("orph~" not in out, "no orph~ segments left")
+        # 2026-12-25: leftovers that do not start at index 0 (an older
+        # kernel's abort deleted upward and stopped at a refused delete:
+        # 372 segments from ~A011 up on the board, invisible to `stream rm`)
+        for seg in ("gap~A011", "gap~A012", "gap~B005"):
+            cmd(f"write /{seg} x", b"ok", 30)
+        out = cmd("stream rm /gap", b"ok\r\n", 120)
+        check("removed 3 leftover segment(s)" in out, "stream rm sweeps every index: leftovers starting above 0 removed", out)
+
+        # 2026-12-25: a stream write that fills the card. The abort must
+        # delete downward, so whatever it could not delete (no room left for
+        # tombstones) is still a run from index 0 that `stream rm` finds.
+        out = cmd("stream write /fill 6000000 5", b"stream:", 900)
+        check("ok\r\n" not in out.split("stream write")[-1][-40:], "a 6 MB stream on a 3.4 MB file system fails", out[-300:])
+        fill = segments(cmd, "fill")
+        idx = sorted(int(s[6:], 16) for s in fill if s[5] == "A")
+        check(idx == list(range(len(idx))), f"after the failed write its leftovers are a run from 0 ({len(idx)} left, no holes)")
+        # no `stream rm`: task_e finishes the cleanup by itself once
+        # compaction (`catchup`) has made room (fs/dstream.vani dstream_maintain)
+        out = cmd("stream", b"commits ", 10) + cmd("", b"zz", 1)
+        check("cleanup pending" in out or not fill, "the stopped cleanup is noted as pending", out[-300:])
+        for _ in range(12):
+            if not segments(cmd, "fill"):
+                break
+            cmd("catchup", b"dharafs catchup: finished", 300)
+            time.sleep(15)
+        check(not segments(cmd, "fill"), f"the leftovers are removed in the background after compaction ({len(segments(cmd, 'fill'))} left)")
+        pct = 100
+        for _ in range(6):
+            cmd("catchup", b"dharafs catchup: finished", 300)
+            out = cmd("fsstat", b"bytes per block", 30)
+            m = re.search(r"\((\d+)%\)", out)
+            pct = int(m.group(1)) if m else 100
+            if pct < 90:
+                break
+        check(pct < 90, f"the space is back after compaction ({pct}% used)")
+        out = cmd("stream", b"commits ", 10) + cmd("", b"zz", 1)
+        check("cleanup pending" not in out, "no cleanup pending any more", out[-300:])
 
         # 2026-12-21: an ordinary file at a stream's path (what `scp -f <file>`
         # tries first) must be refused without reading it into the 32-byte

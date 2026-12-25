@@ -51,7 +51,7 @@ static DS_TAB: [u8; 384];
 static DS_SEGPATH: [u8; 160];          // per handle: P~Xnnn (32 bytes + pad)
 static DS_MAN: [u8; 32];               // manifest scratch (under the DharaFS mutex)
 static DS_POOL: [u8; 8];               // +0 pool id + 1
-static DS_STAT: [u8; 16];              // +0 segments written +4 segments read +8 segments deleted +12 commits
+static DS_STAT: [u8; 20];              // +0 segments written +4 segments read +8 segments deleted +12 commits +16 deletes refused (cleanup stopped)
 
 fn ds_r(h: u32, off: i64) -> u32 { return mmio_read_u32(DS_TAB + (h as i64) * DS_E + off); }
 fn ds_w(h: u32, off: i64, v: u32) -> i64 { return mmio_write_u32(DS_TAB + (h as i64) * DS_E + off, v); }
@@ -127,6 +127,8 @@ fn ds_alloc(path_buf: mut ref i64, path_len: i64, mode: u32) -> i64 {
   let _ = ds_w(u, 64, 0 as u32);
   let _ = ds_w(u, 76, 0 as u32);
   let _ = ds_w(u, 84, 0 as u32);
+  let _ = ds_w(u, 88, 0 as u32);
+  let _ = ds_w(u, 92, 0 as u32);
   return h;
 }
 
@@ -218,50 +220,102 @@ fn dstream_close(h: i64) -> i64 {
     let _ = ds_w(u, 0, 3 as u32);
     let _ = ds_w(u, 76, if ds_r(u, 68) != (0 as u32) { 0 as u32 } else { 1 as u32 });
     let _ = ds_w(u, 80, count);   // phase 1 probes the new set upward from here
+    let _ = ds_w(u, 92, count);
+    let _ = ds_w(u, 88, 0 as u32);
   }
   return ds_cleanup_step(u);
 }
 
-// One bounded cleanup step for a handle in mode 3. Phase 0: delete the
-// set in +68 downward (+72 = how many remain). Phase 1: probe the set in
-// +60 upward from +80, deleting until an index is absent (leftovers of a
-// crash or abort). Phase 3: done. Returns 1 more, 0 done.
+// One bounded cleanup step for a handle in mode 3.
+// Phase 0: delete the set in +68 downward, from +72 down to the floor +88.
+// Phase 1: leftovers of the set in +60 from index +80 (= +92, the run's
+//   start): first FIND the top of the contiguous run (existence checks
+//   only), then delete it downward with phase 0 (floor = the start), then
+//   continue with the next set or finish. Downward, always: a cleanup that
+//   stops (a refused delete) leaves a run that still starts where the next
+//   probe looks. Deleting upward left holes at the bottom that no probe
+//   found (2026-12-25: 372 segments on the board, 208 in QEMU).
+//   In a full sweep (+84 = 1/2, `stream rm` without a manifest) every index
+//   of both sets is visited and deleted in place -- order does not matter
+//   there, the sweep sees every index anyway.
+// Phase 3: done. Returns 1 more, 0 done.
+// +84: 0 probe this set only, 1 sweep A then B, 2 sweep B, 3 probe A then B.
+static DS_STATB: [u8; 32];
+fn ds_seg_exists(u: u32, set: u32, idx: u32) -> bool {
+  let sl: i64 = ds_seg_path(u, set, idx);
+  return dharafs_stat_raw(ds_seg_ref(u), sl, addr_ref(DS_STATB)) == 0;
+}
+fn ds_refused(u: u32) -> i64 {
+  // a delete refused (no room for its tombstone, recovery running,
+  // permission): stop, note the path for task_e (dstream_maintain)
+  let _ = ds_stat_inc(16);
+  let _ = ds_pending_note(u);
+  return ds_w(u, 76, 3 as u32);
+}
+fn ds_next_set_or_done(u: u32) -> i64 {
+  let m: u32 = ds_r(u, 84);
+  if (m == (1 as u32)) || (m == (3 as u32)) {
+    let set: u32 = ds_r(u, 60);
+    let _ = ds_w(u, 84, if m == (3 as u32) { 0 as u32 } else { 2 as u32 });
+    let _ = ds_w(u, 60, if set == (65 as u32) { 66 as u32 } else { 65 as u32 });
+    let _ = ds_w(u, 80, 0 as u32);
+    let _ = ds_w(u, 92, 0 as u32);
+    return 0;
+  }
+  return ds_w(u, 76, 3 as u32);
+}
 fn ds_cleanup_step(u: u32) -> i64 {
-  let k: i64 = 0;
-  while k < DS_DEL_STEP {
+  let k: i64 = 0;        // deletes (SD writes) this step: at most DS_DEL_STEP
+  let probes: i64 = 0;   // existence checks (reads) this step: at most 64
+  while (k < DS_DEL_STEP) && (probes < 64) && (ds_r(u, 76) < (3 as u32)) {
     let ph: u32 = ds_r(u, 76);
+    let probe_only: bool = (ph == (1 as u32)) && (ds_r(u, 84) != (1 as u32)) && (ds_r(u, 84) != (2 as u32));
     if ph == (0 as u32) {
       let left: u32 = ds_r(u, 72);
-      if left == (0 as u32) {
-        let _ = ds_w(u, 76, 1 as u32);
+      if left <= ds_r(u, 88) {
+        let _ = ds_w(u, 76, 1 as u32);   // +80 is the run's start (or the new set's count)
       } else {
         let sl: i64 = ds_seg_path(u, ds_r(u, 68), left - (1 as u32));
-        let _ = dharafs_delete_raw_checked(ds_seg_ref(u), sl, dharafs_user_get_uid(), dharafs_user_get_gid());
-        let _ = ds_stat_inc(8);
-        let _ = ds_w(u, 72, left - (1 as u32));
+        let d0: i64 = dharafs_delete_raw_checked(ds_seg_ref(u), sl, dharafs_user_get_uid(), dharafs_user_get_gid());
+        if (d0 == 0) || (d0 == (0 - 1)) {
+          if d0 == 0 { let _ = ds_stat_inc(8); }
+          let _ = ds_w(u, 72, left - (1 as u32));
+        } else {
+          let _ = ds_refused(u);
+        }
       }
     } else if ph == (1 as u32) {
       let set: u32 = ds_r(u, 60);
       let idx: u32 = ds_r(u, 80);
+      let m: u32 = ds_r(u, 84);
+      let sweeping: bool = (m == (1 as u32)) || (m == (2 as u32));
       let gone: bool = (set == (0 as u32)) || (idx >= (4096 as u32));
-      let sl: i64 = if gone { 0 } else { ds_seg_path(u, set, idx) };
-      let d: i64 = if gone { 0 - 1 } else { dharafs_delete_raw_checked(ds_seg_ref(u), sl, dharafs_user_get_uid(), dharafs_user_get_gid()) };
-      if d == 0 {
-        let _ = ds_stat_inc(8);
-        let _ = ds_w(u, 80, idx + (1 as u32));
+      if gone {
+        let _ = ds_next_set_or_done(u);
+      } else if sweeping {
+        if ds_seg_exists(u, set, idx) {
+          let sl: i64 = ds_seg_path(u, set, idx);
+          let d: i64 = dharafs_delete_raw_checked(ds_seg_ref(u), sl, dharafs_user_get_uid(), dharafs_user_get_gid());
+          if d == 0 { let _ = ds_stat_inc(8); } else if d != (0 - 1) { let _ = ds_refused(u); }
+        }
+        if ds_r(u, 76) == (1 as u32) { let _ = ds_w(u, 80, idx + (1 as u32)); }
+      } else if ds_seg_exists(u, set, idx) {
+        let _ = ds_w(u, 80, idx + (1 as u32));   // still inside the run: look further up
       } else {
-        // absent (or not ours): this set is clean from here up
-        if ds_r(u, 84) == (1 as u32) {
-          // orphan removal: set A done, now set B
-          let _ = ds_w(u, 84, 0 as u32);
-          let _ = ds_w(u, 60, if set == (65 as u32) { 66 as u32 } else { 65 as u32 });
-          let _ = ds_w(u, 80, 0 as u32);
+        let start: u32 = ds_r(u, 92);
+        if idx > start {
+          // the run is [start, idx): delete it downward, then come back here
+          let _ = ds_w(u, 68, set);
+          let _ = ds_w(u, 72, idx);
+          let _ = ds_w(u, 88, start);
+          let _ = ds_w(u, 80, start);
+          let _ = ds_w(u, 76, 0 as u32);
         } else {
-          let _ = ds_w(u, 76, 3 as u32);
+          let _ = ds_next_set_or_done(u);
         }
       }
     }
-    k = k + 1;
+    if probe_only { probes = probes + 1; } else { k = k + 1; }
   }
   if ds_r(u, 76) >= (3 as u32) {
     let _ = ds_free(u);
@@ -277,10 +331,20 @@ fn ds_cleanup_step(u: u32) -> i64 {
 // no manifest: nothing could find them (`stream rm` said "not a stream")
 // and on the board ~80 of them held half the log for good.
 // Runs synchronously in bounded delete steps (a failure path).
+// 2026-12-25: downward from the last segment written, as the header's
+// invariant says, then the usual probe above it for older leftovers. It
+// went upward from 0 and took any refused delete for "absent": on a full
+// card the tombstone reserve ran out after 17 deletes and 372 segments
+// stayed behind starting at index 011, where nothing could find them.
 fn ds_abandon_new_set(u: u32) -> i64 {
   let _ = ds_w(u, 0, 3 as u32);
-  let _ = ds_w(u, 76, 1 as u32);
-  let _ = ds_w(u, 80, 0 as u32);
+  let written: u32 = ds_r(u, 52);
+  let _ = ds_w(u, 68, ds_r(u, 60));
+  let _ = ds_w(u, 72, written);
+  let _ = ds_w(u, 76, 0 as u32);
+  let _ = ds_w(u, 80, written);
+  let _ = ds_w(u, 92, written);
+  let _ = ds_w(u, 88, 0 as u32);
   let _ = ds_w(u, 84, 0 as u32);
   let steps: i64 = 0;
   while (ds_cleanup_step(u) == 1) && (steps < 4096) { steps = steps + 1; }
@@ -382,6 +446,15 @@ fn dstream_open_remove_orphans(path_buf: mut ref i64, path_len: i64) -> i64 {
   return h;
 }
 
+// task_e's background cleanup: leftovers of a stopped cleanup are a run from
+// index 0 (deleted downward), so probing each set up to its first gap is
+// enough -- cheap, unlike the full sweep `stream rm` does for older holes
+fn dstream_open_remove_leftovers(path_buf: mut ref i64, path_len: i64) -> i64 {
+  let h: i64 = dstream_open_remove_orphans(path_buf, path_len);
+  if h >= 0 { let _ = ds_w(h as u32, 84, 3 as u32); }
+  return h;
+}
+
 fn ds_print_counts() -> i64 {
   let _ = uart_puts("  streams: segments written ");
   let _ = uart_put_i64(dstream_stat(0) as i64);
@@ -391,6 +464,88 @@ fn ds_print_counts() -> i64 {
   let _ = uart_put_i64(dstream_stat(8) as i64);
   let _ = uart_puts(", commits ");
   let _ = uart_put_i64(dstream_stat(12) as i64);
+  let _ = uart_puts(", deletes refused ");
+  let _ = uart_put_i64(dstream_stat(16) as i64);
+  if dstream_pending() {
+    let _ = uart_puts("\n  cleanup pending (finished in the background once compaction makes room): /");
+    let n: i64 = mmio_read_u32(DS_PEND + 4) as i64;
+    let k: i64 = 0;
+    while k < n { let c: u32 = mmio_read_u8(DS_PEND + 8 + k) as u32; if c != (47 as u32) || (k > 0) { let _ = uart_putc(c as i64); } k = k + 1; }
+  }
   let _ = uart_puts("\n");
+  return 0;
+}
+
+// ---- leftovers finished later (2026-12-25) -----------------------------------
+// A cleanup that stops at a refused delete (the card full: each delete needs
+// a block for its tombstone, and only DHARAFS_DELETE_RESERVE are kept) notes
+// the path here. task_e (FS lock held) finishes it with an orphan sweep once
+// compaction has made room, a few bounded steps per pass, so a failed large
+// upload does not keep its space until someone types `stream rm`.
+static DS_PEND: [u8; 56];   // +0 1 = pending, +4 path length, +8 path (32), +40 sweep handle + 1 (0 none), +44 refusals at sweep start, +48 set, +52 top of the run (0xFFFFFFFF: unknown)
+const DS_PEND_FREE_MIN: i64 = 64;   // free blocks before a sweep is tried
+fn ds_pending_note(u: u32) -> i64 {
+  let n: i64 = ds_r(u, 8) as i64;
+  if mmio_read_u32(DS_PEND) == (1 as u32) {
+    // one path at a time; the same path again (the background cleanup
+    // stopped once more) only moves the resume point
+    let same: bool = (mmio_read_u32(DS_PEND + 4) as i64) == n;
+    let j: i64 = 0;
+    let eq: bool = same;
+    while eq && (j < n) { if (mmio_read_u8(DS_PEND + 8 + j) as u32) != buf_read_byte(ds_path_ref(u), j as u32) { eq = false; } j = j + 1; }
+    if !eq { return 0; }
+  }
+  let k: i64 = 0;
+  while k < 32 { let _ = mmio_write_u8(DS_PEND + 8 + k, if k < n { buf_read_byte(ds_path_ref(u), k as u32) as u8 } else { 0 as u8 }); k = k + 1; }
+  let _ = mmio_write_u32(DS_PEND + 4, n as u32);
+  // stopped while deleting a run downward: where to resume (no probing)
+  let in_run: bool = ds_r(u, 76) == (0 as u32);
+  let _ = mmio_write_u32(DS_PEND + 48, if in_run { ds_r(u, 68) } else { 0 as u32 });
+  let _ = mmio_write_u32(DS_PEND + 52, if in_run { ds_r(u, 72) } else { 0xFFFFFFFF as u32 });
+  return mmio_write_u32(DS_PEND, 1 as u32);
+}
+// a cleanup handle that resumes deleting `set` downward from `top`, then
+// probes above it (task_e, after a stop on a full card)
+fn ds_open_resume(path_buf: mut ref i64, path_len: i64, set: u32, top: u32) -> i64 {
+  let h: i64 = ds_alloc(path_buf, path_len, 3 as u32);
+  if h < 0 { return h; }
+  let u: u32 = h as u32;
+  let _ = ds_w(u, 60, set);
+  let _ = ds_w(u, 68, set);
+  let _ = ds_w(u, 72, top);
+  let _ = ds_w(u, 88, 0 as u32);
+  let _ = ds_w(u, 80, top);
+  let _ = ds_w(u, 92, top);
+  let _ = ds_w(u, 84, 0 as u32);
+  let _ = ds_w(u, 76, 0 as u32);
+  return h;
+}
+fn dstream_pending() -> bool { return mmio_read_u32(DS_PEND) == (1 as u32); }
+// task_e, FS lock held. Bounded: one cleanup step (DS_DEL_STEP deletes or
+// probes) a call -- each delete is an SD write and task_e holds the FS lock. +44 = the refusal count when the current sweep began: a sweep that
+// ends with no new refusal clears the note; otherwise it stays and the next
+// sweep starts once compaction has made room again.
+fn dstream_maintain() -> i64 {
+  if mmio_read_u32(DS_PEND) != (1 as u32) { return 0; }
+  if dharafs_recovery_active_get() != (0 as u32) { return 0; }
+  let hp: u32 = mmio_read_u32(DS_PEND + 40);
+  if hp == (0 as u32) {
+    if dharafs_free_blocks() < DS_PEND_FREE_MIN { return 0; }   // wait for compaction
+    let top: u32 = mmio_read_u32(DS_PEND + 52);
+    let h: i64 = if top != (0xFFFFFFFF as u32) { ds_open_resume(addr_ref(DS_PEND + 8), mmio_read_u32(DS_PEND + 4) as i64, mmio_read_u32(DS_PEND + 48), top) }
+                 else { dstream_open_remove_leftovers(addr_ref(DS_PEND + 8), mmio_read_u32(DS_PEND + 4) as i64) };
+    if h < 0 { return 0; }   // no free handle now: next pass
+    let _ = mmio_write_u32(DS_PEND + 44, dstream_stat(16));
+    hp = (h as u32) + (1 as u32);
+    let _ = mmio_write_u32(DS_PEND + 40, hp);
+  }
+  let h2: i64 = (hp - (1 as u32)) as i64;
+  let steps: i64 = 0;
+  let r: i64 = 1;
+  while (r == 1) && (steps < 1) { r = dstream_close(h2); steps = steps + 1; }
+  if r != 1 {
+    let _ = mmio_write_u32(DS_PEND + 40, 0 as u32);
+    if dstream_stat(16) == mmio_read_u32(DS_PEND + 44) { let _ = mmio_write_u32(DS_PEND, 0 as u32); }
+  }
   return 0;
 }

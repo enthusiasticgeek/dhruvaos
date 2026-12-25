@@ -92,6 +92,36 @@ learns the address of any host that ARPs it (RFC 826), so a PC that has
 talked to the board recently is reachable even while it misses
 broadcasts.
 
+**Two devices with the same address.** Before the board uses an address
+from DHCP it asks the network, three times, whether anyone has it already
+(RFC 5227). If someone answers, the board turns the address down and asks
+for another one (QEMU, a second host answering for 10.0.2.15):
+
+```text
+DHCP: checking that 10.0.2.15 is free (ARP probes, RFC 5227)
+DHCP: 10.0.2.15 is already used by 02:00:00:00:00:78 -- declined (DHCPDECLINE), new request in 10 s
+DHCP: asking for another address
+DHCP: checking that 10.0.2.15 is free (ARP probes, RFC 5227)
+DHCP: BOUND ip=10.0.2.15 server=10.0.2.2
+```
+
+Later, if another device starts using the board's address, the board
+keeps it and says who did it:
+
+```text
+ARP: address conflict: 02:00:00:00:00:78 also claims 10.0.2.15 -- defended (announcement sent), address kept
+$ acd
+acd: address conflict detection (RFC 5227) on
+  declined (in use while probing): 1, conflicts while bound (defended): 2
+  last conflict: 10.0.2.15 claimed by 02:00:00:00:00:78
+```
+
+Find that MAC address in your router's client list: that device has a
+fixed address inside the DHCP range. The board keeps its address on
+purpose: it must stay reachable for kernel updates, and giving the address
+up would let any device on the network take it off-line. `acd off` skips
+the probing (about 4-7 s at each new lease) until the next reboot.
+
 ## File system trouble
 
 ```text
