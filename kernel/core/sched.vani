@@ -1242,8 +1242,15 @@ fn gc_compact_burst(buf: mut ref i64, path_buf: mut ref i64, data_buf: mut ref i
 // budget. Raised to 7168 for real headroom against the next addition
 // to this same chain, not the bare 176 bytes actually needed today --
 // matches every prior raise's own stated reasoning.
+// 2026-12-25: 7168 -> 8192. WireGuard (net/wg.vani) adds the tunnel to
+// the send path: the worst chain is now mDNS reply -> netif_send_frame ->
+// wg_output -> wg_send_data -> wg_udp_out -> ip6_translate_out (an IPv6
+// endpoint) -> ... -> WiFi CCMP's bitsliced AES (3180 bytes), 7458 bytes.
+// task_e's real stack is 16384 bytes (kernel_main.vani stack_e_bytes); 8192
+// keeps half of it for interrupt frames, which build on the interrupted
+// task's stack, and leaves 734 bytes of headroom for the next addition.
 #[no_mangle]
-#[bounded_stack(bytes=7168)]
+#[bounded_stack(bytes=8192)]
 fn task_e() -> i64 {
   let gc_buf: mut ref i64 = dhruva_alloc_bytes(512);
   let compact_buf: mut ref i64 = dhruva_alloc_bytes(512);
@@ -1296,7 +1303,9 @@ fn task_e() -> i64 {
     // and 200 ms while a stream cleanup is pending (fs/dstream.vani)
     let acd_ms: u32 = acd_next_ms();
     let mc_ms1: u32 = if acd_ms < mc_ms0 { acd_ms } else { mc_ms0 };
-    let mc_ms: u32 = if dstream_pending() && (mc_ms1 > (200 as u32)) { 200 as u32 } else { mc_ms1 };
+    let mc_ms2: u32 = if dstream_pending() && (mc_ms1 > (200 as u32)) { 200 as u32 } else { mc_ms1 };
+    let wg_ms: u32 = wg_next_ms();   // 2026-12-25: WireGuard timers (net/wg.vani)
+    let mc_ms: u32 = if wg_ms < mc_ms2 { wg_ms } else { mc_ms2 };
     let mc_ticks: i64 = if mc_ms < (10000 as u32) { (sched_ms_to_ticks(mc_ms as i64) as i64) + 1 } else { task_e_sleep_ticks };
     let _ = task_sleep_ticks(if mc_ticks < task_e_sleep_ticks { mc_ticks } else { task_e_sleep_ticks });
     // 2026-10-23 (real-HW kernelupload-stream stall ROOT CAUSE, user
@@ -1365,6 +1374,7 @@ fn task_e() -> i64 {
     let _ = boot_config_load_deferred();  // 2026-12-05: /config/* once DharaFS recovery is done (FS lock held)
     let _ = ip6_secret_deferred();        // 2026-12-23: the IPv6 address secret, likewise after recovery (net/ipv6.vani)
     let _ = syslog_init();                // 2026-12-25: the syslog collector setting, likewise (net/syslog.vani)
+    let _ = wg_init();                    // 2026-12-25: the WireGuard key / peer / address, likewise (net/wg.vani)
     // Live proof the boost genuinely happened, not just that the call
     // compiles -- current_eff_prio() is the same real accessor task_c's
     // own long-established dhruva_prio_lock demo already uses to prove
@@ -1577,6 +1587,7 @@ fn task_e() -> i64 {
     let _ = mcast_service();                    // 2026-12-24: IGMP / MLD reports (net/mcast.vani)
     let _ = mdns_service();                     // 2026-12-24: mDNS probing / announcing (net/mdns.vani)
     let _ = syslog_service();                   // 2026-12-25: forward kernel / security log lines (net/syslog.vani)
+    let _ = wg_service();                       // 2026-12-25: WireGuard handshakes and keepalives (net/wg.vani)
     let _ = ktrial_net_service(dhcp_my_mac);   // 2026-12-22: a trial kernel asks the router (services/update.vani)
     // 2026-11-26: the netif's MAC is no longer fixed for the life of
     // the board -- it becomes the WiFi adapter's own once `wifi join`

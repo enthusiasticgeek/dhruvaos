@@ -32,6 +32,7 @@
 - [Finding the board by name: mDNS and multicast](intermediate/10_mdns.md)
 - [Home Assistant: the board appears by itself](intermediate/11_home_assistant.md)
 - [Remote syslog: the logs on your log server](intermediate/12_syslog.md)
+- [WireGuard: reach the board from anywhere](intermediate/13_wireguard.md)
 - [When something goes wrong: diagnosis](intermediate/07_diagnosis.md)
 
 # Advanced

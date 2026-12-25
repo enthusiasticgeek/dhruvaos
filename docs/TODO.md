@@ -68,7 +68,7 @@ or listener, `fw`/`fw6` coverage, WCET budgets on receive paths.
    the access point / wired-inside addresses before use, announce with
    gratuitous ARP, defend, DHCPDECLINE a duplicate. Why: IPv6 already does
    DAD; a duplicate IPv4 address fails silently and confusingly. Small.
-8. [ ] **WireGuard client.** Noise IK over UDP; Curve25519 and
+8. [x] **WireGuard client** DONE 2026-12-25 (net/wg.vani, vendor/blake2s from vani-blake2s): Noise_IKpsk2 handshake as initiator, transport keys, data messages with 64-bit counters, 1024-packet replay window, cryptokey routing, rekey 120 s / reject 180 s / retry 5 s, persistent keepalive, MSS clamp 1380; the tunnel in netif_send_frame / the receive path by address rewriting (every service unchanged); private key encrypted with the device key (retried until the key is there), config in critconfig, `wg genkey|pubkey|address|peer|up|down|selftest`. `wg selftest` against vectors from an independent Python implementation (test/wg_peer.py, X25519 cross-checked with `wg pubkey`); test/qemu_wg_test.py against that peer. task_e's stack budget 7168 -> 8192 (the tunnel on the send path). Open: PSK, cookie replies, roaming, more peers, a real-board run against Linux WireGuard (needs a server or the user's wg0 -- never without the user). Was: Noise IK over UDP; Curve25519 and
    ChaCha20-Poly1305 are in vendor/; BLAKE2s is missing (new generic kosh
    package, kosh-reuse-first). The tunnel plugs into the translator, so
    every service runs through it unchanged. Why: remote access and kernel
