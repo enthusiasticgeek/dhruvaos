@@ -856,7 +856,9 @@ fn pbkdf2_hmac_sha1(password: mut ref i64, password_len: i64, salt: mut ref i64,
       // Safe to alias msg==out==u: see pbkdf2_hmac_sha256's own
       // identical comment on why hmac_sha1 fully consumes msg before
       // ever writing out.
-      let _ = hmac_sha1(password, password_len, u, 20, u);
+      // 2026-12-24: msg is a copy of u, so msg and out are separate buffers
+      let _ = buf_copy_from(addr_ref(PBKDF2_SHA1_U), 0, u, 0, 20);
+      let _ = hmac_sha1(password, password_len, addr_ref(PBKDF2_SHA1_U), 20, u);
       let j: i64 = 0;
       while j < 20 {
         let tb: u32 = buf_read_byte(t, j as u32);
@@ -1657,9 +1659,11 @@ fn aes_ccmp_compute_mac(key: mut ref i64, nonce: mut ref i64, aad: mut ref i64, 
 // ways): counter blocks A_1, A_2, ... (A_0 is reserved for masking the
 // MAC, computed separately by the caller), each XORed with its own
 // AES output to produce/remove the keystream.
-fn aes_ccmp_ctr_crypt(key: mut ref i64, nonce: mut ref i64, in_buf: mut ref i64, out_buf: mut ref i64, data_len: i64,
+fn aes_ccmp_ctr_crypt(key: mut ref i64, nonce: mut ref i64, buf: mut ref i64, data_len: i64,
                        w_scratch: mut ref i64, state_scratch: mut ref i64, temp_scratch: mut ref i64,
                        a_block: mut ref i64, s_block: mut ref i64) -> i64 {
+  // 2026-12-24: in place (buf is both input and output); each byte is read
+  // before it is written. Callers wanting separate buffers copy first.
   let num_blocks: i64 = (data_len + 15) / 16;
   let blk: i64 = 1;
   let out_pos: i64 = 0;
@@ -1670,9 +1674,9 @@ fn aes_ccmp_ctr_crypt(key: mut ref i64, nonce: mut ref i64, in_buf: mut ref i64,
     let this_n: i64 = if remaining < 16 { remaining } else { 16 };
     let i: i64 = 0;
     while i < this_n {
-      let pb: u32 = buf_read_byte(in_buf, (out_pos + i) as u32);
+      let pb: u32 = buf_read_byte(buf, (out_pos + i) as u32);
       let sb: u32 = buf_read_byte(s_block, i as u32);
-      let _ = buf_write_byte(out_buf, (out_pos + i) as u32, pb ^ sb);
+      let _ = buf_write_byte(buf, (out_pos + i) as u32, pb ^ sb);
       i = i + 1;
     }
     out_pos = out_pos + this_n;
@@ -1681,10 +1685,10 @@ fn aes_ccmp_ctr_crypt(key: mut ref i64, nonce: mut ref i64, in_buf: mut ref i64,
   return 0;
 }
 
-fn aes_ccmp_encrypt(key: mut ref i64, nonce: mut ref i64, aad: mut ref i64, aad_len: i64,
-                     plaintext: mut ref i64, plaintext_len: i64,
-                     ciphertext_out: mut ref i64, tag_out: mut ref i64) -> i64 {
-  if plaintext_len > CCMP_MAX_PAYLOAD {
+// Encrypts buf[0..len) in place and writes the 8-byte tag.
+fn aes_ccmp_encrypt_in_place(key: mut ref i64, nonce: mut ref i64, aad: mut ref i64, aad_len: i64,
+                              buf: mut ref i64, buf_len: i64, tag_out: mut ref i64) -> i64 {
+  if buf_len > CCMP_MAX_PAYLOAD {
     return 0 - 1;
   }
   if aad_len > CCMP_MAX_PAYLOAD {
@@ -1692,15 +1696,12 @@ fn aes_ccmp_encrypt(key: mut ref i64, nonce: mut ref i64, aad: mut ref i64, aad_
   }
   let w_scratch: mut ref i64 = aes_ccmp_w_ptr();
   let _ = aes128_key_expand_heap(key, w_scratch);   // once per frame
-  let state_scratch: mut ref i64 = aes_ccmp_state_ptr();
-  let temp_scratch: mut ref i64 = aes_ccmp_temp_ptr();
-  let b_block: mut ref i64 = aes_ccmp_b_block_ptr();
   let x_block: mut ref i64 = aes_ccmp_x_block_ptr();
   let a_block: mut ref i64 = aes_ccmp_a_block_ptr();
   let s_block: mut ref i64 = aes_ccmp_s_block_ptr();
 
-  let _ = aes_ccmp_compute_mac(key, nonce, aad, aad_len, plaintext, plaintext_len,
-                                w_scratch, state_scratch, temp_scratch, b_block, x_block);
+  let _ = aes_ccmp_compute_mac(key, nonce, aad, aad_len, buf, buf_len,
+                                w_scratch, aes_ccmp_state_ptr(), aes_ccmp_temp_ptr(), aes_ccmp_b_block_ptr(), x_block);
 
   let _ = aes_ccmp_build_block(nonce, 0, 0, 1, a_block);
   let _ = aes128_encrypt_block_heap_w(w_scratch, a_block, s_block);
@@ -1712,19 +1713,29 @@ fn aes_ccmp_encrypt(key: mut ref i64, nonce: mut ref i64, aad: mut ref i64, aad_
     i = i + 1;
   }
 
-  let _ = aes_ccmp_ctr_crypt(key, nonce, plaintext, ciphertext_out, plaintext_len,
-                             w_scratch, state_scratch, temp_scratch, a_block, s_block);
+  let _ = aes_ccmp_ctr_crypt(key, nonce, buf, buf_len,
+                             w_scratch, aes_ccmp_state_ptr(), aes_ccmp_temp_ptr(), a_block, s_block);
   return 0;
 }
 
-// Decrypts, then verifies the tag by recomputing the MAC over the
-// recovered plaintext -- returns 0 - 1 (not 0) on authentication
-// failure, same "negative signed value = error" convention every
-// other real-return-code function in this file already uses.
-fn aes_ccmp_decrypt(key: mut ref i64, nonce: mut ref i64, aad: mut ref i64, aad_len: i64,
-                     ciphertext: mut ref i64, ciphertext_len: i64, tag_in: mut ref i64,
-                     plaintext_out: mut ref i64) -> i64 {
-  if ciphertext_len > CCMP_MAX_PAYLOAD {
+#[inline]
+fn aes_ccmp_encrypt(key: mut ref i64, nonce: mut ref i64, aad: mut ref i64, aad_len: i64,
+                     plaintext: ref i64, plaintext_len: i64,
+                     ciphertext_out: mut ref i64, tag_out: mut ref i64) -> i64 {
+  if plaintext_len > CCMP_MAX_PAYLOAD {
+    return 0 - 1;
+  }
+  let _ = buf_copy_from(ciphertext_out, 0, plaintext, 0, plaintext_len);
+  return aes_ccmp_encrypt_in_place(key, nonce, aad, aad_len, ciphertext_out, plaintext_len, tag_out);
+}
+
+// Decrypts buf[0..len) in place, then verifies the tag by recomputing the
+// MAC over the recovered plaintext -- returns 0 - 1 (not 0) on
+// authentication failure (buf then holds unauthenticated plaintext; callers
+// drop the frame).
+fn aes_ccmp_decrypt_in_place(key: mut ref i64, nonce: mut ref i64, aad: mut ref i64, aad_len: i64,
+                              buf: mut ref i64, buf_len: i64, tag_in: mut ref i64) -> i64 {
+  if buf_len > CCMP_MAX_PAYLOAD {
     return 0 - 1;
   }
   if aad_len > CCMP_MAX_PAYLOAD {
@@ -1739,10 +1750,10 @@ fn aes_ccmp_decrypt(key: mut ref i64, nonce: mut ref i64, aad: mut ref i64, aad_
   let a_block: mut ref i64 = aes_ccmp_a_block_ptr();
   let s_block: mut ref i64 = aes_ccmp_s_block_ptr();
 
-  let _ = aes_ccmp_ctr_crypt(key, nonce, ciphertext, plaintext_out, ciphertext_len,
+  let _ = aes_ccmp_ctr_crypt(key, nonce, buf, buf_len,
                              w_scratch, state_scratch, temp_scratch, a_block, s_block);
 
-  let _ = aes_ccmp_compute_mac(key, nonce, aad, aad_len, plaintext_out, ciphertext_len,
+  let _ = aes_ccmp_compute_mac(key, nonce, aad, aad_len, buf, buf_len,
                                 w_scratch, state_scratch, temp_scratch, b_block, x_block);
   let _ = aes_ccmp_build_block(nonce, 0, 0, 1, a_block);
   let _ = aes128_encrypt_block_heap_w(w_scratch, a_block, s_block);
@@ -1760,6 +1771,17 @@ fn aes_ccmp_decrypt(key: mut ref i64, nonce: mut ref i64, aad: mut ref i64, aad_
     return 0 - 1;
   }
   return 0;
+}
+
+#[inline]
+fn aes_ccmp_decrypt(key: mut ref i64, nonce: mut ref i64, aad: mut ref i64, aad_len: i64,
+                     ciphertext: ref i64, ciphertext_len: i64, tag_in: mut ref i64,
+                     plaintext_out: mut ref i64) -> i64 {
+  if ciphertext_len > CCMP_MAX_PAYLOAD {
+    return 0 - 1;
+  }
+  let _ = buf_copy_from(plaintext_out, 0, ciphertext, 0, ciphertext_len);
+  return aes_ccmp_decrypt_in_place(key, nonce, aad, aad_len, plaintext_out, ciphertext_len, tag_in);
 }
 
 // Two independently-verified CCM test vectors: RFC 3610's own
@@ -1955,6 +1977,7 @@ fn csprng_generate_heap_locked(state: mut ref i64, counter: mut ref i64, out: mu
 // (csprng_rng_start_early) so the warm-up overlaps SD/DharaFS init; a
 // second init would restart the warm-up, so csprng_init only starts it
 // if nobody did.
+static PBKDF2_SHA1_U: [u8; 20];   // pbkdf2 (SHA-1) U_i input copy
 static CSPRNG_RNG_STARTED: [u8; 4];
 fn csprng_rng_start_early() -> i64 {
   let _ = platform_rng_init();
@@ -2228,7 +2251,10 @@ fn chacha20_poly1305_decrypt_heap(key: mut ref i64, nonce: mut ref i64, aad: mut
 // HKDF-Extract (RFC 5869 section 2.2): PRK = HMAC-SHA256(salt, ikm).
 // Just hkdf_hmac_sha256 under a name matching the RFC's own
 // terminology -- salt plays HMAC's "key" role, ikm its "message" role.
-fn hkdf_extract(salt: mut ref i64, salt_len: i64, ikm: mut ref i64, ikm_len: i64, out_prk: mut ref i64) -> i64 {
+// 2026-12-24: salt and ikm are only read, so they are shared `ref`: a
+// caller may pass one buffer as both (TLS 1.3's early secret uses a zero
+// salt and a zero IKM: hkdf_extract(zero32, 32, zero32, 32, out)).
+fn hkdf_extract(salt: ref i64, salt_len: i64, ikm: ref i64, ikm_len: i64, out_prk: mut ref i64) -> i64 {
   return hkdf_hmac_sha256(salt, salt_len, ikm, ikm_len, out_prk);
 }
 
@@ -2284,18 +2310,18 @@ fn hkdf_expand(prk: mut ref i64, prk_len: i64, info: mut ref i64, info_len: i64,
 // better trade than that risk. msg_len capped at 256 bytes by
 // hkdf_hmac_msg_scratch's own fixed size (64 + 256), comfortably past
 // anything HKDF-Expand's own construction above ever builds.
-fn hkdf_hmac_sha256(key: mut ref i64, key_len: i64, msg: mut ref i64, msg_len: i64, out: mut ref i64) -> i64 {
+fn hkdf_hmac_sha256(key: ref i64, key_len: i64, msg: ref i64, msg_len: i64, out: mut ref i64) -> i64 {
   if msg_len > 256 {
     return 0 - 1;
   }
   let key_block: mut ref i64 = hkdf_hmac_key_block_get();
   let i: i64 = 0;
   if key_len > 64 {
-    let _ = sha256_hash(key, key_len, key_block);
+    let _ = sha256_hash(addr_ref(ref_addr(key)), key_len, key_block);   // reads key only
     i = 32;
   } else {
     while i < key_len {
-      let _ = buf_write_byte(key_block, i as u32, buf_read_byte(key, i as u32));
+      let _ = buf_write_byte(key_block, i as u32, buf_get_byte(key, i as u32));
       i = i + 1;
     }
   }
@@ -2313,7 +2339,7 @@ fn hkdf_hmac_sha256(key: mut ref i64, key_len: i64, msg: mut ref i64, msg_len: i
   }
   i = 0;
   while i < msg_len {
-    let _ = buf_write_byte(msg_scratch, (64 + i) as u32, buf_read_byte(msg, i as u32));
+    let _ = buf_write_byte(msg_scratch, (64 + i) as u32, buf_get_byte(msg, i as u32));
     i = i + 1;
   }
   let inner_hash: mut ref i64 = hkdf_hmac_inner_hash_get();
@@ -3595,6 +3621,21 @@ fn mlkem_buf_copy(src: mut ref i64, src_off: i64, dst: mut ref i64, dst_off: i64
   return 0;
 }
 
+// 2026-12-24: acc = acc + b (mod q), in place. Same arithmetic as
+// mlkem_poly_add_assign(acc, b), which passed one buffer as both an input and
+// the output (vani: mutable aliasing); coefficient i is read before it is
+// written, so in place is safe.
+fn mlkem_poly_add_assign(acc: mut ref i64, b: mut ref i64) -> i64 {
+  let pai: i64 = 0;
+  while pai < 256 {
+    let av: u32 = buf_read_u32(acc, (pai * 4) as u32);
+    let bv: u32 = buf_read_u32(b, (pai * 4) as u32);
+    let _ = buf_write_u32(acc, (pai * 4) as u32, (av + bv) % (3329 as u32));
+    pai = pai + 1;
+  }
+  return 0;
+}
+
 fn mlkem_poly_add(a: mut ref i64, b: mut ref i64, out: mut ref i64) -> i64 {
   let pai: i64 = 0;
   while pai < 256 {
@@ -4000,12 +4041,12 @@ fn mlkem_k_pke_keygen(d: mut ref i64, out_ek: mut ref i64, out_dk: mut ref i64) 
 
   let _ = mlkem_multiply_ntts(a00, s0, acc);
   let _ = mlkem_multiply_ntts(a01, s1, w);
-  let _ = mlkem_poly_add(acc, w, acc);
+  let _ = mlkem_poly_add_assign(acc, w);
   let _ = mlkem_poly_add(acc, e0, t0);
 
   let _ = mlkem_multiply_ntts(a10, s0, acc);
   let _ = mlkem_multiply_ntts(a11, s1, w);
-  let _ = mlkem_poly_add(acc, w, acc);
+  let _ = mlkem_poly_add_assign(acc, w);
   let _ = mlkem_poly_add(acc, e1, t1);
 
   let _ = mlkem_byte_encode(t0, 12, 3329 as u32, out_ek, 0);
@@ -4059,13 +4100,13 @@ fn mlkem_k_pke_encrypt(ek: mut ref i64, m: mut ref i64, r_seed: mut ref i64, out
 
   let _ = mlkem_multiply_ntts(a00, r0, acc);
   let _ = mlkem_multiply_ntts(a10, r1, w);
-  let _ = mlkem_poly_add(acc, w, acc);
+  let _ = mlkem_poly_add_assign(acc, w);
   let _ = mlkem_ntt_inv(acc);
   let _ = mlkem_poly_add(acc, ee1_0, u0);
 
   let _ = mlkem_multiply_ntts(a01, r0, acc);
   let _ = mlkem_multiply_ntts(a11, r1, w);
-  let _ = mlkem_poly_add(acc, w, acc);
+  let _ = mlkem_poly_add_assign(acc, w);
   let _ = mlkem_ntt_inv(acc);
   let _ = mlkem_poly_add(acc, ee1_1, u1);
 
@@ -4074,9 +4115,9 @@ fn mlkem_k_pke_encrypt(ek: mut ref i64, m: mut ref i64, r_seed: mut ref i64, out
 
   let _ = mlkem_multiply_ntts(t0, r0, acc);
   let _ = mlkem_multiply_ntts(t1, r1, w);
-  let _ = mlkem_poly_add(acc, w, acc);
+  let _ = mlkem_poly_add_assign(acc, w);
   let _ = mlkem_ntt_inv(acc);
-  let _ = mlkem_poly_add(acc, e2, acc);
+  let _ = mlkem_poly_add_assign(acc, e2);
   let v: mut ref i64 = mlkem_v_get();
   let _ = mlkem_poly_add(acc, mu, v);
 
@@ -4117,7 +4158,7 @@ fn mlkem_k_pke_decrypt(dk: mut ref i64, c: mut ref i64, out_m: mut ref i64) -> i
   let wacc: mut ref i64 = mlkem_e2_get();
   let _ = mlkem_multiply_ntts(s0, u0, acc);
   let _ = mlkem_multiply_ntts(s1, u1, wacc);
-  let _ = mlkem_poly_add(acc, wacc, acc);
+  let _ = mlkem_poly_add_assign(acc, wacc);
   let _ = mlkem_ntt_inv(acc);
 
   let wfinal: mut ref i64 = mlkem_enc_e1_0_get();
@@ -4323,7 +4364,7 @@ fn mlkem768_pke_encrypt(ek: mut ref i64, m: mut ref i64, r: mut ref i64, out_c: 
     let j: i64 = 1;
     while j < MLKEM3_K {
       let _ = mlkem_multiply_ntts(mlkem3_p(MLKEM3_A + 3 * j + i), mlkem3_p(MLKEM3_R + j), w);
-      let _ = mlkem_poly_add(acc, w, acc);
+      let _ = mlkem_poly_add_assign(acc, w);
       j = j + 1;
     }
     let _ = mlkem_ntt_inv(acc);
@@ -4335,11 +4376,11 @@ fn mlkem768_pke_encrypt(ek: mut ref i64, m: mut ref i64, r: mut ref i64, out_c: 
   i = 1;
   while i < MLKEM3_K {
     let _ = mlkem_multiply_ntts(mlkem3_p(MLKEM3_T + i), mlkem3_p(MLKEM3_R + i), w);
-    let _ = mlkem_poly_add(acc, w, acc);
+    let _ = mlkem_poly_add_assign(acc, w);
     i = i + 1;
   }
   let _ = mlkem_ntt_inv(acc);
-  let _ = mlkem_poly_add(acc, mlkem3_p(MLKEM3_E2), acc);
+  let _ = mlkem_poly_add_assign(acc, mlkem3_p(MLKEM3_E2));
   let mu: mut ref i64 = mlkem3_p(MLKEM3_MU);
   let _ = mlkem_msg_to_poly(m, mu);
   let v: mut ref i64 = mlkem3_p(MLKEM3_V);
@@ -4478,7 +4519,7 @@ fn mlkem768_keygen_locked(d: mut ref i64, z: mut ref i64, out_ek: mut ref i64, o
     let j: i64 = 1;
     while j < MLKEM3_K {
       let _ = mlkem_multiply_ntts(mlkem3_p(MLKEM3_A + 3 * i + j), mlkem3_p(MLKEM3_R + j), w);
-      let _ = mlkem_poly_add(acc, w, acc);
+      let _ = mlkem_poly_add_assign(acc, w);
       j = j + 1;
     }
     let _ = mlkem_poly_add(acc, mlkem3_p(MLKEM3_E1 + i), mlkem3_p(MLKEM3_T + i));
@@ -4519,7 +4560,7 @@ fn mlkem768_decaps_locked(dk: mut ref i64, c: mut ref i64, out_k: mut ref i64) -
   i = 1;
   while i < MLKEM3_K {
     let _ = mlkem_multiply_ntts(mlkem3_p(MLKEM3_R + i), mlkem3_p(MLKEM3_U + i), w);
-    let _ = mlkem_poly_add(acc, w, acc);
+    let _ = mlkem_poly_add_assign(acc, w);
     i = i + 1;
   }
   let _ = mlkem_ntt_inv(acc);
