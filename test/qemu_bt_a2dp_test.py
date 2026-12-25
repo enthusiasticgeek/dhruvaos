@@ -44,6 +44,12 @@ def main() -> int:
         check("bt: classic" in out, "bt status answers")
         out = cmd("bt bogus", b"usage: bt", 60)
         check("usage: bt" in out, "bt usage for an unknown word")
+        # 2026-12-24 (real board): `bt off` with the sink on did nothing --
+        # the sink rule turned classic straight back on
+        out = cmd("bt sink on", b"last source stream", 60)
+        check("classic on" in out and "sink on" in out, "bt sink on turns classic on")
+        out = cmd("bt off", b"last source stream", 60)
+        check("classic off" in out and "sink off" in out, "bt off with the sink on: classic and sink both off")
     finally:
         q.kill()
         q.wait()

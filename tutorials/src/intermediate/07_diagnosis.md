@@ -101,6 +101,23 @@ $ catchup              # a garbage-collection pass now
 $ sdckpt               # crash checkpoints an earlier failure saved on the card
 ```
 
+**Bursts of `SD: read wedge detected` with `stale FIFO word(s)`.** Two
+tasks drove the card controller at once. Every SD transfer must come from
+the task holding the DharaFS mutex, and `tasks` counts any that don't:
+
+```text
+lock assert: SD I/O without the DharaFS mutex 5064x, last task 14 block 8240
+mutex 3: free, waiters none; longest hold 19037 ms by task 4 (ended at tick 6674697)
+```
+
+This is the real board on 2026-12-24, while a phone paired over BLE: the
+Bluetooth task (14) saved the bond to the critical-config blocks
+(8224-8271) without the mutex while garbage collection (task 4) was using
+the card under it. That gave 51 controller resets, a 2 s stall, and a
+failed pairing. Since then every critical-config access takes the mutex,
+and the Bluetooth saves wait for a moment when it is free. Any `lock
+assert` line is a bug: report the task and block it names.
+
 Right after a boot, writes may be refused for a few seconds ("recovery scan
 still in progress"): the file system is finding the end of its log. Wait and
 retry; nothing was written.

@@ -384,7 +384,7 @@ fn critconfig_legacy_key_self_test() -> i64 {
 // the stored record is corrupt (crc32 mismatch) or, for an encrypted
 // slot, the AEAD tag fails to verify (tamper or corruption -- fails
 // closed, same posture as dharafs_crypto_decrypt_block's own).
-fn critical_config_read_raw(key_buf: mut ref i64, key_len: i64, out_buf: mut ref i64) -> i64 {
+fn critical_config_read_raw_locked(key_buf: mut ref i64, key_len: i64, out_buf: mut ref i64) -> i64 {
   if critical_config_table_load() == (0 - 2) {
     return 0 - 2;
   }
@@ -452,7 +452,7 @@ fn critical_config_legacy_write_once() -> i64 {
   return mmio_write_u32(CRITCFG_LEGACY_ONCE, 1 as u32);
 }
 
-fn critical_config_write_raw(key_buf: mut ref i64, key_len: i64, value_buf: mut ref i64, value_len: i64, encrypted: u32) -> i64 {
+fn critical_config_write_raw_locked(key_buf: mut ref i64, key_len: i64, value_buf: mut ref i64, value_len: i64, encrypted: u32) -> i64 {
   if (key_len <= 0) || (key_len > 24) || (value_len < 0) || (value_len > 200) {
     return 0 - 1;
   }
@@ -532,7 +532,7 @@ fn critical_config_write_raw(key_buf: mut ref i64, key_len: i64, value_buf: mut 
 // every empty bond slot as a 0-byte entry (12 slots), which filled the
 // board's table and made every new key (bt_classic, br_lkN) fail.
 // Returns 0, or < 0 as critical_config_write_raw.
-fn critical_config_delete_raw(key_buf: mut ref i64, key_len: i64) -> i64 {
+fn critical_config_delete_raw_locked(key_buf: mut ref i64, key_len: i64) -> i64 {
   if (key_len <= 0) || (key_len > 24) { return 0 - 1; }
   let loaded_gen: i64 = critical_config_table_load();
   if loaded_gen == (0 - 2) {
@@ -557,7 +557,7 @@ fn critical_config_put_or_delete(key_buf: mut ref i64, key_len: i64, value_buf: 
 
 // Str-literal convenience wrappers -- same shape as dharafs_read's
 // own Str overload over dharafs_read_raw.
-fn critical_config_read(key: Str, out_buf: mut ref i64) -> i64 {
+fn critical_config_read_locked(key: Str, out_buf: mut ref i64) -> i64 {
   let key_len: i64 = str_len_bytes(key);
   if (key_len <= 0) || (key_len > 24) {
     return 0 - 1;
@@ -568,7 +568,7 @@ fn critical_config_read(key: Str, out_buf: mut ref i64) -> i64 {
     let _ = buf_write_byte(key_buf, i as u32, str_byte_at(key, i) as u32);
     i = i + 1;
   }
-  return critical_config_read_raw(key_buf, key_len, out_buf);
+  return critical_config_read_raw_locked(key_buf, key_len, out_buf);
 }
 
 // 2026-12-19: the key buffer is static (was dhruva_alloc_bytes(24) on every
@@ -576,7 +576,7 @@ fn critical_config_read(key: Str, out_buf: mut ref i64) -> i64 {
 // setup over Bluetooth writes from a long-running service). Writes are
 // serialized by the DharaFS mutex like every critical config access.
 static CRITCFG_WKEY: [u8; 24];
-fn critical_config_write(key: Str, value_buf: mut ref i64, value_len: i64, encrypted: u32) -> i64 {
+fn critical_config_write_locked(key: Str, value_buf: mut ref i64, value_len: i64, encrypted: u32) -> i64 {
   let key_len: i64 = str_len_bytes(key);
   if (key_len <= 0) || (key_len > 24) {
     return 0 - 1;
@@ -587,6 +587,50 @@ fn critical_config_write(key: Str, value_buf: mut ref i64, value_len: i64, encry
     let _ = buf_write_byte(key_buf, i as u32, str_byte_at(key, i) as u32);
     i = i + 1;
   }
-  return critical_config_write_raw(key_buf, key_len, value_buf, value_len, encrypted);
+  return critical_config_write_raw_locked(key_buf, key_len, value_buf, value_len, encrypted);
 }
 
+// 2026-12-24 (real board): the store is SD I/O plus a shared in-RAM table,
+// cache and scratch, and the SD driver relies on its callers holding the
+// DharaFS mutex. The BLE task saved bonds from its own loop without it
+// while the gc/net task was mid-transfer under it: 51 "read wedge" controller
+// resets in one LE pairing (stale FIFO words from the other task's
+// transfer), a 2 s stall, the pairing lost, and `tasks` counted 5064 SD
+// transfers without the mutex by task 14. Every entry point now takes the
+// mutex unless the caller already holds it (the shell does). Before the
+// scheduler starts, boot is single-threaded and takes nothing.
+fn critical_config_lock() -> bool {
+  if !sched_started() { return false; }
+  return fs_lock_unless_held();
+}
+fn critical_config_read_raw(key_buf: mut ref i64, key_len: i64, out_buf: mut ref i64) -> i64 {
+  let took: bool = critical_config_lock();
+  let r: i64 = critical_config_read_raw_locked(key_buf, key_len, out_buf);
+  let _ = fs_unlock_if(took);
+  return r;
+}
+fn critical_config_write_raw(key_buf: mut ref i64, key_len: i64, value_buf: mut ref i64, value_len: i64, encrypted: u32) -> i64 {
+  let took: bool = critical_config_lock();
+  let r: i64 = critical_config_write_raw_locked(key_buf, key_len, value_buf, value_len, encrypted);
+  let _ = fs_unlock_if(took);
+  return r;
+}
+fn critical_config_delete_raw(key_buf: mut ref i64, key_len: i64) -> i64 {
+  let took: bool = critical_config_lock();
+  let r: i64 = critical_config_delete_raw_locked(key_buf, key_len);
+  let _ = fs_unlock_if(took);
+  return r;
+}
+// the Str forms fill a shared key buffer, so the lock covers that too
+fn critical_config_read(key: Str, out_buf: mut ref i64) -> i64 {
+  let took: bool = critical_config_lock();
+  let r: i64 = critical_config_read_locked(key, out_buf);
+  let _ = fs_unlock_if(took);
+  return r;
+}
+fn critical_config_write(key: Str, value_buf: mut ref i64, value_len: i64, encrypted: u32) -> i64 {
+  let took: bool = critical_config_lock();
+  let r: i64 = critical_config_write_locked(key, value_buf, value_len, encrypted);
+  let _ = fs_unlock_if(took);
+  return r;
+}

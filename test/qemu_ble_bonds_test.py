@@ -64,6 +64,10 @@ def main() -> int:
         m = re.search(r"ble bonds: (\d+) peer key\(s\), persist on, saves (\d+), last save status (-?\d+)", out)
         check(m is not None and m.group(1) == "1" and int(m.group(2)) >= 1 and m.group(3) == "0",
               f"one bond, saved by the deferred save ({m.group(0) if m else out.strip()[-160:]})")
+        # 2026-12-24 (real board): bond saves did critical-config SD I/O
+        # without the DharaFS mutex (5064 transfers, 51 controller resets)
+        out = cmd("tasks", b"storage:", 30)
+        check("without the DharaFS mutex" not in out, "every SD transfer so far held the DharaFS mutex (tasks lock assert)")
         cmd("shutdown", b"SAFE TO POWER OFF", 60)
     finally:
         q.kill()
