@@ -172,7 +172,7 @@ the running kernel can always be replaced over UART or the network.
 | `mqtt ha on\|off\|status` | Start or stop it (`off` publishes `offline` and disconnects), or show the broker, the session's own broker, port and mode, sessions, messages and the last failed step (TCP connect, TLS handshake, CONNECT refused, publishing). |
 | `ipc` / `ipc selftest` | Message queues and event groups in use (depth, receiver, sent/received, full, timeouts), and per task its critical sections (`cs_enter`/`cs_exit`): count, longest, waits attempted inside. The self-test runs a producer task against the shell, checks the critical-section rule (no wait inside) and that `task_spawn_usr` refuses priorities 0, 4 and 255. |
 | `app` / `app start templog [s]` / `app start jitter` / `app start pipeline` / `app start workers` / `app start bank [racy]` / `app start swarm [3..48]` / `app bootcount` | The example applications of the tutorials "Your own tasks", "Shared data under stress" (bank: 4 workers + auditor, critical sections) and "Many tasks" (swarm: up to 48 periodic tasks, rate-monotonic). Not in product builds. |
-| `netstat` | ARP cache and TCP connections. |
+| `netstat` | ARP cache and TCP connections; the session sender's retransmit counters and, while a session is open, its congestion window, RTT and RTO. |
 | `ping <a.b.c.d>` | ICMP echo. |
 | `nslookup <hostname> [server]` | DNS lookup. The server may be `a.b.c.d[:port]`, an IPv6 address or `[ipv6]:port`; default: the DHCP/`net dns` server, else one from IPv6 router advertisements. With no A record, AAAA is asked and an IPv6 answer is printed (and usable by commands that take a host). |
 | `fw status` / `fw list` / `fw flush` / `fw default <allow\|deny>` / `fw add <allow\|deny> <any\|icmp\|tcp\|udp> <src_ip\|any> <dst_port\|any>` | Packet filter (8 rules). |
@@ -257,6 +257,9 @@ purpose.
 | `fault contain [on\|off]` / `fault spawn <n>` / `fault conline <1-16>` | Fault containment and console stress tests. |
 | `trace on [seconds]` / `trace off` / `trace` / `trace save [path]` | Record every task switch and interrupt (with start time and duration) for 1-60 s (default 2) into an 8192-event RAM ring; `save` writes it as a Chrome / Perfetto trace (JSON, default `/trace.json`, a stream: fetch with `scp`) -- open it in ui.perfetto.dev: one lane per task, one for interrupts. Off: no cost but one load per switch. |
 | `fault canary` | Clear the shell task's own stack canary for 100 ms, then restore it: the timer tick must note the breach and the maintenance task print `CANARY <mask> <tick>` and log it (core/irqnote.vani). Harmless. |
+| `tlsd ccselftest` | TCP congestion control arithmetic against hand-computed RFC 5681 / 6298 / 6582 values. Harmless. |
+| `tlsd txdrop N` / `tlsd rxdrop N` | Test-only loss: skip every Nth new outgoing data segment / drop every Nth received stream frame (0 = off, RAM only). |
+| `tlsd cctrace on\|off` | One console line per congestion event: fast retransmit, partial ACK, timeout, go-back resend, recovery end. |
 | `sdcheck <block> [reads]` | Repeated reads of one SD block (root). |
 | `sdclock <hz>` | SD clock (100 kHz-50 MHz; default 25 MHz). |
 | `sdmb on\|off\|status\|test [batch]` | SD multi-block transfers: mode and a write/read-back test. |

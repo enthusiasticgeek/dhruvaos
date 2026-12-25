@@ -381,44 +381,401 @@ fn tlsd_snd_outstanding() -> i64 {
 fn tlsd_snd_reset() -> i64 {
   let _ = tlsd_st_set(TST_SND_LAST, 0);
   let _ = tlsd_st_set(TST_SND_T, timer_now_us() as i64);
+  let _ = cc_reset(tlsd_s(TS_CC), 536 as u32, tcp_snd_una_get(tlsd_conn()));   // MSS known once established (cc_mss_sync)
   return tlsd_st_set(TST_SND_TRIES, 0);
 }
-// Retransmission; -1 = the peer stopped acknowledging (give up).
-fn tlsd_snd_service(my_mac: mut ref i64) -> i64 {
-  let out: i64 = tlsd_snd_outstanding();
-  if (out <= 0) || (out > TLSD_SND_CAP) { return 0; }   // nothing in flight (or our FIN only: not in the ring)
-  let una: u32 = tcp_snd_una_get(tlsd_conn());
-  let now: u32 = timer_now_us();
-  if (tlsd_st_get(TST_SND_LAST) as u32) != una {
-    let _ = tlsd_st_set(TST_SND_LAST, una as i64);   // progress: restart the timer
-    let _ = tlsd_st_set(TST_SND_T, now as i64);
-    let _ = tlsd_st_set(TST_SND_TRIES, 0);
-  }
-  let fast: bool = tcp_dupack_get(tlsd_conn()) >= (3 as u32);
-  let late: bool = wrapping_sub(now, tlsd_st_get(TST_SND_T) as u32) >= (400000 as u32);
-  if !(fast || late) { return 0; }
-  let nseg: i64 = 1;
-  if !fast {
-    let tries: i64 = tlsd_st_get(TST_SND_TRIES) + 1;
-    if tries > 12 { return 0 - 1; }
-    let _ = tlsd_st_set(TST_SND_TRIES, tries);
-    nseg = 4;
-    let _ = tlsd_snd_rto_inc();
-  } else {
-    let _ = tlsd_snd_frtx_inc();
-  }
-  let _ = tcp_dupack_set(tlsd_conn(), 0 as u32);
-  let mss: i64 = tlsd_snd_mss();
-  let k: i64 = 0;
-  while (k < out) && (nseg > 0) {
-    let take: i64 = if (out - k) < mss { out - k } else { mss };
-    let _ = tlsd_snd_xmit(my_mac, wrapping_add(una, k as u32), take);
-    k = k + take;
-    nseg = nseg - 1;
-  }
-  let _ = tlsd_st_set(TST_SND_T, now as i64);
+// ---- congestion control (2026-12-24, docs/TODO.md roadmap item 6) -------
+// Before: the sender filled the peer's window regardless of loss, resent up
+// to 4 segments every 400 ms and gave up after 12 timeouts (4.8 s). Now:
+//   RFC 6298 retransmission timer: SRTT/RTTVAR from one timed segment at a
+//     time, Karn's rule (no sample from a retransmitted segment), RTO =
+//     SRTT + max(G, 4 RTTVAR), 200 ms floor (as Linux; RFC 6298 allows it),
+//     1 s before the first sample, doubled on every timeout, 60 s cap;
+//     8 timeouts in a row end the session (~100 s: RFC 1122 4.2.3.5 R2).
+//   RFC 5681 congestion window: initial window min(4 MSS, max(2 MSS, 4380)),
+//     slow start (+min(acked, MSS) per ACK, RFC 3465 L=1), congestion
+//     avoidance (+MSS*MSS/cwnd per ACK), ssthresh = max(flight/2, 2 MSS)
+//     on loss, cwnd = 1 MSS after a timeout.
+//   RFC 6582 NewReno fast retransmit/recovery: three duplicate ACKs resend
+//     the oldest segment, cwnd = ssthresh + 3 MSS, +1 MSS per further
+//     duplicate; a partial ACK resends the next hole and deflates; the full
+//     ACK (>= recover) ends recovery with cwnd = min(ssthresh, flight + MSS).
+//     No second reduction for losses from the same window ("recover").
+//   After a timeout, go-back-N from SND.UNA paced by the (slow-starting)
+//     window until everything sent before the timeout is acknowledged.
+// New data goes out only while flight + segment <= min(cwnd, peer window).
+// The state is per connection (a slot of the connection's arena); the
+// arithmetic takes the state buffer as a parameter so `tlsd ccselftest`
+// can drive it with fixed vectors.
+const TS_CC: i64 = 27;          // 64 bytes, u32 fields:
+const CC_CWND: i64 = 0;         // congestion window (bytes)
+const CC_SSTH: i64 = 4;         // slow-start threshold (bytes)
+const CC_SRTT: i64 = 8;         // smoothed RTT (us), valid once CC_SAMPLES > 0
+const CC_RTTVAR: i64 = 12;      // RTT variation (us)
+const CC_RTO: i64 = 16;         // current retransmission timeout (us), backed off
+const CC_RTT_SEQ: i64 = 20;     // the timed segment ends here (an ACK >= it is the sample)
+const CC_RTT_T0: i64 = 24;      // when it was sent
+const CC_TIMING: i64 = 28;      // 1 = a segment is being timed
+const CC_RECOVER: i64 = 32;     // SND.NXT when the last recovery began (RFC 6582)
+const CC_MODE: i64 = 36;        // 0 normal, 1 fast recovery, 2 after a timeout (go-back-N)
+const CC_DUPS: i64 = 40;        // duplicate ACKs already acted on
+const CC_RTXNXT: i64 = 44;      // go-back-N: resent up to here
+const CC_SAMPLES: i64 = 48;     // RTT samples taken
+const CC_MSS: i64 = 52;         // segment size the window counts in
+const CC_RECV: i64 = 56;        // 1 = CC_RECOVER holds a real recovery point (reset runs before the handshake)
+const CC_PROG_T: i64 = 60;      // when SND.UNA last advanced (or sending began from idle): the give-up clock
+const CC_RTO_MIN_US: u32 = 200000;
+const CC_RTO_MAX_US: u32 = 60000000;
+const CC_RTO_INIT_US: u32 = 1000000;
+const CC_GIVEUP: i64 = 8;
+const CC_GIVEUP_US: u32 = 100000000;   // no progress for 100 s ends the session (RFC 1122 4.2.3.5 R2)
+
+fn cc_get(c: mut ref i64, o: i64) -> u32 { return buf_read_u32_le(c, o); }
+fn cc_set(c: mut ref i64, o: i64, v: u32) -> i64 { return buf_write_u32_le(c, o, v); }
+fn cc_u32min(a: u32, b: u32) -> u32 { return if a < b { a } else { b }; }
+fn cc_u32max(a: u32, b: u32) -> u32 { return if a > b { a } else { b }; }
+// a >= b in sequence space
+fn cc_seq_ge(a: u32, b: u32) -> bool { return wrapping_sub(a, b) < (0x80000000 as u32); }
+fn cc_iw(mss: u32) -> u32 { return cc_u32min((4 as u32) * mss, cc_u32max((2 as u32) * mss, 4380 as u32)); }
+// the window never needs to exceed what the send ring can hold in flight
+fn cc_cap() -> u32 { return TLSD_SND_CAP as u32; }
+
+fn cc_reset(c: mut ref i64, mss: u32, una: u32) -> i64 {
+  let _ = cc_set(c, CC_MSS, mss);
+  let _ = cc_set(c, CC_CWND, cc_iw(mss));
+  let _ = cc_set(c, CC_SSTH, 0x7FFFFFFF as u32);   // "arbitrarily high" (RFC 5681 3.1)
+  let _ = cc_set(c, CC_SRTT, 0 as u32);
+  let _ = cc_set(c, CC_RTTVAR, 0 as u32);
+  let _ = cc_set(c, CC_RTO, CC_RTO_INIT_US);
+  let _ = cc_set(c, CC_TIMING, 0 as u32);
+  let _ = cc_set(c, CC_RECOVER, una);
+  let _ = cc_set(c, CC_MODE, 0 as u32);
+  let _ = cc_set(c, CC_DUPS, 0 as u32);
+  let _ = cc_set(c, CC_RTXNXT, una);
+  let _ = cc_set(c, CC_RECV, 0 as u32);
+  let _ = cc_set(c, CC_PROG_T, timer_now_us());
+  return cc_set(c, CC_SAMPLES, 0 as u32);
+}
+// the peer's MSS is known only after the handshake; before any loss or
+// growth the initial window follows it
+fn cc_mss_sync(c: mut ref i64, mss: u32) -> i64 {
+  if cc_get(c, CC_MSS) == mss { return 0; }
+  let fresh: bool = (cc_get(c, CC_CWND) == cc_iw(cc_get(c, CC_MSS))) && (cc_get(c, CC_SSTH) == (0x7FFFFFFF as u32));
+  let _ = cc_set(c, CC_MSS, mss);
+  if fresh { let _ = cc_set(c, CC_CWND, cc_iw(mss)); }
   return 0;
 }
+// RFC 6298 2.2/2.3: one measurement r (us)
+fn cc_rtt_sample(c: mut ref i64, r_in: u32) -> i64 {
+  let r: u32 = cc_u32max(r_in, 1 as u32);
+  if cc_get(c, CC_SAMPLES) == (0 as u32) {
+    let _ = cc_set(c, CC_SRTT, r);
+    let _ = cc_set(c, CC_RTTVAR, r / (2 as u32));
+  } else {
+    let srtt: u32 = cc_get(c, CC_SRTT);
+    let d: u32 = if srtt > r { srtt - r } else { r - srtt };
+    let _ = cc_set(c, CC_RTTVAR, ((3 as u32) * cc_get(c, CC_RTTVAR) + d) / (4 as u32));
+    let _ = cc_set(c, CC_SRTT, ((7 as u32) * srtt + r) / (8 as u32));
+  }
+  let _ = cc_set(c, CC_SAMPLES, wrapping_add(cc_get(c, CC_SAMPLES), 1 as u32));
+  // G: the clock granularity, 1 ms (the scheduler tick)
+  let rto: u32 = cc_get(c, CC_SRTT) + cc_u32max(1000 as u32, (4 as u32) * cc_get(c, CC_RTTVAR));
+  return cc_set(c, CC_RTO, cc_u32min(cc_u32max(rto, CC_RTO_MIN_US), CC_RTO_MAX_US));
+}
+// new data acknowledged outside fast recovery: window growth (RFC 5681 3.1)
+fn cc_grow(c: mut ref i64, acked: u32) -> i64 {
+  let mss: u32 = cc_get(c, CC_MSS);
+  let cwnd: u32 = cc_get(c, CC_CWND);
+  let inc: u32 = if cwnd < cc_get(c, CC_SSTH) { cc_u32min(acked, mss) } else { cc_u32max(mss * mss / cc_u32max(cwnd, 1 as u32), 1 as u32) };
+  return cc_set(c, CC_CWND, cc_u32min(cwnd + inc, cc_cap()));
+}
+// loss: ssthresh from the data in flight (RFC 5681 equation 4)
+fn cc_cut(c: mut ref i64, flight: u32) -> i64 {
+  return cc_set(c, CC_SSTH, cc_u32max(flight / (2 as u32), (2 as u32) * cc_get(c, CC_MSS)));
+}
+// three duplicate ACKs: enter fast recovery (RFC 6582 3.2 step 2). Returns
+// true if recovery began (the caller resends SND.UNA's segment).
+fn cc_on_dupacks(c: mut ref i64, una: u32, nxt: u32) -> bool {
+  if cc_get(c, CC_MODE) != (0 as u32) { return false; }
+  if (cc_get(c, CC_RECV) == (1 as u32)) && !cc_seq_ge(una, cc_get(c, CC_RECOVER)) { return false; }   // same window as the last cut
+  let _ = cc_cut(c, wrapping_sub(nxt, una));
+  let _ = cc_set(c, CC_RECOVER, nxt);
+  let _ = cc_set(c, CC_RECV, 1 as u32);
+  let _ = cc_set(c, CC_CWND, cc_get(c, CC_SSTH) + (3 as u32) * cc_get(c, CC_MSS));
+  let _ = cc_set(c, CC_MODE, 1 as u32);
+  let _ = cc_set(c, CC_TIMING, 0 as u32);   // Karn
+  return true;
+}
+// a further duplicate ACK in fast recovery: one more segment has left
+fn cc_on_extra_dupack(c: mut ref i64) -> i64 {
+  if cc_get(c, CC_MODE) != (1 as u32) { return 0; }
+  return cc_set(c, CC_CWND, cc_u32min(cc_get(c, CC_CWND) + cc_get(c, CC_MSS), cc_cap()));
+}
+// an ACK of new data (una already advanced by `acked`). Returns 1 when a
+// NewReno partial ACK needs the next hole resent, else 0.
+fn cc_on_ack(c: mut ref i64, acked: u32, una: u32, nxt: u32) -> i64 {
+  let mode: u32 = cc_get(c, CC_MODE);
+  if mode == (1 as u32) {
+    if cc_seq_ge(una, cc_get(c, CC_RECOVER)) {
+      // full ACK: deflate (RFC 6582 3.2 step 3, option 1:
+      // min(ssthresh, max(FlightSize, SMSS) + SMSS))
+      let _ = cc_set(c, CC_CWND, cc_u32min(cc_get(c, CC_SSTH), cc_u32max(wrapping_sub(nxt, una), cc_get(c, CC_MSS)) + cc_get(c, CC_MSS)));
+      let _ = cc_set(c, CC_MODE, 0 as u32);
+      return 0;
+    }
+    // partial ACK: deflate by what was acknowledged, add back one MSS
+    let cwnd: u32 = cc_get(c, CC_CWND);
+    let mss: u32 = cc_get(c, CC_MSS);
+    let _ = cc_set(c, CC_CWND, if acked >= cwnd { mss } else { cc_u32max(cwnd - acked + mss, mss) });
+    return 1;
+  }
+  let _ = cc_grow(c, acked);
+  if (mode == (2 as u32)) && cc_seq_ge(una, cc_get(c, CC_RECOVER)) { let _ = cc_set(c, CC_MODE, 0 as u32); }
+  return 0;
+}
+// the retransmission timer expired (RFC 5681 3.1 eq. 4/5, RFC 6298 5.5)
+fn cc_on_timeout(c: mut ref i64, una: u32, nxt: u32) -> i64 {
+  // a second timeout without progress keeps ssthresh (RFC 5681 3.1)
+  if cc_get(c, CC_MODE) != (2 as u32) { let _ = cc_cut(c, wrapping_sub(nxt, una)); }
+  let _ = cc_set(c, CC_CWND, cc_get(c, CC_MSS));
+  let _ = cc_set(c, CC_RTO, cc_u32min(cc_get(c, CC_RTO) * (2 as u32), CC_RTO_MAX_US));
+  let _ = cc_set(c, CC_RECOVER, nxt);
+  let _ = cc_set(c, CC_RECV, 1 as u32);
+  let _ = cc_set(c, CC_MODE, 2 as u32);
+  let _ = cc_set(c, CC_RTXNXT, una);
+  return cc_set(c, CC_TIMING, 0 as u32);
+}
+// how much new data may go out now
+// 2026-12-25: after a timeout, new data may follow once every segment
+// outstanding at the timeout has been resent. Without it no RTT sample was
+// possible during the whole recovery (Karn: never from a resent segment), so
+// each further loss doubled the RTO again and nothing ever brought it back:
+// QEMU, 1/9 received frames and 1/25 sent segments lost, an 11 ms path
+// ended with rto 60000 ms and the session stalled. A timed new segment gives
+// the sample that collapses the RTO (RFC 6298 section 5, last paragraph).
+fn cc_send_ok(c: mut ref i64, flight: i64, take: i64, rwin: i64) -> bool {
+  if flight == 0 { return true; }   // one segment always (a window smaller than a segment must not deadlock)
+  if (cc_get(c, CC_MODE) == (2 as u32)) && !cc_seq_ge(cc_get(c, CC_RTXNXT), cc_get(c, CC_RECOVER)) { return false; }   // resending first
+  let cw: i64 = cc_get(c, CC_CWND) as i64;
+  let lim: i64 = if cw < rwin { cw } else { rwin };
+  return (flight + take) <= lim;
+}
+
+// Retransmission and the per-ACK window work; -1 = the peer stopped
+// acknowledging (give up). Runs on every pump.
+fn tlsd_snd_service(my_mac: mut ref i64) -> i64 {
+  let c: mut ref i64 = tlsd_s(TS_CC);
+  let out: i64 = tlsd_snd_outstanding();
+  if (out < 0) || (out > TLSD_SND_CAP) { return 0; }   // our FIN only: not in the ring
+  let una: u32 = tcp_snd_una_get(tlsd_conn());
+  let nxt: u32 = tcp_conn_get_local_seq(tlsd_conn());
+  let now: u32 = timer_now_us();
+  let mss: i64 = tlsd_snd_mss();
+  let _ = cc_mss_sync(c, mss as u32);
+  let last: u32 = tlsd_st_get(TST_SND_LAST) as u32;
+  if last != una {
+    // progress: an ACK of new data
+    let acked: u32 = wrapping_sub(una, last);
+    let _ = tlsd_st_set(TST_SND_LAST, una as i64);
+    let _ = tlsd_st_set(TST_SND_T, now as i64);
+    let _ = tlsd_st_set(TST_SND_TRIES, 0);
+    let _ = cc_set(c, CC_PROG_T, now);
+    let _ = cc_set(c, CC_DUPS, 0 as u32);
+    if (cc_get(c, CC_TIMING) == (1 as u32)) && cc_seq_ge(una, cc_get(c, CC_RTT_SEQ)) {
+      let _ = cc_rtt_sample(c, wrapping_sub(now, cc_get(c, CC_RTT_T0)));
+      let _ = cc_set(c, CC_TIMING, 0 as u32);
+    }
+    let mode_was: u32 = cc_get(c, CC_MODE);
+    let partial: bool = (acked <= (TLSD_SND_CAP as u32)) && (cc_on_ack(c, acked, una, nxt) == 1);
+    if (mode_was != (0 as u32)) && (cc_get(c, CC_MODE) == (0 as u32)) { let _ = cc_trace("recovered", c, una, nxt, acked); }
+    if partial { let _ = cc_trace("partial-ack", c, una, nxt, acked); }
+    if partial && (out > 0) {
+      let _ = tlsd_snd_xmit(my_mac, una, if out < mss { out } else { mss });   // NewReno: the next hole
+      let _ = tlsd_snd_frtx_inc();
+      let _ = cc_set(c, CC_TIMING, 0 as u32);   // Karn: a timed segment may be the one resent
+    }
+  }
+  if out == 0 { return 0; }
+  // duplicate ACKs
+  let dups: u32 = tcp_dupack_get(tlsd_conn());
+  let seen: u32 = cc_get(c, CC_DUPS);
+  if dups > seen {
+    let _ = cc_set(c, CC_DUPS, dups);
+    if (dups >= (3 as u32)) && (seen < (3 as u32)) {
+      if cc_on_dupacks(c, una, nxt) {
+        let _ = cc_trace("fast-rtx", c, una, nxt, dups);
+        let _ = tlsd_snd_xmit(my_mac, una, if out < mss { out } else { mss });
+        let _ = tlsd_snd_frtx_inc();
+        let _ = tlsd_st_set(TST_SND_T, now as i64);
+      }
+    } else if dups > (3 as u32) {
+      let k: u32 = dups - cc_u32max(seen, 3 as u32);
+      let i: u32 = 0 as u32;
+      while i < k { let _ = cc_on_extra_dupack(c); i = i + (1 as u32); }
+    }
+  }
+  // the retransmission timer
+  if wrapping_sub(now, tlsd_st_get(TST_SND_T) as u32) >= cc_get(c, CC_RTO) {
+    let tries: i64 = tlsd_st_get(TST_SND_TRIES) + 1;
+    if (tries > CC_GIVEUP) || (wrapping_sub(now, cc_get(c, CC_PROG_T)) >= CC_GIVEUP_US) { return 0 - 1; }
+    let _ = tlsd_st_set(TST_SND_TRIES, tries);
+    let _ = tlsd_snd_rto_inc();
+    let _ = cc_on_timeout(c, una, nxt);
+    let _ = cc_trace("timeout", c, una, nxt, tries as u32);
+    let _ = tlsd_st_set(TST_SND_T, now as i64);
+  }
+  // after a timeout: go-back-N from SND.UNA within the window
+  if cc_get(c, CC_MODE) == (2 as u32) {
+    let rn: u32 = if cc_seq_ge(cc_get(c, CC_RTXNXT), una) { cc_get(c, CC_RTXNXT) } else { una };
+    let stop: u32 = cc_get(c, CC_RECOVER);
+    let cw: u32 = cc_get(c, CC_CWND);
+    while (wrapping_sub(stop, rn) > (0 as u32)) && (wrapping_sub(stop, rn) < (0x80000000 as u32)) {
+      let left: i64 = wrapping_sub(stop, rn) as i64;
+      let take: i64 = if left < mss { left } else { mss };
+      if (wrapping_sub(rn, una) + (take as u32)) > cw { break; }
+      let _ = tlsd_snd_xmit(my_mac, rn, take);
+      rn = wrapping_add(rn, take as u32);
+    }
+    if rn != cc_get(c, CC_RTXNXT) { let _ = cc_set(c, CC_RTXNXT, rn); let _ = cc_trace("go-back", c, una, nxt, 0 as u32); }
+  }
+  return 0;
+}
+// `tlsd cctrace on|off`: one console line per congestion event (timeout,
+// fast retransmit, partial ACK, go-back resend, recovery end). Diagnosis
+// only; RAM, off at boot.
+static CC_TRACE: [u8; 4];
+fn cc_trace_on() -> bool { return mmio_read_u32(CC_TRACE) == (1 as u32); }
+fn cc_trace_set(on: bool) -> i64 { return mmio_write_u32(CC_TRACE, if on { 1 as u32 } else { 0 as u32 }); }
+fn cc_trace(what: Str, c: mut ref i64, una: u32, nxt: u32, x: u32) -> i64 {
+  if !cc_trace_on() { return 0; }
+  let _ = uart_puts("cc ");
+  let _ = uart_puts(what);
+  let _ = uart_puts(" una=+");
+  let _ = uart_put_i64(wrapping_sub(una, cc_get(c, CC_RECOVER)) as i32 as i64);
+  let _ = uart_puts(" nxt=+");
+  let _ = uart_put_i64(wrapping_sub(nxt, cc_get(c, CC_RECOVER)) as i32 as i64);
+  let _ = uart_puts(" rtx=+");
+  let _ = uart_put_i64(wrapping_sub(cc_get(c, CC_RTXNXT), cc_get(c, CC_RECOVER)) as i32 as i64);
+  let _ = uart_puts(" (rel. recover) cwnd=");
+  let _ = uart_put_i64(cc_get(c, CC_CWND) as i64);
+  let _ = uart_puts(" rto=");
+  let _ = uart_put_i64((cc_get(c, CC_RTO) / (1000 as u32)) as i64);
+  let _ = uart_puts(" mode=");
+  let _ = uart_put_i64(cc_get(c, CC_MODE) as i64);
+  let _ = uart_puts(" x=");
+  let _ = uart_put_i64(x as i64);
+  return uart_puts("\n");
+}
+
+// test-only: `tlsd txdrop N` skips every Nth NEW data segment on the wire
+// (never a retransmission, so recovery always completes). It exercises
+// what dropped ACKs cannot: duplicate ACKs from the receiver, fast
+// retransmit and NewReno partial ACKs. RAM only, 0 at boot.
+static CC_TXDROP: [u8; 8];   // +0 N, +4 counter
+fn cc_txdrop_set(n: u32) -> i64 { let _ = mmio_write_u32(CC_TXDROP + 4, 0 as u32); return mmio_write_u32(CC_TXDROP, n); }
+fn cc_txdrop_get() -> u32 { return mmio_read_u32(CC_TXDROP); }
+fn cc_txdrop_tick() -> bool {
+  let n: u32 = mmio_read_u32(CC_TXDROP);
+  if n == (0 as u32) { return false; }
+  let k: u32 = wrapping_add(mmio_read_u32(CC_TXDROP + 4), 1 as u32);
+  if k >= n { let _ = mmio_write_u32(CC_TXDROP + 4, 0 as u32); return true; }
+  let _ = mmio_write_u32(CC_TXDROP + 4, k);
+  return false;
+}
+
+// `tlsd ccselftest`: the arithmetic against hand-computed RFC values, on a
+// private state buffer (the live connection is not touched).
+static CC_T: [u8; 64];
+fn cc_expect(ok: bool, what: Str) -> i64 {
+  if !ok { let _ = uart_puts("tlsd ccselftest: FAIL "); let _ = uart_puts(what); let _ = uart_puts("\n"); return 1; }
+  return 0;
+}
+fn cc_selftest() -> i64 {
+  let c: mut ref i64 = addr_ref(CC_T);
+  let bad: i64 = 0;
+  let mss: u32 = 1460 as u32;
+  let _ = cc_reset(c, mss, 1000 as u32);
+  bad = bad + cc_expect(cc_get(c, CC_CWND) == (4380 as u32), "initial window 4380 for MSS 1460 (RFC 5681 3.1)");
+  bad = bad + cc_expect(cc_iw(536 as u32) == (2144 as u32), "initial window 4 x 536 = 2144");
+  bad = bad + cc_expect(cc_iw(9000 as u32) == (18000 as u32), "initial window 2 x 9000 for a jumbo MSS");
+  bad = bad + cc_expect(cc_get(c, CC_RTO) == (1000000 as u32), "RTO 1 s before any sample (RFC 6298 2.1)");
+  // RFC 6298 2.2: first sample R = 100 ms -> SRTT 100 ms, RTTVAR 50 ms, RTO 300 ms
+  let _ = cc_rtt_sample(c, 100000 as u32);
+  bad = bad + cc_expect((cc_get(c, CC_SRTT) == (100000 as u32)) && (cc_get(c, CC_RTTVAR) == (50000 as u32)) && (cc_get(c, CC_RTO) == (300000 as u32)), "first RTT sample (RFC 6298 2.2)");
+  // 2.3: R = 200 ms -> RTTVAR = (3*50+100)/4 = 62.5 ms, SRTT = (7*100+200)/8 = 112.5 ms, RTO = 362.5 ms
+  let _ = cc_rtt_sample(c, 200000 as u32);
+  bad = bad + cc_expect((cc_get(c, CC_RTTVAR) == (62500 as u32)) && (cc_get(c, CC_SRTT) == (112500 as u32)) && (cc_get(c, CC_RTO) == (362500 as u32)), "second RTT sample (RFC 6298 2.3)");
+  // a 1 ms LAN: RTO held at the 200 ms floor
+  let _ = cc_reset(c, mss, 1000 as u32);
+  let _ = cc_rtt_sample(c, 1000 as u32);
+  bad = bad + cc_expect(cc_get(c, CC_RTO) == CC_RTO_MIN_US, "RTO floor 200 ms");
+  // slow start: +min(acked, MSS) per ACK
+  let _ = cc_on_ack(c, 1460 as u32, 2460 as u32, 9000 as u32);
+  bad = bad + cc_expect(cc_get(c, CC_CWND) == (5840 as u32), "slow start: one MSS per ACK");
+  let _ = cc_on_ack(c, 4000 as u32, 6460 as u32, 9000 as u32);
+  bad = bad + cc_expect(cc_get(c, CC_CWND) == (7300 as u32), "slow start: at most one MSS for a stretch ACK (RFC 3465 L=1)");
+  // three duplicates with 8760 bytes in flight: ssthresh 4380, cwnd 4380 + 3 MSS
+  // (the reset's una 1000 is no recovery point; even "behind" it the first
+  // recovery must begin)
+  let _ = cc_set(c, CC_RECOVER, 0x90000000 as u32);
+  bad = bad + cc_expect(cc_on_dupacks(c, 10000 as u32, 18760 as u32), "three duplicate ACKs enter fast recovery (no earlier recovery point)");
+  bad = bad + cc_expect((cc_get(c, CC_SSTH) == (4380 as u32)) && (cc_get(c, CC_CWND) == (8760 as u32)) && (cc_get(c, CC_RECOVER) == (18760 as u32)), "fast recovery: ssthresh flight/2, cwnd ssthresh+3 MSS, recover = SND.NXT");
+  let _ = cc_on_extra_dupack(c);
+  bad = bad + cc_expect(cc_get(c, CC_CWND) == (10220 as u32), "a further duplicate inflates by one MSS");
+  bad = bad + cc_expect(!cc_on_dupacks(c, 10000 as u32, 18760 as u32), "no second fast retransmit while in recovery");
+  // partial ACK of 2920: resend the next hole, cwnd 10220 - 2920 + 1460
+  bad = bad + cc_expect(cc_on_ack(c, 2920 as u32, 12920 as u32, 18760 as u32) == 1, "partial ACK asks for the next hole (RFC 6582)");
+  bad = bad + cc_expect((cc_get(c, CC_CWND) == (8760 as u32)) && (cc_get(c, CC_MODE) == (1 as u32)), "partial ACK deflates and stays in recovery");
+  // full ACK, nothing left in flight: cwnd = min(ssthresh, max(0, MSS) + MSS) = min(4380, 2920)
+  let _ = cc_on_ack(c, 5840 as u32, 18760 as u32, 18760 as u32);
+  bad = bad + cc_expect((cc_get(c, CC_MODE) == (0 as u32)) && (cc_get(c, CC_CWND) == (2920 as u32)), "full ACK ends recovery, cwnd min(ssthresh, max(flight, MSS) + MSS) (RFC 6582 3.2)");
+  // congestion avoidance above ssthresh: + MSS*MSS/cwnd
+  let _ = cc_set(c, CC_CWND, 5840 as u32);
+  let _ = cc_on_ack(c, 1460 as u32, 20220 as u32, 30000 as u32);
+  bad = bad + cc_expect(cc_get(c, CC_CWND) == (6205 as u32), "congestion avoidance: + MSS*MSS/cwnd (1460*1460/5840 = 365)");
+  // a timeout: ssthresh = flight/2, cwnd 1 MSS, RTO doubled; a second keeps ssthresh
+  let _ = cc_set(c, CC_RTO, 400000 as u32);
+  let _ = cc_on_timeout(c, 20220 as u32, 31900 as u32);
+  bad = bad + cc_expect((cc_get(c, CC_SSTH) == (5840 as u32)) && (cc_get(c, CC_CWND) == (1460 as u32)) && (cc_get(c, CC_RTO) == (800000 as u32)) && (cc_get(c, CC_MODE) == (2 as u32)), "timeout: ssthresh flight/2, cwnd 1 MSS, RTO x2 (RFC 6298 5.5)");
+  let _ = cc_on_timeout(c, 20220 as u32, 31900 as u32);
+  bad = bad + cc_expect((cc_get(c, CC_SSTH) == (5840 as u32)) && (cc_get(c, CC_RTO) == (1600000 as u32)), "second timeout: ssthresh kept, RTO x2 again");
+  bad = bad + cc_expect(!cc_send_ok(c, 11680, 1460, 65535), "no new data while resending after a timeout");
+  let _ = cc_set(c, CC_CWND, 14600 as u32);
+  let _ = cc_set(c, CC_RTXNXT, 31900 as u32);
+  bad = bad + cc_expect(cc_send_ok(c, 11680, 1460, 65535), "after a timeout, new data once everything outstanding was resent (an RTT sample can collapse the RTO)");
+  let _ = cc_set(c, CC_CWND, 2920 as u32);
+  let _ = cc_on_ack(c, 11680 as u32, 31900 as u32, 31900 as u32);
+  bad = bad + cc_expect(cc_get(c, CC_MODE) == (0 as u32), "everything sent before the timeout acknowledged: back to normal");
+  let i: i64 = 0;
+  while i < 12 { let _ = cc_on_timeout(c, 31900 as u32, 33360 as u32); i = i + 1; }
+  bad = bad + cc_expect(cc_get(c, CC_RTO) == CC_RTO_MAX_US, "RTO capped at 60 s");
+  // send gate: min(cwnd, peer window)
+  let _ = cc_reset(c, mss, 0 as u32);
+  bad = bad + cc_expect(cc_send_ok(c, 2920, 1460, 65535) && !cc_send_ok(c, 4380, 1460, 65535), "new data limited by cwnd (4380)");
+  bad = bad + cc_expect(!cc_send_ok(c, 1460, 1460, 2000) && cc_send_ok(c, 0, 1460, 0), "limited by the peer window; one segment with nothing in flight");
+  bad = bad + cc_expect(cc_seq_ge(5 as u32, 0xFFFFFFF0 as u32) && !cc_seq_ge(0xFFFFFFF0 as u32, 5 as u32), "sequence comparison across the wrap");
+  if bad == 0 { return uart_puts("tlsd ccselftest: all passed (RFC 5681, 6298, 6582 vectors)\n"); }
+  return uart_puts("tlsd ccselftest: FAILED\n");
+}
+// one line for `netstat`
+fn cc_print() -> i64 {
+  let c: mut ref i64 = tlsd_s(TS_CC);
+  let _ = uart_puts("  congestion: cwnd ");
+  let _ = uart_put_i64(cc_get(c, CC_CWND) as i64);
+  let _ = uart_puts(", ssthresh ");
+  let ss: u32 = cc_get(c, CC_SSTH);
+  if ss == (0x7FFFFFFF as u32) { let _ = uart_puts("-"); } else { let _ = uart_put_i64(ss as i64); }
+  let _ = uart_puts(", srtt ");
+  if cc_get(c, CC_SAMPLES) == (0 as u32) { let _ = uart_puts("- "); } else { let _ = uart_put_i64((cc_get(c, CC_SRTT) / (1000 as u32)) as i64); let _ = uart_puts(" ms "); }
+  let _ = uart_puts("rttvar ");
+  let _ = uart_put_i64((cc_get(c, CC_RTTVAR) / (1000 as u32)) as i64);
+  let _ = uart_puts(" ms, rto ");
+  let _ = uart_put_i64((cc_get(c, CC_RTO) / (1000 as u32)) as i64);
+  let _ = uart_puts(" ms, ");
+  let m: u32 = cc_get(c, CC_MODE);
+  return uart_puts(if m == (1 as u32) { "fast recovery\n" } else { if m == (2 as u32) { "resending after a timeout\n" } else { "normal\n" } });
+}
+
 // Wait (bounded) until everything sent is acknowledged: before a FIN.
 fn tlsd_snd_drain(my_mac: mut ref i64, timeout_us: u32) -> i64 {
   let t0: u32 = timer_now_us();
@@ -441,14 +798,29 @@ fn tlsd_tcp_send(my_mac: mut ref i64, src: mut ref i64, src_off: i64, n: i64) ->
     let win: i64 = tcp_conn_get_remote_window(tlsd_conn()) as i64;
     // with nothing in flight one segment always goes (as before: a window
     // smaller than a segment must not deadlock the session)
-    if ((out + take) <= TLSD_SND_CAP) && (((out + take) <= win) || (out == 0)) {
+    let cc: mut ref i64 = tlsd_s(TS_CC);
+    // 2026-12-25: an ACK not yet seen by the service is accounted first
+    // (window growth, end of recovery, the RTT sample). This branch used to
+    // overwrite SND_LAST when the flight had drained to zero, which swallowed
+    // exactly those ACKs: with one segment in flight (cwnd 1 MSS after a
+    // timeout) every ACK drained it, so the window never grew, recovery
+    // never ended and no RTT sample collapsed the backed-off RTO (QEMU:
+    // cwnd stuck at 1460, rto 60000 ms, the session stalled).
+    if (tlsd_st_get(TST_SND_LAST) as u32) != una { let _ = tlsd_snd_service(my_mac); }
+    if ((out + take) <= TLSD_SND_CAP) && cc_send_ok(cc, out, take, win) {
       if out == 0 {
-        let _ = tlsd_st_set(TST_SND_LAST, una as i64);
         let _ = tlsd_st_set(TST_SND_T, timer_now_us() as i64);
         let _ = tlsd_st_set(TST_SND_TRIES, 0);
+        let _ = cc_set(cc, CC_PROG_T, timer_now_us());
       }
       let _ = tlsd_snd_put(nxt, src, src_off + sent, take);
-      let _ = tlsd_snd_xmit(my_mac, nxt, take);
+      // RFC 6298: time one segment at a time (never a retransmitted one)
+      if cc_get(cc, CC_TIMING) == (0 as u32) {
+        let _ = cc_set(cc, CC_RTT_SEQ, wrapping_add(nxt, take as u32));
+        let _ = cc_set(cc, CC_RTT_T0, timer_now_us());
+        let _ = cc_set(cc, CC_TIMING, 1 as u32);
+      }
+      if !cc_txdrop_tick() { let _ = tlsd_snd_xmit(my_mac, nxt, take); }   // test-only loss (`tlsd txdrop N`): the segment stays in the ring
       let _ = tcp_conn_set_local_seq(tlsd_conn(), wrapping_add(nxt, take as u32));
       sent = sent + take;
     } else {
@@ -1341,7 +1713,7 @@ fn tlsd_serve_inner(port: u32) -> i64 {
 }
 
 fn tlsd_usage() -> i64 {
-  let _ = uart_puts("usage: tlsd status | keygen | pubkey | client <hex64> | certbegin | certchunk <hex<=96> | certend | serve [port]\n");
+  let _ = uart_puts("usage: tlsd status | keygen | pubkey | client <hex64> | certbegin | certchunk <hex<=96> | certend | serve [port] | ccselftest | txdrop N | rxdrop N | rxtune on|off\n");
   return 0;
 }
 

@@ -45,6 +45,7 @@
 - [Many tasks: 32, 48 and more, while keeping deadlines](advanced/09_many_tasks.md)
 - [Shared data under stress: critical sections without deadlock](advanced/10_shared_data.md)
 - [Shipping a product: the software bill of materials](advanced/11_sbom.md)
+- [TCP under loss: congestion control and the retransmission timer](advanced/12_tcp_congestion.md)
 
 ---
 
