@@ -2248,6 +2248,89 @@ fn chacha20_poly1305_decrypt_heap(key: mut ref i64, nonce: mut ref i64, aad: mut
   return 0;
 }
 
+// 2026-12-25: in-place form of chacha20_poly1305_decrypt_heap (TLS record
+// decrypt into the record buffer itself). The tag is verified over `buf`
+// before any byte is written, so on -1 `buf` still holds the ciphertext;
+// each 64-byte block is read into the keystream XOR result before it is
+// overwritten.
+fn chacha20_poly1305_decrypt_in_place(key: mut ref i64, nonce: mut ref i64, aad: mut ref i64, aad_len: i64, buf: mut ref i64, ciphertext_len: i64, tag_in: mut ref i64) -> i64 {
+  let key_arr: [u8; 32] = [
+    buf_read_byte(key, 0 as u32) as u8, buf_read_byte(key, 1 as u32) as u8, buf_read_byte(key, 2 as u32) as u8, buf_read_byte(key, 3 as u32) as u8,
+    buf_read_byte(key, 4 as u32) as u8, buf_read_byte(key, 5 as u32) as u8, buf_read_byte(key, 6 as u32) as u8, buf_read_byte(key, 7 as u32) as u8,
+    buf_read_byte(key, 8 as u32) as u8, buf_read_byte(key, 9 as u32) as u8, buf_read_byte(key, 10 as u32) as u8, buf_read_byte(key, 11 as u32) as u8,
+    buf_read_byte(key, 12 as u32) as u8, buf_read_byte(key, 13 as u32) as u8, buf_read_byte(key, 14 as u32) as u8, buf_read_byte(key, 15 as u32) as u8,
+    buf_read_byte(key, 16 as u32) as u8, buf_read_byte(key, 17 as u32) as u8, buf_read_byte(key, 18 as u32) as u8, buf_read_byte(key, 19 as u32) as u8,
+    buf_read_byte(key, 20 as u32) as u8, buf_read_byte(key, 21 as u32) as u8, buf_read_byte(key, 22 as u32) as u8, buf_read_byte(key, 23 as u32) as u8,
+    buf_read_byte(key, 24 as u32) as u8, buf_read_byte(key, 25 as u32) as u8, buf_read_byte(key, 26 as u32) as u8, buf_read_byte(key, 27 as u32) as u8,
+    buf_read_byte(key, 28 as u32) as u8, buf_read_byte(key, 29 as u32) as u8, buf_read_byte(key, 30 as u32) as u8, buf_read_byte(key, 31 as u32) as u8
+  ];
+  let nonce_arr: [u8; 12] = [
+    buf_read_byte(nonce, 0 as u32) as u8, buf_read_byte(nonce, 1 as u32) as u8, buf_read_byte(nonce, 2 as u32) as u8, buf_read_byte(nonce, 3 as u32) as u8,
+    buf_read_byte(nonce, 4 as u32) as u8, buf_read_byte(nonce, 5 as u32) as u8, buf_read_byte(nonce, 6 as u32) as u8, buf_read_byte(nonce, 7 as u32) as u8,
+    buf_read_byte(nonce, 8 as u32) as u8, buf_read_byte(nonce, 9 as u32) as u8, buf_read_byte(nonce, 10 as u32) as u8, buf_read_byte(nonce, 11 as u32) as u8
+  ];
+  let aad_arr: [u8; 64] = cp_zero64_bytes();
+  let ai: i64 = 0;
+  while ai < aad_len {
+    aad_arr[ai] = buf_read_byte(aad, ai as u32) as u8;
+    ai = ai + 1;
+  }
+
+  let block0: [u8; 64] = chacha20_block(ref key_arr, 0 as u32, ref nonce_arr);
+  let otk: [u8; 32] = cp_extract32(ref block0);
+
+  let ctx0: Poly1305Ctx = poly1305_init(ref otk);
+  let ctx1: Poly1305Ctx = cp_feed_padded_aad(ctx0, ref aad_arr, aad_len);
+  let ctx2: Poly1305Ctx = ctx1;
+  let pos: i64 = 0;
+  while pos < ciphertext_len {
+    let remaining2: i64 = ciphertext_len - pos;
+    let take: i64 = if remaining2 < 256 { remaining2 } else { 256 };
+    // 2026-11-29: in-place view, no per-byte copy (poly1305_update reads
+    // only `take` bytes)
+    ctx2 = poly1305_update(ref ctx2, heap_view256(buf, pos as u32), take);
+    pos = pos + take;
+  }
+  let data_pad_len: i64 = (16 - (ciphertext_len % 16)) % 16;
+  if data_pad_len > 0 {
+    let padchunk: [u8; 256] = cp_zero256_bytes();
+    ctx2 = poly1305_update(ref ctx2, ref padchunk, data_pad_len);
+  }
+  let trailer: [u8; 16] = cp_len_trailer(aad_len, ciphertext_len);
+  let trailer_chunk: [u8; 256] = cp_zero256_bytes();
+  let ti: i64 = 0;
+  while ti < 16 {
+    trailer_chunk[ti] = trailer[ti];
+    ti = ti + 1;
+  }
+  let ctx3: Poly1305Ctx = poly1305_update(ref ctx2, ref trailer_chunk, 16);
+  let computed_tag: [u8; 16] = poly1305_finalize(ref ctx3);
+
+  let tag_in_arr: [u8; 16] = [
+    buf_read_byte(tag_in, 0 as u32) as u8, buf_read_byte(tag_in, 1 as u32) as u8, buf_read_byte(tag_in, 2 as u32) as u8, buf_read_byte(tag_in, 3 as u32) as u8,
+    buf_read_byte(tag_in, 4 as u32) as u8, buf_read_byte(tag_in, 5 as u32) as u8, buf_read_byte(tag_in, 6 as u32) as u8, buf_read_byte(tag_in, 7 as u32) as u8,
+    buf_read_byte(tag_in, 8 as u32) as u8, buf_read_byte(tag_in, 9 as u32) as u8, buf_read_byte(tag_in, 10 as u32) as u8, buf_read_byte(tag_in, 11 as u32) as u8,
+    buf_read_byte(tag_in, 12 as u32) as u8, buf_read_byte(tag_in, 13 as u32) as u8, buf_read_byte(tag_in, 14 as u32) as u8, buf_read_byte(tag_in, 15 as u32) as u8
+  ];
+  if poly1305_verify_constant_time(ref computed_tag, ref tag_in_arr) == 0 {
+    return 0 - 1;
+  }
+
+  let counter: u32 = 1 as u32;
+  let offset: i64 = 0;
+  while offset < ciphertext_len {
+    let remaining3: i64 = ciphertext_len - offset;
+    let this_block: i64 = if remaining3 < 64 { remaining3 } else { 64 };
+    // in-place view in, one C copy out (chacha20_xor_chunk reads only
+    // `this_block` bytes; the block is consumed before it is overwritten)
+    let ks_out: [u8; 64] = chacha20_xor_chunk(ref key_arr, ref nonce_arr, counter, heap_view64(buf, offset as u32), this_block);
+    let _ = dh_copy_from_arr(buf, offset as u32, ref ks_out, this_block as u32);
+    offset = offset + 64;
+    counter = wrapping_add(counter, 1 as u32);
+  }
+  return 0;
+}
+
 // HKDF-Extract (RFC 5869 section 2.2): PRK = HMAC-SHA256(salt, ikm).
 // Just hkdf_hmac_sha256 under a name matching the RFC's own
 // terminology -- salt plays HMAC's "key" role, ikm its "message" role.
