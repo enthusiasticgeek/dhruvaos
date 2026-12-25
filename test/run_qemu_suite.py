@@ -57,6 +57,7 @@ TESTS = [
     ("qemu_watchdog_health_test", [], 1.0),   # 2026-12-18: watchdog fed only while no task is hung; `fault deadlock` reported
     ("qemu_stage0_ota_test", ["build/stage0.img"], 1.5),
     ("qemu_kernel_upload_net_test", [], 1.4),
+    ("qemu_update_pull_test", [], 2.0),    # 2026-12-25: `update pull`: HTTPS + signed SUIT manifest, IPv4 + IPv6, 12 refusals
     ("qemu_critconfig_cache_test", [], 1.4),
     ("qemu_critconfig_banks_test", [], 4.5),   # 2026-12-24: config store bank 1 (62 entries): fill, reboot, corrupt copies; run with --old-elf by hand for the rollback check
     ("qemu_boot_count_test", [], 1.3),

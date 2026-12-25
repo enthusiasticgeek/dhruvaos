@@ -1,0 +1,476 @@
+// kernel/services/update_pull.vani -- kernel update pulled over HTTPS,
+// described by a signed SUIT manifest (2026-12-25, docs/TODO.md roadmap
+// item 13)
+//
+// `update pull https://<address>[:port]/<path>` fetches a SUIT envelope
+// (draft-ietf-suit-manifest-38, the CBOR serialization of RFC 9124; parsed
+// by vendor/suit) and installs the kernel it names, only when:
+//   1. the manifest is what its authentication digest says (SHA-256 of the
+//      bstr-wrapped manifest);
+//   2. that digest is signed (COSE_Sign1, EdDSA; vendor/cose) by the
+//      board's trusted kernel-signing key (`kernelsig setkey`);
+//   3. its sequence number is larger than the last one installed (kept in
+//      the critical config as "suit_seq": a replayed or older manifest is
+//      refused even when its image would pass the image's own
+//      anti-rollback);
+//   4. it names this board: DhruvaOS's vendor id and the board's class id
+//      (HAL board_suit_class_byte), and asks for both to be checked;
+//   5. its install sequence fetches an https URL and checks the image.
+// The image URL serves the same signed container `kernelupload net` takes
+// (DKU1/DKU2: header, Ed25519 + SLH-DSA signatures, kernel image). Its
+// header must carry the manifest's image digest and size, and from there
+// the push path's own code runs unchanged (services/update.vani
+// kunet_receive): inactive slot, the image's own signatures, digest,
+// anti-rollback, commit, activation, trial boot with automatic revert.
+// A forged manifest therefore cannot install anything the image key did
+// not sign; the manifest adds what a fleet updater needs on top: which
+// image, where, for which board, and never an older one.
+//
+// Both downloads use the board's TLS 1.3 client (net/tlsc.vani): the server
+// certificate must be issued by the CA the board trusts (`update ca <hex>`,
+// the same trust anchor as `mqtt ca`). Addresses are literals
+// (IPv4 or [IPv6]); no DNS yet.
+
+static UPL: [u8; 128];
+const UPL_IP: i64 = 0;          // parsed URL: address (IPv6 as its translator alias)
+const UPL_PORT: i64 = 4;
+const UPL_HS: i64 = 8;          // host text [HS, HE) and path [PS, PE) in the URL buffer
+const UPL_HE: i64 = 12;
+const UPL_PS: i64 = 16;
+const UPL_PE: i64 = 20;
+const UPL_N: i64 = 24;          // the response body's first bytes in the record buffer: [POS, N)
+const UPL_POS: i64 = 28;
+const UPL_SIZE: i64 = 32;       // the manifest's image size (expected in the container header)
+const UPL_SEQ_LO: i64 = 36;     // the manifest's sequence number
+const UPL_SEQ_HI: i64 = 40;
+const UPL_STATUS: i64 = 44;     // last HTTP status
+const UPL_PULLS: i64 = 48;      // pulls started / installed / refused / up to date
+const UPL_OK: i64 = 52;
+const UPL_REFUSED: i64 = 56;
+const UPL_CURRENT: i64 = 60;
+const UPL_REBOOT: i64 = 64;     // a request queued by sshd: reboot afterwards
+const UPL_NETFAIL: i64 = 68;    // the server could not be reached
+static UPL_DIG: [u8; 32];       // the manifest's image digest
+static UPL_ENV: [u8; 4096];     // the envelope as fetched
+static UPL_SUIT: [u8; 2560];    // vendor/suit state
+static UPL_COSE: [u8; 960];     // vendor/cose state
+static UPL_TBS: [u8; 512];      // the COSE Sig_structure
+static UPL_HDR: [u8; 1024];     // HTTP request / response header
+static UPL_URL: [u8; 264];      // the URL being fetched
+static UPL_REQ: [u8; 264];      // a URL queued by sshd (+0 length, +4 text)
+static UPL_LINE: [u8; 256];     // the container header / kernelslot command scratch
+static UPL_SEQ8: [u8; 8];
+const UPL_ENV_MAX: i64 = 4096;
+
+// DhruvaOS's SUIT vendor identifier: uuid5(NAMESPACE_DNS,
+// "github.com/enthusiasticgeek/dhruvaos") = 77b69574-deb2-5cfb-a4c5-b9d48e25c519
+fn upl_vendor_byte(i: i64) -> u32 {
+  let v: [u8; 16] = [0x77 as u8, 0xb6, 0x95, 0x74, 0xde, 0xb2, 0x5c, 0xfb, 0xa4, 0xc5, 0xb9, 0xd4, 0x8e, 0x25, 0xc5, 0x19];
+  if (i < 0) || (i > 15) { return 0 as u32; }
+  return v[i] as u32;
+}
+
+fn upl_get(o: i64) -> u32 { return mmio_read_u32(UPL + o); }
+fn upl_set(o: i64, v: u32) -> i64 { return mmio_write_u32(UPL + o, v); }
+fn upl_inc(o: i64) -> i64 { return upl_set(o, wrapping_add(upl_get(o), 1 as u32)); }
+// "REFUSED -- <why><n><rest>" on one line
+fn upl_refuse_n(why: Str, n: i64, rest: Str) -> i64 {
+  let _ = upl_inc(UPL_REFUSED);
+  let _ = uart_puts("update pull: REFUSED -- ");
+  let _ = uart_puts(why);
+  let _ = uart_put_i64(n);
+  let _ = uart_puts(rest);
+  let _ = uart_puts("\n");
+  return 0 - 1;
+}
+fn upl_refuse(why: Str) -> i64 {
+  let _ = upl_inc(UPL_REFUSED);
+  let _ = uart_puts("update pull: REFUSED -- ");
+  let _ = uart_puts(why);
+  let _ = uart_puts("\n");
+  return 0 - 1;
+}
+
+// the container header (services/update.vani kunet_receive, pull mode): its
+// image length and SHA-256 must be the manifest's. 1 = they are.
+fn update_pull_header_matches(line_buf: mut ref i64) -> i64 {
+  if buf_read_u32_le(line_buf, 4 as u32) != upl_get(UPL_SIZE) { return 0; }
+  let k: i64 = 0;
+  while k < 32 {
+    if buf_read_byte(line_buf, (12 + k) as u32) != (mmio_read_u8(UPL_DIG + k) as u32) { return 0; }
+    k = k + 1;
+  }
+  return 1;
+}
+
+// ---- the URL ------------------------------------------------------------------
+// "https://" host [":" port] [path] in b[s, e). 0, or -1 with the reason printed.
+fn upl_url_parse(b: mut ref i64, s: i64, e: i64) -> i64 {
+  let pre: Str = "https://";
+  if (e - s) < 9 { return upl_refuse("the URL must be https://<address>[:port]/<path>"); }
+  let k: i64 = 0;
+  while k < 8 {
+    let c: u32 = buf_read_byte(b, (s + k) as u32);
+    let lc: u32 = if (c >= (65 as u32)) && (c <= (90 as u32)) { c + (32 as u32) } else { c };
+    if lc != (str_byte_at(pre, k) as u32) { return upl_refuse("only https:// URLs (plain http would let anyone on the path swap the file)"); }
+    k = k + 1;
+  }
+  let hs: i64 = s + 8;
+  let he: i64 = hs;
+  let in_br: bool = false;
+  while he < e {
+    let c2: u32 = buf_read_byte(b, he as u32);
+    if c2 == (91 as u32) { in_br = true; }
+    if c2 == (93 as u32) { in_br = false; }
+    if (c2 == (47 as u32)) && !in_br { break; }
+    he = he + 1;
+  }
+  if he == hs { return upl_refuse("no address in the URL"); }
+  let hp: HostPort = net_host_port_parse(b, hs, he);
+  if hp.ip <= 0 { return upl_refuse("the address must be a literal (a.b.c.d or [IPv6]); names are not resolved yet"); }
+  let port: i64 = if hp.port >= 0 { hp.port } else { 443 };
+  if (port <= 0) || (port > 65535) { return upl_refuse("bad port in the URL"); }
+  let _ = upl_set(UPL_IP, hp.ip as u32);
+  let _ = upl_set(UPL_PORT, port as u32);
+  let _ = upl_set(UPL_HS, hs as u32);
+  let _ = upl_set(UPL_HE, he as u32);
+  let _ = upl_set(UPL_PS, he as u32);
+  let _ = upl_set(UPL_PE, e as u32);
+  return 0;
+}
+
+// ---- HTTPS GET --------------------------------------------------------------------
+fn upl_hdr_put(p: i64, s: Str) -> i64 {
+  let n: i64 = str_len_bytes(s);
+  let k: i64 = 0;
+  while (k < n) && ((p + k) < 1020) { let _ = mmio_write_u8(UPL_HDR + p + k, str_byte_at(s, k) as u8); k = k + 1; }
+  return p + k;
+}
+fn upl_hdr_copy(p: i64, b: mut ref i64, s: i64, e: i64) -> i64 {
+  let k: i64 = s;
+  let q: i64 = p;
+  while (k < e) && (q < 1020) { let _ = mmio_write_u8(UPL_HDR + q, buf_read_byte(b, k as u32) as u8); k = k + 1; q = q + 1; }
+  return q;
+}
+fn upl_lc(c: u32) -> u32 { return if (c >= (65 as u32)) && (c <= (90 as u32)) { c + (32 as u32) } else { c }; }
+// the value of header `name` (lower case, with the colon) in UPL_HDR[0, n), or -1
+fn upl_hdr_find(n: i64, name: Str) -> i64 {
+  let nl: i64 = str_len_bytes(name);
+  let i: i64 = 0;
+  while (i + nl) <= n {
+    if (i == 0) || (mmio_read_u8(UPL_HDR + i - 1) == (10 as u8)) {
+      let k: i64 = 0;
+      let same: bool = true;
+      while same && (k < nl) {
+        if upl_lc(mmio_read_u8(UPL_HDR + i + k) as u32) != (str_byte_at(name, k) as u32) { same = false; }
+        k = k + 1;
+      }
+      if same { return i + nl; }
+    }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+// Connect, TLS (server certificate checked), GET, and read the response
+// header. Returns the Content-Length (>= 0), the body's first bytes left in
+// the record buffer at [UPL_POS, UPL_N); or -1 (printed). The stream stays
+// open on success; closed on failure.
+fn upl_https_get(my_mac: mut ref i64, b: mut ref i64, s: i64, e: i64) -> i64 {
+  if upl_url_parse(b, s, e) != 0 { return 0 - 1; }
+  let ip: u32 = upl_get(UPL_IP);
+  let port: u32 = upl_get(UPL_PORT);
+  let _ = tls_role_set_client(false);
+  let cr: i64 = stream_connect(my_mac, ip, port, 10000000 as u32);
+  if cr != 0 {
+    let _ = uart_puts("update pull: TCP connect to ");
+    let _ = net_put_addr(ip);
+    let _ = uart_puts(":");
+    let _ = uart_put_i64(port as i64);
+    let _ = uart_puts(if cr == (0 - 2) { " refused (nothing listening?)\n" } else { if cr == (0 - 3) { " failed: no route (ARP)\n" } else { " failed: no answer (a firewall in the way?)\n" } });
+    let _ = upl_inc(UPL_NETFAIL);
+    return 0 - 1;
+  }
+  if tlsc_handshake(my_mac, false) != 0 {
+    let _ = stream_close(my_mac);
+    return upl_refuse("TLS: the server's certificate is not from the CA this board trusts (`update ca`), or the handshake failed");
+  }
+  // HTTP/1.0: the server answers with Content-Length and closes, never chunked
+  let p: i64 = upl_hdr_put(0, "GET ");
+  let ps: i64 = upl_get(UPL_PS) as i64;
+  let pe: i64 = upl_get(UPL_PE) as i64;
+  if ps >= pe { p = upl_hdr_put(p, "/"); } else { p = upl_hdr_copy(p, b, ps, pe); }
+  p = upl_hdr_put(p, " HTTP/1.0\r\nHost: ");
+  p = upl_hdr_copy(p, b, upl_get(UPL_HS) as i64, upl_get(UPL_HE) as i64);
+  p = upl_hdr_put(p, "\r\nUser-Agent: DhruvaOS-update\r\nConnection: close\r\n\r\n");
+  if p >= 1020 { let _ = tlsd_close(my_mac); return upl_refuse("URL too long"); }
+  if tlsd_app_write(my_mac, addr_ref(UPL_HDR), 0, p) != 0 { let _ = tlsd_close(my_mac); return upl_refuse("could not send the request"); }
+  // the response header, into UPL_HDR (at most 1024 bytes)
+  let rec: mut ref i64 = tlsd_p(TLSD_REC_OFF);
+  let h: i64 = 0;
+  let done: bool = false;
+  let n: i64 = 0;
+  let pos: i64 = 0;
+  while !done {
+    n = tlsd_app_read(my_mac, 15000000 as u32);
+    if n <= 0 { let _ = tlsd_close(my_mac); return upl_refuse("the server closed or went quiet before the response header ended"); }
+    pos = 0;
+    while (pos < n) && !done {
+      if h >= 1024 { let _ = tlsd_close(my_mac); return upl_refuse("response header longer than 1024 bytes"); }
+      let _ = mmio_write_u8(UPL_HDR + h, buf_read_byte(rec, pos as u32) as u8);
+      h = h + 1;
+      pos = pos + 1;
+      if (h >= 4) && (mmio_read_u8(UPL_HDR + h - 1) == (10 as u8)) && (mmio_read_u8(UPL_HDR + h - 2) == (13 as u8))
+         && (mmio_read_u8(UPL_HDR + h - 3) == (10 as u8)) && (mmio_read_u8(UPL_HDR + h - 4) == (13 as u8)) { done = true; }
+    }
+  }
+  // "HTTP/1.x 200 ..."
+  let st: i64 = 0;
+  if (h >= 12) && (mmio_read_u8(UPL_HDR) == (72 as u8)) && (mmio_read_u8(UPL_HDR + 8) == (32 as u8)) {
+    let d: i64 = 9;
+    while (d < 12) && (mmio_read_u8(UPL_HDR + d) >= (48 as u8)) && (mmio_read_u8(UPL_HDR + d) <= (57 as u8)) {
+      st = st * 10 + ((mmio_read_u8(UPL_HDR + d) as i64) - 48);
+      d = d + 1;
+    }
+  }
+  let _ = upl_set(UPL_STATUS, st as u32);
+  if st != 200 {
+    let _ = tlsd_close(my_mac);
+    return upl_refuse_n("the server answered HTTP ", st, " (not 200)");
+  }
+  if upl_hdr_find(h, "transfer-encoding:") >= 0 { let _ = tlsd_close(my_mac); return upl_refuse("the server used a transfer encoding (only a plain body with Content-Length)"); }
+  let cl: i64 = upl_hdr_find(h, "content-length:");
+  if cl < 0 { let _ = tlsd_close(my_mac); return upl_refuse("no Content-Length in the response"); }
+  while (cl < h) && (mmio_read_u8(UPL_HDR + cl) == (32 as u8)) { cl = cl + 1; }
+  let len: i64 = 0;
+  let digits: i64 = 0;
+  while (cl < h) && (mmio_read_u8(UPL_HDR + cl) >= (48 as u8)) && (mmio_read_u8(UPL_HDR + cl) <= (57 as u8)) && (digits < 10) {
+    len = len * 10 + ((mmio_read_u8(UPL_HDR + cl) as i64) - 48);
+    cl = cl + 1;
+    digits = digits + 1;
+  }
+  if digits == 0 { let _ = tlsd_close(my_mac); return upl_refuse("malformed Content-Length"); }
+  let _ = upl_set(UPL_N, n as u32);
+  let _ = upl_set(UPL_POS, pos as u32);
+  return len;
+}
+
+// ---- the manifest -------------------------------------------------------------------
+fn upl_env() -> mut ref [u8] { return addr_slice(UPL_ENV, UPL_ENV_MAX as u64); }
+fn upl_bytes_eq(a: i64, b: i64, n: i64) -> bool {
+  let k: i64 = 0;
+  while k < n { if mmio_read_u8(a + k) != mmio_read_u8(b + k) { return false; } k = k + 1; }
+  return true;
+}
+// Checks 1-5 on the envelope in UPL_ENV[0, n). 0 = install; 1 = already up
+// to date; -1 = refused (printed).
+fn upl_check_manifest(n: i64) -> i64 {
+  let env: ref [u8] = slice(upl_env(), 0, n as u64);
+  let st: mut ref [u8] = addr_slice(UPL_SUIT, 2560 as u64);
+  let r: i64 = suit_parse(st, env);
+  if r != SUIT_OK {
+    return upl_refuse_n("SUIT error ", r, if r == SUIT_E_UNSUPPORTED { ": a manifest feature this board does not handle (one component; no severed members, try-each, copy, swap)" } else { ": not a SUIT envelope this board can read" });
+  }
+  // 1. the manifest is what the digest says
+  if (suit_auth_digest_alg(st) != SUIT_ALG_SHA256) || (suit_auth_digest_len(st) != 32) { return upl_refuse("the manifest digest is not SHA-256"); }
+  let mo: i64 = suit_manifest_item_off(st) as i64;
+  let ctx: Sha256Ctx = sha256_init();
+  ctx = sha256_update_heap_off(ctx, addr_ref(UPL_ENV), mo, suit_manifest_item_len(st) as i64);
+  let md: [u8; 32] = sha256_finalize(ref ctx);
+  let ad: i64 = UPL_ENV + (suit_auth_digest_off(st) as i64);
+  let k: i64 = 0;
+  while k < 32 { if mmio_read_u8(ad + k) != md[k] { return upl_refuse("the manifest does not match its digest"); } k = k + 1; }
+  // 2. the digest is signed by the trusted kernel-signing key
+  if suit_auth_blocks(st) < 1 { return upl_refuse("the manifest is not signed"); }
+  let co: u64 = suit_cose_off(st);
+  let cmsg: ref [u8] = slice(env, co, co + suit_cose_len(st));
+  let cs: mut ref [u8] = addr_slice(UPL_COSE, 960 as u64);
+  if cose_sign1_parse(cs, cmsg) != COSE_OK { return upl_refuse("the signature block is not a COSE_Sign1"); }
+  if cose_s1_alg(cs) != COSE_ALG_EDDSA { return upl_refuse("the manifest is not signed with EdDSA (the algorithm the board's key is for)"); }
+  if !cose_s1_detached(cs) || (cose_s1_sig_len(cs) != 64) { return upl_refuse("malformed signature block"); }
+  let po: u64 = suit_cose_payload_off(st);
+  let none: [u8; 1] = [0 as u8; 1];
+  let tn: i64 = cose_sign1_tbs(addr_slice(UPL_TBS, 512 as u64), 0, cs, cmsg, slice(env, po, po + suit_cose_payload_len(st)), slice(ref none, 0, 0));
+  if tn <= 0 { return upl_refuse("the signed structure does not fit"); }
+  if kernelsig_load_pub() != 32 { return upl_refuse("no trusted kernel-signing key (`kernelsig setkey`)"); }
+  let so: i64 = (co as i64) + (cose_s1_sig_off(cs) as i64);
+  if ed25519_verify_heap(kernelsig_pub_scratch_get(), addr_ref(UPL_TBS), tn, addr_ref(UPL_ENV + so)) != 1 {
+    return upl_refuse("the manifest signature is not from the board's trusted kernel-signing key");
+  }
+  // 4. for this board
+  if !suit_has_vendor_id(st) || !suit_has_class_id(st) || !suit_checks_vendor(st) || !suit_checks_class(st) {
+    return upl_refuse("the manifest does not name (and check) a vendor and a device class");
+  }
+  if (suit_vendor_id_len(st) != 16) || (suit_class_id_len(st) != 16) { return upl_refuse("vendor / class ids are not UUIDs"); }
+  let vo: i64 = UPL_ENV + (suit_vendor_id_off(st) as i64);
+  let cl: i64 = UPL_ENV + (suit_class_id_off(st) as i64);
+  k = 0;
+  while k < 16 {
+    if (mmio_read_u8(vo + k) as u32) != upl_vendor_byte(k) { return upl_refuse("the manifest is for another vendor"); }
+    if (mmio_read_u8(cl + k) as u32) != board_suit_class_byte(k) { return upl_refuse("the manifest is for another kind of board"); }
+    k = k + 1;
+  }
+  // 5. it installs by fetching and checking an image
+  if !suit_has_install(st) || !suit_install_fetches(st) || !suit_checks_image(st) { return upl_refuse("the manifest has no install that fetches and checks the image"); }
+  if !suit_has_uri(st) || !suit_has_image_size(st) || !suit_has_image_digest(st) { return upl_refuse("the manifest lacks the image URL, size or digest"); }
+  if (suit_image_digest_alg(st) != SUIT_ALG_SHA256) || (suit_image_digest_len(st) != 32) { return upl_refuse("the image digest is not SHA-256"); }
+  if (suit_image_size(st) == 0) || (suit_image_size(st) > (kernelslot_size_bytes() as u64)) { return upl_refuse("image size out of range for a kernel slot"); }
+  let ul: i64 = suit_uri_len(st) as i64;
+  if (ul < 9) || (ul > 255) { return upl_refuse("image URL length out of range"); }
+  // 3. newer than what was installed last (checked after the signature: an
+  // unsigned manifest says nothing, not even "you are up to date")
+  let seq: u64 = suit_sequence_number(st);
+  let _ = upl_set(UPL_SEQ_LO, (seq & (0xFFFFFFFF as u64)) as u32);
+  let _ = upl_set(UPL_SEQ_HI, (seq >> (32 as u64)) as u32);
+  let have: i64 = critical_config_read("suit_seq", addr_ref(UPL_SEQ8));
+  if have == 8 {
+    let last: u64 = (buf_read_u32_le(addr_ref(UPL_SEQ8), 0 as u32) as u64) | ((buf_read_u32_le(addr_ref(UPL_SEQ8), 4 as u32) as u64) << (32 as u64));
+    if seq <= last {
+      let _ = upl_inc(UPL_CURRENT);
+      let _ = uart_puts("update pull: up to date -- the manifest's sequence number ");
+      let _ = uart_put_i64(seq as i64);
+      let _ = uart_puts(" is not newer than the last installed (");
+      let _ = uart_put_i64(last as i64);
+      let _ = uart_puts(")\n");
+      return 1;
+    }
+  }
+  // the image the container must carry, and where it is
+  let _ = upl_set(UPL_SIZE, suit_image_size(st) as u32);
+  let io: i64 = UPL_ENV + (suit_image_digest_off(st) as i64);
+  k = 0;
+  while k < 32 { let _ = mmio_write_u8(UPL_DIG + k, mmio_read_u8(io + k)); k = k + 1; }
+  let uo: i64 = UPL_ENV + (suit_uri_off(st) as i64);
+  k = 0;
+  while k < ul { let _ = mmio_write_u8(UPL_URL + k, mmio_read_u8(uo + k)); k = k + 1; }
+  let _ = mmio_write_u32(UPL_URL + 260, ul as u32);
+  let _ = uart_puts("update pull: manifest OK -- signed by the trusted key, sequence ");
+  let _ = uart_put_i64(seq as i64);
+  let _ = uart_puts(", image ");
+  let _ = uart_put_i64(suit_image_size(st) as i64);
+  let _ = uart_puts(" bytes\n");
+  return 0;
+}
+
+// ---- the pull -------------------------------------------------------------------------
+// the envelope at the URL b[s, e) -> checks -> the image. 0 = installed and
+// activated (reboot to run it), 1 = already up to date, -1 = refused / failed.
+fn update_pull_inner(b: mut ref i64, s: i64, e: i64) -> i64 {
+  let my_mac: mut ref i64 = shell_my_mac_scratch_get();
+  let _ = netif_get_mac(my_mac);
+  let _ = upl_inc(UPL_PULLS);
+  let _ = kunet_pull_set(false);
+  if kernelsig_load_pub() != 32 { return upl_refuse("no trusted kernel-signing key (`kernelsig setkey`)"); }
+  let before: KernelSlotRecord = kernelslot_lookup();
+  if before.valid != 1 { return upl_refuse("no valid slot-state record (card not seeded?)"); }
+  // the manifest
+  let len: i64 = upl_https_get(my_mac, b, s, e);
+  if len < 0 { return 0 - 1; }
+  if (len < 16) || (len > UPL_ENV_MAX) { let _ = tlsd_close(my_mac); return upl_refuse("the manifest is empty or larger than 4096 bytes"); }
+  let rec: mut ref i64 = tlsd_p(TLSD_REC_OFF);
+  let got: i64 = 0;
+  let n: i64 = upl_get(UPL_N) as i64;
+  let pos: i64 = upl_get(UPL_POS) as i64;
+  while got < len {
+    if pos >= n {
+      n = tlsd_app_read(my_mac, 15000000 as u32);
+      if n <= 0 { let _ = tlsd_close(my_mac); return upl_refuse("the manifest download ended early"); }
+      pos = 0;
+    }
+    while (pos < n) && (got < len) {
+      let _ = mmio_write_u8(UPL_ENV + got, buf_read_byte(rec, pos as u32) as u8);
+      got = got + 1;
+      pos = pos + 1;
+    }
+  }
+  let _ = tlsd_close(my_mac);
+  let c: i64 = upl_check_manifest(len);
+  if c != 0 { return c; }
+  // the image: the push path's receive, verify and commit, in pull mode
+  let ul: i64 = mmio_read_u32(UPL_URL + 260) as i64;
+  let ilen: i64 = upl_https_get(my_mac, addr_ref(UPL_URL), 0, ul);
+  if ilen < 0 { return 0 - 1; }
+  if ilen < (108 + upl_get(UPL_SIZE) as i64) { let _ = tlsd_close(my_mac); return upl_refuse("the image file is shorter than the manifest says"); }
+  let _ = uart_puts("update pull: fetching the image into slot ");
+  let _ = uart_puts(if before.active_slot == (0 as u8) { "B" } else { "A" });
+  let _ = uart_puts("\n");
+  let _ = kunet_pull_set(true);
+  let _ = kunet_win_open(true);
+  let r: i64 = kunet_receive(my_mac, addr_ref(UPL_LINE), upl_get(UPL_N) as i64, upl_get(UPL_POS) as i64);
+  let _ = kunet_pull_set(false);
+  if r != 0 { return upl_refuse("the image was not installed (the reason is above) -- the running kernel is unchanged"); }
+  // installed: remember the sequence number (a replay of this manifest is now "up to date")
+  let _ = buf_write_u32_le(addr_ref(UPL_SEQ8), 0 as u32, upl_get(UPL_SEQ_LO));
+  let _ = buf_write_u32_le(addr_ref(UPL_SEQ8), 4 as u32, upl_get(UPL_SEQ_HI));
+  let _ = critical_config_write("suit_seq", addr_ref(UPL_SEQ8), 8, 0 as u32);
+  let _ = upl_inc(UPL_OK);
+  let _ = uart_puts("update pull: installed and activated (sequence ");
+  let _ = uart_put_i64(((upl_get(UPL_SEQ_HI) as i64) << 32) | (upl_get(UPL_SEQ_LO) as i64));
+  let _ = uart_puts(") -- `reboot` to run it (trial boot: back to this kernel if the new one cannot reach the network)\n");
+  return 0;
+}
+fn update_pull_run(b: mut ref i64, s: i64, e: i64) -> i64 {
+  let _ = netif_fg_session_set(1 as u32);
+  let r: i64 = update_pull_inner(b, s, e);
+  let _ = kunet_pull_set(false);
+  let _ = netif_fg_session_set(0 as u32);
+  return r;
+}
+
+// sshd: `update pull <url> [reboot]` over SSH runs after the session ends
+// (it needs the network). The URL is queued here.
+fn update_pull_queue(b: mut ref i64, s: i64, e: i64, reboot: bool) -> i64 {
+  let n: i64 = e - s;
+  if (n < 9) || (n > 255) { return 0 - 1; }
+  let k: i64 = 0;
+  while k < n { let _ = mmio_write_u8(UPL_REQ + 4 + k, buf_read_byte(b, (s + k) as u32) as u8); k = k + 1; }
+  let _ = mmio_write_u32(UPL_REQ, n as u32);
+  let _ = upl_set(UPL_REBOOT, if reboot { 1 as u32 } else { 0 as u32 });
+  return 0;
+}
+fn update_pull_queued_run() -> i64 {
+  let n: i64 = mmio_read_u32(UPL_REQ) as i64;
+  if n == 0 { return 0; }
+  let _ = mmio_write_u32(UPL_REQ, 0 as u32);
+  let r: i64 = update_pull_run(addr_ref(UPL_REQ + 4), 0, n);
+  if (r == 0) && (upl_get(UPL_REBOOT) == (1 as u32)) {
+    let _ = uart_puts("update pull: rebooting into the new kernel (trial boot)\n");
+    let _ = system_reboot();
+  }
+  return r;
+}
+
+// `update pull <url>` / `update ca <hex>` / `update status`
+fn update_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  if cmd_end + 1 < line_len {
+    let a: i64 = cmd_end + 1;
+    let ae: i64 = shell_find_space(line_buf, a, line_len);
+    if shell_word_matches(line_buf, a, ae, "pull") == 1 {
+      if ae + 1 >= line_len { return uart_puts("usage: update pull https://<address>[:port]/<manifest path>\n"); }
+      let us: i64 = ae + 1;
+      return update_pull_run(line_buf, us, shell_find_space(line_buf, us, line_len));
+    }
+    if shell_word_matches(line_buf, a, ae, "ca") == 1 {
+      return tlsc_set_ca(line_buf, ae + 1, shell_find_space(line_buf, ae + 1, line_len), "update ca");
+    }
+    if shell_word_matches(line_buf, a, ae, "status") != 1 {
+      return uart_puts("usage: update pull <https URL of a signed SUIT manifest> | update ca <hex> | update status\n");
+    }
+  }
+  let _ = uart_puts("update: pulls ");
+  let _ = uart_put_i64(upl_get(UPL_PULLS) as i64);
+  let _ = uart_puts(", installed ");
+  let _ = uart_put_i64(upl_get(UPL_OK) as i64);
+  let _ = uart_puts(", up to date ");
+  let _ = uart_put_i64(upl_get(UPL_CURRENT) as i64);
+  let _ = uart_puts(", refused ");
+  let _ = uart_put_i64(upl_get(UPL_REFUSED) as i64);
+  let _ = uart_puts(", server unreachable ");
+  let _ = uart_put_i64(upl_get(UPL_NETFAIL) as i64);
+  let _ = uart_puts("; last installed manifest sequence ");
+  if critical_config_read("suit_seq", addr_ref(UPL_SEQ8)) == 8 {
+    let _ = uart_put_i64(((buf_read_u32_le(addr_ref(UPL_SEQ8), 4 as u32) as i64) << 32) | (buf_read_u32_le(addr_ref(UPL_SEQ8), 0 as u32) as i64));
+  } else {
+    let _ = uart_puts("none");
+  }
+  return uart_puts("\n");
+}

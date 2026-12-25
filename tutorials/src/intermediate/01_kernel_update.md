@@ -112,6 +112,12 @@ the network was reached -- and whether that was the internet or only the
 local network (a board on a local network without internet passes its
 trial) -- and the outcome.
 
+## Let the board pull the update
+
+For many boards, put the update on an HTTPS server once and let each board
+fetch it: a signed SUIT manifest says which image, for which board, and
+that it is newer. See [Pulling kernel updates over HTTPS](15_update_pull.md).
+
 ## Update over the serial line
 
 When the network is not available:

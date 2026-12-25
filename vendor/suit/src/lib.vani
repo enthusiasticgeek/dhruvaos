@@ -1,0 +1,618 @@
+// vani-suit -- SUIT manifest envelopes (draft-ietf-suit-manifest-38, the
+// CBOR serialization of the RFC 9124 information model): parse a signed
+// firmware-update envelope into what an updater needs to check and act on,
+// bounded and heap-free, on vani-cbor (lenient) and vani-cose.
+//
+// Like vani-cose this package does no crypto. It finds:
+//   - the manifest bytes the authentication digest covers (the bstr-wrapped
+//     manifest, CBOR head included) -- the caller hashes them and compares
+//     with suit_auth_digest_*;
+//   - the first COSE authentication block and its detached payload (the
+//     encoded SUIT_Digest) -- the caller parses it with vani-cose and
+//     verifies the signature with its trusted key;
+//   - the manifest's sequence number (rollback protection: the caller
+//     refuses one not newer than what it runs);
+//   - the image's digest, size and URI, the vendor / class identifiers, and
+//     which commands the install and validate sequences run.
+//
+// Scope: one component; the commands a single-image updater needs
+// (conditions vendor / class / image-match / component-slot / abort /
+// device, directives set-component-index 0, override-parameters, fetch,
+// invoke; custom (negative) commands skipped). Severed members (payload-fetch
+// or install given as a digest), try-each, run-sequence, write, copy, swap,
+// check-content and several components are refused as unsupported rather
+// than ignored: an updater must not skip a step the author asked for.
+
+use "../../cbor/src/lib.vani";
+
+const SUIT_STATE_BYTES: u64 = 2560;   // five vani-cbor states + the result fields
+const SU_F: u64 = 2240;
+
+const SUIT_OK: i64 = 0;
+const SUIT_E_STATE: i64 = 0 - 1;        // state buffer smaller than SUIT_STATE_BYTES
+const SUIT_E_CBOR: i64 = 0 - 2;         // not well-formed CBOR
+const SUIT_E_SHAPE: i64 = 0 - 3;        // CBOR, but not the SUIT structure
+const SUIT_E_VERSION: i64 = 0 - 4;      // manifest version is not 1
+const SUIT_E_UNSUPPORTED: i64 = 0 - 5;  // a valid SUIT feature this package does not handle
+const SUIT_E_MISSING: i64 = 0 - 6;      // a required element is absent (auth, manifest, sequence number, common)
+const SUIT_E_NOT_PARSED: i64 = 0 - 7;
+
+const SUIT_TAG_ENVELOPE: u64 = 107;
+const SUIT_ALG_SHA256: i64 = 0 - 16;
+
+// result flags
+const SUF_OK: u32 = 1;
+const SUF_TAGGED: u32 = 2;
+const SUF_IMG_DIGEST: u32 = 4;
+const SUF_IMG_SIZE: u32 = 8;
+const SUF_URI: u32 = 16;
+const SUF_VENDOR: u32 = 32;
+const SUF_CLASS: u32 = 64;
+const SUF_INSTALL: u32 = 128;
+const SUF_FETCH: u32 = 256;          // directive-fetch in install
+const SUF_MATCH: u32 = 512;          // condition-image-match in install or validate
+const SUF_CHK_VENDOR: u32 = 1024;    // condition-vendor-identifier
+const SUF_CHK_CLASS: u32 = 2048;     // condition-class-identifier
+const SUF_INVOKE: u32 = 4096;        // directive-invoke
+const SUF_VALIDATE: u32 = 8192;
+const SUF_REF_URI: u32 = 16384;
+
+// field offsets from SU_F (u32 little-endian; offsets into the envelope)
+const SU_FLAGS: u64 = 0;
+const SU_MAN_ITEM_OFF: u64 = 4;   const SU_MAN_ITEM_LEN: u64 = 8;
+const SU_MAN_OFF: u64 = 12;       const SU_MAN_LEN: u64 = 16;
+const SU_DIG_ITEM_OFF: u64 = 20;  const SU_DIG_ITEM_LEN: u64 = 24;   // contents of the auth wrapper's first bstr
+const SU_ADALG: u64 = 28;         const SU_AD_OFF: u64 = 32;   const SU_AD_LEN: u64 = 36;
+const SU_COSE_OFF: u64 = 40;      const SU_COSE_LEN: u64 = 44;
+const SU_SEQ_LO: u64 = 48;        const SU_SEQ_HI: u64 = 52;
+const SU_NCOMP: u64 = 56;         const SU_COMP_OFF: u64 = 60;  const SU_COMP_LEN: u64 = 64;
+const SU_IDALG: u64 = 68;         const SU_ID_OFF: u64 = 72;    const SU_ID_LEN: u64 = 76;
+const SU_SIZE_LO: u64 = 80;       const SU_SIZE_HI: u64 = 84;
+const SU_URI_OFF: u64 = 88;       const SU_URI_LEN: u64 = 92;
+const SU_VEN_OFF: u64 = 96;       const SU_VEN_LEN: u64 = 100;
+const SU_CLS_OFF: u64 = 104;      const SU_CLS_LEN: u64 = 108;
+const SU_NAUTH: u64 = 112;        // authentication blocks present
+const SU_SEEN: u64 = 116;         // manifest keys met (duplicate check)
+
+#[bounded_stack(bytes = 76)]
+#[wcet(cycles = 100)]
+fn su_put(st: mut ref [u8], o: u64, v: u32) -> i64 {
+  let a: u64 = SU_F + o;
+  st[a] = (v & (255 as u32)) as u8;
+  st[a + 1] = ((v >> (8 as u32)) & (255 as u32)) as u8;
+  st[a + 2] = ((v >> (16 as u32)) & (255 as u32)) as u8;
+  st[a + 3] = ((v >> (24 as u32)) & (255 as u32)) as u8;
+  return 0;
+}
+#[bounded_stack(bytes = 68)]
+#[wcet(cycles = 82)]
+fn su_get(st: ref [u8], o: u64) -> u32 {
+  let a: u64 = SU_F + o;
+  return (st[a] as u32) | ((st[a + 1] as u32) << (8 as u32)) | ((st[a + 2] as u32) << (16 as u32)) | ((st[a + 3] as u32) << (24 as u32));
+}
+#[bounded_stack(bytes = 136)]
+#[wcet(cycles = 207)]
+fn su_flag(st: mut ref [u8], f: u32) -> i64 { return su_put(st, SU_FLAGS, su_get(st, SU_FLAGS) | f); }
+#[bounded_stack(bytes = 121)]
+#[wcet(cycles = 121)]
+fn su_has(st: ref [u8], f: u32) -> bool { return (len(st) >= SUIT_STATE_BYTES) && ((su_get(st, SU_FLAGS) & f) != (0 as u32)); }
+#[bounded_stack(bytes = 148)]
+#[wcet(cycles = 243)]
+fn su_put64(st: mut ref [u8], o: u64, v: u64) -> i64 {
+  let _ = su_put(st, o, (v & (0xFFFFFFFF as u64)) as u32);
+  return su_put(st, o + 4, (v >> (32 as u64)) as u32);
+}
+#[bounded_stack(bytes = 132)]
+#[wcet(cycles = 201)]
+fn su_get64(st: ref [u8], o: u64) -> u64 { return (su_get(st, o) as u64) | ((su_get(st, o + 4) as u64) << (32 as u64)); }
+// a token's value as a signed integer stored +2^31 (algorithm ids)
+#[bounded_stack(bytes = 180)]
+#[wcet(cycles = 152)]
+fn su_put_alg(st: mut ref [u8], o: u64, t: i64, v: u64) -> i64 {
+  if v >= (0x7FFFFFFF as u64) { return SUIT_E_SHAPE; }
+  if t == CBOR_UINT { let _ = su_put(st, o, (v + 2147483648) as u32); return SUIT_OK; }
+  if t == CBOR_NINT { let _ = su_put(st, o, (2147483647 - v) as u32); return SUIT_OK; }
+  return SUIT_E_SHAPE;
+}
+#[bounded_stack(bytes = 132)]
+#[wcet(cycles = 101)]
+fn su_alg(st: ref [u8], o: u64) -> i64 { return (su_get(st, o) as i64) - 2147483648; }
+// parser state k (0..4)
+#[bounded_stack(bytes = 104)]
+#[wcet(cycles = 43)]
+fn su_s(st: mut ref [u8], k: u64) -> mut ref [u8] { return slice(st, k * 448, k * 448 + 448); }
+
+// ---- accessors (after suit_parse returned SUIT_OK) ----------------------------
+#[bounded_stack(bytes = 170)]
+#[wcet(cycles = 133)]
+fn suit_ok(st: ref [u8]) -> bool { return su_has(st, SUF_OK); }
+#[bounded_stack(bytes = 170)]
+#[wcet(cycles = 133)]
+fn suit_tagged(st: ref [u8]) -> bool { return su_has(st, SUF_TAGGED); }
+#[bounded_stack(bytes = 188)]
+#[wcet(cycles = 213)]
+fn suit_sequence_number(st: ref [u8]) -> u64 { return su_get64(st, SU_SEQ_LO); }
+// the bytes the authentication digest covers: the bstr-wrapped manifest
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn suit_manifest_item_off(st: ref [u8]) -> u64 { return su_get(st, SU_MAN_ITEM_OFF) as u64; }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn suit_manifest_item_len(st: ref [u8]) -> u64 { return su_get(st, SU_MAN_ITEM_LEN) as u64; }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn suit_manifest_off(st: ref [u8]) -> u64 { return su_get(st, SU_MAN_OFF) as u64; }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn suit_manifest_len(st: ref [u8]) -> u64 { return su_get(st, SU_MAN_LEN) as u64; }
+// the authentication digest (over the manifest item) and its algorithm
+#[bounded_stack(bytes = 188)]
+#[wcet(cycles = 113)]
+fn suit_auth_digest_alg(st: ref [u8]) -> i64 { return su_alg(st, SU_ADALG); }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn suit_auth_digest_off(st: ref [u8]) -> u64 { return su_get(st, SU_AD_OFF) as u64; }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn suit_auth_digest_len(st: ref [u8]) -> u64 { return su_get(st, SU_AD_LEN) as u64; }
+// the detached payload of every COSE authentication block: the encoded SUIT_Digest
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn suit_cose_payload_off(st: ref [u8]) -> u64 { return su_get(st, SU_DIG_ITEM_OFF) as u64; }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn suit_cose_payload_len(st: ref [u8]) -> u64 { return su_get(st, SU_DIG_ITEM_LEN) as u64; }
+// the first COSE authentication block (COSE_Sign1_Tagged, COSE_Sign, ...)
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn suit_auth_blocks(st: ref [u8]) -> u64 { return su_get(st, SU_NAUTH) as u64; }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn suit_cose_off(st: ref [u8]) -> u64 { return su_get(st, SU_COSE_OFF) as u64; }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn suit_cose_len(st: ref [u8]) -> u64 { return su_get(st, SU_COSE_LEN) as u64; }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn suit_components(st: ref [u8]) -> u64 { return su_get(st, SU_NCOMP) as u64; }
+// the component identifier's first element (e.g. h'00')
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn suit_component_id_off(st: ref [u8]) -> u64 { return su_get(st, SU_COMP_OFF) as u64; }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn suit_component_id_len(st: ref [u8]) -> u64 { return su_get(st, SU_COMP_LEN) as u64; }
+#[bounded_stack(bytes = 170)]
+#[wcet(cycles = 133)]
+fn suit_has_image_digest(st: ref [u8]) -> bool { return su_has(st, SUF_IMG_DIGEST); }
+#[bounded_stack(bytes = 188)]
+#[wcet(cycles = 113)]
+fn suit_image_digest_alg(st: ref [u8]) -> i64 { return su_alg(st, SU_IDALG); }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn suit_image_digest_off(st: ref [u8]) -> u64 { return su_get(st, SU_ID_OFF) as u64; }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn suit_image_digest_len(st: ref [u8]) -> u64 { return su_get(st, SU_ID_LEN) as u64; }
+#[bounded_stack(bytes = 170)]
+#[wcet(cycles = 133)]
+fn suit_has_image_size(st: ref [u8]) -> bool { return su_has(st, SUF_IMG_SIZE); }
+#[bounded_stack(bytes = 188)]
+#[wcet(cycles = 213)]
+fn suit_image_size(st: ref [u8]) -> u64 { return su_get64(st, SU_SIZE_LO); }
+#[bounded_stack(bytes = 170)]
+#[wcet(cycles = 133)]
+fn suit_has_uri(st: ref [u8]) -> bool { return su_has(st, SUF_URI); }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn suit_uri_off(st: ref [u8]) -> u64 { return su_get(st, SU_URI_OFF) as u64; }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn suit_uri_len(st: ref [u8]) -> u64 { return su_get(st, SU_URI_LEN) as u64; }
+#[bounded_stack(bytes = 170)]
+#[wcet(cycles = 133)]
+fn suit_has_vendor_id(st: ref [u8]) -> bool { return su_has(st, SUF_VENDOR); }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn suit_vendor_id_off(st: ref [u8]) -> u64 { return su_get(st, SU_VEN_OFF) as u64; }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn suit_vendor_id_len(st: ref [u8]) -> u64 { return su_get(st, SU_VEN_LEN) as u64; }
+#[bounded_stack(bytes = 170)]
+#[wcet(cycles = 133)]
+fn suit_has_class_id(st: ref [u8]) -> bool { return su_has(st, SUF_CLASS); }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn suit_class_id_off(st: ref [u8]) -> u64 { return su_get(st, SU_CLS_OFF) as u64; }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn suit_class_id_len(st: ref [u8]) -> u64 { return su_get(st, SU_CLS_LEN) as u64; }
+#[bounded_stack(bytes = 170)]
+#[wcet(cycles = 133)]
+fn suit_has_install(st: ref [u8]) -> bool { return su_has(st, SUF_INSTALL); }
+#[bounded_stack(bytes = 170)]
+#[wcet(cycles = 133)]
+fn suit_install_fetches(st: ref [u8]) -> bool { return su_has(st, SUF_FETCH); }
+#[bounded_stack(bytes = 170)]
+#[wcet(cycles = 133)]
+fn suit_checks_image(st: ref [u8]) -> bool { return su_has(st, SUF_MATCH); }
+#[bounded_stack(bytes = 170)]
+#[wcet(cycles = 133)]
+fn suit_checks_vendor(st: ref [u8]) -> bool { return su_has(st, SUF_CHK_VENDOR); }
+#[bounded_stack(bytes = 170)]
+#[wcet(cycles = 133)]
+fn suit_checks_class(st: ref [u8]) -> bool { return su_has(st, SUF_CHK_CLASS); }
+#[bounded_stack(bytes = 170)]
+#[wcet(cycles = 133)]
+fn suit_invokes(st: ref [u8]) -> bool { return su_has(st, SUF_INVOKE); }
+#[bounded_stack(bytes = 170)]
+#[wcet(cycles = 133)]
+fn suit_has_validate(st: ref [u8]) -> bool { return su_has(st, SUF_VALIDATE); }
+
+// ---- parts -------------------------------------------------------------------------
+// the next token in state k; a CBOR error becomes SUIT_E_CBOR at the caller
+#[bounded_stack(bytes = 665)]
+fn su_next(st: mut ref [u8], k: u64, doc: ref [u8]) -> i64 { return cbor_next(su_s(st, k), doc); }
+#[bounded_stack(bytes = 260)]
+fn su_init(st: mut ref [u8], k: u64, doc: ref [u8]) -> i64 {
+  if cbor_init(su_s(st, k), doc) != 0 { return SUIT_E_CBOR; }
+  let _ = cbor_set_lenient(su_s(st, k));
+  return SUIT_OK;
+}
+#[bounded_stack(bytes = 180)]
+#[wcet(cycles = 238)]
+fn su_u64(st: mut ref [u8], k: u64) -> u64 { return cbor_tok_u64(su_s(st, k)); }
+#[bounded_stack(bytes = 180)]
+#[wcet(cycles = 147)]
+fn su_off(st: mut ref [u8], k: u64) -> u64 { return cbor_tok_off(su_s(st, k)); }
+#[bounded_stack(bytes = 180)]
+#[wcet(cycles = 147)]
+fn su_len(st: mut ref [u8], k: u64) -> u64 { return cbor_tok_len(su_s(st, k)); }
+#[bounded_stack(bytes = 818)]
+fn su_skip(st: mut ref [u8], k: u64, doc: ref [u8]) -> i64 {
+  if cbor_skip(su_s(st, k), doc) == CBOR_ERROR { return SUIT_E_CBOR; }
+  return SUIT_OK;
+}
+#[bounded_stack(bytes = 761)]
+fn su_end(st: mut ref [u8], k: u64, doc: ref [u8]) -> i64 {
+  let t: i64 = su_next(st, k, doc);
+  if t == CBOR_END { return SUIT_OK; }
+  return SUIT_E_CBOR;
+}
+
+// A SUIT_Digest ([alg, bstr, * extensions]) in doc = env[base ..], parsed in
+// state 4. Stores the algorithm and the digest range at the given fields.
+#[bounded_stack(bytes = 1058)]
+fn su_digest(st: mut ref [u8], doc: ref [u8], base: u64, f_alg: u64, f_off: u64, f_len: u64) -> i64 {
+  let r: i64 = su_init(st, 4, doc);
+  if r != SUIT_OK { return r; }
+  let t: i64 = su_next(st, 4, doc);
+  if t == CBOR_ERROR { return SUIT_E_CBOR; }
+  if (t != CBOR_ARRAY) || (su_u64(st, 4) < 2) { return SUIT_E_SHAPE; }
+  let n: u64 = su_u64(st, 4);
+  t = su_next(st, 4, doc);
+  if t == CBOR_ERROR { return SUIT_E_CBOR; }
+  if su_put_alg(st, f_alg, t, su_u64(st, 4)) != SUIT_OK { return SUIT_E_SHAPE; }
+  t = su_next(st, 4, doc);
+  if t == CBOR_ERROR { return SUIT_E_CBOR; }
+  if t != CBOR_BYTES { return SUIT_E_SHAPE; }
+  let _ = su_put(st, f_off, (base + su_off(st, 4)) as u32);
+  let _ = su_put(st, f_len, su_len(st, 4) as u32);
+  let i: u64 = 2;
+  while i < n {                                 // $$SUIT_Digest-extensions
+    t = su_next(st, 4, doc);
+    if t == CBOR_ERROR { return SUIT_E_CBOR; }
+    if su_skip(st, 4, doc) != SUIT_OK { return SUIT_E_CBOR; }
+    i = i + 1;
+  }
+  return su_end(st, 4, doc);
+}
+
+// override-parameters: a map of parameters, in state k (already positioned on
+// the CBOR_MAP token), doc = env[base ..]
+#[bounded_stack(bytes = 1250)]
+fn su_params(st: mut ref [u8], k: u64, doc: ref [u8], base: u64) -> i64 {
+  let pairs: u64 = su_u64(st, k);
+  let i: u64 = 0;
+  while i < pairs {
+    let kt: i64 = su_next(st, k, doc);
+    let kv: u64 = su_u64(st, k);
+    if kt == CBOR_ERROR { return SUIT_E_CBOR; }
+    if (kt != CBOR_UINT) && (kt != CBOR_NINT) { return SUIT_E_SHAPE; }
+    let vt: i64 = su_next(st, k, doc);
+    if vt == CBOR_ERROR { return SUIT_E_CBOR; }
+    if (kt == CBOR_UINT) && ((kv == 1) || (kv == 2)) {          // vendor / class identifier
+      if vt != CBOR_BYTES { return SUIT_E_SHAPE; }
+      let _ = su_put(st, if kv == 1 { SU_VEN_OFF } else { SU_CLS_OFF }, (base + su_off(st, k)) as u32);
+      let _ = su_put(st, if kv == 1 { SU_VEN_LEN } else { SU_CLS_LEN }, su_len(st, k) as u32);
+      let _ = su_flag(st, if kv == 1 { SUF_VENDOR } else { SUF_CLASS });
+    } else if (kt == CBOR_UINT) && (kv == 3) {                  // image digest: bstr .cbor SUIT_Digest
+      if vt != CBOR_BYTES { return SUIT_E_SHAPE; }
+      let o: u64 = su_off(st, k);
+      let r: i64 = su_digest(st, slice(doc, o, o + su_len(st, k)), base + o, SU_IDALG, SU_ID_OFF, SU_ID_LEN);
+      if r != SUIT_OK { return r; }
+      let _ = su_flag(st, SUF_IMG_DIGEST);
+    } else if (kt == CBOR_UINT) && (kv == 14) {                 // image size
+      if vt != CBOR_UINT { return SUIT_E_SHAPE; }
+      let _ = su_put64(st, SU_SIZE_LO, su_u64(st, k));
+      let _ = su_flag(st, SUF_IMG_SIZE);
+    } else if (kt == CBOR_UINT) && (kv == 21) {                 // uri
+      if vt != CBOR_TEXT { return SUIT_E_SHAPE; }
+      let _ = su_put(st, SU_URI_OFF, (base + su_off(st, k)) as u32);
+      let _ = su_put(st, SU_URI_LEN, su_len(st, k) as u32);
+      let _ = su_flag(st, SUF_URI);
+    } else {                                                    // slot, strict-order, soft-failure, device id, custom, ...
+      if su_skip(st, k, doc) != SUIT_OK { return SUIT_E_CBOR; }
+    }
+    i = i + 1;
+  }
+  return SUIT_OK;
+}
+
+// A command sequence (bstr .cbor SUIT_Command_Sequence) in doc = env[base ..],
+// parsed in state k. `install`: it is the install sequence (fetch counts).
+#[bounded_stack(bytes = 1467)]
+fn su_commands(st: mut ref [u8], k: u64, doc: ref [u8], base: u64, install: bool) -> i64 {
+  let r: i64 = su_init(st, k, doc);
+  if r != SUIT_OK { return r; }
+  let t: i64 = su_next(st, k, doc);
+  if t == CBOR_ERROR { return SUIT_E_CBOR; }
+  if (t != CBOR_ARRAY) || ((su_u64(st, k) & 1) != 0) { return SUIT_E_SHAPE; }
+  let n: u64 = su_u64(st, k) / 2;
+  let i: u64 = 0;
+  while i < n {
+    let ct: i64 = su_next(st, k, doc);
+    let c: u64 = su_u64(st, k);
+    if ct == CBOR_ERROR { return SUIT_E_CBOR; }
+    let at: i64 = su_next(st, k, doc);
+    if at == CBOR_ERROR { return SUIT_E_CBOR; }
+    if ct == CBOR_NINT {                                        // custom command: not ours to run
+      if su_skip(st, k, doc) != SUIT_OK { return SUIT_E_CBOR; }
+    } else if ct != CBOR_UINT {
+      return SUIT_E_SHAPE;
+    } else if (c == 1) || (c == 2) || (c == 3) || (c == 5) || (c == 14) || (c == 24) {
+      // conditions: the argument is a reporting policy (uint)
+      if at != CBOR_UINT { return SUIT_E_SHAPE; }
+      if c == 1 { let _ = su_flag(st, SUF_CHK_VENDOR); }
+      if c == 2 { let _ = su_flag(st, SUF_CHK_CLASS); }
+      if c == 3 { let _ = su_flag(st, SUF_MATCH); }
+    } else if c == 12 {                                         // set-component-index: only the one component
+      if !(((at == CBOR_UINT) && (su_u64(st, k) == 0)) || (at == CBOR_TRUE)) { return SUIT_E_UNSUPPORTED; }
+    } else if c == 20 {                                         // override-parameters
+      if (at != CBOR_MAP) || (su_u64(st, k) == 0) { return SUIT_E_SHAPE; }
+      r = su_params(st, k, doc, base);
+      if r != SUIT_OK { return r; }
+    } else if (c == 21) || (c == 23) {                          // fetch / invoke
+      if at != CBOR_UINT { return SUIT_E_SHAPE; }
+      if (c == 21) && install { let _ = su_flag(st, SUF_FETCH); }
+      if c == 23 { let _ = su_flag(st, SUF_INVOKE); }
+    } else {
+      return SUIT_E_UNSUPPORTED;                                // check-content, try-each, write, copy, swap, run-sequence, ...
+    }
+    i = i + 1;
+  }
+  return su_end(st, k, doc);
+}
+
+// SUIT_Common in doc = env[base ..], state 2 (its shared sequence in state 3)
+#[bounded_stack(bytes = 1767)]
+fn su_common(st: mut ref [u8], doc: ref [u8], base: u64) -> i64 {
+  let r: i64 = su_init(st, 2, doc);
+  if r != SUIT_OK { return r; }
+  let t: i64 = su_next(st, 2, doc);
+  if t == CBOR_ERROR { return SUIT_E_CBOR; }
+  if t != CBOR_MAP { return SUIT_E_SHAPE; }
+  let pairs: u64 = su_u64(st, 2);
+  let seen: u32 = 0 as u32;
+  let i: u64 = 0;
+  while i < pairs {
+    let kt: i64 = su_next(st, 2, doc);
+    let kv: u64 = su_u64(st, 2);
+    if kt == CBOR_ERROR { return SUIT_E_CBOR; }
+    let vt: i64 = su_next(st, 2, doc);
+    if vt == CBOR_ERROR { return SUIT_E_CBOR; }
+    if (kt == CBOR_UINT) && ((kv == 2) || (kv == 4)) {
+      let bit: u32 = (1 as u32) << (kv as u32);
+      if (seen & bit) != (0 as u32) { return SUIT_E_SHAPE; }
+      seen = seen | bit;
+    }
+    if (kt == CBOR_UINT) && (kv == 2) {                         // components: [ + [ * bstr ] ]
+      if (vt != CBOR_ARRAY) || (su_u64(st, 2) == 0) { return SUIT_E_SHAPE; }
+      let nc: u64 = su_u64(st, 2);
+      if nc != 1 { return SUIT_E_UNSUPPORTED; }
+      let _ = su_put(st, SU_NCOMP, nc as u32);
+      let it: i64 = su_next(st, 2, doc);
+      if it == CBOR_ERROR { return SUIT_E_CBOR; }
+      if it != CBOR_ARRAY { return SUIT_E_SHAPE; }
+      let ne: u64 = su_u64(st, 2);
+      let e: u64 = 0;
+      while e < ne {
+        let bt: i64 = su_next(st, 2, doc);
+        if bt == CBOR_ERROR { return SUIT_E_CBOR; }
+        if bt != CBOR_BYTES { return SUIT_E_SHAPE; }
+        if e == 0 {
+          let _ = su_put(st, SU_COMP_OFF, (base + su_off(st, 2)) as u32);
+          let _ = su_put(st, SU_COMP_LEN, su_len(st, 2) as u32);
+        }
+        e = e + 1;
+      }
+    } else if (kt == CBOR_UINT) && (kv == 4) {                  // shared sequence
+      if vt != CBOR_BYTES { return SUIT_E_SHAPE; }
+      let o: u64 = su_off(st, 2);
+      r = su_commands(st, 3, slice(doc, o, o + su_len(st, 2)), base + o, false);
+      if r != SUIT_OK { return r; }
+    } else {
+      if su_skip(st, 2, doc) != SUIT_OK { return SUIT_E_CBOR; }
+    }
+    i = i + 1;
+  }
+  return su_end(st, 2, doc);
+}
+
+// SUIT_Manifest in doc = env[base ..], state 1
+#[bounded_stack(bytes = 2075)]
+fn su_manifest(st: mut ref [u8], doc: ref [u8], base: u64) -> i64 {
+  let r: i64 = su_init(st, 1, doc);
+  if r != SUIT_OK { return r; }
+  let t: i64 = su_next(st, 1, doc);
+  if t == CBOR_ERROR { return SUIT_E_CBOR; }
+  if t == CBOR_TAG {                                            // SUIT_Manifest_Tagged (1070)
+    if su_u64(st, 1) != 1070 { return SUIT_E_SHAPE; }
+    t = su_next(st, 1, doc);
+    if t == CBOR_ERROR { return SUIT_E_CBOR; }
+  }
+  if t != CBOR_MAP { return SUIT_E_SHAPE; }
+  let pairs: u64 = su_u64(st, 1);
+  let seen: u32 = 0 as u32;
+  let i: u64 = 0;
+  while i < pairs {
+    let kt: i64 = su_next(st, 1, doc);
+    let kv: u64 = su_u64(st, 1);
+    if kt == CBOR_ERROR { return SUIT_E_CBOR; }
+    let vt: i64 = su_next(st, 1, doc);
+    if vt == CBOR_ERROR { return SUIT_E_CBOR; }
+    if (kt == CBOR_UINT) && (kv < 31) {
+      let bit: u32 = (1 as u32) << (kv as u32);
+      if (seen & bit) != (0 as u32) { return SUIT_E_SHAPE; }    // a manifest key twice
+      seen = seen | bit;
+    }
+    if kt != CBOR_UINT {
+      if su_skip(st, 1, doc) != SUIT_OK { return SUIT_E_CBOR; }
+    } else if kv == 1 {                                         // manifest version
+      if (vt != CBOR_UINT) || (su_u64(st, 1) != 1) { return SUIT_E_VERSION; }
+    } else if kv == 2 {                                         // sequence number
+      if vt != CBOR_UINT { return SUIT_E_SHAPE; }
+      let _ = su_put64(st, SU_SEQ_LO, su_u64(st, 1));
+    } else if (kv == 3) || (kv == 7) || (kv == 9) || (kv == 20) {
+      if (vt == CBOR_ARRAY) && (kv == 20) { return SUIT_E_UNSUPPORTED; }   // install severed (a digest)
+      if vt != CBOR_BYTES { return SUIT_E_SHAPE; }
+      let o: u64 = su_off(st, 1);
+      let sub: ref [u8] = slice(doc, o, o + su_len(st, 1));
+      if kv == 3 { r = su_common(st, sub, base + o); }
+      else {
+        r = su_commands(st, 2, sub, base + o, kv == 20);
+        if kv == 20 { let _ = su_flag(st, SUF_INSTALL); }
+        if kv == 7 { let _ = su_flag(st, SUF_VALIDATE); }
+      }
+      if r != SUIT_OK { return r; }
+    } else if kv == 4 {                                         // reference URI
+      if vt != CBOR_TEXT { return SUIT_E_SHAPE; }
+      let _ = su_flag(st, SUF_REF_URI);
+    } else if (kv == 8) || (kv == 16) {                         // load, payload-fetch
+      return SUIT_E_UNSUPPORTED;
+    } else {                                                    // text (23), extensions
+      if su_skip(st, 1, doc) != SUIT_OK { return SUIT_E_CBOR; }
+    }
+    i = i + 1;
+  }
+  if (seen & (4 as u32)) == (0 as u32) { return SUIT_E_MISSING; }          // no sequence number
+  if (seen & (8 as u32)) == (0 as u32) { return SUIT_E_MISSING; }          // no common
+  if (seen & (2 as u32)) == (0 as u32) { return SUIT_E_VERSION; }          // no version
+  return su_end(st, 1, doc);
+}
+
+// The authentication wrapper [ bstr .cbor SUIT_Digest, * bstr .cbor block ]
+// in doc = env[base ..], state 1 (the digest in state 4)
+#[bounded_stack(bytes = 1282)]
+fn su_auth(st: mut ref [u8], doc: ref [u8], base: u64) -> i64 {
+  let r: i64 = su_init(st, 1, doc);
+  if r != SUIT_OK { return r; }
+  let t: i64 = su_next(st, 1, doc);
+  if t == CBOR_ERROR { return SUIT_E_CBOR; }
+  if (t != CBOR_ARRAY) || (su_u64(st, 1) < 1) { return SUIT_E_SHAPE; }
+  let n: u64 = su_u64(st, 1);
+  let _ = su_put(st, SU_NAUTH, (n - 1) as u32);
+  t = su_next(st, 1, doc);
+  if t == CBOR_ERROR { return SUIT_E_CBOR; }
+  if t != CBOR_BYTES { return SUIT_E_SHAPE; }
+  let o: u64 = su_off(st, 1);
+  let dl: u64 = su_len(st, 1);
+  let _ = su_put(st, SU_DIG_ITEM_OFF, (base + o) as u32);
+  let _ = su_put(st, SU_DIG_ITEM_LEN, dl as u32);
+  r = su_digest(st, slice(doc, o, o + dl), base + o, SU_ADALG, SU_AD_OFF, SU_AD_LEN);
+  if r != SUIT_OK { return r; }
+  let i: u64 = 1;
+  while i < n {
+    t = su_next(st, 1, doc);
+    if t == CBOR_ERROR { return SUIT_E_CBOR; }
+    if t != CBOR_BYTES { return SUIT_E_SHAPE; }
+    if i == 1 {
+      let _ = su_put(st, SU_COSE_OFF, (base + su_off(st, 1)) as u32);
+      let _ = su_put(st, SU_COSE_LEN, su_len(st, 1) as u32);
+    }
+    i = i + 1;
+  }
+  return su_end(st, 1, doc);
+}
+
+// Parse a SUIT envelope (tagged 107 or not). SUIT_OK or a SUIT_E_*; on an
+// error nothing is reported as parsed (every flag cleared).
+#[bounded_stack(bytes = 2496)]
+fn suit_parse(st: mut ref [u8], env: ref [u8]) -> i64 {
+  if len(st) < SUIT_STATE_BYTES { return SUIT_E_STATE; }
+  let r: i64 = su_parse(st, env);
+  if r != SUIT_OK { let _ = su_put(st, SU_FLAGS, 0 as u32); }
+  return r;
+}
+#[bounded_stack(bytes = 2408)]
+fn su_parse(st: mut ref [u8], env: ref [u8]) -> i64 {
+  if len(env) > (0x7FFFFFFF as u64) { return SUIT_E_STATE; }
+  let z: u64 = SU_F;
+  while z < SUIT_STATE_BYTES { st[z] = 0 as u8; z = z + 1; }
+  let r: i64 = su_init(st, 0, env);
+  if r != SUIT_OK { return r; }
+  let t: i64 = su_next(st, 0, env);
+  if t == CBOR_ERROR { return SUIT_E_CBOR; }
+  let tagged: bool = false;
+  if t == CBOR_TAG {
+    if su_u64(st, 0) != SUIT_TAG_ENVELOPE { return SUIT_E_SHAPE; }
+    tagged = true;
+    t = su_next(st, 0, env);
+    if t == CBOR_ERROR { return SUIT_E_CBOR; }
+  }
+  if t != CBOR_MAP { return SUIT_E_SHAPE; }
+  let pairs: u64 = su_u64(st, 0);
+  let a_off: u64 = 0;
+  let a_len: u64 = 0;
+  let have_a: bool = false;
+  let have_m: bool = false;
+  let i: u64 = 0;
+  while i < pairs {
+    let kt: i64 = su_next(st, 0, env);
+    let kv: u64 = su_u64(st, 0);
+    if kt == CBOR_ERROR { return SUIT_E_CBOR; }
+    let vt: i64 = su_next(st, 0, env);
+    if vt == CBOR_ERROR { return SUIT_E_CBOR; }
+    if (kt == CBOR_UINT) && (kv == 2) {                         // authentication wrapper
+      if (vt != CBOR_BYTES) || have_a { return SUIT_E_SHAPE; }
+      a_off = su_off(st, 0);
+      a_len = su_len(st, 0);
+      have_a = true;
+    } else if (kt == CBOR_UINT) && (kv == 3) {                  // manifest
+      if (vt != CBOR_BYTES) || have_m { return SUIT_E_SHAPE; }
+      let h: u64 = cbor_tok_head(su_s(st, 0));
+      let o: u64 = su_off(st, 0);
+      let _ = su_put(st, SU_MAN_ITEM_OFF, h as u32);
+      let _ = su_put(st, SU_MAN_ITEM_LEN, (o + su_len(st, 0) - h) as u32);
+      let _ = su_put(st, SU_MAN_OFF, o as u32);
+      let _ = su_put(st, SU_MAN_LEN, su_len(st, 0) as u32);
+      have_m = true;
+    } else if (kt == CBOR_UINT) && ((kv == 16) || (kv == 20)) { // severed payload-fetch / install
+      return SUIT_E_UNSUPPORTED;
+    } else {                                                    // text (23), integrated payloads (text keys), extensions
+      if su_skip(st, 0, env) != SUIT_OK { return SUIT_E_CBOR; }
+    }
+    i = i + 1;
+  }
+  r = su_end(st, 0, env);
+  if r != SUIT_OK { return r; }
+  if !have_a || !have_m { return SUIT_E_MISSING; }
+  r = su_auth(st, slice(env, a_off, a_off + a_len), a_off);
+  if r != SUIT_OK { return r; }
+  let mo: u64 = suit_manifest_off(st);
+  r = su_manifest(st, slice(env, mo, mo + suit_manifest_len(st)), mo);
+  if r != SUIT_OK { return r; }
+  if tagged { let _ = su_flag(st, SUF_TAGGED); }
+  let _ = su_flag(st, SUF_OK);
+  return SUIT_OK;
+}

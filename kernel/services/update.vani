@@ -1355,6 +1355,10 @@ fn kunet_put_hex(buf: mut ref i64, off: i64, src: mut ref i64, src_off: i64, n: 
 }
 
 fn kunet_reply(my_mac: mut ref i64, txt: Str) -> i64 {
+  if kunet_pull_on() {                       // 2026-12-25: a pull answers nobody (the server only serves the file)
+    let _ = uart_puts("update pull: ");
+    return uart_puts(txt);
+  }
   let rb: mut ref i64 = tlsd_s(TS_TMP);
   let e: i64 = kunet_put_str(rb, 0, txt);
   let _ = tlsd_app_write(my_mac, rb, 0, e);
@@ -1533,19 +1537,37 @@ fn kernelupload_net_inner(line_buf: mut ref i64, port: u32, accept_us: u32) -> i
   let _ = uart_puts(")\n");
   if tlsd_accept(my_mac, port, accept_us) != 0 { return 0 - 1; }
   let _ = kunet_win_open(accept_us > (90000000 as u32));   // first connection (300 s accept) vs a resume (90 s)
+  return kunet_receive(my_mac, line_buf, 0, 0);
+}
+
+// 2026-12-25: the update's container (header, signatures, image) off the
+// current TLS stream into the inactive slot, then the signature and
+// digest checks and the commit. Pushed (`kernelupload net`): right after
+// the uploader connected. Pulled (`update pull`, services/update_pull.vani,
+// KUNET_PULL set): after the HTTP response header, the body's first bytes
+// already in the record buffer at [pos0, n0). A pull always activates,
+// never resumes, and its header must match the signed SUIT manifest.
+static KUNET_PULL: [u8; 4];
+fn kunet_pull_on() -> bool { return mmio_read_u32(KUNET_PULL) == (1 as u32); }
+fn kunet_pull_set(on: bool) -> i64 { return mmio_write_u32(KUNET_PULL, if on { 1 as u32 } else { 0 as u32 }); }
+fn kunet_receive(my_mac: mut ref i64, line_buf: mut ref i64, n0: i64, pos0: i64) -> i64 {
+  let before: KernelSlotRecord = kernelslot_lookup();
+  let target: u32 = if before.active_slot == (0 as u8) { 1 as u32 } else { 0 as u32 };
   // ---- header ----
   let rec: mut ref i64 = tlsd_p(TLSD_REC_OFF);
   let have: i64 = 0;
-  let n: i64 = 0;
-  let pos: i64 = 0;
+  let n: i64 = n0;
+  let pos: i64 = pos0;
   while have < 108 {
-    n = tlsd_app_read(my_mac, 30000000 as u32);
-    if n <= 0 {
-      let _ = uart_puts("kernelupload net: connection ended inside the header\n");
-      let _ = tlsd_close(my_mac);
-      return if mmio_read_u32(KUNET_RS) == (1 as u32) { KUNET_RESUMABLE } else { 0 - 1 };
+    if pos >= n {
+      n = tlsd_app_read(my_mac, 30000000 as u32);
+      if n <= 0 {
+        let _ = uart_puts("kernelupload net: connection ended inside the header\n");
+        let _ = tlsd_close(my_mac);
+        return if mmio_read_u32(KUNET_RS) == (1 as u32) { KUNET_RESUMABLE } else { 0 - 1 };
+      }
+      pos = 0;
     }
-    pos = 0;
     while (pos < n) && (have < 108) {
       let _ = buf_write_byte(line_buf, have as u32, buf_read_byte(rec, pos as u32));
       have = have + 1;
@@ -1588,9 +1610,19 @@ fn kernelupload_net_inner(line_buf: mut ref i64, port: u32, accept_us: u32) -> i
     return 0 - 1;
   }
   let total: i64 = buf_read_u32_le(line_buf, 4 as u32) as i64;
-  let flags: u32 = buf_read_u32_le(line_buf, 8 as u32);
+  let flags0: u32 = buf_read_u32_le(line_buf, 8 as u32);
+  // a pull: activate (bit 0), never the push protocol's resume (bit 1)
+  let flags: u32 = if kunet_pull_on() { (flags0 | (1 as u32)) & (0xFFFFFFFD as u32) } else { flags0 };
   if (total <= 0) || (total > kernelslot_size_bytes()) {
     let _ = kunet_reply(my_mac, "FAIL image length out of range\n");
+    let _ = tlsd_close(my_mac);
+    return 0 - 1;
+  }
+  // a pull: the container must be the one the signed manifest names (its
+  // image digest and length); the image's own signatures are checked as
+  // for a push (SLH-DSA above, Ed25519 once the image is in)
+  if kunet_pull_on() && (update_pull_header_matches(line_buf) != 1) {
+    let _ = kunet_reply(my_mac, "FAIL the image is not the one the signed manifest names (digest or size) -- nothing written\n");
     let _ = tlsd_close(my_mac);
     return 0 - 1;
   }

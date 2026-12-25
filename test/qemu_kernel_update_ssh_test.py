@@ -10,9 +10,13 @@ over the network:
   2. `ssh root@board kernelupload net reboot` + the signed real kernel image
      with --activate: OK, the board reboots by itself into slot B, which boots
      ON TRIAL, reaches the network (DHCP + router ARP) and confirms
-  3. slot A activated again, then the board restarted WITHOUT a network
+  2b. (2026-12-25) `ssh root@board update pull https://.../kernel.suit reboot`:
+     the board fetches a signed SUIT manifest and the same real kernel over
+     HTTPS from this machine, installs it into slot A, reboots by itself;
+     slot A boots on trial, reaches the network and confirms
+  3. slot B activated again, then the board restarted WITHOUT a network
      device: the trial kernel never reaches the network, and after the trial
-     window (`kernelslot trialwindow 100`) the board makes slot B active again
+     window (`kernelslot trialwindow 100`) the board makes slot A active again
      and reboots into it by itself
 
 Usage: python3 test/qemu_kernel_update_ssh_test.py build/stage0.elf build/dhruva_real_hw.img
@@ -34,6 +38,7 @@ import phase4_milestone as p4  # noqa: E402
 
 PORT = 22232
 UPORT = 14433
+HPORT = 18453     # 2026-12-25: the HTTPS update server (step 2b)
 PW = "Rootpw12345"
 
 
@@ -66,6 +71,40 @@ def run(tmp, stage0, kimg):
     skey = os.path.join(tmp, "root")
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", skey], check=True)
     spub = base64.b64decode(open(skey + ".pub").read().split()[1])[-32:].hex()
+    # 2026-12-25 (step 2b): an HTTPS server with a certificate from the same CA,
+    # serving a signed SUIT manifest and the real kernel in a DKU1 container
+    import hashlib
+    import http.server
+    import ssl
+    import struct
+    import kernel_sign
+    import suit_manifest as sm
+    run_(*py, f"{REPO}/test/tls_pki.py", "server", "updates", "--dir", pki)
+    ca_pub = run_(*py, f"{REPO}/test/tls_pki.py", "ca-pubkey", "--dir", pki).strip()
+    kbytes = open(kimg, "rb").read()
+    ksk = kernel_sign.load_key(key)
+    served = {"/kernel.dku": b"DKU1" + struct.pack("<II", len(kbytes), 0) + hashlib.sha256(kbytes).digest()
+              + ksk.sign(kernel_sign.signed_message(kbytes)) + kbytes}
+    served["/kernel.suit"] = sm.envelope(ksk, 1, hashlib.sha256(kbytes).digest(), len(kbytes), f"https://10.0.2.2:{HPORT}/kernel.dku")
+
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def do_GET(self):
+            body = served.get(self.path)
+            self.send_response(200 if body is not None else 404)
+            self.send_header("Content-Length", str(len(body or b"")))
+            self.end_headers()
+            self.wfile.write(body or b"")
+
+        def log_message(self, *a):
+            pass
+    hctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    hctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    hctx.load_cert_chain(os.path.join(pki, "server_updates_cert.pem"), os.path.join(pki, "server_updates_key.pem"))
+    hsrv = http.server.ThreadingHTTPServer(("127.0.0.1", HPORT), H)
+    hsrv.socket = hctx.wrap_socket(hsrv.socket, server_side=True)
+    threading.Thread(target=hsrv.serve_forever, daemon=True).start()
 
     sd = os.path.join(tmp, "sd.img")
     with open(sd, "wb") as f:
@@ -163,7 +202,7 @@ def run(tmp, stage0, kimg):
             time.sleep(sec)
             return since(m)
         import qemu_devkey_stub
-        qemu_devkey_stub.provision_stub(cmd, more=more)
+        dk_secret = qemu_devkey_stub.provision_stub(cmd, more=more)
         cmd("tlsd keygen", "tlsd pubkey ", 60)
         time.sleep(2)
         board_pub = re.findall(r"tlsd pubkey ([0-9A-Fa-f]{64})", since(0))[-1].lower()
@@ -175,6 +214,7 @@ def run(tmp, stage0, kimg):
         cmd(f"tlsd client {client_pub}", "ok, authorized", 30)
         out = cmd(f"kernelsig setkey {ksig_pub}", "trusted kernel-signing key set", 30)
         check("trusted kernel-signing key set" in out, "kernel-signing key provisioned")
+        out = cmd(f"update ca {ca_pub}", "ca", 30)
         out = cmd(f"sshkey add 0 {spub}", "ok", 30)
         out = cmd(f"passwd root {PW}", "ok", 120)
         out = cmd("sshd start", "sessions this boot", 20)
@@ -214,24 +254,59 @@ def run(tmp, stage0, kimg):
         out = cmd("kernelslot status", "boot:", 20)
         check("active_slot=B" in out and "boot: confirmed" in out, "status: slot B active, boot confirmed", out)
 
+        # ---- 2b. the board pulls the update itself: SSH `update pull ... reboot` ----
+        # QEMU's stand-in OTP is RAM: the device key is gone after the reboot
+        # (real fuses keep it), so the secrets stored with it are unreadable.
+        # The same secret again gives the same device key; the SSH login and
+        # the update keys are set again as an operator would on a fresh card.
+        # the console logs out after inactivity (root has a password): log in
+        out = cmd(f"login root {PW}", ["login ok", "incorrect", "not needed", "already"], 120)
+        check("incorrect" not in out, "console login after the reboot", out)
+        qemu_devkey_stub.provision_stub(cmd, secret=dk_secret, more=more)
+        cmd(f"kernelsig setkey {ksig_pub}", "trusted kernel-signing key set", 30)
+        cmd(f"update ca {ca_pub}", "ca", 30)
+        cmd(f"sshkey add 0 {spub}", "ok", 30)
+        cmd(f"passwd root {PW}", "ok", 120)
+        # a password set on a console that was open locks it: log in again
+        out = cmd(f"login root {PW}", ["login ok", "incorrect"], 120)
+        check("login ok" in out, "console login with the password just set", out)
+        out = cmd("sshd start", "sessions this boot", 20)     # sshd does not start by itself after the reboot
+        check("running" in out, "sshd running again on the new kernel", out)
+        time.sleep(3)
+        m = mark()
+        rc, out = ssh(f"update pull https://10.0.2.2:{HPORT}/kernel.suit reboot")
+        check("this session ends now" in out, "`update pull ... reboot` over SSH: the session hands the network over", out)
+        check(wait_for(m, "manifest OK -- signed by the trusted key, sequence 1", 120) is not None, "the board fetches and verifies the signed SUIT manifest", since(m)[-1500:])
+        check(wait_for(m, "installed and activated (sequence 1)", 600) is not None, "the real kernel is pulled over HTTPS into slot A and activated", since(m)[-1500:])
+        check(wait_for(m, "rebooting into the new kernel (trial boot)", 60) is not None, "the board reboots by itself", since(m)[-800:])
+        check(wait_for(m, "active_slot=A", 120) is not None, "stage0 boots slot A", since(m)[-800:])
+        check(wait_for(m, "trial boot of slot A", 180) is not None, "the pulled kernel boots on trial", since(m)[-1500:])
+        check(wait_for(m, "trial boot confirmed good", 400) is not None, "the pulled kernel reaches the network and confirms", since(m)[-1500:])
+        ms = mark()
+        cmd("update status", "manifest sequence", 20)
+        time.sleep(2)                                   # the number follows the words
+        out = since(ms)
+        check("installed manifest sequence 1" in out, "`update status`: sequence 1 remembered across the reboot", out)
+
         # ---- 3. a trial kernel with no network comes back by itself ----
-        out = cmd("kernelslot activate a", "now active", 30)
-        check("now active" in out, "slot A activated (now the one on trial)", out)
+        out = cmd("kernelslot activate b", "now active", 30)
+        check("now active" in out, "slot B activated (now the one on trial)", out)
         stop()
         m = mark()
         start(net=False)
-        check(wait_for(m, "active_slot=A", 120) is not None, "restarted without a network: stage0 boots slot A", since(m)[-800:])
-        check(wait_for(m, "trial boot of slot A", 240) is not None, "slot A boots on trial", since(m)[-1500:])
-        hit = wait_for(m, "did not reach the network in 100 s -- slot B is active again, rebooting", 300)
-        check(hit is not None, "no network within the trial window: slot B made active again", since(m)[-1500:])
+        check(wait_for(m, "active_slot=B", 120) is not None, "restarted without a network: stage0 boots slot B", since(m)[-800:])
+        check(wait_for(m, "trial boot of slot B", 240) is not None, "slot B boots on trial", since(m)[-1500:])
+        hit = wait_for(m, "did not reach the network in 100 s -- slot A is active again, rebooting", 300)
+        check(hit is not None, "no network within the trial window: slot A made active again", since(m)[-1500:])
         with lock:   # from the revert line on (the reboot can be quicker than this check)
-            m2 = state["buf"].find(b"slot B is active again, rebooting", m)
-        check(wait_for(m2, "active_slot=B", 120) is not None, "the board reboots by itself into slot B", since(m2)[-800:])
-        check(wait_for(m2, "boot confirmed good after 90 s", 240) is not None, "slot B: an ordinary boot, confirmed at 90 s", since(m2)[-1500:])
+            m2 = state["buf"].find(b"slot A is active again, rebooting", m)
+        check(wait_for(m2, "active_slot=A", 120) is not None, "the board reboots by itself into slot A", since(m2)[-800:])
+        check(wait_for(m2, "boot confirmed good after 90 s", 240) is not None, "slot A: an ordinary boot, confirmed at 90 s", since(m2)[-1500:])
         full = since(0)
         check("lock assert" not in full, "no SD transfer without the DharaFS mutex")
     finally:
         stop()
+        hsrv.shutdown()
         if not ok:   # the whole console, for diagnosis
             with open(os.path.join(REPO, "build", "kussh_guest.log"), "wb") as f:
                 f.write(state["buf"])

@@ -88,9 +88,8 @@ or listener, `fw`/`fw6` coverage, WCET budgets on receive paths.
    host with P-256 (vendor/p256); BIP-CMAC for protected management frames
    in software (the RTL8188CU does not). Why: new routers ship WPA3 or
    transition mode, some networks are WPA3-only. Medium-large.
-13. [ ] **Kernel update pulled over HTTPS** from a URL: signed image, the same
-   trial boot and auto-revert as today's pushed updates; manifest as SUIT (RFC 9019/9124) with a COSE signature (RFC 9052), on the CBOR package. Why: fleet OTA
-   systems pull; today updates are pushed (SSH, UART). Medium.
+13. [x] **Kernel update pulled over HTTPS** DONE 2026-12-25 (services/update_pull.vani): `update pull https://...` (console, or over SSH with `reboot`) fetches a SUIT envelope (draft-ietf-suit-manifest-38, vendor/suit = new kosh package vani-suit) over the TLS 1.3 client; checks the manifest digest, the COSE_Sign1 EdDSA signature (vendor/cose = new kosh package vani-cose) with the `kernelsig` key, sequence number > the last installed ("suit_seq"), vendor id + board class id (HAL board_suit_class_byte); then fetches the DKU container it names, whose header must carry the manifest's image digest and size, through the push path's own receive/verify/commit (kunet_receive, pull mode). vani-cbor 0.2.0 got lenient parsing and cbor_tok_head for this. test/suit_manifest.py (operator tool, checked against cbor2 + pycose); test/qemu_update_pull_test.py (18 checks, IPv4 + IPv6, 12 refusals); qemu_kernel_update_ssh_test step 2b (the real kernel pulled over SSH `update pull ... reboot`, trial boot confirms). Open: DNS names in URLs; resume of an interrupted image download (HTTP Range); periodic polling (`update auto`); a post-quantum manifest signature (the image already carries SLH-DSA).
+   Was: signed image, the same trial boot and auto-revert as today's pushed updates; manifest as SUIT (RFC 9019/9124) with a COSE signature (RFC 9052), on the CBOR package. Medium.
 14. [ ] **SNMPv3, read-only, authPriv (SHA-2 + AES)** -- only once a poller
    (LibreNMS, Zabbix, PRTG, ...) is named that will use it. MIB data mostly
    from `dhdl`; BER on top of vendor/pki's DER reader. Not v1/v2c:

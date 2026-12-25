@@ -1,0 +1,332 @@
+// vani-cose -- COSE_Sign1 (RFC 9052): parse a signed message and build the
+// bytes its signature covers (the Sig_structure), bounded and heap-free, on
+// vani-cbor slices.
+//
+// The signature algorithm itself is the caller's: this package says which
+// algorithm the message names (`cose_s1_alg`), hands over the to-be-signed
+// bytes (`cose_sign1_tbs`) and where the signature is (`cose_s1_sig_*`), and
+// the caller verifies with the primitive it trusts (Ed25519 for EdDSA, P-256
+// for ES256, ...). That keeps the package free of crypto dependencies and
+// usable with any signer, hardware ones included.
+//
+// Scope (see README "Scope decisions"):
+//   - COSE_Sign1 only (single signer; tag 18 or untagged). No COSE_Sign,
+//     COSE_Mac0, COSE_Encrypt0.
+//   - The protected header: alg (1, an integer), crit (2) refused, content
+//     type (3) and kid (4) read; other labels ignored. The unprotected
+//     header: kid (4) read, others skipped. A kid in the protected header
+//     wins.
+//   - Input is parsed with vani-cbor's lenient mode: producers need not sort
+//     header labels (pycose does not) -- the signature covers the bytes as
+//     sent. A label this package acts on (alg, crit, content type, kid) given
+//     twice is refused. Indefinite lengths are refused.
+//   - Detached payloads (payload nil): supplied by the caller to
+//     cose_sign1_tbs.
+
+use "../../cbor/src/lib.vani";
+
+// state: two vani-cbor parser states (message, header) + the result fields
+const COSE_S1_STATE_BYTES: u64 = 960;
+const COSE_F: u64 = 896;
+
+const COSE_OK: i64 = 0;
+const COSE_E_STATE: i64 = 0 - 1;      // state buffer smaller than COSE_S1_STATE_BYTES
+const COSE_E_CBOR: i64 = 0 - 2;       // not valid (deterministic) CBOR
+const COSE_E_SHAPE: i64 = 0 - 3;      // CBOR, but not a COSE_Sign1
+const COSE_E_HEADER: i64 = 0 - 4;     // a malformed header (alg not an integer, kid not bytes, ...)
+const COSE_E_CRIT: i64 = 0 - 5;       // the protected header lists critical labels
+const COSE_E_SPACE: i64 = 0 - 6;      // the output buffer is too small
+const COSE_E_PAYLOAD: i64 = 0 - 7;    // detached payload missing, or given for an attached one
+const COSE_E_NOT_PARSED: i64 = 0 - 8; // cose_sign1_parse did not succeed first
+
+const COSE_TAG_SIGN1: u64 = 18;
+const COSE_ALG_ES256: i64 = 0 - 7;
+const COSE_ALG_EDDSA: i64 = 0 - 8;
+const COSE_ALG_ES384: i64 = 0 - 35;
+const COSE_ALG_NONE: i64 = 0x7FFFFFFF;   // the protected header names no algorithm
+
+// field offsets (u32, little-endian) from COSE_F
+const CS_FLAGS: u64 = 0;       // bit0 parsed, bit1 tagged, bit2 detached, bit3 alg, bit4 kid, bit5 content type
+const CS_ALG: u64 = 4;         // alg + 2^31
+const CS_PROT_OFF: u64 = 8;
+const CS_PROT_LEN: u64 = 12;
+const CS_PAY_OFF: u64 = 16;
+const CS_PAY_LEN: u64 = 20;
+const CS_SIG_OFF: u64 = 24;
+const CS_SIG_LEN: u64 = 28;
+const CS_KID_OFF: u64 = 32;    // within the message
+const CS_KID_LEN: u64 = 36;
+const CS_CT: u64 = 40;         // content type, when an integer
+
+#[bounded_stack(bytes = 76)]
+#[wcet(cycles = 100)]
+fn cs_put(st: mut ref [u8], o: u64, v: u32) -> i64 {
+  let a: u64 = COSE_F + o;
+  st[a] = (v & (255 as u32)) as u8;
+  st[a + 1] = ((v >> (8 as u32)) & (255 as u32)) as u8;
+  st[a + 2] = ((v >> (16 as u32)) & (255 as u32)) as u8;
+  st[a + 3] = ((v >> (24 as u32)) & (255 as u32)) as u8;
+  return 0;
+}
+#[bounded_stack(bytes = 68)]
+#[wcet(cycles = 82)]
+fn cs_get(st: ref [u8], o: u64) -> u32 {
+  let a: u64 = COSE_F + o;
+  return (st[a] as u32) | ((st[a + 1] as u32) << (8 as u32)) | ((st[a + 2] as u32) << (16 as u32)) | ((st[a + 3] as u32) << (24 as u32));
+}
+#[bounded_stack(bytes = 136)]
+#[wcet(cycles = 207)]
+fn cs_flag(st: mut ref [u8], bit: u32) -> i64 { return cs_put(st, CS_FLAGS, cs_get(st, CS_FLAGS) | bit); }
+
+// accessors (valid after cose_sign1_parse returned COSE_OK)
+#[bounded_stack(bytes = 117)]
+#[wcet(cycles = 122)]
+fn cose_s1_ok(st: ref [u8]) -> bool { return (len(st) >= COSE_S1_STATE_BYTES) && ((cs_get(st, CS_FLAGS) & (1 as u32)) != (0 as u32)); }
+#[bounded_stack(bytes = 117)]
+#[wcet(cycles = 108)]
+fn cose_s1_tagged(st: ref [u8]) -> bool { return (cs_get(st, CS_FLAGS) & (2 as u32)) != (0 as u32); }
+#[bounded_stack(bytes = 117)]
+#[wcet(cycles = 108)]
+fn cose_s1_detached(st: ref [u8]) -> bool { return (cs_get(st, CS_FLAGS) & (4 as u32)) != (0 as u32); }
+#[bounded_stack(bytes = 132)]
+#[wcet(cycles = 206)]
+fn cose_s1_alg(st: ref [u8]) -> i64 {
+  if (cs_get(st, CS_FLAGS) & (8 as u32)) == (0 as u32) { return COSE_ALG_NONE; }
+  return (cs_get(st, CS_ALG) as i64) - 2147483648;
+}
+#[bounded_stack(bytes = 117)]
+#[wcet(cycles = 108)]
+fn cose_s1_has_kid(st: ref [u8]) -> bool { return (cs_get(st, CS_FLAGS) & (16 as u32)) != (0 as u32); }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn cose_s1_kid_off(st: ref [u8]) -> u64 { return cs_get(st, CS_KID_OFF) as u64; }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn cose_s1_kid_len(st: ref [u8]) -> u64 { return cs_get(st, CS_KID_LEN) as u64; }
+#[bounded_stack(bytes = 117)]
+#[wcet(cycles = 108)]
+fn cose_s1_has_content_type(st: ref [u8]) -> bool { return (cs_get(st, CS_FLAGS) & (32 as u32)) != (0 as u32); }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn cose_s1_content_type(st: ref [u8]) -> u64 { return cs_get(st, CS_CT) as u64; }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn cose_s1_protected_off(st: ref [u8]) -> u64 { return cs_get(st, CS_PROT_OFF) as u64; }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn cose_s1_protected_len(st: ref [u8]) -> u64 { return cs_get(st, CS_PROT_LEN) as u64; }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn cose_s1_payload_off(st: ref [u8]) -> u64 { return cs_get(st, CS_PAY_OFF) as u64; }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn cose_s1_payload_len(st: ref [u8]) -> u64 { return cs_get(st, CS_PAY_LEN) as u64; }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn cose_s1_sig_off(st: ref [u8]) -> u64 { return cs_get(st, CS_SIG_OFF) as u64; }
+#[bounded_stack(bytes = 124)]
+#[wcet(cycles = 95)]
+fn cose_s1_sig_len(st: ref [u8]) -> u64 { return cs_get(st, CS_SIG_LEN) as u64; }
+
+// The protected header bstr's content at msg[off, off + n): an empty bstr or
+// a map. Uses the second parser state at st[448, 896).
+#[bounded_stack(bytes = 998)]
+fn cs_protected(st: mut ref [u8], msg: ref [u8], off: u64, n: u64) -> i64 {
+  if n == 0 { return COSE_OK; }               // h'' : no protected header
+  let doc: ref [u8] = slice(msg, off, off + n);
+  let ps: mut ref [u8] = slice(st, 448, 896);
+  if cbor_init(ps, doc) != 0 { return COSE_E_CBOR; }
+  let _ = cbor_set_lenient(ps);
+  let t: i64 = cbor_next(ps, doc);
+  if t != CBOR_MAP { return if t == CBOR_ERROR { COSE_E_CBOR } else { COSE_E_HEADER }; }
+  let pairs: u64 = cbor_tok_u64(ps);
+  let seen: u32 = 0 as u32;                  // labels 1..4 met (lenient CBOR does not catch distant duplicates)
+  let i: u64 = 0;
+  while i < pairs {
+    let k: i64 = cbor_next(ps, doc);
+    let kv: u64 = cbor_tok_u64(ps);
+    if k == CBOR_ERROR { return COSE_E_CBOR; }
+    if (k != CBOR_UINT) && (k != CBOR_NINT) && (k != CBOR_TEXT) { return COSE_E_HEADER; }
+    if (k == CBOR_UINT) && (kv >= 1) && (kv <= 4) {
+      let bit: u32 = (1 as u32) << (kv as u32);
+      if (seen & bit) != (0 as u32) { return COSE_E_HEADER; }
+      seen = seen | bit;
+    }
+    let v: i64 = cbor_next(ps, doc);
+    if v == CBOR_ERROR { return COSE_E_CBOR; }
+    if (k == CBOR_UINT) && (kv == 1) {                       // alg
+      let a: u64 = cbor_tok_u64(ps);
+      if (v == CBOR_UINT) && (a < 0x7FFFFFFF) { let _ = cs_put(st, CS_ALG, (a + 2147483648) as u32); }
+      else if (v == CBOR_NINT) && (a < 0x7FFFFFFF) { let _ = cs_put(st, CS_ALG, (2147483647 - a) as u32); }
+      else { return COSE_E_HEADER; }                         // a text alg, or out of range
+      let _ = cs_flag(st, 8 as u32);
+    } else if (k == CBOR_UINT) && (kv == 2) {                // crit: labels this decoder must understand
+      return COSE_E_CRIT;
+    } else if (k == CBOR_UINT) && (kv == 3) {                // content type (uint or text)
+      if v == CBOR_UINT { let _ = cs_put(st, CS_CT, cbor_tok_u64(ps) as u32); let _ = cs_flag(st, 32 as u32); }
+      else if v != CBOR_TEXT { return COSE_E_HEADER; }
+    } else if (k == CBOR_UINT) && (kv == 4) {                // kid
+      if v != CBOR_BYTES { return COSE_E_HEADER; }
+      let _ = cs_put(st, CS_KID_OFF, (off + cbor_tok_off(ps)) as u32);
+      let _ = cs_put(st, CS_KID_LEN, cbor_tok_len(ps) as u32);
+      let _ = cs_flag(st, 16 as u32);
+    } else {
+      if cbor_skip(ps, doc) == CBOR_ERROR { return COSE_E_CBOR; }
+    }
+    i = i + 1;
+  }
+  if cbor_next(ps, doc) != CBOR_END { return COSE_E_CBOR; }
+  return COSE_OK;
+}
+
+// Parse a COSE_Sign1 (tagged 18 or untagged) in msg. COSE_OK, or a COSE_E_*.
+// Nothing in msg is copied: the accessors give ranges of msg.
+#[bounded_stack(bytes = 1426)]
+fn cose_sign1_parse(st: mut ref [u8], msg: ref [u8]) -> i64 {
+  if len(st) < COSE_S1_STATE_BYTES { return COSE_E_STATE; }
+  let z: u64 = COSE_F;
+  while z < COSE_S1_STATE_BYTES { st[z] = 0 as u8; z = z + 1; }
+  if len(msg) > (0x7FFFFFFF as u64) { return COSE_E_STATE; }
+  let ms: mut ref [u8] = slice(st, 0, 448);
+  if cbor_init(ms, msg) != 0 { return COSE_E_CBOR; }
+  let _ = cbor_set_lenient(ms);
+  let t: i64 = cbor_next(ms, msg);
+  let tagged: bool = false;
+  if t == CBOR_TAG {
+    if cbor_tok_u64(ms) != COSE_TAG_SIGN1 { return COSE_E_SHAPE; }
+    tagged = true;
+    t = cbor_next(ms, msg);
+  }
+  if t == CBOR_ERROR { return COSE_E_CBOR; }
+  if (t != CBOR_ARRAY) || (cbor_tok_u64(ms) != 4) { return COSE_E_SHAPE; }
+  // [0] protected: bstr
+  t = cbor_next(ms, msg);
+  if t == CBOR_ERROR { return COSE_E_CBOR; }
+  if t != CBOR_BYTES { return COSE_E_SHAPE; }
+  let po: u64 = cbor_tok_off(ms);
+  let pn: u64 = cbor_tok_len(ms);
+  // [1] unprotected: map
+  t = cbor_next(ms, msg);
+  if t == CBOR_ERROR { return COSE_E_CBOR; }
+  if t != CBOR_MAP { return COSE_E_SHAPE; }
+  let pairs: u64 = cbor_tok_u64(ms);
+  let ukid_off: u64 = 0;
+  let ukid_len: u64 = 0;
+  let ukid: bool = false;
+  let i: u64 = 0;
+  while i < pairs {
+    let k: i64 = cbor_next(ms, msg);
+    let kv: u64 = cbor_tok_u64(ms);
+    if k == CBOR_ERROR { return COSE_E_CBOR; }
+    if (k != CBOR_UINT) && (k != CBOR_NINT) && (k != CBOR_TEXT) { return COSE_E_HEADER; }
+    let v: i64 = cbor_next(ms, msg);
+    if v == CBOR_ERROR { return COSE_E_CBOR; }
+    if (k == CBOR_UINT) && (kv == 4) {
+      if (v != CBOR_BYTES) || ukid { return COSE_E_HEADER; }   // not bytes, or a second kid
+      ukid_off = cbor_tok_off(ms);
+      ukid_len = cbor_tok_len(ms);
+      ukid = true;
+    } else if (k == CBOR_UINT) && (kv == 2) {
+      return COSE_E_HEADER;                                  // crit belongs in the protected header only
+    } else {
+      if cbor_skip(ms, msg) == CBOR_ERROR { return COSE_E_CBOR; }
+    }
+    i = i + 1;
+  }
+  // [2] payload: bstr or nil (detached)
+  t = cbor_next(ms, msg);
+  if t == CBOR_ERROR { return COSE_E_CBOR; }
+  if t == CBOR_BYTES {
+    let _ = cs_put(st, CS_PAY_OFF, cbor_tok_off(ms) as u32);
+    let _ = cs_put(st, CS_PAY_LEN, cbor_tok_len(ms) as u32);
+  } else if t == CBOR_NULL {
+    let _ = cs_flag(st, 4 as u32);
+  } else {
+    return COSE_E_SHAPE;
+  }
+  // [3] signature: bstr
+  t = cbor_next(ms, msg);
+  if t == CBOR_ERROR { return COSE_E_CBOR; }
+  if t != CBOR_BYTES { return COSE_E_SHAPE; }
+  let _ = cs_put(st, CS_SIG_OFF, cbor_tok_off(ms) as u32);
+  let _ = cs_put(st, CS_SIG_LEN, cbor_tok_len(ms) as u32);
+  t = cbor_next(ms, msg);
+  if t != CBOR_END { return COSE_E_CBOR; }                   // trailing bytes, or an error
+  // the protected header (its own parse over the bstr's content)
+  let _ = cs_put(st, CS_PROT_OFF, po as u32);
+  let _ = cs_put(st, CS_PROT_LEN, pn as u32);
+  if ukid {
+    let _ = cs_put(st, CS_KID_OFF, ukid_off as u32);
+    let _ = cs_put(st, CS_KID_LEN, ukid_len as u32);
+    let _ = cs_flag(st, 16 as u32);
+  }
+  let hr: i64 = cs_protected(st, msg, po, pn);              // a protected kid overwrites the unprotected one
+  if hr != COSE_OK { let _ = cs_put(st, CS_FLAGS, 0 as u32); return hr; }
+  if tagged { let _ = cs_flag(st, 2 as u32); }
+  let _ = cs_flag(st, 1 as u32);
+  return COSE_OK;
+}
+
+// The Sig_structure (RFC 9052 4.4) from its parts, at out[pos..):
+//   [ "Signature1", protected (the bstr's content), external_aad, payload ]
+// The bytes a signer signs and a verifier checks. Returns the end, or
+// COSE_E_SPACE.
+#[bounded_stack(bytes = 534)]
+fn cose_sign1_tbs_parts(out: mut ref [u8], pos: i64, protected: ref [u8], aad: ref [u8], payload: ref [u8]) -> i64 {
+  let ctx: [u8; 10] = [0x53 as u8, 0x69, 0x67, 0x6e, 0x61, 0x74, 0x75, 0x72, 0x65, 0x31];   // "Signature1"
+  let p: i64 = cbor_w_array(out, pos, 4 as u64);
+  p = cbor_w_text(out, p, ref ctx);
+  p = cbor_w_bytes(out, p, protected);
+  p = cbor_w_bytes(out, p, aad);
+  p = cbor_w_bytes(out, p, payload);
+  return if p < 0 { COSE_E_SPACE } else { p };
+}
+
+// The Sig_structure of the parsed message in msg, at out[pos..). For a
+// detached message pass its payload in `detached`; for an attached one pass
+// an empty slice. `aad`: the application's external data (often empty).
+// Returns the end, or a COSE_E_*.
+#[bounded_stack(bytes = 718)]
+fn cose_sign1_tbs(out: mut ref [u8], pos: i64, st: ref [u8], msg: ref [u8], detached: ref [u8], aad: ref [u8]) -> i64 {
+  if !cose_s1_ok(st) { return COSE_E_NOT_PARSED; }
+  let po: u64 = cose_s1_protected_off(st);
+  let prot: ref [u8] = slice(msg, po, po + cose_s1_protected_len(st));
+  if cose_s1_detached(st) {
+    return cose_sign1_tbs_parts(out, pos, prot, aad, detached);
+  }
+  if len(detached) != 0 { return COSE_E_PAYLOAD; }
+  let pa: u64 = cose_s1_payload_off(st);
+  return cose_sign1_tbs_parts(out, pos, prot, aad, slice(msg, pa, pa + cose_s1_payload_len(st)));
+}
+
+// A COSE_Sign1 at out[pos..) from its parts: tag 18 when `tagged`, the
+// protected header bytes as given (encode them with cose_protected_alg),
+// an unprotected header holding the kid when kid is non-empty, the payload
+// (nil when `detached`), the signature. Returns the end or COSE_E_SPACE.
+#[bounded_stack(bytes = 566)]
+fn cose_sign1_encode(out: mut ref [u8], pos: i64, tagged: bool, protected: ref [u8], kid: ref [u8], payload: ref [u8], detached: bool, sig: ref [u8]) -> i64 {
+  let p: i64 = pos;
+  if tagged { p = cbor_w_tag(out, p, COSE_TAG_SIGN1); }
+  p = cbor_w_array(out, p, 4 as u64);
+  p = cbor_w_bytes(out, p, protected);
+  if len(kid) > 0 {
+    p = cbor_w_map(out, p, 1 as u64);
+    p = cbor_w_uint(out, p, 4 as u64);
+    p = cbor_w_bytes(out, p, kid);
+  } else {
+    p = cbor_w_map(out, p, 0 as u64);
+  }
+  if detached { p = cbor_w_null(out, p); } else { p = cbor_w_bytes(out, p, payload); }
+  p = cbor_w_bytes(out, p, sig);
+  return if p < 0 { COSE_E_SPACE } else { p };
+}
+
+// The protected header {1: alg} at out[pos..) (the bytes that go into the
+// protected bstr). Returns the end or COSE_E_SPACE.
+#[bounded_stack(bytes = 328)]
+fn cose_protected_alg(out: mut ref [u8], pos: i64, alg: i64) -> i64 {
+  let p: i64 = cbor_w_map(out, pos, 1 as u64);
+  p = cbor_w_uint(out, p, 1 as u64);
+  p = cbor_w_int(out, p, alg);
+  return if p < 0 { COSE_E_SPACE } else { p };
+}

@@ -51,7 +51,9 @@ let _ = cbor_skip(mut ref st, doc);                // skip the whole value
 ```
 
 Token values: `cbor_tok_u64` (integers, counts, tags, simple values),
-`cbor_tok_off` / `cbor_tok_len` (strings, as a range of `doc`), and
+`cbor_tok_off` / `cbor_tok_len` (strings, as a range of `doc`),
+`cbor_tok_head` (0.2.0: where the token's encoding starts, so a string's
+whole encoding is `doc[cbor_tok_head .. cbor_tok_off + cbor_tok_len)`), and
 `cbor_tok_f64_bits` (floats, widened exactly). `CBOR_END` comes once the
 top-level item is complete. `CBOR_ERROR` is sticky, and `cbor_error` gives
 the reason.
@@ -62,6 +64,25 @@ invalid UTF-8 (overlongs, surrogates, above U+10FFFF), map keys out of
 order or duplicated, nesting deeper than 16, element counts larger than
 the remaining bytes, two-byte simple values below 32, and trailing bytes.
 
+### Lenient parsing (0.2.0)
+
+Some signed formats are produced by encoders that do not sort map keys or
+use the shortest heads (pycose writes COSE header labels in insertion
+order). The signature covers the bytes as sent, so the receiver must read
+them as they are. After `cbor_init`, call `cbor_set_lenient(mut ref st)`:
+
+- accepted: map keys in any order; integer, length and float heads wider
+  than needed (values come out the same);
+- still refused: a key equal to the one just before it, indefinite
+  lengths, reserved additional information, truncation, invalid UTF-8,
+  two-byte simple values below 32, trailing bytes;
+- **not detected:** a duplicate key that is not adjacent. Detecting it would
+  mean re-scanning the map for every key. A caller that acts on a key
+  should refuse a second occurrence itself (vani-cose does for alg, crit,
+  content type and kid).
+
+Strict is the default. The writers always produce deterministic output.
+
 ## Tests
 
 ```
@@ -71,8 +92,9 @@ vanic run test/host_test.vani --backend=c
 
 `tools/gen_tests.py` generates the test from RFC 8949 Appendix A (the
 deterministic examples): writer output byte for byte, parse-then-re-emit
-round trips (including floats, tags, nested maps and arrays) and 33
-rejection cases.
+round trips (including floats, tags, nested maps and arrays), 33
+rejection cases, and 12 lenient-mode cases (each is also checked to fail
+in strict mode).
 
 ## License
 

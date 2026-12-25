@@ -315,6 +315,37 @@ fn cbor_init(st: mut ref [u8], doc: ref [u8]) -> i64 {
 #[bounded_stack(bytes = 112)]
 #[wcet(cycles = 86)]
 fn cbor_error(st: ref [u8]) -> u32 { return cb_ld(st, 28); }
+// 2026-12-25 (0.2.0): lenient parsing, opt-in, called after cbor_init.
+// Accepts what RFC 8949 calls well-formed but not deterministic: map keys in
+// any order, integer and length heads and floats wider than needed. A key
+// equal to the one just before it is still refused (CBOR_E_KEY_ORDER); a
+// duplicate further apart is NOT detected in this mode -- the caller checks
+// the keys it acts on.
+// Still refused: indefinite lengths, reserved additional information,
+// truncation, invalid UTF-8, two-byte simple values below 32, trailing
+// bytes. For signed formats (COSE, CWT) whose producers do not sort keys:
+// the signature covers the bytes as sent, so they need not be re-encoded.
+// The flag lives in the state's spare word after the CBOR_MAX_DEPTH levels.
+const CB_LENIENT: u64 = 424;
+#[bounded_stack(bytes = 136)]
+#[wcet(cycles = 112)]
+fn cbor_set_lenient(st: mut ref [u8]) -> i64 {
+  if len(st) < CBOR_STATE_BYTES { return 0 - 1; }
+  let _ = cb_st(st, CB_LENIENT, 1 as u32);
+  return 0;
+}
+#[bounded_stack(bytes = 112)]
+#[wcet(cycles = 92)]
+fn cbor_lenient(st: ref [u8]) -> bool { return cb_ld(st, CB_LENIENT) == (1 as u32); }
+// 0.2.0: the offset in doc where the last token's head starts (its initial
+// byte). With cbor_tok_off / cbor_tok_len a string's whole encoding is
+// doc[cbor_tok_head .. cbor_tok_off + cbor_tok_len) -- what SUIT digests
+// (the bstr-wrapped manifest, head included) and COSE-style signatures
+// over embedded items cover. Meaningless after CBOR_END / CBOR_ERROR.
+const CB_HEAD: u64 = 428;
+#[bounded_stack(bytes = 116)]
+#[wcet(cycles = 86)]
+fn cbor_tok_head(st: ref [u8]) -> u64 { return cb_ld(st, CB_HEAD) as u64; }
 #[bounded_stack(bytes = 116)]
 #[wcet(cycles = 87)]
 fn cbor_depth(st: ref [u8]) -> u64 { return cb_ld(st, 4) as u64; }
@@ -378,7 +409,10 @@ fn cb_complete(st: mut ref [u8], doc: ref [u8]) -> u32 {
       let pe: u64 = cb_ld(st, lv + 20) as u64;
       if pe != 0 {
         let ps: u64 = cb_ld(st, lv + 16) as u64;
-        if cbor_key_cmp(slice(doc, ps, pe), slice(doc, ks, ke)) >= 0 { return CBOR_E_KEY_ORDER; }
+        // strict: keys strictly increasing; lenient: any order, but never
+        // the same key twice in a row
+        if !cbor_lenient(st) { if cbor_key_cmp(slice(doc, ps, pe), slice(doc, ks, ke)) >= 0 { return CBOR_E_KEY_ORDER; } }
+        else if cbor_key_cmp(slice(doc, ps, pe), slice(doc, ks, ke)) == 0 { return CBOR_E_KEY_ORDER; }
       }
       let _ = cb_st(st, lv + 16, ks as u32);
       let _ = cb_st(st, lv + 20, ke as u32);
@@ -409,6 +443,7 @@ fn cbor_next(st: mut ref [u8], doc: ref [u8]) -> i64 {
     let lv: u64 = cb_lv(d - 1);
     if (cb_ld(st, lv + 4) == (1 as u32)) && (cb_ld(st, lv + 8) == (0 as u32)) { let _ = cb_st(st, lv + 12, p as u32); }
   }
+  let _ = cb_st(st, CB_HEAD, p as u32);              // where this token's head starts (cbor_tok_head)
   let ib: u32 = doc[p] as u32;
   let major: u32 = ib >> (5 as u32);
   let ai: u32 = ib & (0x1F as u32);
@@ -424,7 +459,7 @@ fn cbor_next(st: mut ref [u8], doc: ref [u8]) -> i64 {
     q = q + an;
     if major != (7 as u32) {
       let min: u64 = if an == 1 { 24 as u64 } else if an == 2 { 256 as u64 } else if an == 4 { 65536 as u64 } else { 0x100000000 as u64 };
-      if v < min { return cb_fail(st, CBOR_E_NOT_SHORTEST); }
+      if (v < min) && !cbor_lenient(st) { return cb_fail(st, CBOR_E_NOT_SHORTEST); }
     }
   }
   else if ai == (31 as u32) { return cb_fail(st, CBOR_E_INDEFINITE); }
@@ -469,8 +504,10 @@ fn cbor_next(st: mut ref [u8], doc: ref [u8]) -> i64 {
       t = CBOR_SIMPLE;
     } else {
       t = CBOR_FLOAT; tlen = an;
-      if (an == 4) && (cb_f32_to_f16(v) != (0xFFFFFFFF as u64)) { return cb_fail(st, CBOR_E_NOT_SHORTEST); }
-      if (an == 8) && (cb_f64_to_f32(v) != (0xFFFFFFFFFFFFFFFF as u64)) { return cb_fail(st, CBOR_E_NOT_SHORTEST); }
+      if !cbor_lenient(st) {
+        if (an == 4) && (cb_f32_to_f16(v) != (0xFFFFFFFF as u64)) { return cb_fail(st, CBOR_E_NOT_SHORTEST); }
+        if (an == 8) && (cb_f64_to_f32(v) != (0xFFFFFFFFFFFFFFFF as u64)) { return cb_fail(st, CBOR_E_NOT_SHORTEST); }
+      }
     }
   }
   let _ = cb_st(st, 0, q as u32);

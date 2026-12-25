@@ -26,7 +26,7 @@ CONSOLE = ["qemu_console_line_test", "qemu_console_login_test", "qemu_shell_inpu
            "qemu_sched_test", "qemu_flight_recorder_test"]
 SCHED = ["qemu_sched_test", "qemu_tasks_test", "qemu_many_tasks_test", "qemu_shared_stress_test",
          "qemu_watchdog_health_test", "qemu_pagetables_test", "qemu_heap_soak_test", "qemu_console_line_test"]
-UPDATE = ["qemu_kernel_upload_net_test", "qemu_kernel_upload_resumable_test", "qemu_kernel_update_ssh_test",
+UPDATE = ["qemu_update_pull_test", "qemu_kernel_upload_net_test", "qemu_kernel_upload_resumable_test", "qemu_kernel_update_ssh_test",
           "qemu_stage0_ota_test", "qemu_stage0_fallback_test", "qemu_devkey_test"]
 BT = ["qemu_ble_loop_test", "qemu_ble_bonds_test", "qemu_bt_a2dp_test", "qemu_sbc_test"]
 SECURITY = ["qemu_security_test", "qemu_protect_test", "qemu_console_login_test", "qemu_devkey_test",
@@ -73,7 +73,7 @@ RULES = [
     ("kernel/services/profile", SCHED), ("kernel/app/protodemo", ["qemu_protodemo_test"]),
     ("kernel/app/busdemo", ["qemu_busdemo_test"]), ("kernel/app/selftest", ["phase4_milestone", "qemu_bootdebug_test"]),
     # vendored kosh packages (vendor/README.md); unlisted ones select the full suite
-    ("vendor/cbor/", ["qemu_coap_test"]), ("vendor/ssh/", SSH), ("vendor/tls13/", TLS), ("vendor/mqtt/", TLS), ("vendor/netstack/", NET),
+    ("vendor/cbor/", ["qemu_coap_test", "qemu_update_pull_test"]), ("vendor/cose/", ["qemu_update_pull_test"]), ("vendor/suit/", ["qemu_update_pull_test"]), ("vendor/ssh/", SSH), ("vendor/tls13/", TLS), ("vendor/mqtt/", TLS), ("vendor/netstack/", NET),
     ("vendor/curve25519/", SSH + TLS), ("vendor/p256/", TLS + BT), ("vendor/pki/", TLS + UPDATE),
     ("vendor/slhdsa/", UPDATE + TLS), ("vendor/crypto_hash/", UPDATE + SSH + TLS),
     ("vendor/chacha20_poly1305/", SSH), ("vendor/aes/", ["qemu_media_crypto_test"] + SSH + TLS + BT),
