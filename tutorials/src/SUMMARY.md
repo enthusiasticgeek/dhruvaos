@@ -2,6 +2,7 @@
 
 [Introduction](introduction.md)
 [What you can build](applications.md)
+[Why DhruvaOS, and when not to use it](why.md)
 [What you need](what_you_need.md)
 
 # Beginner
@@ -30,6 +31,7 @@
 - [IPv6: the board on both kinds of network](intermediate/09_ipv6.md)
 - [Finding the board by name: mDNS and multicast](intermediate/10_mdns.md)
 - [Home Assistant: the board appears by itself](intermediate/11_home_assistant.md)
+- [Remote syslog: the logs on your log server](intermediate/12_syslog.md)
 - [When something goes wrong: diagnosis](intermediate/07_diagnosis.md)
 
 # Advanced

@@ -7,7 +7,7 @@ for the full suite (2026-12-06). This runs N at a time, longest first, and
 prints one line per test plus the failing checks.
 
 Every test uses its own temp directory and its own fixed host ports
-(sshd 22222/22224, heap soak 22223, congestion 22227, ACD segment 21534/21535, tcpsink 5555, kernelupload 4433, stage0
+(sshd 22222/22224, heap soak 22223, congestion 22227, ACD segment 21534/21535, syslog 15514/15515, tcpsink 5555, kernelupload 4433, stage0
 OTA 4434, NTP 12301/12302/12311, MQTT 11893/18893 clientfuzz, 11897 Home
 Assistant), so they can run side by side. A new test
 with a fixed host port must not reuse one of these.
@@ -87,6 +87,7 @@ TESTS = [
     ("qemu_shared_stress_test", [], 2.5),  # 2026-12-22: `app start bank`: 4 workers + auditor, nested ceiling sections, no lost update / deadlock; racy run caught
     ("qemu_many_tasks_test", [], 1.5),     # 2026-12-22: `app start swarm 48`: slots 16-63 all used, rate-monotonic bands, no misses, 49th refused
     ("qemu_ipv6_test", [], 1.5),           # 2026-12-23: IPv6: SLAAC/DAD/router, ping6, hostile frames, firewall decisions (selftest)
+    ("qemu_syslog_test", [], 2.0),         # 2026-12-25: remote syslog: RFC 5424 over UDP to listeners on the PC, IPv4 + IPv6, kept across reboot
     ("qemu_acd_test", [], 1.5),            # 2026-12-25: RFC 5227 address conflict detection: probe, decline, announce, defend (raw segment beside slirp)
     ("qemu_tcp_cc_test", [], 3.0),         # 2026-12-24: TCP congestion control (NewReno, RFC 6298 timer): selftest vectors, scp under tx/rx loss
     ("qemu_mdns_test", [], 1.5),    # 2026-12-24: mDNS/DNS-SD + IGMP/MLD on a raw segment (dgram netdev hubbed with slirp)

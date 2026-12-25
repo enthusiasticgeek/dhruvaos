@@ -183,6 +183,41 @@ def main() -> int:
         check(s2 is not None and s2[0] > 0, f"fsstat after the unclean reboot: {s2}")
         out, dt = timed(f"rm /g{N_DELETE + 2}", None, 60)
         check("ok" in out, "delete after the unclean reboot")
+        # 2026-12-25 (real board): a full card right after a boot, the dead
+        # count unknown, many files deleted -- a pass must start BY ITSELF
+        # (the gate used to wait for "enough written since boot" and the
+        # board sat at 0 free with 890+ dead blocks until a manual catchup)
+        p0 = passes()
+        ok1 = 0
+        for i in range(N_DELETE + 3, N_DELETE + 303):
+            out, _ = timed(f"rm /g{i}", None, 60)
+            ok1 += "ok" in out
+        started = False
+        for _ in range(30):
+            if passes() > p0:
+                started = True
+                break
+            time.sleep(4)
+        out, s3 = fsstat()
+        check(started, f"after the reboot, deletes on a full log start a pass by themselves (deletes accepted {ok1} of 300; {s3})")
+        # the pass made room: deletes work again (each one-block file's
+        # tombstone takes the block it frees, so `used` does not drop yet)
+        # the first pass carries the new tombstones; when it completes they
+        # count as dead and a second pass retires them -- then deletes fit
+        ok2 = 0
+        i = N_DELETE + 303
+        t_end = time.time() + 240
+        while time.time() < t_end and ok2 == 0:
+            out, _ = timed(f"rm /g{i}", None, 60)
+            if "ok" in out:
+                ok2 += 1
+                i += 1
+            else:
+                time.sleep(10)
+        for j in range(i, i + 39):
+            out, _ = timed(f"rm /g{j}", None, 60)
+            ok2 += "ok" in out
+        check(ok2 > 1, f"... and the passes that follow make room: deletes accepted again ({ok2} of 40; passes {passes() - p0})")
         time.sleep(15)
         tail = st["buf"].decode(errors="replace")
         check("panic" not in tail and "FATAL" not in tail, "no panic/fatal after the reboot")

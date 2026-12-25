@@ -193,8 +193,13 @@ def main():
         check(len(defs) == 1, f"one defence per 10 s (DEFEND_INTERVAL): {len(defs)} announcement(s) for 2 claims")
         out = g.cmd("ifconfig", "ip=", 10)
         check("BOUND" in out and bip in out, "the address is kept", out)
-        out = g.cmd("acd", "conflicts while bound", 10)
-        mm = re.search(r"declined \(in use while probing\): (\d+), conflicts while bound \(defended\): (\d+)", out)
+        mm = None
+        for _ in range(15):   # the background reader may lag behind with three QEMUs busy
+            out = g.cmd("acd", "conflicts while bound", 10)
+            mm = re.search(r"declined \(in use while probing\): (\d+), conflicts while bound \(defended\): (\d+)", out)
+            if mm and mm.group(2) == "2":
+                break
+            time.sleep(1)
         check(mm is not None and mm.group(1) == "1" and mm.group(2) == "2", f"`acd` counts them ({mm.group(0) if mm else out[-200:]})", out)
 
         out = g.cmd("acd off", "acd:", 10)

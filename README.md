@@ -11,7 +11,30 @@ A small real-time operating system for the Raspberry Pi 1 Model B, written in
 project held to an RTOS bar: lost data, missed deadlines and remote lock-outs
 count as defects. The kernel can always be updated over UART or WiFi.
 
-*Dhruva* (ध्रुव) is the pole star: fixed and dependable.
+*Dhruva* (ध्रुव, ध + ् + र + ु + व) is the pole star: fixed and dependable.
+
+## Bottom line
+
+**DhruvaOS turns an old Raspberry Pi 1 Model B into a networked, real-time
+appliance you can always update remotely (SSH, TLS, WiFi, Bluetooth,
+signed A/B updates with rollback, a crash-safe file system), written in a
+memory-safe language whose compiler checks stack depth and timing budgets
+at build time.** It is a hobby project, not a certified product.
+
+- **Use it for:** a sensor node or Home Assistant device, a GPIO
+  controller with microsecond timing, a Bluetooth keyboard or audio
+  receiver, a small network appliance, or learning how an RTOS works, on
+  hardware that would otherwise be e-waste.
+- **Why not FreeRTOS or Zephyr?** FreeRTOS is a kernel you build a system
+  around; Zephyr is a full RTOS for hundreds of (mostly microcontroller)
+  boards. Both are C, far more mature and widely deployed. DhruvaOS is one
+  integrated system for one board: post-quantum SSH and TLS, signed A/B
+  updates with automatic rollback, WiFi and Bluetooth, DharaFS, all built
+  in, with bounds, stack depth and timing checked by the compiler.
+- **Don't use it for** products or safety-critical work, other boards or
+  microcontrollers, Linux software, or video. Full comparison with
+  examples, and the reasons not to choose it:
+  [Why DhruvaOS, and when not to use it](tutorials/src/why.md).
 
 ## What it has
 
@@ -21,8 +44,9 @@ count as defects. The kernel can always be updated over UART or WiFi.
   task is hung.
 - **Storage:** [DharaFS](https://github.com/enthusiasticgeek/dharafs), a
   log-structured, power-loss-safe filesystem on the SD card. It has
-  permissions, snapshots, BCH ECC, wear levelling and optional
-  ChaCha20-Poly1305 encryption at rest.
+  permissions, snapshots, BCH ECC, sequential writes with rotating
+  metadata (no hot spots) and optional ChaCha20-Poly1305 encryption at
+  rest.
 - **Updates:** A/B kernel slots, Ed25519 + SLH-DSA signed images, rollback if
   a new kernel fails to boot, and upload over the UART or TLS (resumable).
 - **Networking:** USB Ethernet and USB WiFi (RTL8188CU, WPA2). WiFi can be
@@ -67,6 +91,16 @@ uses it.
 
 DharaFS, the filesystem, keeps critical data crash-safe: configuration, keys,
 logs, crash records, small data files. It is not meant for large media.
+
+| Size | Where it goes | Example |
+|---|---|---|
+| up to 20 KB | an ordinary DharaFS file | a setting, a key, a small script |
+| 20 KB to about 1.5 MB | a DharaFS **stream** (automatic for `scp` to a normal path) | a log export, a short WAV clip |
+| MBs to 2 TiB | the **bulk store**, `/bulk/<name>` (its own partition, not DharaFS) | recordings, music, video files, datasets |
+
+Media of any format (.mp4 with H.264 / H.265, .wav, .mp3) can be *stored*
+in the bulk store; DhruvaOS *plays* only uncompressed PCM WAV and has no
+video player.
 
 - One ordinary file: **20 KB**. Bigger data goes in a *stream*
   (`stream write`, SCP uploads): 4 KB segments behind a manifest, format

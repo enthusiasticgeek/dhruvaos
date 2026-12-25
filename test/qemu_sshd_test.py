@@ -229,7 +229,7 @@ def main():
             if pct < 90:
                 break
         check(pct < 90, f"the failed upload's space comes back after compaction ({pct}% used)")
-        for _ in range(12):
+        for _ in range(20):   # 12 was too few on a loaded PC (702 of 737 deleted)
             if "cleanup pending" not in cmd("stream", "commits ", 15):
                 break
             cmd("catchup", "dharafs catchup: finished", 300)
