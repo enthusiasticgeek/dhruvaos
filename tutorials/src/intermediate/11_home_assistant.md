@@ -201,6 +201,35 @@ mqtt ha: on, broker 10.0.2.2:18898 mtls (with a login) -- connected, publishing 
 mqtt ha: sessions 4, messages published 29, failed attempts 3
 ```
 
+**From the real board** (2026-12-24: a Mosquitto on a PC at 192.168.1.73
+with TLS on 18898 and mutual TLS on 18899; the last one over IPv6 to the
+PC's link-local address):
+
+```text
+dhruva> mqtt ha 192.168.1.73:18898 tls hauser Ha-board-2026
+...
+mqtt ha: on, broker 192.168.1.73:18898 tls (with a login) -- connected, publishing (to 192.168.1.73:18898 tls)
+mqtt ha: sessions 2, messages published 13, failed attempts 15
+dhruva> mqtt ha 192.168.1.73:18899 mtls hauser Ha-board-2026
+...
+mqtt ha: on, broker 192.168.1.73:18899 mtls (with a login) -- connected, publishing (to 192.168.1.73:18899 mtls)
+mqtt ha: sessions 3, messages published 20, failed attempts 15
+dhruva> mqtt ha [fe80::64a1:584a:46a3:4b0c]:18898 tls hauser Ha-board-2026
+...
+mqtt ha: on, broker [fe80::64a1:584a:46a3:4b0c]:18898 tls (with a login) -- connected, publishing (to [fe80::64a1:584a:46a3:4b0c]:18898 tls)
+mqtt ha: sessions 4, messages published 27, failed attempts 15
+```
+
+and the PC's subscriber, with the Pi's real CPU temperature this time:
+
+```text
+dhruvaos/dhruvaos/state {"uptime":3170,"temp_mc":45464,"cpu":36,"heap":4359424}
+```
+
+(The 15 failed attempts are from before: the PC's firewall still blocked
+the port, then the PC missed the board's ARP request, see
+[diagnosis](07_diagnosis.md).)
+
 A broker that wants a certificate the board doesn't send (`tls` at a
 mutual-TLS port) refuses it, and the status says so:
 

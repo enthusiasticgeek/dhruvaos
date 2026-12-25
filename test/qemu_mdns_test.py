@@ -394,6 +394,31 @@ def main():
         mk = g.mark()
         seg.send(eth(mc_mac4("224.0.0.251"), 0x0800, ip4(HIP, "224.0.0.251", 17, udp4(HIP, "224.0.0.251", 5353, 5353, resp))))
         check(g.wait(mk, "now dhruvaos-2.local", 10), "a conflicting answer renames the board: dhruvaos-2.local", g.since(mk))
+        check(f"claimed by {HIP}: an A record with another address ({HIP})" in g.since(mk),
+              "the conflict names its sender and the record", g.since(mk))
+
+        # 2026-12-24: our own records coming back from our own address are
+        # never a conflict (the real board renamed itself twice next to WiFi
+        # events)
+        for _ in range(10):
+            if "answering" in g.cmd("mdns", "mdns:", 5):
+                break
+            time.sleep(1)
+        own = struct.pack("!HHHHHH", 0, 0x8400, 0, 1, 0, 0) + dns_name("dhruvaos-2.local") + struct.pack("!HHIH", 1, 0x8001, 120, 4) + socket.inet_aton(board_ip)
+        mk = g.mark()
+        seg.send(eth(mc_mac4("224.0.0.251"), 0x0800, ip4(board_ip, "224.0.0.251", 17, udp4(board_ip, "224.0.0.251", 5353, 5353, own))))
+        time.sleep(3)
+        check("now dhruvaos-3.local" not in g.since(mk), "our own A record from our own address: no conflict, no rename", g.since(mk)[-300:])
+
+        # 2026-12-24: RFC 826 merge -- a host that ARPs the board is cached
+        nmac, nip = bytes.fromhex("020000000079"), "10.0.2.79"
+        arpq = struct.pack("!HHBBH", 1, 0x0800, 6, 4, 1) + nmac + socket.inet_aton(nip) + b"\0" * 6 + socket.inet_aton(board_ip)
+        mk = seg.mark()
+        seg.send(eth(b"\xff" * 6, 0x0806, arpq))
+        rep = seg.wait(mk, lambda f: f if len(f) >= 42 and f[12:14] == b"\x08\x06" and f[20:22] == b"\x00\x02" and f[38:42] == socket.inet_aton(nip) else None, 5)
+        check(rep is not None and rep[0:6] == nmac, "ARP request from a new host answered (to its MAC)", rep)
+        out = g.cmd("netstat", "TCP connections", 10)
+        check(f"{nip} -> 02:00:00:00:00:79" in out, "RFC 826 merge: the asking host is in the board's ARP cache", out[-400:])
 
         for _ in range(10):
             if "answering" in g.cmd("mdns", "mdns:", 5):

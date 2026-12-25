@@ -37,6 +37,32 @@ $ ble typeln Hello from the Pi
 types the text on the paired device. The setting persists across reboots;
 `ble bonds` lists paired devices (their keys are stored encrypted).
 
+From the real board (2026-12-24, BCM20702 4.0 dongle, a Samsung Galaxy S10
+paired as a keyboard; the phone asked for legacy pairing):
+
+```text
+ble: pairing request io=4 authreq=0x05 (bond 1, mitm 1, sc 0) keysize 16 -> legacy, our io 3, method 0
+$ ble bonds
+ble bonds: 1 peer key(s), persist on, saves 4, last save status 0, own IRK restored
+  74:9E:F5:5E:AE:63 unauthenticated (legacy)
+$ ble typeln hello from dhruvaos
+ble type: queued 20 keystroke(s)
+$ ble service
+ble service: on, host up, keyboard host 72:01:40:B1:5E:58, not advertising, typed 20, queued 0
+```
+
+The text appeared on the phone. After a `reboot` the boot log said
+`ble bonds: persistence on, 1 bond(s) loaded` and the phone reconnected by
+itself, under a new private address (`keyboard host 77:D9:8C:9B:1B:5B`)
+that the board resolved with the identity key from the bond. No pairing
+again.
+
+If the console says `ble: advertising failed to start, step -1 ... HCI
+status 0x0C`, the controller refused new advertising parameters while
+advertising was still on (the Core specification forbids that). Kernels
+since 2026-12-24 always stop advertising first; on an older kernel, `ble
+service off` and `on` again.
+
 ## Play audio on a Bluetooth speaker
 
 ```text

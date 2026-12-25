@@ -402,7 +402,9 @@ fn md_message(m: mut ref i64, n: i64, sport: u32, src4: u32, v6: bool) -> i64 {
   if (flags & (0x7800 as u32)) != (0 as u32) { return 0; }   // opcode must be 0 (QUERY)
   let p: i64 = 12;
   if (flags & (0x8000 as u32)) != (0 as u32) {
-    // a response: does anyone else claim our names?
+    // a response: does anyone else claim our names? 2026-12-24: never our
+    // own (sent from our address, by whatever path it came back)
+    if (!v6) && (src4 != (0 as u32)) && (src4 == md_ip4()) { return 0; }
     for k from 0 to 32 {
       if (k < an + ns) && (p > 0) {
         p = md_read_name(m, n, p);
@@ -413,11 +415,18 @@ fn md_message(m: mut ref i64, n: i64, sport: u32, src4: u32, v6: bool) -> i64 {
           let rd: i64 = p + 10;
           if (rd + rdl) > n { p = 0 - 1; }
           else {
-            if (id == MDN_HOST) && (rt == (1 as u32)) && (rdl == 4) && (buf_read_u32_be(m, rd) != md_ip4()) { let _ = md_conflict(); }
+            // an A record for our host name with another address -- only while
+            // we have an address of our own to defend (2026-12-24: with no
+            // lease, md_ip4() is 0 and every A record "conflicted")
+            if (id == MDN_HOST) && (rt == (1 as u32)) && (rdl == 4) && (md_ip4() != (0 as u32)) && (buf_read_u32_be(m, rd) != md_ip4()) {
+              let _ = md_conflict("an A record with another address", buf_read_u32_be(m, rd), src4, v6);
+            }
             if (id == MDN_INST) && (rt == (33 as u32)) && (buf_read_u32_be(m, p + 4) != (0 as u32)) {
               // an SRV for our instance name: ours only if it points at our host on port 22
               let q: i64 = md_read_name(m, n, rd + 6);
-              if (q < 0) || (md_which() != MDN_HOST) || (buf_read_u16_be(m, rd + 4) != (22 as u32)) { let _ = md_conflict(); }
+              if (q < 0) || (md_which() != MDN_HOST) || (buf_read_u16_be(m, rd + 4) != (22 as u32)) {
+                let _ = md_conflict("an SRV for our service pointing elsewhere", 0 as u32, src4, v6);
+              }
             }
             p = rd + rdl;
           }
@@ -536,7 +545,18 @@ fn md_reply(m: mut ref i64, src4: u32, v6: bool) -> i64 {
   return md_send4(if kind == (3 as u32) { 0xE00000FB as u32 } else { src4 }, dport);
 }
 
-fn md_conflict() -> i64 {
+// 2026-12-24: says who claimed the name and with what (the real board
+// renamed itself twice, next to WiFi events, with no second device named
+// dhruvaos on the network -- the next one must show the sender)
+fn md_conflict(what: Str, addr: u32, src4: u32, v6: bool) -> i64 {
+  let _ = uart_puts("mdns: ");
+  let _ = md_print_name(MDN_HOST);
+  let _ = uart_puts(" claimed by ");
+  if v6 { let _ = uart_puts("an IPv6 sender"); } else { let _ = uart_put_ip(src4); }
+  let _ = uart_puts(": ");
+  let _ = uart_puts(what);
+  if addr != (0 as u32) { let _ = uart_puts(" ("); let _ = uart_put_ip(addr); let _ = uart_puts(")"); }
+  let _ = uart_puts("\n");
   let _ = md_inc(MD_CC);
   let s: u32 = md_get(MD_SFX);
   let _ = md_set(MD_SFX, if s < (2 as u32) { 2 as u32 } else { if s >= (99 as u32) { 2 as u32 } else { s + (1 as u32) } });

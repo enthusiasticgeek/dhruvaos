@@ -80,6 +80,18 @@ key look old. Each key ID has its own counter now (`wifi selftest`:
 `wifi drop` on the console re-joins with fresh keys; automatic re-join
 takes it from there.
 
+**The board can't reach one PC, but the PC reaches the board.** `ping
+<pc>` on the board says `could not resolve`, while other hosts answer and
+the PC's own SSH session works. That PC is missing broadcasts, so it never
+sees the board's ARP request. A PC whose WiFi driver lost its group key in
+the same kind of rekey does exactly that (seen 2026-12-24 with an
+`rtl8xxxu` USB adapter). On the PC, `avahi-resolve -4 -n <other host>.local`
+times out too. Re-joining the PC's WiFi fixes it (NetworkManager:
+`nmcli connection up <connection>`). Since 2026-12-24 the board also
+learns the address of any host that ARPs it (RFC 826), so a PC that has
+talked to the board recently is reachable even while it misses
+broadcasts.
+
 ## File system trouble
 
 ```text
