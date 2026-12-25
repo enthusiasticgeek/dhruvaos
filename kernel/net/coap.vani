@@ -13,6 +13,8 @@
 //   /sensors/temp       the SoC temperature, degrees C (text)
 //   /sys/uptime         seconds since boot (text)
 //   /sys/info           the board's name and OS (text)
+//   /sys/status         os, host, temp_mc, uptime_s as one CBOR map
+//                       (Content-Format 60, deterministic encoding)
 // No resource can be changed: plain CoAP has no authentication, so a
 // writable resource (a GPIO pin, a setting) would be a remote control for
 // anyone on the network. Writes wait for OSCORE / DTLS.
@@ -109,13 +111,50 @@ fn co_path_is(n: i64, s: Str) -> bool {
   while k < n { if (mmio_read_u8(CO_PATH + k) as i64) != str_byte_at(s, k) { return false; } k = k + 1; }
   return true;
 }
+// ---- /sys/status in CBOR (Content-Format 60, RFC 8949 deterministic) ----
+static CO_KEY: [u8; 16];
+static CO_HOST: [u8; 64];
+fn co_kslice(s: Str) -> mut ref [u8] {
+  let n: i64 = str_len_bytes(s);
+  let k: i64 = 0;
+  while (k < n) && (k < 16) { let _ = mmio_write_u8(CO_KEY + k, str_byte_at(s, k) as u8); k = k + 1; }
+  return addr_slice(CO_KEY, k as u64);
+}
+// the map { "os": "DhruvaOS", "host": <hostname>, "temp_mc": <millidegrees C>,
+// "uptime_s": <seconds> } at `p` (keys in bytewise order of their
+// encodings: deterministic). "temp_mc" is left out before the first reading.
+fn co_status_cbor(p: i64) -> i64 {
+  let out: mut ref [u8] = addr_slice(CO_TX, 590 as u64);
+  let t: u32 = co_get(CO_TEMP);
+  let q: i64 = cbor_w_map(out, p, if t == (0 as u32) { 3 as u64 } else { 4 as u64 });
+  q = cbor_w_text(out, q, co_kslice("os"));
+  q = cbor_w_text(out, q, co_kslice("DhruvaOS"));
+  q = cbor_w_text(out, q, co_kslice("host"));
+  let hn: i64 = net_hostname_copy(addr_ref(CO_HOST), 0);
+  q = cbor_w_text(out, q, addr_slice(CO_HOST, (if hn < 0 { 0 } else { hn }) as u64));
+  if t != (0 as u32) {
+    q = cbor_w_text(out, q, co_kslice("temp_mc"));
+    q = cbor_w_int(out, q, (t as i64) - 1);
+  }
+  q = cbor_w_text(out, q, co_kslice("uptime_s"));
+  q = cbor_w_uint(out, q, (uptime_us64() / 1000000) as u64);
+  return q;
+}
+
 // writes the payload after the options at `o`; returns the end, or -code
 // (an error the caller turns into an empty response with that code)
 fn co_resource(o: i64, pn: i64, accept: i64) -> i64 {
   if co_path_is(pn, ".well-known/core") {
     if (accept >= 0) && (accept != 40) { return 0 - (0x86 as i64); }   // 4.06 Not Acceptable
     let p: i64 = co_put8(co_cf(o, 40 as u32), 0xFF as u32);
-    return co_put_str(p, "</sensors/temp>;rt=\"temperature-c\";if=\"sensor\";ct=0,</sys/uptime>;ct=0,</sys/info>;ct=0");
+    return co_put_str(p, "</sensors/temp>;rt=\"temperature-c\";if=\"sensor\";ct=0,</sys/uptime>;ct=0,</sys/info>;ct=0,</sys/status>;ct=60");
+  }
+  if co_path_is(pn, "sys/status") {                                      // CBOR (Content-Format 60)
+    if (accept >= 0) && (accept != 60) { return 0 - (0x86 as i64); }
+    let ps: i64 = co_put8(co_cf(o, 60 as u32), 0xFF as u32);
+    let pe: i64 = co_status_cbor(ps);
+    if pe < 0 { return 0 - (0xA0 as i64); }                               // 5.00: did not fit (cannot happen: < 100 bytes)
+    return pe;
   }
   if co_path_is(pn, "sensors/temp") || co_path_is(pn, "sys/uptime") || co_path_is(pn, "sys/info") {
     if (accept >= 0) && (accept != 0) { return 0 - (0x86 as i64); }

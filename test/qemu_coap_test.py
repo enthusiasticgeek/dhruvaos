@@ -6,7 +6,8 @@ crafted frames on a raw segment (as test/qemu_mdns_test.py), from a
 link-local address. A small client written here from RFC 7252 checks:
   - off by default; `coap on`
   - discovery: GET /.well-known/core -> 2.05, Content-Format 40, the links
-  - GET /sensors/temp (a number), /sys/uptime (grows), /sys/info
+  - GET /sensors/temp (a number), /sys/uptime (grows), /sys/info,
+    /sys/status (a deterministic CBOR map, Content-Format 60; Accept)
   - CON gets a piggybacked ACK (same message ID and token); NON a NON with
     the same token
   - a duplicate CON (same message ID) gets the identical response
@@ -100,6 +101,36 @@ def parse(m):
     return r
 
 
+def cbor_dec(b, i=0):
+    """A minimal RFC 8949 decoder (unsigned/negative ints, text, maps) that
+    also checks the deterministic rules: shortest heads, keys in bytewise
+    order of their encodings. Returns (value, next index)."""
+    ib = b[i]; mt, ai = ib >> 5, ib & 31; i += 1
+    if ai < 24:
+        v = ai
+    else:
+        n = {24: 1, 25: 2, 26: 4, 27: 8}[ai]
+        v = int.from_bytes(b[i:i + n], "big"); i += n
+        assert v >= {1: 24, 2: 256, 4: 65536, 8: 1 << 32}[n], "non-shortest head"
+    if mt == 0:
+        return v, i
+    if mt == 1:
+        return -1 - v, i
+    if mt == 3:
+        return b[i:i + v].decode(), i + v
+    if mt == 5:
+        d, last = {}, None
+        for _ in range(v):
+            k0 = i
+            k, i = cbor_dec(b, i)
+            enc = b[k0:i]
+            assert last is None or enc > last, "map keys out of order"
+            last = enc
+            d[k], i = cbor_dec(b, i)
+        return d, i
+    raise ValueError(f"major type {mt}")
+
+
 def cf(r):
     v = [val for n, val in r["opts"] if n == 12]
     return int.from_bytes(v[0], "big") if v else None
@@ -181,12 +212,24 @@ def main():
         r, m1, t1, raw = get(".well-known/core")
         check(r is not None and r["code"] == 0x45 and cf(r) == 40, f"discovery: 2.05, Content-Format 40 ({code_str(r['code']) if r else None})", raw)
         links = r["payload"].decode() if r else ""
-        check("</sensors/temp>" in links and 'rt="temperature-c"' in links and "</sys/uptime>" in links, f"the resource links: {links[:90]}")
+        check("</sensors/temp>" in links and 'rt="temperature-c"' in links and "</sys/uptime>" in links and "</sys/status>;ct=60" in links, f"the resource links: {links[:90]}")
         check(r is not None and r["type"] == 2 and r["mid"] == m1 and r["token"] == t1, "CON -> piggybacked ACK, same message ID and token")
 
         r, _, _, _ = get("sensors/temp")
         tv = r["payload"].decode() if r else ""
         check(r is not None and r["code"] == 0x45 and re.fullmatch(r"-?\d+\.\d{3}", tv) is not None and cf(r) == 0, f"/sensors/temp: a temperature ({tv} C)")
+        r, _, _, _ = get("sys/status")
+        try:
+            st, end = cbor_dec(r["payload"]) if r else (None, 0)
+            good = (r["code"] == 0x45 and cf(r) == 60 and end == len(r["payload"]) and list(st) == ["os", "host", "temp_mc", "uptime_s"]
+                    and st["os"] == "DhruvaOS" and isinstance(st["temp_mc"], int) and st["uptime_s"] > 0)
+        except Exception as e:
+            st, good = repr(e), False
+        check(good, f"/sys/status: a deterministic CBOR map, Content-Format 60 ({st})", r["payload"].hex() if r else None)
+        r, _, _, _ = get("sys/status", opts=[(17, bytes([0]))])
+        check(r is not None and r["code"] == 0x86, "Accept: text for the CBOR resource -> 4.06")
+        r, _, _, _ = get("sys/status", opts=[(17, bytes([60]))])
+        check(r is not None and r["code"] == 0x45 and cf(r) == 60, "Accept: application/cbor (60) -> 2.05")
         r1, _, _, _ = get("sys/uptime")
         time.sleep(2.2)
         r2, _, _, _ = get("sys/uptime")

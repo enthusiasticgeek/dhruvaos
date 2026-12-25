@@ -21,7 +21,7 @@ and the kernel build + QEMU suite. The kernel includes `src/core.vani`
 for the crypto/protocol packages whose `lib.vani` would bring
 colliding self-test names or extern declarations (aes, chacha20_poly1305,
 crypto_hash, csprng, curve25519, ieee80211, p256, slhdsa, ssh, tls13) and
-`src/lib.vani` for gpio, galois, netstack, http, mqtt. `core.vani` of ssh,
+`src/lib.vani` for gpio, galois, netstack, http, mqtt, json, blake2s, cbor. `core.vani` of ssh,
 tls13 and slhdsa leaves `buf_read_byte`/`buf_write_byte` undeclared; the
 kernel declares them.
 

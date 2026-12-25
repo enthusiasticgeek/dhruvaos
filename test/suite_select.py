@@ -73,7 +73,7 @@ RULES = [
     ("kernel/services/profile", SCHED), ("kernel/app/protodemo", ["qemu_protodemo_test"]),
     ("kernel/app/busdemo", ["qemu_busdemo_test"]), ("kernel/app/selftest", ["phase4_milestone", "qemu_bootdebug_test"]),
     # vendored kosh packages (vendor/README.md); unlisted ones select the full suite
-    ("vendor/ssh/", SSH), ("vendor/tls13/", TLS), ("vendor/mqtt/", TLS), ("vendor/netstack/", NET),
+    ("vendor/cbor/", ["qemu_coap_test"]), ("vendor/ssh/", SSH), ("vendor/tls13/", TLS), ("vendor/mqtt/", TLS), ("vendor/netstack/", NET),
     ("vendor/curve25519/", SSH + TLS), ("vendor/p256/", TLS + BT), ("vendor/pki/", TLS + UPDATE),
     ("vendor/slhdsa/", UPDATE + TLS), ("vendor/crypto_hash/", UPDATE + SSH + TLS),
     ("vendor/chacha20_poly1305/", SSH), ("vendor/aes/", ["qemu_media_crypto_test"] + SSH + TLS + BT),

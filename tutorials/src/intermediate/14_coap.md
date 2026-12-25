@@ -25,6 +25,7 @@ The setting is kept across reboots; `coap off` stops it and closes the port.
 | `/sensors/temp` | SoC temperature, degrees C (text) | `42.236` |
 | `/sys/uptime` | seconds since boot (text) | `126` |
 | `/sys/info` | name and OS (text) | `DhruvaOS on dhruvaos (Raspberry Pi 1 Model B)` |
+| `/sys/status` | all of it as one CBOR map (Content-Format 60) | `{"os": "DhruvaOS", "host": "dhruvaos", "temp_mc": 42236, "uptime_s": 133}` |
 
 Every resource is **read-only**. Plain CoAP has no authentication, so a
 writable resource (a GPIO pin, a setting) would be a remote control for
@@ -65,6 +66,37 @@ $ aiocoap-client "coap://[fe80::b52a:3cb0:1c57:15f0%wlx5cf370243a37]/sensors/tem
 ```
 
 With libcoap: `coap-client -m get coap://192.168.1.239/sensors/temp`.
+
+## Binary values: CBOR
+
+Text is fine for a person; a program that reads several values wants
+them typed and in one message. `/sys/status` is a CBOR map (RFC 8949,
+Content-Format 60, the format CoAP, COSE and SenML use). It is 49 bytes
+here, with integers as integers (`temp_mc` is millidegrees C) and no
+parsing of decimal text on the client side.
+
+```text
+$ aiocoap-client --pretty-print coap://192.168.1.239/sys/status
+# CBOR message shown in Diagnostic Notation
+{"os": "DhruvaOS", "host": "dhruvaos", "temp_mc": 42236, "uptime_s": 133}
+```
+
+The encoding is **deterministic** (RFC 8949 4.2.1): shortest integer
+heads, map keys in bytewise order of their encodings. The same values
+always give the same bytes, which matters once a message is signed or
+hashed (COSE, OSCORE, SUIT manifests). An independent decoder (Python's
+`cbor2`) reads the board's answer and re-encodes it canonically to the
+identical bytes:
+
+```text
+cbor2: 2.05 Content CBOR {'os': 'DhruvaOS', 'host': 'dhruvaos', 'temp_mc': 41160, 'uptime_s': 126}
+re-encoded canonically identical: True a4626f73684468727576614f5364686f7374686468727576616f736774656d705f6d6319a0c868757074696d655f73187e
+```
+
+In Python: `cbor2.loads(response.payload)`. In C, any CBOR library
+(tinycbor, QCBOR, libcbor); in vani, the same `cbor` kosh package the
+board uses (`cbor_init` / `cbor_next`). Asking for text with
+`Accept: 0` gets `4.06 Not Acceptable`.
 
 ## Discovery by multicast
 
@@ -119,8 +151,9 @@ request never waits for the firmware.
 
 ## Tests
 
-`test/qemu_coap_test.py` (28 checks) runs a client written from RFC 7252
-against the board in QEMU: discovery, every resource, CON/NON, the
+`test/qemu_coap_test.py` (31 checks) runs a client written from RFC 7252
+against the board in QEMU: discovery, every resource (the CBOR one decoded and its
+deterministic encoding checked), CON/NON, the
 duplicate cache, every error code, ping and malformed messages, IPv6 from
 a link-local address, multicast discovery (including no answer for a
 missing resource), `coap off`. When aiocoap is installed it also checks
