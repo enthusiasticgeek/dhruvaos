@@ -5117,8 +5117,8 @@ fn rtl_llt_write_self_test() -> i64 {
 // Linux's real `rtl8xxxu` driver (`regs.h`/`core.c`, fetched fresh
 // via `gh api`), independently re-verified line-for-line against the
 // same source before writing any of this -- not paraphrased from the
-// fork's own report. `RTL_AP_REG_HMBOX_0`'s mailbox index is hardcoded
-// to 0 rather than implementing Linux's own round-robin `next_mbox`
+// fork's own report. (2026-12-26: the mailboxes now rotate, see
+// rtl8188cu_h2c_join_bss_report.) It was hardcoded to 0 rather than Linux's own round-robin `next_mbox`
 // rotation across 4 mailboxes: AP mode only ever needs ONE H2C call
 // site (the JOIN_BSS_REPORT connect notification below), so a fixed
 // index is the correctly-scoped choice, not a missing feature --
@@ -5146,24 +5146,34 @@ const RTL_AP_REG_DWBCN1_CTRL: u32 = 0x0228;
 // so Linux's own `len > sizeof(u32)` extended-mailbox-register path
 // never triggers for it -- confirmed directly against gen1_h2c_cmd's
 // own real source, not assumed).
+// 2026-12-26: the four H2C mailboxes in turn, each checked by its own
+// HMTFR bit, as Linux rtl8xxxu_gen1_h2c_cmd does (next_mbox). Always using
+// mailbox 0 meant one command the firmware had not consumed (seen on the
+// real board after a deauthentication: "H2C mailbox busy" at the next
+// join, then unicast traffic failed until a reboot) blocked every later one.
+static RTL_H2C_NEXT: [u8; 4];
 fn rtl8188cu_h2c_join_bss_report(devaddr: u32, mps: u32, connect: u32) -> i64 {
+  let nb: u32 = mmio_read_u32(RTL_H2C_NEXT) & (3 as u32);
   let retry: i64 = 0;
   let mbox_ready: i64 = 0;
   while retry < 100 {
     let val8: u32 = rtl_reg_read8(devaddr, mps, RTL_AP_REG_HMTFR);
-    if (val8 & (1 as u32)) == (0 as u32) {
+    if (val8 & ((1 as u32) << nb)) == (0 as u32) {
       mbox_ready = 1;
       break;
     }
     retry = retry + 1;
   }
   if mbox_ready != 1 {
-    let _ = uart_puts("USB: RTL8188CU H2C mailbox busy, JOIN_BSS_REPORT not sent\n");
+    let _ = uart_puts("USB: RTL8188CU H2C mailbox ");
+    let _ = uart_put_i64(nb as i64);
+    let _ = uart_puts(" busy, JOIN_BSS_REPORT not sent\n");
     return 0 - 1;
   }
   let data_byte: u32 = if connect == (1 as u32) { 1 as u32 } else { 0 as u32 };
   let h2c_word: u32 = (2 as u32) | (data_byte << (8 as u32));
-  let _ = rtl_reg_write32(devaddr, mps, RTL_AP_REG_HMBOX_0, h2c_word);
+  let _ = rtl_reg_write32(devaddr, mps, RTL_AP_REG_HMBOX_0 + nb * (4 as u32), h2c_word);
+  let _ = mmio_write_u32(RTL_H2C_NEXT, (nb + (1 as u32)) & (3 as u32));
   return 0;
 }
 

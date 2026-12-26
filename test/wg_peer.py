@@ -145,6 +145,7 @@ class Peer:
         self.last_ts = b""
         self.session = None   # (my_index, peer_index, send_key, recv_key, endpoint)
         self.send_ctr = 0
+        self.mtu = 1420          # the tunnel MTU (padding stops here)
         self.recv_max = -1
         self.seen = set()
         self.inner = []       # decrypted inner packets
@@ -344,7 +345,9 @@ class Peer:
             self.send_ctr += 1
         if not sess:
             return
-        pad = (-len(pkt)) % 16
+        # pad to 16 but never past the MTU, as Linux/wireguard-go do
+        # (whitepaper 5.4.6); a full-size packet then is NOT a multiple of 16
+        pad = min((-len(pkt)) % 16, max(0, self.mtu - len(pkt)))
         msg = struct.pack("<BxxxIQ", 4, sess[1], ctr) + AEAD(sess[2], ctr, pkt + b"\0" * pad, b"")
         with self.lock:
             self.sent_data.append((msg, sess[4]))

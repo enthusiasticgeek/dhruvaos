@@ -148,6 +148,27 @@ def main():
             time.sleep(0.3)
         check(got is not None, "B pings the board through the tunnel: the echo reply comes back to B")
 
+        # 2026-12-26: a full-size packet (1409..1420 bytes: padded only up to
+        # the MTU, so not a multiple of 16, as Linux sends it) is received.
+        # Found on the real board: every such message was dropped as "unknown
+        # type or length", and SSH through the tunnel stalled.
+        r3 = len(B.inner)
+        big = b"\x00\x09\x00\x01" + b"F" * (1409 - 20 - 8)
+        echo3 = wg.ip4(socket.inet_aton("10.77.0.1"), socket.inet_aton("10.66.0.2"), 1,
+                       b"\x08\x00" + struct.pack("!H", wg.csum(b"\x08\x00\x00\x00" + big)) + big)
+        assert len(echo3) == 1409
+        B.send_inner(echo3)
+        got3 = None
+        end = time.time() + 15
+        while time.time() < end and got3 is None:
+            for pk in B.inner[r3:]:
+                if len(pk) >= 28 and pk[9] == 1 and pk[20] == 0 and pk[24:26] == b"\x00\x09":
+                    got3 = pk
+            time.sleep(0.3)
+        tl3 = struct.unpack("!H", got3[2:4])[0] if got3 else None
+        check(got3 is not None and tl3 == 1409 and len(got3) == 1420,
+              f"a 1409-byte packet (padded to the MTU, not to 16) is received and echoed: IP length {tl3}, plaintext {len(got3) if got3 else None} (padded only up to the MTU)")
+
         # 2026-12-26: a rekey keeps the old session receivable (WireGuard's
         # previous keypair). Found on the real board against Linux: packets
         # in flight on the replaced session were dropped as "for no peer".

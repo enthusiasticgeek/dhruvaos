@@ -174,7 +174,9 @@ fn wg_consume_response(msg: i64, s_priv: i64, s_pub: i64, psk: i64, keys: i64) -
 // A data message: `pkt` (len bytes) padded with zeros to 16, sealed with
 // `key` and the 64-bit counter, written to `out`. Returns its length.
 fn wg_seal_data(out: i64, receiver: u32, key: i64, ctr_lo: u32, ctr_hi: u32, pkt: i64, len: i64) -> i64 {
-  let padded: i64 = (len + 15) & (0 - 16);
+  // pad to 16, but never past the tunnel MTU (whitepaper 5.4.6)
+  let p16: i64 = (len + 15) & (0 - 16);
+  let padded: i64 = if (p16 > WG_MTU) && (len <= WG_MTU) { WG_MTU } else { p16 };
   let _ = mmio_write_u32(out, 4 as u32);
   let _ = mmio_write_u32(out + 4, receiver);
   let _ = mmio_write_u32(out + 8, ctr_lo);
@@ -383,6 +385,9 @@ const WGV_RW: i64 = 1096;           // 128
 static WG_R: [u8; 64];              // responder cookies: +0 secret (32), +32 made (s) + 1, +36 mode (0 auto, 1 on, 2 off), +40 initiations in second +44
 const WGG_NCK_TX: i64 = 96;         // cookie replies sent (we were under load)
 const WGG_NCK_RX: i64 = 100;        // cookie replies received (a peer under load)
+const WGG_LD_WHY: i64 = 104;        // the last "no peer" drop: why (1 length, 2 initiation refused, 3 cookie/4 response for no handshake, 5 type/length, 6 data for no session)
+const WGG_LD_A: i64 = 108;          //   and two numbers: UDP payload length, frame length (1, 5, 6) or the refusal code (2)
+const WGG_LD_B: i64 = 112;
 const WG_COOKIE_S: u32 = 120;
 const WG_LOAD_PER_S: u32 = 8;       // `wg cookie auto`: more initiations than this in one second = under load
 static WG_TX: [u8; 1600];           // the inner packet being sealed
@@ -706,6 +711,12 @@ fn wg_replay_at(c: i64, rwo: i64, rmaxo: i64, rvo: i64) -> bool {
 
 fn wg_drop() -> i64 { let _ = wgc_set(WGC_NDROP, wrapping_add(wgc(WGC_NDROP), 1 as u32)); return 0 - 1; }
 fn wg_drop_global() -> i64 { let _ = wgg_set(WGG_NDROP, wrapping_add(wgg(WGG_NDROP), 1 as u32)); return 0 - 1; }
+fn wg_drop_why(why: u32, a: i64, b: i64) -> i64 {
+  let _ = wgg_set(WGG_LD_WHY, why);
+  let _ = wgg_set(WGG_LD_A, a as u32);
+  let _ = wgg_set(WGG_LD_B, b as u32);
+  return wg_drop_global();
+}
 
 // roaming (WireGuard whitepaper 2.1): after a message from the peer
 // AUTHENTICATED, its source becomes the endpoint -- a peer that moved (new
@@ -978,16 +989,17 @@ fn wg_consume_initiation(f: mut ref i64, msg: i64) -> i64 {
 // dropped.
 fn wg_input(f: mut ref i64, n: i64) -> i64 {
   let ulen: i64 = (buf_read_u16_be(f, 38) as i64) - 8;
-  if (ulen < 4) || ((42 + ulen) > n) { return wg_drop_global(); }
+  if (ulen < 4) || ((42 + ulen) > n) { return wg_drop_why(1 as u32, ulen, n); }
   let p: i64 = ref_addr(f) + 42;
   let t: u32 = mmio_read_u8(p) as u32;
   if (t == (1 as u32)) && (ulen == 148) {
-    if wg_consume_initiation(f, p) < 0 { return wg_drop_global(); }
+    let ci: i64 = wg_consume_initiation(f, p);
+    if ci < 0 { return wg_drop_why(2 as u32, 0 - ci, n); }
     return 0 - 1;
   }
   if (t == (3 as u32)) && (ulen == 64) {                             // a cookie reply to our initiation
     let pc: i64 = wg_peer_by_pending(mmio_read_u32(p + 4));
-    if pc < 0 { return wg_drop_global(); }
+    if pc < 0 { return wg_drop_why(3 as u32, ulen, n); }
     let _ = wg_sel(pc);
     let _ = wg_cookie_key(wgw(WGW_K), wg_pk(WGK_PUB));
     let _ = wg_copy(wgw(WGW_DH), p + 32, 16);
@@ -999,7 +1011,7 @@ fn wg_input(f: mut ref i64, n: i64) -> i64 {
   }
   if (t == (2 as u32)) && (ulen == 92) {
     let pr: i64 = wg_peer_by_pending(mmio_read_u32(p + 8));
-    if pr < 0 { return wg_drop_global(); }
+    if pr < 0 { return wg_drop_why(4 as u32, ulen, n); }
     let _ = wg_sel(pr);
     let newidx: u32 = mmio_read_u32(wg_hs() + 128);
     let _ = wg_prev_save();                                             // the replaced session stays receivable
@@ -1016,7 +1028,12 @@ fn wg_input(f: mut ref i64, n: i64) -> i64 {
     let _ = wgc_set(WGC_WANT, 0 as u32);
     return 0 - 1;
   }
-  if (t != (4 as u32)) || (ulen < 32) || (((ulen - 16) % 16) != 0) { return wg_drop_global(); }
+  // 2026-12-26: no "multiple of 16" rule. WireGuard pads to 16 but never
+  // past the tunnel MTU (whitepaper 5.4.6: padded to min(roundup16, MTU)),
+  // so a full-size packet from Linux (MTU 1420) carries 1420 bytes of
+  // plaintext; this check dropped every one ("unknown type or length
+  // 1452"), which stalled SSH through the tunnel in key exchange.
+  if (t != (4 as u32)) || (ulen < 32) { return wg_drop_why(5 as u32, ulen, n); }
   let ridx2: u32 = mmio_read_u32(p + 4);
   let ctr_lo: u32 = mmio_read_u32(p + 8);
   let ctr_hi: u32 = mmio_read_u32(p + 12);
@@ -1040,7 +1057,7 @@ fn wg_input(f: mut ref i64, n: i64) -> i64 {
       if !wg_replay_ok(ctr) { return wg_drop(); }
     } else {
       let pv: i64 = wg_peer_by_slot(ridx2, WGV_OK, WGV_LIDX);
-      if pv < 0 { return wg_drop_global(); }
+      if pv < 0 { return wg_drop_why(6 as u32, ulen, n); }
       let _ = wg_sel(pv);
       if wrapping_sub(wg_now_s(), wgc(WGV_T)) >= WG_REJECT_S { let _ = wgc_set(WGV_OK, 0 as u32); return wg_drop(); }
       if wg_open(wgb() + WGV_RECV, ctr_lo, ctr_hi, p + 16, clen, wgw(WGW_EMPTY), 0) != 0 { return wg_drop(); }
@@ -1314,7 +1331,15 @@ fn wg_status() -> i64 {
     }
     i = i + 1;
   }
-  if wgg(WGG_NDROP) != (0 as u32) { let _ = uart_puts("\n  messages for no peer, dropped "); let _ = uart_put_i64(wgg(WGG_NDROP) as i64); }
+  if wgg(WGG_NDROP) != (0 as u32) {
+    let _ = uart_puts("\n  messages for no peer, dropped "); let _ = uart_put_i64(wgg(WGG_NDROP) as i64);
+    let why: u32 = wgg(WGG_LD_WHY);
+    let _ = uart_puts(" (last: ");
+    let _ = uart_puts(if why == (1 as u32) { "shorter than its UDP length" } else { if why == (2 as u32) { "initiation refused, code" } else { if why == (3 as u32) { "cookie reply for no handshake" } else { if why == (4 as u32) { "response for no handshake" } else { if why == (5 as u32) { "unknown type or length" } else { "data for no session" } } } } });
+    let _ = uart_puts(" "); let _ = uart_put_i64(wgg(WGG_LD_A) as i64);
+    let _ = uart_puts("/"); let _ = uart_put_i64(wgg(WGG_LD_B) as i64);
+    let _ = uart_puts(")");
+  }
   if (wgg(WGG_NCK_TX) != (0 as u32)) || (wgg(WGG_NCK_RX) != (0 as u32)) {
     let _ = uart_puts("\n  cookie replies: sent "); let _ = uart_put_i64(wgg(WGG_NCK_TX) as i64);
     let _ = uart_puts(" (under load), received "); let _ = uart_put_i64(wgg(WGG_NCK_RX) as i64);

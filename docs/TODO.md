@@ -22,6 +22,18 @@ not calendar time.
   the board answers at once), or `sudo ./test/capture_ra_eno1.sh`.
 - [ ] Phone on the board's access point: IPv6 address from the board's
   ULA prefix, SSH to `<prefix>:1::1`.
+- [ ] WiFi wedge after a deauthentication (real board 2026-12-26 04:43 ET):
+  during heavy traffic the router sent DEAUTH reason 7 (class-3 frame from a
+  station it did not consider associated), the re-join got reason 15 (4-way
+  timeout: the router never saw message 4), and on the third join the RTL
+  firmware's H2C mailbox 0 was busy ("JOIN_BSS_REPORT not sent"). Afterwards
+  the board received (hw_decrypts grew, then mic_fail 15) but the PC could
+  not ARP it and `ping` reported "send failed"; a reboot fixed it. Done: the
+  H2C mailboxes rotate like Linux rtl8xxxu (one stuck command no longer
+  blocks the next). Open: why the router dropped the association (reason 7),
+  and a detector for "link up, unicast dead" (no unicast RX from the router
+  for N s while beacons arrive) that re-joins with a dongle reset instead
+  of waiting for a reboot.
 - [x] "ARP from an SSH session" (2026-12-25/26): NOT a board bug. A capture
   on the PC (`tcpdump -ni wlx5cf370243a37 arp and host 192.168.1.239`, by
   the user) showed none of the board's broadcast ARP requests arriving at the

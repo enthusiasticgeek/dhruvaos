@@ -209,6 +209,15 @@ endpoint), and the tunnel back after a reboot, preshared key included.
   before that, a server that saw a later timestamp ignores the handshake
   until the clock is set (a few seconds after the network comes up).
 - Tested against an independent implementation in QEMU (handshakes in
-  both roles, cookies both ways, the data path), and on the real board
-  against Linux's WireGuard (wireguard-go): handshakes and ping through
-  the tunnel.
+  both roles, cookies both ways, the data path, full-size packets, a rekey
+  with packets still in flight). On the real board against Linux's
+  WireGuard (wireguard-go, interface MTU 1420):
+  - handshakes in both directions and ping both ways;
+  - 200 KB over TCP into `tcpsink` with its SHA-256 matching (45 KB/s);
+  - SSH from the PC to `root@10.99.0.2` through the tunnel (post-quantum
+    key exchange, login).
+
+  Two bugs were found that way and fixed. WireGuard pads packets to 16
+  bytes, but never past the MTU, so a full-size packet is not a multiple of
+  16, and the board refused every one. And the board kept a single session
+  per peer, where WireGuard keeps three.
