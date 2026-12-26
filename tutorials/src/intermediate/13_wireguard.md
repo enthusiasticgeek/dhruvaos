@@ -76,6 +76,25 @@ server$ ssh root@10.66.0.2
 and the board reaches the server as `10.66.0.1` (`ping 10.66.0.1`,
 `syslog 10.66.0.1`, an MQTT broker on the server, ...).
 
+## A preshared key (optional)
+
+WireGuard can mix a 32-byte secret shared by both ends into every
+handshake, on top of the key pairs. Use it if you want a second, symmetric
+layer, for instance against a future quantum computer breaking
+Curve25519. Make one on the server and give the same key to both ends:
+
+```text
+server$ wg genpsk
+server$ # and in wg0.conf, under [Peer]:  PresharedKey = <that key>
+$ wg psk <that key>
+wg: preshared key set
+```
+
+Like the private key, it is stored encrypted with the device key and
+never shown; `wg` only says `preshared key`. `wg psk off` removes it. If
+only one end has it, no handshake completes (the QEMU test checks both
+cases).
+
 ## How it works on the board
 
 The tunnel sits in the network stack like the IPv6 translator does:
@@ -91,6 +110,10 @@ The tunnel sits in the network stack like the IPv6 translator does:
   normal inbound firewall decides like for any other packet.
 - **Timers:** a new handshake every 2 minutes, retried every 5 s; keys
   older than 3 minutes are never used; the keepalive.
+- **Roaming:** when an authenticated message comes from a new address or
+  port (the server moved, or a NAT remapped it), the board sends there
+  from then on, and `wg` shows `roamed N time(s), now at ...`. A forged
+  message changes nothing, because it never authenticates.
 
 `wg selftest` checks the handshake and data steps against fixed vectors
 made by an independent implementation (Python, with its key derivation
@@ -101,18 +124,20 @@ $ wg selftest
 wg selftest: all passed (WireGuard handshake and data vectors from an independent implementation)
 ```
 
-The QEMU test (`test/qemu_wg_test.py`) runs the board against that
-independent peer: handshake, ping both ways, an unchanged service (syslog)
-through the tunnel, keepalives, a replayed, a forged and an
-outside-the-range packet each dropped and counted, the tunnel back after
-a reboot.
+The QEMU test (`test/qemu_wg_test.py`, 29 checks) runs the board against
+that independent peer: handshake, ping through the tunnel, an unchanged
+service (syslog) through the tunnel, keepalives, a replayed, a forged and
+an outside-the-range packet each dropped and counted, the preshared key
+(a mismatch fails, a match works), roaming (the peer moves to a new
+port, and a forged packet from a third port does not move the
+endpoint), and the tunnel back after a reboot, preshared key included.
 
 ## Limits
 
 - One peer, IPv4 inside the tunnel (the server may be reached over IPv4
   or IPv6).
-- No preshared key, no cookie replies (a server under load that answers
-  with a cookie is not followed yet), no roaming of the server's address.
+- No cookie replies: a server under load that answers with a cookie is
+  not followed yet.
 - MTU 1420: TCP's maximum segment is clamped to 1380 in both directions.
 - The handshake carries a timestamp the server must see grow. The board
   has no battery clock: after a reboot it uses NTP time once it has it;

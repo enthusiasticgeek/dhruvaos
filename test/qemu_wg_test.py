@@ -166,7 +166,51 @@ def main():
         out = g.cmd("ping 10.66.0.1", "reply from", 60)
         check("reply from 10.66.0.1" in out, "the tunnel still works afterwards", out)
 
-        # kept across a reboot
+        # 2026-12-25: the optional preshared key (Noise IKpsk2)
+        def handshakes():
+            o = g.cmd("wg", "dropped", 10)
+            mm = re.search(r"handshakes (\d+)", o)
+            return int(mm.group(1)) if mm else -1
+        psk = os.urandom(32)
+        psk_b64 = base64.b64encode(psk).decode()
+        hs0 = handshakes()
+        out = g.cmd(f"wg psk {psk_b64}", "wg:", 30)
+        check("preshared key set" in out and ", preshared key" in out, "`wg psk`: stored (encrypted), shown in `wg`", out)
+        time.sleep(14)                                   # the peer still has none: no handshake can complete
+        check(handshakes() == hs0, f"a preshared key the peer does not share: no handshake completes ({hs0} -> {handshakes()})")
+        peer.psk = psk
+        end = time.time() + 30
+        while time.time() < end and handshakes() == hs0:
+            time.sleep(1)
+        check(handshakes() > hs0, f"the same preshared key on both sides: the handshake completes ({hs0} -> {handshakes()})")
+        out = g.cmd("ping 10.66.0.1", "reply from", 60)
+        check("reply from 10.66.0.1" in out, "ping through the tunnel with the preshared key", out)
+
+        # 2026-12-25: roaming -- the server continues from another port; once an
+        # authenticated packet arrives from there the board answers there
+        if data:                                         # a forged message from yet another port must not move the endpoint
+            fs = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            fs.bind(("127.0.0.1", PORT + 2))
+            forged2 = bytearray(data[-1]); forged2[-1] ^= 1
+            fs.sendto(bytes(forged2), sent[0][1])
+            fs.close()
+            time.sleep(2)
+            out = g.cmd("wg", "dropped", 10)
+            check("roamed" not in out, "a forged message from another port does not move the endpoint", out)
+        peer.move(PORT + 1)
+        echo = wg.ip4(socket.inet_aton("10.66.0.1"), socket.inet_aton("10.66.0.2"), 1,
+                      b"\x08\x00" + struct.pack("!H", wg.csum(b"\x08\x00\x00\x00\x12\x34\x00\x01roam")) + b"\x12\x34\x00\x01roam")
+        peer.send_inner(echo)                            # one authenticated packet from the new port
+        k1 = peer.keepalives
+        end = time.time() + 15
+        while time.time() < end and peer.keepalives == k1:
+            time.sleep(0.5)
+        check(peer.keepalives > k1, f"roaming: after one authenticated packet from a new port, the board's keepalives arrive there ({peer.keepalives - k1})")
+        out = g.cmd("wg", "dropped", 10)
+        check(re.search(r"roamed 1 time\(s\), now at 10\.0\.2\.2:%d" % (PORT + 1), out) is not None, "`wg` reports the roam and the new endpoint", out)
+        peer.move(PORT)                                  # back where the stored configuration points, for the reboot below
+
+        # kept across a reboot (the preshared key too: the tunnel only comes back with it)
         g.cmd("shutdown", "SAFE TO POWER OFF", 60)
         g.q.kill()
         g.q.wait()

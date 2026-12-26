@@ -119,11 +119,23 @@ class Peer:
     def close(self):
         self.run = False
 
+    def move(self, port, host="127.0.0.1", family=socket.AF_INET):
+        """Roaming (2026-12-25): continue from a new UDP port; the board must
+        follow once an authenticated message arrives from it."""
+        ns = socket.socket(family, socket.SOCK_DGRAM)
+        ns.bind((host, port))
+        ns.settimeout(0.5)
+        old, self.sock = self.sock, ns
+        old.close()
+
     def _loop(self):
         while self.run:
+            sock = self.sock
             try:
-                d, addr = self.sock.recvfrom(4096)
+                d, addr = sock.recvfrom(4096)
             except socket.timeout:
+                continue
+            except OSError:          # the socket was replaced (move)
                 continue
             try:
                 self._handle(d, addr)

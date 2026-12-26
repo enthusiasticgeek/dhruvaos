@@ -315,6 +315,7 @@ const WGC_WANT: i64 = 108;     // 1 = traffic waiting for a handshake
 const WGC_CFG: i64 = 112;      // 1 = configuration loaded
 const WGC_NINIT: i64 = 116;    // initiations sent
 const WGC_WANT_UP: i64 = 120;  // the stored setting says up (applied once the key loads)
+const WGC_NROAM: i64 = 124;    // 2026-12-25: the peer's address changed (roaming), times
 const WGC_ETXT: i64 = 128;     // endpoint text (64)
 static WG_K: [u8; 256];        // +0 s_priv, +32 s_pub, +64 peer_pub, +96 psk, +128 send key, +160 recv key, +192 peer idx (from the response)
 static WG_RW: [u8; 128];       // replay window: 1024 bits
@@ -563,6 +564,21 @@ fn wg_replay_ok(c: i64) -> bool {
 
 fn wg_drop() -> i64 { let _ = wgc_set(WGC_NDROP, wrapping_add(wgc(WGC_NDROP), 1 as u32)); return 0 - 1; }
 
+// 2026-12-25: roaming (WireGuard whitepaper 2.1): after a message from the
+// peer AUTHENTICATED, its source becomes the endpoint -- a server that
+// moved (new address, a NAT that remapped its port) is followed. Only
+// authenticated messages count, so a forged source changes nothing.
+fn wg_roam(f: mut ref i64) -> i64 {
+  let sip: u32 = buf_read_u32_be(f, 26);
+  let sport: u32 = buf_read_u16_be(f, 34);
+  if (sip == wgc(WGC_EIP)) && (sport == wgc(WGC_EPORT)) { return 0; }
+  if (sip == (0 as u32)) || (sport == (0 as u32)) { return 0; }
+  let _ = wgc_set(WGC_EIP, sip);
+  let _ = wgc_set(WGC_EPORT, sport);
+  let _ = wgc_set(WGC_NROAM, wrapping_add(wgc(WGC_NROAM), 1 as u32));
+  return 1;
+}
+
 // net/core.vani receive path: a UDP frame from the endpoint to our port.
 // Returns the length of the inner frame now in f (an IPv4 frame for the
 // board), or -1 when it was consumed (handshake response, keepalive) or
@@ -574,6 +590,7 @@ fn wg_input(f: mut ref i64, n: i64) -> i64 {
   let t: u32 = mmio_read_u8(p) as u32;
   if (t == (2 as u32)) && (ulen == 92) {
     if wg_consume_response(p, wg_k(0), wg_k(32), wg_k(96), wg_k(128)) != 0 { return wg_drop(); }
+    let _ = wg_roam(f);
     let _ = wgc_set(WGC_PIDX, mmio_read_u32(wg_k(192)));
     let _ = wgc_set(WGC_SCTR, 0 as u32);
     let _ = wgc_set(WGC_SCTR + 4, 0 as u32);
@@ -594,6 +611,7 @@ fn wg_input(f: mut ref i64, n: i64) -> i64 {
   let clen: i64 = ulen - 32;
   if wg_open(wg_k(160), ctr_lo, ctr_hi, p + 16, clen, wgw(WGW_EMPTY), 0) != 0 { return wg_drop(); }
   if !wg_replay_ok(((ctr_hi as i64) << 32) | (ctr_lo as i64)) { return wg_drop(); }
+  let _ = wg_roam(f);
   let _ = wgc_set(WGC_RX_T, wg_now_s());
   let _ = wgc_set(WGC_NRX, wrapping_add(wgc(WGC_NRX), 1 as u32));
   if clen == 0 { return 0 - 1; }   // keepalive
@@ -620,8 +638,8 @@ fn wg_input(f: mut ref i64, n: i64) -> i64 {
 // Kept in the critical config store: "wg_key" (our private key, ENCRYPTED --
 // refused without a device key, like every secret), "wg_peer" ("<public key
 // base64> <endpoint> <allowed net>/<prefix> [keepalive s]"), "wg_addr"
-// ("<tunnel ip>/<prefix>"), "wg_up". No preshared key yet (zero PSK, as
-// WireGuard without one).
+// ("<tunnel ip>/<prefix>"), "wg_up", "wg_psk" (2026-12-25: the optional
+// preshared key, ENCRYPTED; all zero = none, as WireGuard without one).
 
 static WG_LINE: [u8; 208];
 
@@ -684,6 +702,20 @@ fn wg_apply_peer(n: i64) -> bool {
 // The private key is encrypted with the device key; if that is not there
 // yet (QEMU's stand-in is provisioned after boot) the key is tried again on
 // each call until it loads, and a tunnel that was up comes up then.
+// 2026-12-25: the optional preshared key ("wg_psk", ENCRYPTED like the
+// private key) into the handshake's PSK slot; all zero = none
+fn wg_load_psk(b: mut ref i64) -> i64 {
+  if critical_config_read("wg_psk", b) == 32 { let _ = wg_copy(wg_k(96), ref_addr(b), 32); }
+  let z: i64 = 0;
+  while z < 32 { let _ = buf_write_byte(b, z as u32, 0 as u32); z = z + 1; }
+  return 0;
+}
+fn wg_have_psk() -> bool {
+  let k: i64 = 0;
+  let any: u32 = 0 as u32;
+  while k < 32 { any = any | (mmio_read_u8(wg_k(96) + k) as u32); k = k + 1; }
+  return any != (0 as u32);
+}
 fn wg_init() -> i64 {
   if dharafs_recovery_active_get() != (0 as u32) { return 0; }
   let b: mut ref i64 = addr_ref(WG_LINE);
@@ -693,6 +725,7 @@ fn wg_init() -> i64 {
       let _ = wg_pubkey(wg_k(32), wg_k(0));
       let z: i64 = 0;
       while z < 32 { let _ = buf_write_byte(b, z as u32, 0 as u32); z = z + 1; }
+      let _ = wg_load_psk(b);        // encrypted with the same device key
       if wg_ready() { let _ = wgc_set(WGC_UP, 1 as u32); let _ = fw_udp_open(wgc(WGC_LPORT)); }
     }
     return 0;
@@ -703,6 +736,7 @@ fn wg_init() -> i64 {
   if critical_config_read("wg_key", b) == 32 {
     let _ = wg_copy(wg_k(0), ref_addr(b), 32);
     let _ = wg_pubkey(wg_k(32), wg_k(0));
+    let _ = wg_load_psk(b);
   }
   let n: i64 = critical_config_read("wg_peer", b);
   if (n > 0) && (n < 200) { let _ = wg_apply_peer(n); }
@@ -739,6 +773,11 @@ fn wg_status() -> i64 {
     while k < (wgc(WGC_ELEN) as i64) { let _ = uart_putc(mmio_read_u8(WG_C + WGC_ETXT + k) as i64); k = k + 1; }
     let _ = uart_puts(", allowed "); let _ = uart_put_ip(wgc(WGC_ANET)); let _ = uart_puts("/"); let _ = uart_put_i64(wgc(WGC_APFX) as i64);
     if wgc(WGC_KA) != (0 as u32) { let _ = uart_puts(", keepalive every "); let _ = uart_put_i64(wgc(WGC_KA) as i64); let _ = uart_puts(" s"); }
+    if wg_have_psk() { let _ = uart_puts(", preshared key"); }
+    if wgc(WGC_NROAM) != (0 as u32) {
+      let _ = uart_puts("\n    roamed "); let _ = uart_put_i64(wgc(WGC_NROAM) as i64);
+      let _ = uart_puts(" time(s), now at "); let _ = uart_put_ip(wgc(WGC_EIP)); let _ = uart_puts(":"); let _ = uart_put_i64(wgc(WGC_EPORT) as i64);
+    }
     let _ = uart_puts("\n    ");
     if wgc(WGC_EST) == (1 as u32) { let _ = uart_puts("handshake "); let _ = uart_put_i64(wrapping_sub(wg_now_s(), wgc(WGC_EST_T)) as i64); let _ = uart_puts(" s ago"); }
     else { let _ = uart_puts("no session yet"); }
@@ -780,6 +819,26 @@ fn wg_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
     let _ = wg_put_b64(wg_k(32), 32);
     return uart_puts("\n");
   }
+  // 2026-12-25: `wg psk <base64>` (wg genpsk on a PC) / `wg psk off`
+  if shell_word_matches(line_buf, a, ae, "psk") == 1 {
+    let ps: i64 = ae + 1;
+    let pe: i64 = shell_find_space(line_buf, ps, line_len);
+    let off: bool = shell_word_matches(line_buf, ps, pe, "off") == 1;
+    if (!off) && (((pe - ps) != 44) || (ssh_b64_decode(line_buf, ps, pe - ps, b, 32) != 32)) {
+      return uart_puts("usage: wg psk <preshared key, base64 (`wg genpsk`)> | wg psk off\n");
+    }
+    if off { let z0: i64 = 0; while z0 < 32 { let _ = buf_write_byte(b, z0 as u32, 0 as u32); z0 = z0 + 1; } }
+    if critical_config_write("wg_psk", b, 32, 1 as u32) != 0 {
+      let z1: i64 = 0; while z1 < 32 { let _ = buf_write_byte(b, z1 as u32, 0 as u32); z1 = z1 + 1; }
+      return uart_puts("wg psk: could not store it (a device key is needed for secrets: `devkey`)\n");
+    }
+    let _ = wg_copy(wg_k(96), ref_addr(b), 32);
+    let z2: i64 = 0; while z2 < 32 { let _ = buf_write_byte(b, z2 as u32, 0 as u32); z2 = z2 + 1; }
+    let _ = wgc_set(WGC_EST, 0 as u32);
+    let _ = wgc_set(WGC_INIT_T, wrapping_sub(wg_now_ms(), WG_RETRY_MS));   // a new handshake with the new key
+    let _ = uart_puts(if off { "wg: preshared key removed\n" } else { "wg: preshared key set\n" });
+    return wg_status();
+  }
   if (shell_word_matches(line_buf, a, ae, "address") == 1) || (shell_word_matches(line_buf, a, ae, "peer") == 1) {
     let is_peer: bool = shell_word_matches(line_buf, a, ae, "peer") == 1;
     let s: i64 = ae + 1;
@@ -814,5 +873,5 @@ fn wg_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
     if up { let _ = fw_udp_open(wgc(WGC_LPORT)); let _ = net_mc_wake(); } else { let _ = fw_udp_close(wgc(WGC_LPORT)); }
     return wg_status();
   }
-  return uart_puts("usage: wg [genkey | pubkey | address <ip>/<prefix> | peer <public key> <endpoint> <net>/<prefix> [keepalive] | up | down | selftest]\n");
+  return uart_puts("usage: wg [genkey | pubkey | address <ip>/<prefix> | peer <public key> <endpoint> <net>/<prefix> [keepalive] | psk <base64> | psk off | up | down | selftest]\n");
 }
