@@ -757,6 +757,7 @@ fn dwc2_port_power_on() -> i64 {
 // the user asked for, used only when a single wedged port has already
 // exhausted its own lighter-weight, narrower recovery attempts.
 fn dwc2_root_vbus_power_cycle() -> i64 {
+  let _ = usb_erxq_forget();                 // 2026-12-25: the devices re-enumerate (toggles back to DATA0)
   let hprt0: i64 = dwc2_hprt0_addr();
   let w1c_mask: u32 = dwc2_hprt0_w1c_group_mask();
   let not_w1c_mask: u32 = w1c_mask ^ (0xFFFFFFFF as u32);
@@ -1450,7 +1451,15 @@ fn dwc2_boot_split(name: Str, t0: u32) -> i64 {
   let _ = uart_put_i64(wrapping_sub(mmio_read_u32(TIMER_CLO), t0) as i64);
   return uart_puts(" us\n");
 }
+// 2026-12-25: a (re-)init forgets every channel; the wired ring stays down
+// until the controller is set up again (usbnet re-arms it after that)
 fn dwc2_init() -> i64 {
+  let _ = usb_erxq_forget();
+  let r: i64 = dwc2_init_body();
+  let _ = mmio_write_u32(RQ_HOLD, 0 as u32);
+  return r;
+}
+fn dwc2_init_body() -> i64 {
   let id: u32 = dwc2_read_gsnpsid();
   let dt0: u32 = mmio_read_u32(TIMER_CLO);
   let _ = uart_puts("USB: GSNPSID=");
@@ -4827,6 +4836,7 @@ fn usb_quiesce_for_reset() -> i64 {
   }
   let _ = usb_bt_stream_stop();
   let _ = usb_hq_enable(0 as u32);
+  let _ = usb_erxq_stop();                    // 2026-12-25: the wired NIC's pending bulk-IN (channel 4)
   let _ = delay_us_wallclock(2000 as u32);   // the last frame on the wire
   return uart_puts("USB: quiet for the reset\n");
 }
@@ -6571,7 +6581,7 @@ fn usb_hotplug_clear_device_at_addr(addr: u32) -> i64 {
     // re-enumeration below reset the port and re-uploaded the firmware to
     // the device at the same address -- the WiFi twin of the Bluetooth
     // toggle race. Stop it first; a re-attached chip starts at DATA0.
-    if (usb_rxq_on_get() == (1 as u32)) && (rt_r(V_RXQ_DEV) == addr) {
+    if (usb_rxq_on_get() == (1 as u32)) && (rq_r(0, RQF_DEV) == addr) {
       let _ = usb_rxq_stop();
     }
     let _ = usb_wifi_set_in_toggle(0 as u32);
@@ -7222,99 +7232,134 @@ fn usb_downstream_addr() -> u32 { return dwc2_downstream_addr(); }
 // 2 KB) inside the USB interrupt. With the ring full, the transfer lands
 // in the overflow slot past the ring and is dropped (counted), as before.
 // ---------------------------------------------------------------------
-const RXQ_HC: i64 = 0x20980520;     // DWC2 0x500 + channel 1 * 0x20
-
+// 2026-12-25: two such queues -- instance 0 the WiFi dongle (channel 1,
+// HAINT bit 1), instance 1 the wired USB NIC (CDC-ECM / LAN9512, channel
+// 4, HAINT bit 4; 2 is the HID/Bluetooth poller, 3 Bluetooth bulk OUT) -- so the wired port is event-driven too (task_erx,
+// core/sched.vani) instead of waiting for whoever polls next. Each
+// instance's state is a block of RQ: scalars at 4-byte fields, then the
+// 8 statistics, then the 64 slot lengths. The foreground-wake task (the
+// one task blocked in netep_wait_ms / tlsd) is shared: either ring wakes it.
 const RXQ_SLOTS: u32 = 64;
 
 const RXQ_MAX: u32 = 2048;
 
-fn rxq_stat_inc(i: i64) -> i64 {
-  let o: i64 = A_RXQ_STAT + i * 4;
-  return rt_w(o, wrapping_add(rt_r(o), 1 as u32));
+const RQ_E: i64 = 352;                // bytes per instance
+static RQ: [u8; 704];
+const RQF_SLOT: i64 = 0;              // ring storage address (DMA pool)
+const RQF_HEAD: i64 = 4;
+const RQF_TAIL: i64 = 8;
+const RQF_ON: i64 = 12;
+const RQF_DEV: i64 = 16;
+const RQF_EP: i64 = 20;
+const RQF_MPS: i64 = 24;
+const RQF_PID: i64 = 28;
+const RQF_WANT: i64 = 32;
+const RQF_WAKE: i64 = 36;            // the task to wake, + 1 (0 = none)
+const RQF_ARMED: i64 = 40;            // 1 = the pending transfer targets ring slot head
+const RQF_STAT: i64 = 48;             // 8 x u32
+const RQF_LEN: i64 = 80;              // 64 x u32
+static RQ_FG: [u8; 4];                // the foreground task to wake, + 1 (0 = none); shared
+
+#[inline]
+fn rq_r(i: i64, f: i64) -> u32 { return mmio_read_u32(RQ + i * RQ_E + f); }
+#[inline]
+fn rq_w(i: i64, f: i64, v: u32) -> i64 { return mmio_write_u32(RQ + i * RQ_E + f, v); }
+// the instance's host channel registers: channel 1 (WiFi) or 4 (wired)
+#[inline]
+fn rq_hc(i: i64) -> i64 { return if i == 0 { 0x20980520 } else { 0x20980580 }; }
+#[inline]
+fn rq_haint_bit(i: i64) -> u32 { return if i == 0 { 2 as u32 } else { 16 as u32 }; }
+
+fn rxq_stat_inc_i(i: i64, k: i64) -> i64 {
+  let o: i64 = RQF_STAT + k * 4;
+  return rq_w(i, o, wrapping_add(rq_r(i, o), 1 as u32));
 }
 
-const V_RXQ_ARMED_SLOT: i64 = 0x124;   // 1 = the pending transfer targets ring slot head
-
-fn rxq_arm() -> i64 {
-  let mps: u32 = rt_r(V_RXQ_MPS);
-  let head: u32 = rt_r(V_RXQ_HEAD);
-  let to_slot: u32 = if wrapping_sub(head, rt_r(V_RXQ_TAIL)) < RXQ_SLOTS { 1 as u32 } else { 0 as u32 };
-  let dma: u32 = if to_slot == (1 as u32) { rt_r(V_RXQ_SLOT) + (head % RXQ_SLOTS) * RXQ_MAX } else { rt_r(V_RXQ_SLOT) + RXQ_SLOTS * RXQ_MAX };   // overflow slot
-  let _ = rt_w(V_RXQ_ARMED_SLOT, to_slot);
+fn rq_arm(i: i64) -> i64 {
+  let bq: i64 = RQ + i * RQ_E;
+  let hc: i64 = rq_hc(i);
+  let mps: u32 = mmio_read_u32(bq + RQF_MPS);
+  let head: u32 = mmio_read_u32(bq + RQF_HEAD);
+  let to_slot: u32 = if wrapping_sub(head, mmio_read_u32(bq + RQF_TAIL)) < RXQ_SLOTS { 1 as u32 } else { 0 as u32 };
+  let dma: u32 = if to_slot == (1 as u32) { mmio_read_u32(bq + RQF_SLOT) + (head % RXQ_SLOTS) * RXQ_MAX } else { mmio_read_u32(bq + RQF_SLOT) + RXQ_SLOTS * RXQ_MAX };   // overflow slot
+  let _ = mmio_write_u32(bq + RQF_ARMED, to_slot);
   let pk: u32 = RXQ_MAX / (if mps != (0 as u32) { mps } else { 512 as u32 });
-  let _ = mmio_write_u32(RXQ_HC + 0x08, 0xFFFFFFFF as u32);                    // clear HCINT
-  let _ = mmio_write_u32(RXQ_HC + 0x04, 0 as u32);                              // no split
-  let _ = mmio_write_u32(RXQ_HC + 0x10, (rt_r(V_RXQ_PID) << (29 as u32)) | (pk << (19 as u32)) | RXQ_MAX);
-  let _ = mmio_write_u32(RXQ_HC + 0x14, dma | (0x40000000 as u32));
+  let _ = mmio_write_u32(hc + 0x08, 0xFFFFFFFF as u32);                       // clear HCINT
+  let _ = mmio_write_u32(hc + 0x04, 0 as u32);                                 // no split
+  let _ = mmio_write_u32(hc + 0x10, (mmio_read_u32(bq + RQF_PID) << (29 as u32)) | (pk << (19 as u32)) | RXQ_MAX);
+  let _ = mmio_write_u32(hc + 0x14, dma | (0x40000000 as u32));
   let _ = mem_barrier_dmb();
-  let _ = mmio_write_u32(RXQ_HC, (0x80000000 as u32) | (rt_r(V_RXQ_DEV) << (22 as u32)) | ((1 as u32) << (20 as u32)) | ((2 as u32) << (18 as u32)) | ((1 as u32) << (15 as u32)) | (rt_r(V_RXQ_EP) << (11 as u32)) | mps);
-  return rxq_stat_inc(3);
+  let _ = mmio_write_u32(hc, (0x80000000 as u32) | (mmio_read_u32(bq + RQF_DEV) << (22 as u32)) | ((1 as u32) << (20 as u32)) | ((2 as u32) << (18 as u32)) | ((1 as u32) << (15 as u32)) | (mmio_read_u32(bq + RQF_EP) << (11 as u32)) | mps);
+  return rxq_stat_inc_i(i, 3);
 }
 
 // Completed transfer -> ring, re-arm. Returns 1 if something completed.
-fn usb_rxq_service() -> i64 {
-  if rt_r(V_RXQ_ON) == (0 as u32) { return 0; }
-  let hi: u32 = mmio_read_u32(RXQ_HC + 0x08);
+fn rq_service(i: i64) -> i64 {
+  let bq: i64 = RQ + i * RQ_E;
+  if mmio_read_u32(bq + RQF_ON) == (0 as u32) { return 0; }
+  let hc: i64 = rq_hc(i);
+  let hi: u32 = mmio_read_u32(hc + 0x08);
   if (hi & (2 as u32)) == (0 as u32) { return 0; }                         // still pending
-  let tsz: u32 = mmio_read_u32(RXQ_HC + 0x10);
+  let tsz: u32 = mmio_read_u32(hc + 0x10);
   if (hi & (1 as u32)) != (0 as u32) {                                     // XFERCOMPL
     let got: u32 = RXQ_MAX - (tsz & (0x7FFFF as u32));
     let npid: u32 = (tsz >> (29 as u32)) & (3 as u32);
-    if (npid == (0 as u32)) || (npid == (2 as u32)) { let _ = rt_w(V_RXQ_PID, npid); }   // hardware's next DATA0/DATA1
+    if (npid == (0 as u32)) || (npid == (2 as u32)) { let _ = mmio_write_u32(bq + RQF_PID, npid); }   // hardware's next DATA0/DATA1
     if (got > (0 as u32)) && (got <= RXQ_MAX) {
-      let head: u32 = rt_r(V_RXQ_HEAD);
-      if rt_r(V_RXQ_ARMED_SLOT) == (1 as u32) {
+      let head: u32 = mmio_read_u32(bq + RQF_HEAD);
+      if mmio_read_u32(bq + RQF_ARMED) == (1 as u32) {
         let h: u32 = head % RXQ_SLOTS;
-        let _ = rt_w(A_RXQ_LEN + (h as i64) * 4, got);
+        let _ = mmio_write_u32(bq + RQF_LEN + (h as i64) * 4, got);
         let _ = mem_barrier_dmb();
-        let _ = rt_w(V_RXQ_HEAD, wrapping_add(head, 1 as u32));
-        let _ = rxq_stat_inc(0);
+        let _ = mmio_write_u32(bq + RQF_HEAD, wrapping_add(head, 1 as u32));
+        let _ = rxq_stat_inc_i(i, 0);
         // event-driven consumers: out of a timed sleep only
-        let _ = dhruva_wake_task(rt_r(V_RXQ_WAKE));
-        let _ = dhruva_wake_task(rt_r(V_RXQ_FG));
+        let wk: u32 = mmio_read_u32(bq + RQF_WAKE);
+        if wk != (0 as u32) { let _ = dhruva_wake_task(wk - (1 as u32)); }
+        let fg: u32 = mmio_read_u32(RQ_FG);
+        if fg != (0 as u32) { let _ = dhruva_wake_task(fg - (1 as u32)); }
       } else {
-        let _ = rxq_stat_inc(1);
+        let _ = rxq_stat_inc_i(i, 1);
       }
     }
   } else if (hi & (0x7BC as u32)) != (0 as u32) {                         // AHB/STALL/XACT/BBL/FRMOVR/DATATGL
-    let _ = rxq_stat_inc(2);
+    let _ = rxq_stat_inc_i(i, 2);
     if (hi & (0x400 as u32)) != (0 as u32) {
-      let _ = rt_w(V_RXQ_PID, if rt_r(V_RXQ_PID) == (0 as u32) { 2 as u32 } else { 0 as u32 });
+      let _ = mmio_write_u32(bq + RQF_PID, if mmio_read_u32(bq + RQF_PID) == (0 as u32) { 2 as u32 } else { 0 as u32 });
     }
   } else {
-    let _ = rxq_stat_inc(5);                                               // halted for no reason (CHDIS)
+    let _ = rxq_stat_inc_i(i, 5);                                          // halted for no reason (CHDIS)
   }
-  if rt_r(V_RXQ_ON) != (0 as u32) { let _ = rxq_arm(); }
+  if mmio_read_u32(bq + RQF_ON) != (0 as u32) { let _ = rq_arm(i); }
   return 1;
 }
 
-fn usb_rxq_start(dev: u32, ep: u32, mps: u32, toggle: u32) -> i64 {
-  if rt_r(V_RXQ_SLOT) == (0 as u32) {
+fn rq_start(i: i64, dev: u32, ep: u32, mps: u32, toggle: u32) -> i64 {
+  if rq_r(i, RQF_SLOT) == (0 as u32) {
     // 2026-12-04: the device writes these directly -> never-cached DMA pool
-    // (hal/memory.vani); one extra slot past the ring is the overflow
-    // target (was B_RXQ_DMA in the cached runtime block).
-    let _ = rt_w(V_RXQ_SLOT, ptr_to_u32(dma_alloc_coherent(((RXQ_SLOTS + (1 as u32)) * RXQ_MAX) as i64)));
+    // (hal/memory.vani); one extra slot past the ring is the overflow target
+    let _ = rq_w(i, RQF_SLOT, ptr_to_u32(dma_alloc_coherent(((RXQ_SLOTS + (1 as u32)) * RXQ_MAX) as i64)));
   }
-  let _ = rt_w(V_RXQ_DEV, dev);
-  let _ = rt_w(V_RXQ_EP, ep & (0xF as u32));
-  let _ = rt_w(V_RXQ_MPS, mps);
-  let _ = rt_w(V_RXQ_PID, if toggle != (0 as u32) { 2 as u32 } else { 0 as u32 });
-  let _ = rt_w(V_RXQ_HEAD, 0 as u32);
-  let _ = rt_w(V_RXQ_TAIL, 0 as u32);
-  let _ = rt_w(V_RXQ_ON, 1 as u32);
-  // only channel 1's halt reaches the USB IRQ line (GINTMSK = HCINT,
-  // HAINTMSK = channel 1, + channel 2 from the HID poller)
-  let _ = mmio_write_u32(RXQ_HC + 0x0C, 2 as u32);                       // HCINTMSK1: CHHLTD
+  let _ = rq_w(i, RQF_DEV, dev);
+  let _ = rq_w(i, RQF_EP, ep & (0xF as u32));
+  let _ = rq_w(i, RQF_MPS, mps);
+  let _ = rq_w(i, RQF_PID, if toggle != (0 as u32) { 2 as u32 } else { 0 as u32 });
+  let _ = rq_w(i, RQF_HEAD, 0 as u32);
+  let _ = rq_w(i, RQF_TAIL, 0 as u32);
+  let _ = rq_w(i, RQF_ON, 1 as u32);
+  // only the queue channels' halts reach the USB IRQ line (GINTMSK =
+  // HCINT, HAINTMSK = channels 1 and 4, + channel 2 from the HID poller)
+  let _ = mmio_write_u32(rq_hc(i) + 0x0C, 2 as u32);                       // HCINTMSKn: CHHLTD
   let c: u32 = dhruva_crit_enter();                                       // the FIQ tick sets HAINTMSK bit 2
-  let _ = mmio_write_u32(0x20980418, mmio_read_u32(0x20980418) | (2 as u32));
+  let _ = mmio_write_u32(0x20980418, mmio_read_u32(0x20980418) | rq_haint_bit(i));
   let _ = dhruva_crit_exit(c);
   let _ = mmio_write_u32(0x20980018, (1 as u32) << (25 as u32));          // GINTMSK: HCINT
   let _ = mmio_write_u32(0x20980008, mmio_read_u32(0x20980008) | (1 as u32));   // GAHBCFG: GLBL_INTR_EN
   let _ = mmio_write_u32(0x2000B210, (1 as u32) << (9 as u32));           // IC_ENABLE1: USB (IRQ 9)
-  return rxq_arm();
+  return rq_arm(i);
 }
 
-// USB IRQ (irq_dispatch): channel 1 -> ring + re-arm; channel 2 -> HID poller
+// USB IRQ (irq_dispatch): channel 1 / 4 -> ring + re-arm; channel 2 -> HID poller
 // static estimate 9466 (8000 of it the HID poller service), zero-copy ring
 // 2026-12-01: vani-compiler now costs calls inside if/match/block
 // expressions (they used to count a flat 5 cycles); this is the honest estimate.
@@ -7329,64 +7374,78 @@ fn usb_rxq_start(dev: u32, ep: u32, mps: u32, toggle: u32) -> i64 {
 // 2026-12-23: 20412 -> 22759: assembly primitives now carry their real cost (tools/asm_wcet.py; an extern used to cost 0 cycles + the call)
 // 2026-12-23: 22759 -> 22595: interrupt-handler prints moved out (core/irqnote.vani, uart_putc_irq); vanic charges a guard clause's `return` path once instead of adding every branch
 // 2026-12-23: 22595 -> 11744: callees' budgets lowered (usb_hq_service, irq_note)
-#[wcet(cycles = 11744)]
+// 2026-12-25: 11744 -> 17070: a second receive ring (the wired NIC, channel
+// 4) is serviced in the same interrupt when both channels halted at once
+// (the static worst case); the per-instance state costs a base address
+#[wcet(cycles = 17070)]
 fn usb_rxq_irq() -> i64 {
-  let _ = rxq_stat_inc(4);
+  let _ = rxq_stat_inc_i(0, 4);
   let haint: u32 = mmio_read_u32(0x20980414);
-  if (haint & (2 as u32)) != (0 as u32) { let _ = usb_rxq_service(); }
+  if (haint & (2 as u32)) != (0 as u32) { let _ = rq_service(0); }
+  if (haint & (16 as u32)) != (0 as u32) { let _ = rq_service(1); }      // 2026-12-25: the wired NIC (channel 4)
   if (haint & (4 as u32)) != (0 as u32) { let _ = usb_hq_service(); }
-  if rt_r(V_RXQ_ON) == (0 as u32) { let _ = mmio_write_u32(RXQ_HC + 0x08, 0xFFFFFFFF as u32); }   // never leave the line asserted
+  if rq_r(0, RQF_ON) == (0 as u32) { let _ = mmio_write_u32(rq_hc(0) + 0x08, 0xFFFFFFFF as u32); }   // never leave the line asserted
+  if rq_r(1, RQF_ON) == (0 as u32) { let _ = mmio_write_u32(rq_hc(1) + 0x08, 0xFFFFFFFF as u32); }
   return 0;
 }
 
 // Halt the channel; returns the data toggle to resume with (0/1).
-fn usb_rxq_stop() -> i64 {
-  if rt_r(V_RXQ_ON) == (0 as u32) { return if rt_r(V_RXQ_PID) == (2 as u32) { 1 } else { 0 }; }
+fn rq_stop(i: i64) -> i64 {
+  if rq_r(i, RQF_ON) == (0 as u32) { return if rq_r(i, RQF_PID) == (2 as u32) { 1 } else { 0 }; }
+  let hc: i64 = rq_hc(i);
   let crit: u32 = dhruva_crit_enter();
-  let _ = mmio_write_u32(0x20980418, mmio_read_u32(0x20980418) & (0xFFFFFFFD as u32));   // mask channel 1 first
-  let _ = rt_w(V_RXQ_ON, 0 as u32);
+  let _ = mmio_write_u32(0x20980418, mmio_read_u32(0x20980418) & ((0xFFFFFFFF as u32) - rq_haint_bit(i)));   // mask the channel first
+  let _ = rq_w(i, RQF_ON, 0 as u32);
   let _ = dhruva_crit_exit(crit);
-  let c: u32 = mmio_read_u32(RXQ_HC);
+  let c: u32 = mmio_read_u32(hc);
   if (c & (0x80000000 as u32)) != (0 as u32) {
-    let _ = mmio_write_u32(RXQ_HC, c | (0xC0000000 as u32));               // CHENA|CHDIS
+    let _ = mmio_write_u32(hc, c | (0xC0000000 as u32));                   // CHENA|CHDIS
     let t0: u32 = timer_now_us();
-    while ((mmio_read_u32(RXQ_HC + 0x08) & (2 as u32)) == (0 as u32)) && (wrapping_sub(timer_now_us(), t0) < (250000 as u32)) { let _ = 0; }
+    while ((mmio_read_u32(hc + 0x08) & (2 as u32)) == (0 as u32)) && (wrapping_sub(timer_now_us(), t0) < (250000 as u32)) { let _ = 0; }
   }
-  let hi: u32 = mmio_read_u32(RXQ_HC + 0x08);
-  let tsz: u32 = mmio_read_u32(RXQ_HC + 0x10);
+  let hi: u32 = mmio_read_u32(hc + 0x08);
+  let tsz: u32 = mmio_read_u32(hc + 0x10);
   if (hi & (1 as u32)) != (0 as u32) {
     let npid: u32 = (tsz >> (29 as u32)) & (3 as u32);
-    if (npid == (0 as u32)) || (npid == (2 as u32)) { let _ = rt_w(V_RXQ_PID, npid); }
+    if (npid == (0 as u32)) || (npid == (2 as u32)) { let _ = rq_w(i, RQF_PID, npid); }
   }
-  let _ = mmio_write_u32(RXQ_HC + 0x08, 0xFFFFFFFF as u32);
-  let _ = rt_w(V_RXQ_HEAD, 0 as u32);
-  let _ = rt_w(V_RXQ_TAIL, 0 as u32);
-  return if rt_r(V_RXQ_PID) == (2 as u32) { 1 } else { 0 };
+  let _ = mmio_write_u32(hc + 0x08, 0xFFFFFFFF as u32);
+  let _ = rq_w(i, RQF_HEAD, 0 as u32);
+  let _ = rq_w(i, RQF_TAIL, 0 as u32);
+  return if rq_r(i, RQF_PID) == (2 as u32) { 1 } else { 0 };
 }
 
 // Next received USB transfer into dst (at most max bytes); waits up to
 // wait_us. The IRQ normally services the channel; the fallback here
 // (e.g. if the interrupt enable was lost) runs at most every 200 us,
 // masked so it cannot interleave with the IRQ's own service.
-fn usb_rxq_recv(dst: mut ref i64, max: u32, wait_us: u32) -> i64 {
+// exact: a transfer longer than max is consumed and dropped (counted,
+// statistic 6) instead of being cut to max -- a clipped frame must not reach
+// the network stack. -1 = nothing within wait_us.
+fn rq_recv(i: i64, dst: mut ref i64, max: u32, wait_us: u32, exact: bool) -> i64 {
   let t0: u32 = timer_now_us();
   let last_svc: u32 = wrapping_sub(t0, 1000 as u32);
   let d: u32 = ptr_to_u32(dst);
   while true {
-    if (rt_r(V_RXQ_TAIL) == rt_r(V_RXQ_HEAD)) && (wrapping_sub(timer_now_us(), last_svc) >= (200 as u32)) {
+    if (rq_r(i, RQF_TAIL) == rq_r(i, RQF_HEAD)) && (wrapping_sub(timer_now_us(), last_svc) >= (200 as u32)) {
       let crit: u32 = dhruva_crit_enter();
-      let _ = usb_rxq_service();
+      let _ = rq_service(i);
       let _ = dhruva_crit_exit(crit);
       last_svc = timer_now_us();
     }
-    let tail: u32 = rt_r(V_RXQ_TAIL);
-    if tail != rt_r(V_RXQ_HEAD) {
+    let tail: u32 = rq_r(i, RQF_TAIL);
+    if tail != rq_r(i, RQF_HEAD) {
       let t: u32 = tail % RXQ_SLOTS;
-      let n0: u32 = rt_r(A_RXQ_LEN + (t as i64) * 4);
+      let n0: u32 = rq_r(i, RQF_LEN + (t as i64) * 4);
+      if exact && (n0 > max) {
+        let _ = rq_w(i, RQF_TAIL, wrapping_add(tail, 1 as u32));
+        let _ = rxq_stat_inc_i(i, 6);
+        return 0 - 1;
+      }
       let n: u32 = if n0 > max { max } else { n0 };
-      let _ = rt_copy(d, rt_r(V_RXQ_SLOT) + t * RXQ_MAX, n);
+      let _ = rt_copy(d, rq_r(i, RQF_SLOT) + t * RXQ_MAX, n);
       let _ = mem_barrier_dmb();
-      let _ = rt_w(V_RXQ_TAIL, wrapping_add(tail, 1 as u32));
+      let _ = rq_w(i, RQF_TAIL, wrapping_add(tail, 1 as u32));
       return n as i64;
     }
     if wrapping_sub(timer_now_us(), t0) >= wait_us { return 0 - 1; }
@@ -7394,18 +7453,57 @@ fn usb_rxq_recv(dst: mut ref i64, max: u32, wait_us: u32) -> i64 {
   return 0 - 1;
 }
 
-fn usb_rxq_on_get() -> u32 { return rt_r(V_RXQ_ON); }
+// 2026-12-25: the host controller is about to be reset or powered down:
+// the wired ring's channel is halted and the ring marked not running (the
+// BCM2835 USB power domain clears the channel registers anyway) -- usbnet_rx re-arms it on
+// the next use with a fresh DATA0 instead of waiting forever on a transfer
+// the hardware no longer has. (The WiFi ring has its own re-enumeration stop.)
+static RQ_HOLD: [u8; 4];              // 1 = forgotten for a reset: not re-armed until dwc2_init ends
+fn usb_erxq_held() -> bool { return mmio_read_u32(RQ_HOLD) != (0 as u32); }
+fn usb_erxq_forget() -> i64 {
+  let _ = mmio_write_u32(RQ_HOLD, 1 as u32);
+  // halt the channel in hardware first (CHDIS, bounded wait): a transfer
+  // left enabled across the reset would be processed for a device address
+  // that no longer exists, with DMA in flight through the power-down.
+  // (QEMU 10's DWC2 model does not cancel a NAK-retrying bulk IN on CHDIS:
+  // it keeps re-issuing it from a timer and asserts once a re-init disables
+  // the port -- a QEMU defect; real hardware halts. test/qemu_ethrx_test.py
+  // therefore leaves stop / power cycle to the board.)
+  if rq_r(1, RQF_ON) != (0 as u32) { let _ = rq_stop(1); }
+  let c: u32 = dhruva_crit_enter();
+  let _ = mmio_write_u32(0x20980418, mmio_read_u32(0x20980418) & ((0xFFFFFFFF as u32) - rq_haint_bit(1)));
+  let _ = rq_w(1, RQF_ON, 0 as u32);
+  let _ = rq_w(1, RQF_HEAD, 0 as u32);
+  let _ = rq_w(1, RQF_TAIL, 0 as u32);
+  let _ = rq_w(1, RQF_PID, 0 as u32);
+  let _ = dhruva_crit_exit(c);
+  return 0;
+}
 
-fn usb_rxq_want_get() -> u32 { return rt_r(V_RXQ_WANT); }
+// ---- instance 0: the WiFi dongle (the API as before) ----
+fn usb_rxq_service() -> i64 { return rq_service(0); }
+fn usb_rxq_start(dev: u32, ep: u32, mps: u32, toggle: u32) -> i64 { return rq_start(0, dev, ep, mps, toggle); }
+fn usb_rxq_stop() -> i64 { return rq_stop(0); }
+fn usb_rxq_recv(dst: mut ref i64, max: u32, wait_us: u32) -> i64 { return rq_recv(0, dst, max, wait_us, false); }
+fn usb_rxq_on_get() -> u32 { return rq_r(0, RQF_ON); }
+fn usb_rxq_want_get() -> u32 { return rq_r(0, RQF_WANT); }
+fn usb_rxq_want_set(v: u32) -> i64 { return rq_w(0, RQF_WANT, v); }
+fn usb_rxq_wake_task_set(id: u32) -> i64 { return rq_w(0, RQF_WAKE, if id >= (0xFF as u32) { 0 as u32 } else { id + (1 as u32) }); }
+// 0xFF = none (callers' convention)
+fn usb_rxq_fg_task_set(id: u32) -> i64 { return mmio_write_u32(RQ_FG, if id >= (0xFF as u32) { 0 as u32 } else { id + (1 as u32) }); }
+fn usb_rxq_fg_task_get() -> u32 { let v: u32 = mmio_read_u32(RQ_FG); return if v == (0 as u32) { 0xFF as u32 } else { v - (1 as u32) }; }
+fn usb_rxq_pending() -> u32 { return wrapping_sub(rq_r(0, RQF_HEAD), rq_r(0, RQF_TAIL)) + wrapping_sub(rq_r(1, RQF_HEAD), rq_r(1, RQF_TAIL)); }
+fn usb_rxq_stat_get(i: u32) -> u32 { return if i < (8 as u32) { rq_r(0, RQF_STAT + (i as i64) * 4) } else { 0 as u32 }; }
+// any receive queue running (a waiter can be woken by an interrupt)
+fn usb_rxq_any_on() -> bool { return (rq_r(0, RQF_ON) != (0 as u32)) || (rq_r(1, RQF_ON) != (0 as u32)); }
 
-fn usb_rxq_want_set(v: u32) -> i64 { return rt_w(V_RXQ_WANT, v); }
-
-fn usb_rxq_wake_task_set(id: u32) -> i64 { return rt_w(V_RXQ_WAKE, id); }
-
-fn usb_rxq_fg_task_set(id: u32) -> i64 { return rt_w(V_RXQ_FG, id); }
-fn usb_rxq_fg_task_get() -> u32 { return rt_r(V_RXQ_FG); }
-
-fn usb_rxq_pending() -> u32 { return wrapping_sub(rt_r(V_RXQ_HEAD), rt_r(V_RXQ_TAIL)); }
-
-fn usb_rxq_stat_get(i: u32) -> u32 { return if i < (8 as u32) { rt_r(A_RXQ_STAT + (i as i64) * 4) } else { 0 as u32 }; }
+// ---- instance 1: the wired USB NIC (2026-12-25) ----
+fn usb_erxq_start(dev: u32, ep: u32, mps: u32, toggle: u32) -> i64 { return rq_start(1, dev, ep, mps, toggle); }
+fn usb_erxq_stop() -> i64 { return rq_stop(1); }
+fn usb_erxq_recv(dst: mut ref i64, max: u32, wait_us: u32) -> i64 { return rq_recv(1, dst, max, wait_us, true); }
+fn usb_erxq_dev_get() -> u32 { return rq_r(1, RQF_DEV); }
+fn usb_erxq_on_get() -> u32 { return rq_r(1, RQF_ON); }
+fn usb_erxq_pending() -> u32 { return wrapping_sub(rq_r(1, RQF_HEAD), rq_r(1, RQF_TAIL)); }
+fn usb_erxq_wake_task_set(id: u32) -> i64 { return rq_w(1, RQF_WAKE, if id >= (0xFF as u32) { 0 as u32 } else { id + (1 as u32) }); }
+fn usb_erxq_stat_get(i: u32) -> u32 { return if i < (8 as u32) { rq_r(1, RQF_STAT + (i as i64) * 4) } else { 0 as u32 }; }
 

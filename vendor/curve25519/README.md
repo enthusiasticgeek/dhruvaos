@@ -77,6 +77,20 @@ larger than 512 bytes.
 The self-test functions return `1`/`0` and print nothing, same
 convention as `crypto_hash`'s own.
 
+## Slice API (v0.3.0)
+
+| Function | Result |
+|---|---|
+| `ed25519_sign_slice(secret: ref [u8; 32], msg: ref [u8]) -> [u8; 64]` | RFC 8032 signature over a message of any length |
+| `ed25519_verify_slice(pubkey: ref [u8; 32], msg: ref [u8], sig: ref [u8; 64]) -> i64` | 1 if valid, else 0 |
+
+`msg` takes a `[u8; N]` of any N, a `Vec<u8>`, or
+`slice(ref buf, lo, hi)`. There's no 512-byte cap, so you no longer
+need to pre-hash large messages. `ed25519_sign` and `ed25519_verify`
+keep their signatures and now call the slice forms.
+`test/host_slice_test.vani` checks that both give identical signatures
+and signs a 3000-byte message.
+
 ## Verification
 
 Both self-tests reuse real, independently-verified test vectors from

@@ -1151,3 +1151,85 @@ fn chacha20_poly1305_self_test() -> i64 {
 
   return ok;
 }
+
+// ---- Slice API (v0.3.0) ----
+// Any length, in place, no 512-byte cap. `ref [u8]` / `mut ref [u8]`
+// take a [u8; N] of any N, a Vec<u8>, or `slice(ref buf, lo, hi)`.
+// The fixed-array functions above are unchanged.
+
+// XORs the keystream (starting at block `initial_counter`) into `buf`
+// in place; encrypt and decrypt are the same operation.
+#[bounded_stack(bytes=732)]
+fn chacha20_xor_slice(key: ref [u8; 32], nonce: ref [u8; 12], initial_counter: u32, buf: mut ref [u8]) -> i64 {
+  let n: i64 = len(buf) as i64;
+  let counter: u32 = initial_counter;
+  let off: i64 = 0;
+  while off < n {
+    let ks: [u8; 64] = chacha20_block(key, counter, nonce);
+    let take: i64 = if n - off < 64 { n - off } else { 64 };
+    let i: i64 = 0;
+    while i < take {
+      buf[off + i] = buf[off + i] ^ ks[i];
+      i = i + 1;
+    }
+    off = off + take;
+    counter = wrapping_add(counter, 1 as u32);
+  }
+  return 0;
+}
+
+#[bounded_stack(bytes=1696)]
+fn poly1305_update_slice(ctx_in: ref Poly1305Ctx, data: ref [u8]) -> Poly1305Ctx {
+  let none: [u8; 256] = cp_zero256_bytes();
+  let ctx: Poly1305Ctx = poly1305_update(ctx_in, ref none, 0);
+  let n: i64 = len(data) as i64;
+  let pos: i64 = 0;
+  while pos < n {
+    let take: i64 = if n - pos < 256 { n - pos } else { 256 };
+    let chunk: [u8; 256] = cp_zero256_bytes();
+    let i: i64 = 0;
+    while i < take { chunk[i] = data[pos + i]; i = i + 1; }
+    ctx = poly1305_update(ref ctx, ref chunk, take);
+    pos = pos + take;
+  }
+  return ctx;
+}
+
+#[bounded_stack(bytes=2632)]
+fn cp_mac_slices(key: ref [u8; 32], nonce: ref [u8; 12], aad: ref [u8], ct: ref [u8]) -> [u8; 16] {
+  let block0: [u8; 64] = chacha20_block(key, 0 as u32, nonce);
+  let otk: [u8; 32] = cp_extract32(ref block0);
+  let zeros: [u8; 256] = cp_zero256_bytes();
+  let aad_len: i64 = len(aad) as i64;
+  let ct_len: i64 = len(ct) as i64;
+  let ctx0: Poly1305Ctx = poly1305_init(ref otk);
+  let ctx1: Poly1305Ctx = poly1305_update_slice(ref ctx0, aad);
+  let ctx2: Poly1305Ctx = poly1305_update(ref ctx1, ref zeros, (16 - (aad_len % 16)) % 16);
+  let ctx3: Poly1305Ctx = poly1305_update_slice(ref ctx2, ct);
+  let ctx4: Poly1305Ctx = poly1305_update(ref ctx3, ref zeros, (16 - (ct_len % 16)) % 16);
+  let trailer: [u8; 16] = cp_len_trailer(aad_len, ct_len);
+  let ctx5: Poly1305Ctx = poly1305_update_slice(ref ctx4, ref trailer);
+  return poly1305_finalize(ref ctx5);
+}
+
+// RFC 8439 AEAD, in place: `buf` holds the plaintext on entry and the
+// ciphertext on return; the result is the 16-byte tag.
+#[bounded_stack(bytes=2728)]
+fn chacha20_poly1305_seal(key: ref [u8; 32], nonce: ref [u8; 12], aad: ref [u8], buf: mut ref [u8]) -> [u8; 16] {
+  let _ = chacha20_xor_slice(key, nonce, 1 as u32, buf);
+  return cp_mac_slices(key, nonce, aad, buf);
+}
+
+// Verifies `tag` over `aad` and the ciphertext in `buf` (constant
+// time) and only then decrypts `buf` in place. Returns 1 on success;
+// on a mismatch returns 0 and leaves `buf` untouched (still
+// ciphertext) -- never use its contents after a 0.
+#[bounded_stack(bytes=2752)]
+fn chacha20_poly1305_open(key: ref [u8; 32], nonce: ref [u8; 12], aad: ref [u8], buf: mut ref [u8], tag: ref [u8; 16]) -> i64 {
+  let computed: [u8; 16] = cp_mac_slices(key, nonce, aad, buf);
+  if poly1305_verify_constant_time(ref computed, tag) == 0 {
+    return 0;
+  }
+  let _ = chacha20_xor_slice(key, nonce, 1 as u32, buf);
+  return 1;
+}

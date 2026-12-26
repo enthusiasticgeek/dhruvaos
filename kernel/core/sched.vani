@@ -219,14 +219,48 @@ fn task_ui() -> i64 {
   return 0;
 }
 
+// 2026-12-25: the wired USB NIC's receive ring (drivers/net/usbnet.vani,
+// DWC2 channel 4) wakes this task too: while the wired port is the board's
+// receive path (no WiFi link, no access point) and no foreground session
+// owns the network, its frames are taken here at once -- ARP, ping, mDNS
+// and every endpoint's datagrams are answered/queued without waiting for
+// task_e's next pass (up to 10 s idle) or sshd. Bounded per wake.
+fn task_erx_drain(my_mac: mut ref i64) -> i64 {
+  if (wifi_link_is_up() == 1) || wifi_ap_active() || (netif_fg_session_get() != (0 as u32)) { return 0; }
+  // the ring not running (first use not yet, or forgotten by a USB reset /
+  // power cycle): arm it -- at most once per wake, so after a reset the
+  // wired port is event-driven again within a second
+  if (usb_erxq_on_get() == (0 as u32)) && (usbnet_present() == (1 as u32)) && usbnet_rxq_wanted() {
+    let took0: bool = usb_hc_hold();
+    let _ = usbnet_rxq_ready();
+    let _ = usb_hc_release(took0);
+  }
+  if usb_erxq_pending() == (0 as u32) { return 0; }
+  let took: bool = usb_hc_hold();
+  let _ = netif_get_mac(my_mac);
+  let t0: u32 = timer_now_us();
+  let n: i64 = 0;
+  while (usb_erxq_pending() != (0 as u32)) && (wrapping_sub(timer_now_us(), t0) < (20000 as u32)) && (n < 64) {
+    let _ = dhcp_client_poll(my_mac);
+    n = n + 1;
+  }
+  let _ = usb_hc_release(took);
+  return n;
+}
+
 fn task_wrx() -> i64 {
+  let my_mac: mut ref i64 = dhruva_scratch_slot(66, 8);
+  let _ = usb_erxq_wake_task_set(current_task_get());
   if CONFIG_WIFI == 0 {
-    while true { let _ = task_sleep_ms(3600000); }   // WiFi not in this build
+    while true {                                      // WiFi not in this build: the wired ring only
+      let _ = task_erx_drain(my_mac);
+      let _ = task_sleep_ms(1000);
+    }
   }
   let _ = usb_rxq_wake_task_set(current_task_get());
-  let my_mac: mut ref i64 = dhruva_scratch_slot(66, 8);
   let running: i64 = 1;
   while running == 1 {
+    let _ = task_erx_drain(my_mac);
     // 2026-12-19: access point (wifi/ap.vani) -- while it runs this task
     // polls the radio itself, every few ms, and nothing else below applies
     // (no station link); its deadline always returns to station mode.

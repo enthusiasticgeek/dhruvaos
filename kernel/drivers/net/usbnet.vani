@@ -170,7 +170,67 @@ fn usbnet_tx(buf: mut ref i64, frame_len: i64) -> i64 {
 
 // Receive one Ethernet frame into out_buf: length, or -1 (nothing / error
 // / malformed). Unfiltered -- the caller applies the packet filter.
+// 2026-12-25: the wired NIC's interrupt-driven receive queue (DWC2 channel
+// 4, drivers/usb/dwc2.vani instance 1): a bulk-IN transfer is always
+// pending, the USB interrupt moves each completed one (one frame: CDC-ECM
+// ends it with a short packet, the LAN9512 sends status + frame) into a
+// ring and wakes task_erx. Started on first use, like the WiFi queue;
+// restarted if the NIC moved to another address. `usbnet rxq off` keeps
+// the polled path (A/B comparison).
+static USBNET_RXQ_OFF: [u8; 4];
+fn usbnet_rxq_wanted() -> bool { return mmio_read_u32(USBNET_RXQ_OFF) == (0 as u32); }
+fn usbnet_rxq_ready() -> bool {
+  if mmio_read_u32(USBNET_RXQ_OFF) != (0 as u32) { return false; }
+  let kind: u32 = usb_net_get_kind();
+  if (kind != (1 as u32)) && (kind != (2 as u32)) { return false; }
+  let dev: u32 = usb_net_get_devaddr();
+  if (usb_erxq_on_get() == (1 as u32)) && (usb_erxq_dev_get() == dev) { return true; }
+  if usb_erxq_held() { return false; }            // a USB reset is under way: not until the controller is back
+  let took: bool = usb_hc_hold();
+  if usb_erxq_on_get() == (1 as u32) { let _ = usb_net_set_in_toggle(usb_erxq_stop() as u32); }   // another address: stop first
+  let _ = usb_erxq_start(dev, usb_net_get_bulk_in_epaddr() & (0x0F as u32), usb_net_get_bulk_in_mps(), usb_net_get_in_toggle());
+  let _ = usb_hc_release(took);
+  return usb_erxq_on_get() == (1 as u32);        // the ring's one-time allocation could fail: then polled
+}
+// one frame from the ring into out_buf (the same framing as the polled path)
+fn usbnet_rx_ring(out_buf: mut ref i64, max_len: i64) -> i64 {
+  let raw: mut ref i64 = netif_rx_raw_scratch_get();
+  let n: i64 = usb_erxq_recv(raw, USBNET_RAW_CAP as u32, 0 as u32);
+  if n <= 0 { return 0 - 1; }
+  if usb_net_get_kind() == (1 as u32) {           // CDC-ECM: the transfer is the frame
+    if n > max_len { return 0 - 1; }
+    let i: i64 = 0;
+    while i < n { let _ = buf_write_byte(out_buf, i as u32, buf_read_byte(raw, i as u32)); i = i + 1; }
+    return n;
+  }
+  if n < 6 { return 0 - 1; }                      // LAN9512: status word, 2 bytes pad, frame + FCS
+  let rx_status: u32 = buf_read_u32_le(raw, 0);
+  if lan9512_rx_status_has_error(rx_status) == (1 as u32) { return 0 - 1; }
+  let reported_len: u32 = lan9512_rx_status_frame_len(rx_status);
+  if (6 + (reported_len as i64)) > n { return 0 - 1; }
+  let usable_len: i64 = (reported_len as i64) - 4;
+  if (usable_len < 0) || (usable_len > max_len) { return 0 - 1; }
+  let k: i64 = 0;
+  while k < usable_len { let _ = buf_write_byte(out_buf, k as u32, buf_read_byte(raw, (6 + k) as u32)); k = k + 1; }
+  return usable_len;
+}
+fn usbnet_rxq_set(on: bool) -> i64 {
+  let _ = mmio_write_u32(USBNET_RXQ_OFF, if on { 0 as u32 } else { 1 as u32 });
+  if on { let _ = usbnet_rxq_ready(); return 0; }   // running now, not at the next poll (nobody polls it then)
+  if usb_erxq_on_get() == (1 as u32) {
+    let took: bool = usb_hc_hold();
+    let _ = usb_net_set_in_toggle(usb_erxq_stop() as u32);   // the polled path continues with the right DATA0/1
+    let _ = usb_hc_release(took);
+  }
+  return 0;
+}
+
 fn usbnet_rx(out_buf: mut ref i64, max_len: i64) -> i64 {
+  // 2026-12-25: during a USB reset / power cycle (until the controller is
+  // initialised again) the NIC is not read at all -- a polled bulk-IN to its
+  // old address in that window is a transfer to a device that is not there
+  if usb_erxq_held() { return 0 - 1; }
+  if usbnet_rxq_ready() { return usbnet_rx_ring(out_buf, max_len); }
   if usb_net_get_kind() == (1 as u32) {
     let mps: u32 = usb_net_get_bulk_in_mps();
     let devaddr: u32 = usb_net_get_devaddr();

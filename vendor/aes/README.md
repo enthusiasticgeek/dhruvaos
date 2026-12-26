@@ -48,6 +48,18 @@ portable to any vāṇी target, with or without a heap.
   output untouched. Constant time (the subkey doubling's conditional XOR
   is a mask).
 
+## Slice API (v0.3.0)
+
+`aes_cmac_slice(key: ref [u8; 16], msg: ref [u8], mac_out: mut ref [u8; 16]) -> i64`
+computes AES-CMAC over a message of any length, with no
+`AES_CMAC_MAX_MSG` cap. `msg` takes a `[u8; N]`, a `Vec<u8>`, or
+`slice(ref buf, lo, hi)`.
+
+`aes_cmac` keeps its signature and calls the slice form. Its stack
+budget went up 80 bytes, to 3969, for the extra frame.
+`test/host_slice_test.vani` checks the RFC 4493 vectors and compares
+every length from 0 to 256 against `aes_cmac`.
+
 ## Correctness
 
 - `aes128_encrypt_block`/`aes128_decrypt_block`: FIPS-197 Appendix B's

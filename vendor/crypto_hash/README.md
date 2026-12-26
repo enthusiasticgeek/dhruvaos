@@ -89,6 +89,31 @@ whatever the result means (e.g. `"CRYPTO: SHA-256 ... (PASS)"`) is
 the consumer's job, since a hardware-agnostic package can't assume
 any particular UART/console function exists.
 
+## Slice API (v0.4.0)
+
+`data: ref [u8]` takes a `[u8; N]` of any N, a `Vec<u8>`, or part of
+either (`slice(ref buf, lo, hi)`). No length cap and no 256-byte
+staging buffer. Bounds are checked against the real length.
+
+| Function | Result |
+|---|---|
+| `sha256_digest(data: ref [u8]) -> [u8; 32]` | one-shot SHA-256 |
+| `sha256_update_slice(ctx: ref Sha256Ctx, data: ref [u8]) -> Sha256Ctx` | streaming; finish with `sha256_finalize` |
+| `sha512_digest` / `sha512_update_slice` | same for SHA-512 (`[u8; 64]`) |
+| `sha1_digest` / `sha1_update_slice` | same for SHA-1 (`[u8; 20]`, legacy interop only) |
+
+```vani
+let d: [u8; 32] = sha256_digest(ref msg);              // whole buffer
+let c: Sha256Ctx = sha256_init();
+c = sha256_update_slice(ref c, slice(ref msg, 0, 5));  // part of a buffer
+c = sha256_update_slice(ref c, ref more);              // any other size
+let d2: [u8; 32] = sha256_finalize(ref c);
+```
+
+The fixed-array functions are unchanged, so existing callers keep
+working. `test/host_slice_test.vani` checks the slice API against FIPS
+180-4 vectors and against the array API.
+
 ## Using it as a dependency
 
 ```toml

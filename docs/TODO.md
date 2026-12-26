@@ -22,6 +22,13 @@ not calendar time.
   the board answers at once), or `sudo ./test/capture_ra_eno1.sh`.
 - [ ] Phone on the board's access point: IPv6 address from the board's
   ULA prefix, SSH to `<prefix>:1::1`.
+- [ ] ARP from an SSH session (found 2026-12-25 on the real board, WiFi): a
+  command run over SSH cannot resolve a LAN host that is not cached yet
+  (`ping 192.168.1.73` -> "could not resolve"; `update pull` -> "no route
+  (ARP)"), the same command on the console resolves at once, and once the
+  console filled the cache SSH works. net_resolve_mac: one request, 400 ms.
+  To find: is the request sent, does the reply arrive / get cached, in the
+  sshd task's context (QEMU repro: ssh `ping` to a raw-segment host).
 - [ ] Wired NIC (CDC-ECM / LAN9512) has no background receive of its own:
   sshd reads it while running (it is on on the board); with sshd off, ARP,
   ping and mDNS answers wait for task_e's next pass (up to 10 s idle).
