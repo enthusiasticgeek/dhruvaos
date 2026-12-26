@@ -80,6 +80,35 @@ key look old. Each key ID has its own counter now (`wifi selftest`:
 `wifi drop` on the console re-joins with fresh keys; automatic re-join
 takes it from there.
 
+**Link up, nothing gets through.** Once, on 2026-12-26, the real board's
+link stayed "up" after a deauthentication and two re-joins, but every
+unicast frame failed the MIC (its pairwise keys no longer matched the
+router's) and nothing could be sent, until a reboot. The board now notices
+this by itself: when 16 unicast frames in a row fail the MIC, or nothing
+unicast arrives for 60 s and the router does not answer an ARP request,
+the link is declared dead. The WiFi dongle is reset (its firmware is
+reloaded) and the board re-joins. `wifi breakkey` (test builds only)
+breaks the pairwise key on purpose. On the real board:
+
+```text
+$ wifi breakkey
+wifi breakkey: unicast frames now fail the MIC; the detector should reset the link
+netlog: 2026-12-26T14:24:26Z wifi: no unicast frame from the router for 85 s, and it did not answer ARP -- link dead: resetting the dongle and re-joining
+wifi link: DOWN (reason=7) -- netif back on wired/loopback
+USB: re-enumerating the WiFi dongle (asked by the WiFi layer)
+...
+USB: RTL8188CU firmware loaded and started
+...
+wifi: link down -- joining automatically (attempt 3)
+wifi join: CONNECTED (4-way handshake complete, TK/GTK installed)
+DHCP: BOUND ip=192.168.1.239 server=192.168.1.1
+```
+
+About 40 s from the detection to the new lease. `wifi link` counts these
+resets (`dead_link_resets=`). `wifi mgmtlog` keeps the last 16
+management frames other than beacons and probes, so after any drop it
+shows what the router sent before it.
+
 **The board can't reach one PC, but the PC reaches the board.** `ping
 <pc>` on the board says `could not resolve`, while other hosts answer and
 the PC's own SSH session works. That PC is missing broadcasts, so it never

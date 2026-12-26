@@ -200,12 +200,13 @@ itself at boot, and joins again with backoff if the link drops.
 |---|---|
 | `wifi` | Link state, signal, rates, counters. |
 | `wifi join` / `wifi drop` | Join now / leave. |
-| `wifi link` | Detailed link report. |
+| `wifi link` | Detailed link report (includes `dead_link_resets`: links found dead and reset). |
+| `wifi breakkey` | Test builds: break the pairwise key so the dead-link detector resets the link. |
 | `wifi autojoin [on\|off]` | Join at boot and after drops (default on; persisted). |
 | `wifi setup [ble [minutes 1-30 \| off]]` | Set WiFi credentials from a phone over Bluetooth LE. |
 | `wifi maxrate [<1-54 Mb/s>\|off]` | Highest rate offered at the next join. |
 | `wifi listen <channel 1-14>` | Listen on one channel and log what is heard. |
-| `wifi rxstats` / `wifi mgmtlog` | Receive counters / management-frame log. |
+| `wifi rxstats` / `wifi mgmtlog` | Receive counters / the last 16 management frames other than beacons and probes. |
 | `wifi rxdiag [reset]` / `wifi rxdiag crc on\|off` / `wifi rxdiag promisc on\|off` | Per-frame receive accounting and capture options. |
 | `wifi rxhw on\|off` | Decrypt in the radio chip (default on) or in software. |
 | `wifi selftest` | Frame and crypto self-tests (no radio needed). |

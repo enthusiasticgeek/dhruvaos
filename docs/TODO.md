@@ -30,10 +30,25 @@ not calendar time.
   the board received (hw_decrypts grew, then mic_fail 15) but the PC could
   not ARP it and `ping` reported "send failed"; a reboot fixed it. Done: the
   H2C mailboxes rotate like Linux rtl8xxxu (one stuck command no longer
-  blocks the next). Open: why the router dropped the association (reason 7),
-  and a detector for "link up, unicast dead" (no unicast RX from the router
-  for N s while beacons arrive) that re-joins with a dongle reset instead
-  of waiting for a reboot.
+  blocks the next). Done 2026-12-26: the "link up, unicast dead" detector
+  (wifi/link.vani wifi_ucd_check, run by task_e): 16+ unicast MIC failures
+  with no good unicast for 10 s, or no unicast for 60 s and no answer to an
+  ARP request to the router within 20 s -> link down, dongle re-enumerated
+  (firmware reloaded), automatic re-join (held off until the dongle is
+  back). `wifi breakkey` (test builds) reproduces the MIC case; `wifi link`
+  shows dead_link_resets. `wifi mgmtlog` no longer keeps beacons/probes, so
+  the frames before a drop survive in its 16 entries.
+  Open: why the router drops the association (reason 7). Seen twice more on
+  12-26 (09:43 and 13:59 UTC), both times seconds after a DharaFS
+  compaction pass finished with a checkpoint write, during an SSH login;
+  the board re-joined by itself both times (35-40 s). A third time at 14:21
+  UTC, right after `wifi ap selftest` had run 34 s at ceiling priority 2
+  (the shell's DharaFS lock) above wifi-rx, sshd and task_e (priority 3);
+  `wifi mgmtlog` showed nothing from the router between the association
+  and the deauth. Common factor: the WiFi readers starved by a priority-2
+  hold. Fixed for the self-test (now runs without the lock). Next: measure
+  the compaction's priority-2 holds against WiFi RX (`tasks`: longest
+  runtime hold 645 ms) and whether the RTL RX FIFO overflows meanwhile.
 - [x] "ARP from an SSH session" (2026-12-25/26): NOT a board bug. A capture
   on the PC (`tcpdump -ni wlx5cf370243a37 arp and host 192.168.1.239`, by
   the user) showed none of the board's broadcast ARP requests arriving at the

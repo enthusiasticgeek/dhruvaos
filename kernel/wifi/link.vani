@@ -116,6 +116,14 @@ fn wifi_mgmtlog_record(frame_buf: mut ref i64, frame_len: i64, rssi_dbm: i64) ->
     }
   }
 
+  // 2026-12-26: beacons and probes (counted by `wifi rxstats`) arrive ten
+  // times a second from every network around and pushed out of the 16-entry
+  // ring the frames worth seeing after a drop: authentication, association,
+  // deauthentication, disassociation, action. They are no longer kept here.
+  if (subtype == FC_STYPE_BEACON) || (subtype == FC_STYPE_PROBE_REQ) || (subtype == FC_STYPE_PROBE_RESP) {
+    let _ = wifi_mgmtlog_total_count_set(wrapping_add(wifi_mgmtlog_total_count_get(), 1 as u32));
+    return 0;
+  }
   let cursor: u32 = wifi_mgmtlog_cursor_get();
   let slot_off: i64 = (cursor as i64) * 32;
   let ring: mut ref i64 = wifi_mgmtlog_scratch_get();
@@ -1087,7 +1095,62 @@ fn wifi_link_install(link: mut ref i64, bssid: ref [u8; 6], own_mac: ref [u8; 6]
   let _ = buf_write_byte(link, WIFI_LINK_GTK_LEN_OFF as u32, gl as u32);
   let _ = buf_write_u16_le(link, WIFI_LINK_TX_SEQ_OFF, (next_seq & 0xfff) as u32);
   let _ = buf_write_byte(link, WIFI_LINK_CONNECTED_OFF as u32, 1 as u32);
+  let _ = wifi_ucd_good();   // the 4-way handshake just carried unicast both ways
   return 0;
+}
+
+// 2026-12-26: "link up, unicast dead" detector. Seen on the real board: after
+// a deauthentication and two re-joins the link was up and frames arrived,
+// but every unicast frame failed the MIC (the pairwise keys no longer
+// matched the router's) and nothing could be sent; it stayed so until a
+// reboot. task_e checks each pass (wifi_ucd_check):
+//   - 16+ unicast MIC failures in a row and no good unicast for 10 s, or
+//   - no good unicast frame for 60 s: ask the router for its MAC (ARP, whose
+//     reply is unicast); still nothing 20 s later
+// -> the link is dead: take it down and reset the dongle (a re-enumeration
+// reloads its firmware: the stuck H2C mailbox of that incident too); the
+// automatic re-join follows once the dongle is back.
+//   +0 last good unicast (us)  +4 unicast MIC failures since  +8 ARP probe sent (us, 0 none)
+//   +12 times the detector fired
+static WIFI_UCD: [u8; 16];
+const WIFI_UCD_MIC_RUN: u32 = 16;
+const WIFI_UCD_MIC_US: u32 = 10000000;
+const WIFI_UCD_QUIET_US: u32 = 60000000;
+const WIFI_UCD_PROBE_US: u32 = 20000000;
+fn wifi_ucd_good() -> i64 {
+  let _ = mmio_write_u32(WIFI_UCD, timer_now_us());
+  let _ = mmio_write_u32(WIFI_UCD + 4, 0 as u32);
+  return mmio_write_u32(WIFI_UCD + 8, 0 as u32);
+}
+fn wifi_ucd_fired() -> u32 { return mmio_read_u32(WIFI_UCD + 12); }
+// Caller (task_e) holds the USB host controller (the ARP probe is sent).
+fn wifi_ucd_check(my_mac: mut ref i64) -> i64 {
+  if wifi_link_is_up() != 1 { return 0; }
+  let now: u32 = timer_now_us();
+  let quiet: u32 = wrapping_sub(now, mmio_read_u32(WIFI_UCD));
+  let why: i64 = if (mmio_read_u32(WIFI_UCD + 4) >= WIFI_UCD_MIC_RUN) && (quiet > WIFI_UCD_MIC_US) { 1 } else { 0 };
+  if (why == 0) && (quiet > WIFI_UCD_QUIET_US) {
+    let p: u32 = mmio_read_u32(WIFI_UCD + 8);
+    if p == (0 as u32) {
+      let gw: u32 = dhcp_router();
+      let ip: u32 = dhcp_state_get_leased_ip();
+      if (gw == (0 as u32)) || (ip == (0 as u32)) { return 0; }   // no address yet: DHCP's own retries run
+      let _ = arp_resolve_start(my_mac, ip, gw);
+      let _ = mmio_write_u32(WIFI_UCD + 8, now | (1 as u32));
+      return 0;
+    }
+    if wrapping_sub(now, p) > WIFI_UCD_PROBE_US { why = 2; }
+  }
+  if why == 0 { return 0; }
+  let _ = mmio_write_u32(WIFI_UCD + 12, wrapping_add(mmio_read_u32(WIFI_UCD + 12), 1 as u32));
+  let _ = netlog_begin(0);   // task_e's netlog slot
+  let _ = uart_puts(if why == 1 { "wifi: unicast frames from the router fail the MIC (the pairwise keys no longer match)" } else { "wifi: no unicast frame from the router for " });
+  if why == 2 { let _ = uart_put_i64((quiet / (1000000 as u32)) as i64); let _ = uart_puts(" s, and it did not answer ARP"); }
+  let _ = uart_puts(" -- link dead: resetting the dongle and re-joining");
+  let _ = netlog_end(0);
+  let _ = wifi_link_down(7);
+  let _ = usb_wifi_reenumerate_request();
+  return 1;
 }
 
 // Builds the CCMP AAD and nonce for the MPDU in `frame`, whose 802.11
@@ -1413,8 +1476,10 @@ fn wifi_link_parse_mpdu(link: mut ref i64, frame: mut ref i64, frame_len: i64, e
   }
   if dec_st != 0 {
     let _ = wifi_link_count_inc(link, WIFI_LINK_CNT_MIC_FAIL_OFF);
+    if a1_group == 0 { let _ = mmio_write_u32(WIFI_UCD + 4, wrapping_add(mmio_read_u32(WIFI_UCD + 4), 1 as u32)); }
     return 0 - 1;
   }
+  if a1_group == 0 { let _ = wifi_ucd_good(); }   // a unicast frame under our pairwise key: the link carries unicast
   // MIC verified: only now may this PN advance the replay window.
   let _ = wifi_ccmp_read_pn(frame, hdr_len, pn_tmp);
   i = 0;

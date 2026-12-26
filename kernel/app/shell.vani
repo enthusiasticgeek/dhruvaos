@@ -4325,7 +4325,7 @@ fn shell_cmd_is_test_only(line_buf: mut ref i64, cmd_end: i64, line_len: i64) ->
   if shell_cmd_is(line_buf, cmd_end, "wifi") && (cmd_end + 1 < line_len) {
     let ss: i64 = cmd_end + 1;
     let se: i64 = shell_find_space(line_buf, ss, line_len);
-    if (shell_word_matches(line_buf, ss, se, "reg") == 1) || (shell_word_matches(line_buf, ss, se, "reg8") == 1) { return true; }
+    if (shell_word_matches(line_buf, ss, se, "reg") == 1) || (shell_word_matches(line_buf, ss, se, "reg8") == 1) || (shell_word_matches(line_buf, ss, se, "breakkey") == 1) { return true; }
   }
   return false;
 }
@@ -4416,6 +4416,14 @@ fn shell_cmd_fs_free(line_buf: mut ref i64, ce: i64, line_len: i64) -> bool {
     let w1: i64 = ce + 1;
     let w1e: i64 = shell_find_space(line_buf, w1, line_len);
     if shell_word_matches(line_buf, w1, w1e, "join") == 1 { return true; }
+    // 2026-12-26: `wifi ap selftest` is RAM only (34 s of SAE arithmetic on
+    // the Pi 1). Under the lock it ran at ceiling priority 2 above wifi-rx,
+    // sshd and task_e, and the router dropped the board (deauth reason 7)
+    // right after it finished.
+    if (shell_word_matches(line_buf, w1, w1e, "ap") == 1) && (w1e < line_len) {
+      let w2: i64 = w1e + 1;
+      if shell_word_matches(line_buf, w2, shell_find_space(line_buf, w2, line_len), "selftest") == 1 { return true; }
+    }
   }
   if (shell_word_matches(line_buf, 0, ce, "ntp") == 1) && (mmio_read_u32(SHELL_FS_WIDE) == (0 as u32)) {
     // `ntp`, `ntp sync`, `ntp kick`; `ntp servers ...` writes /config/ntp
@@ -5613,6 +5621,20 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
       let _ = uart_puts(if wifi_aj_want_get() == (1 as u32) { "armed\n" } else { "not armed (no successful wifi join yet)\n" });
       return 0;
     }
+    if shell_word_matches(line_buf, sub_start, sub_end, "breakkey") == 1 {
+      // 2026-12-26 test aid (test builds only): reproduce the real board's
+      // "keys out of sync" wedge -- every unicast frame now fails the MIC
+      // (frames are treated as not chip-decrypted and checked against a
+      // corrupted pairwise key). The "unicast dead" detector should reset
+      // the dongle and re-join within ~20 s; the new join installs new keys.
+      if wifi_link_is_up() != 1 { return uart_puts("wifi breakkey: the link is down\n"); }
+      let st: mut ref i64 = wifi_link_state_scratch_get();
+      let _ = dhruva_mutex_lock(USB_HC_MUTEX_ID);
+      let _ = wifi_rx_hwdec_set(0 as u32);
+      let _ = buf_write_byte(st, WIFI_LINK_TK_OFF as u32, buf_read_byte(st, WIFI_LINK_TK_OFF as u32) ^ (0x5a as u32));
+      let _ = dhruva_mutex_unlock(USB_HC_MUTEX_ID);
+      return uart_puts("wifi breakkey: unicast frames now fail the MIC; the detector should reset the link\n");
+    }
     if shell_word_matches(line_buf, sub_start, sub_end, "link") == 1 {
       let st: mut ref i64 = wifi_link_state_scratch_get();
       if wifi_link_is_up() == 0 {
@@ -5652,6 +5674,8 @@ fn shell_exec_line_body(line_buf: mut ref i64, line_len: i64) -> i64 {
       }
       let _ = uart_puts(" hw_decrypts=");
       let _ = uart_put_i64(wifi_link_count_get(WIFI_LINK_CNT_HWDEC_OFF) as i64);
+      let _ = uart_puts(" dead_link_resets=");
+      let _ = uart_put_i64(wifi_ucd_fired() as i64);
       let _ = uart_puts(" ip=");
       let _ = uart_put_ip(dhcp_state_get_leased_ip());
       let _ = uart_puts("\n");

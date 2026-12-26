@@ -84,7 +84,7 @@ deauthentication:
 
 ```text
 $ wifi ap selftest
-ap_wpa3_self_test: PASS (SAE: IEEE 802.11-2020 J.10 vectors; a station: SAE, wrong password refused, AKM-8 4-way with GTK + IGTK, forged deauth dropped, SA Query, protected deauth, no-PMF refused) in ... ms
+ap_wpa3_self_test: PASS (SAE: IEEE 802.11-2020 J.10 vectors; a station: SAE, wrong password refused, AKM-8 4-way with GTK + IGTK, forged deauth dropped, SA Query, protected deauth, no-PMF refused) in 11502 ms
 ```
 
 Not implemented:
