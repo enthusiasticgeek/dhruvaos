@@ -42,6 +42,58 @@ the board.
 `wifi ap` shows the state and counters: stations, handshakes, DHCP leases,
 frames received and sent.
 
+## WPA3 and protected management frames
+
+By default the access point is WPA2-PSK. Phones from the last few years
+(an S24, a recent iPhone or laptop) also speak WPA3, which is stronger in
+two ways:
+
+- **SAE instead of PSK.** With WPA2, anyone who records one phone joining
+  can try passphrases offline at full speed until one fits. SAE is a
+  password-authenticated key exchange: a recording is useless for
+  guessing, and every connection gets fresh keys.
+- **Protected management frames (802.11w).** With WPA2, anyone can send a
+  forged "deauthenticate" frame and knock a phone off the network. WPA3
+  stations sign them, and the board ignores forged ones.
+
+```text
+$ wifi ap security transition
+wifi ap security: WPA2/WPA3 transition (WPA2-PSK + WPA3-SAE, PMF capable)
+  SAE commits 0, confirmed 0, failed 0; unprotected management frames dropped 0, SA Queries 0 (unanswered 0)
+$ wifi ap test 300
+wifi ap: up -- SSID "MyDevice-AP", WPA2/WPA3 transition (WPA2-PSK + WPA3-SAE, PMF capable), channel 6, for 300 s, then back to the home network
+```
+
+- `transition` is what most routers call "WPA2/WPA3": a WPA3 phone uses
+  SAE with protected frames, and an old laptop still joins with WPA2. The
+  passphrase is the same for both.
+- `wpa3` admits SAE stations only.
+- `wpa2` goes back to the default.
+
+The setting is kept across reboots; change it while the access point is
+stopped. `wifi ap` shows how each station joined, for example
+`station 5e:01:02:03:04:05 connected (WPA3-SAE, PMF)`.
+
+`wifi ap selftest` checks the WPA3 code without a radio. A simulated
+station inside the kernel goes through SAE (checked against the IEEE
+802.11-2020 Annex J.10 test vectors), a wrong password, the WPA3 4-way
+handshake with the group and management-frame keys, a forged
+deauthentication (dropped), the SA Query that protects a connected
+station from a forged re-association, and a real protected
+deauthentication:
+
+```text
+$ wifi ap selftest
+ap_wpa3_self_test: PASS (SAE: IEEE 802.11-2020 J.10 vectors; a station: SAE, wrong password refused, AKM-8 4-way with GTK + IGTK, forged deauth dropped, SA Query, protected deauth, no-PMF refused) in ... ms
+```
+
+Not implemented:
+
+- hash-to-element (H2E), which only 6 GHz requires;
+- anti-clogging tokens;
+- WPA3 when the board joins a network as a station (the home router here
+  is WPA2-only).
+
 ## Internet for the stations
 
 The board can route: stations' traffic goes out of the **Ethernet port**

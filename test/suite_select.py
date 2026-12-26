@@ -50,7 +50,7 @@ RULES = [
     ("kernel/net/ssh", NET + SSH), ("kernel/net/scp", NET + SSH),
     ("kernel/net/", NET + ["qemu_mqtt_test", "qemu_mqtt_ha_test", "qemu_clientfuzz_test"]),
     ("kernel/drivers/net/", NET), ("kernel/drivers/usb/", NET + BT + ["qemu_ui_hid_test"]),
-    ("kernel/wifi/", ["qemu_router_test", "qemu_sshd_test"]),
+    ("kernel/wifi/", ["qemu_router_test", "qemu_sshd_test", "qemu_wpa3_test"]),
     ("kernel/crypto/", ["qemu_media_crypto_test", "qemu_devkey_test"] + SSH + TLS),
     ("kernel/services/mqtt_ha", NET + TLS),
     ("kernel/bt/", BT), ("kernel/services/audio", BT + ["qemu_audio_test"]), ("kernel/drivers/audio", ["qemu_audio_test"]),
@@ -74,9 +74,9 @@ RULES = [
     ("kernel/app/busdemo", ["qemu_busdemo_test"]), ("kernel/app/selftest", ["phase4_milestone", "qemu_bootdebug_test"]),
     # vendored kosh packages (vendor/README.md); unlisted ones select the full suite
     ("vendor/ber/", ["qemu_snmp_test"]), ("vendor/cbor/", ["qemu_coap_test", "qemu_update_pull_test"]), ("vendor/cose/", ["qemu_update_pull_test"]), ("vendor/suit/", ["qemu_update_pull_test"]), ("vendor/ssh/", SSH), ("vendor/tls13/", TLS), ("vendor/mqtt/", TLS), ("vendor/netstack/", NET),
-    ("vendor/curve25519/", SSH + TLS), ("vendor/p256/", TLS + BT), ("vendor/pki/", TLS + UPDATE),
-    ("vendor/slhdsa/", UPDATE + TLS), ("vendor/crypto_hash/", UPDATE + SSH + TLS),
-    ("vendor/chacha20_poly1305/", SSH), ("vendor/aes/", ["qemu_media_crypto_test"] + SSH + TLS + BT),
+    ("vendor/curve25519/", SSH + TLS), ("vendor/p256/", TLS + BT + ["qemu_wpa3_test"]), ("vendor/pki/", TLS + UPDATE),
+    ("vendor/slhdsa/", UPDATE + TLS), ("vendor/crypto_hash/", UPDATE + SSH + TLS + ["qemu_wpa3_test", "qemu_snmp_test"]),
+    ("vendor/chacha20_poly1305/", SSH), ("vendor/aes/", ["qemu_media_crypto_test"] + SSH + TLS + BT + ["qemu_wpa3_test", "qemu_snmp_test"]),
     ("vendor/galois/", FS), ("vendor/crc/", FS + NET), ("vendor/sbc/", BT), ("vendor/gpio/", ["qemu_gpio_test", "qemu_busdemo_test"]),
     ("kernel/app/ui_config", ["qemu_ui_hid_test"] + CONSOLE), ("kernel/app/audio_bench", ["qemu_audio_test"]),
 ]

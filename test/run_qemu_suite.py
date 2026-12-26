@@ -92,6 +92,7 @@ TESTS = [
     ("qemu_wg_multi_test", [], 3.0),       # 2026-12-25: WireGuard several peers, the board as responder, longest-prefix routing, replay, slots, reboot
     ("qemu_coap_test", [], 2.0),           # 2026-12-25: CoAP server (RFC 7252): discovery, resources, CON/NON, duplicates, error codes, ping/RST, IPv6, multicast, aiocoap if installed
     ("qemu_snmp_test", [], 3.0),           # 2026-12-26: SNMPv3 agent: USM authPriv (SHA-256 + AES), discovery, walk, GetBulk, refusals/reports, net-snmp + pysnmp, IPv6, reboot (engineBoots)
+    ("qemu_wpa3_test", [], 3.0),           # 2026-12-26: WPA3-SAE + PMF on the AP: a whole simulated station (`wifi ap selftest`), J.10 vectors, security setting kept
     ("qemu_ethrx_test", [], 1.5),          # 2026-12-25: wired NIC interrupt-driven receive ring (DWC2 channel 4): ARP at once with sshd off
     ("qemu_syslog_test", [], 2.0),         # 2026-12-25: remote syslog: RFC 5424 over UDP to listeners on the PC, IPv4 + IPv6, kept across reboot
     ("qemu_acd_test", [], 1.5),            # 2026-12-25: RFC 5227 address conflict detection: probe, decline, announce, defend (raw segment beside slirp)

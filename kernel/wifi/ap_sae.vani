@@ -1,0 +1,713 @@
+// kernel/wifi/ap_sae.vani -- WPA3 on the access point (2026-12-26)
+//
+// `wifi ap security wpa2 | transition | wpa3` (kept across reboots; default
+// wpa2, the milestone-1 behaviour):
+//   transition  WPA2-PSK and WPA3-SAE side by side (RSNE AKMs 2 and 8),
+//               management frame protection capable (MFPC) but not required:
+//               a WPA3 phone uses SAE and PMF, an old laptop still joins
+//               with WPA2. What most home routers call "WPA2/WPA3".
+//   wpa3        SAE only, PMF required (MFPR).
+//
+// SAE (sae.vani does the arithmetic) runs in Authentication frames
+// (algorithm 3): the station's Commit is answered with ours, its Confirm
+// checked and answered with ours; the result is a fresh PMK for this
+// station (forward secrecy, no offline dictionary attack on a captured
+// handshake). Then Association (RSNE AKM 8 and MFPC required for SAE), and
+// the 4-way handshake in its AKM-8 form: key descriptor version 0,
+// KDF-SHA256 for the PTK, AES-128-CMAC for the MIC; message 3 carries the
+// IGTK (802.11w) next to the GTK when the station uses PMF.
+//
+// Management frame protection (IEEE 802.11-2020 12.5.2 / 11.13) for every
+// station that negotiated it (SAE always; a WPA2 station that sets MFPC in
+// transition mode too):
+//   - our Deauthentication and SA Query frames to it are CCMP-protected
+//     with its pairwise key (management nonce flag, unmasked subtype);
+//   - an unprotected Deauthentication or Disassociation claiming to come
+//     from it is dropped (the classic forged-deauth attack) and counted;
+//   - its Authentication no longer tears the association down, and a new
+//     (Re)Association while the old one is up gets status 30 ("try again
+//     later", with a comeback time) while we ask the old association with a
+//     protected SA Query: no answer within a second means the station really
+//     lost its keys, and its next association is accepted.
+// H2E (hash-to-element) and anti-clogging tokens are not implemented (a
+// four-station access point is not a target worth clogging; 2.4 GHz WPA3
+// clients use hunting and pecking when the AP does not advertise H2E).
+//
+// ap_sae_self_test (`wifi ap selftest`, and at QEMU boot) runs a whole
+// station against this code: SAE, association, the AKM-8 4-way handshake
+// (GTK and IGTK unwrapped and compared), a protected Deauthentication, and
+// the refusals (wrong password, forged deauth, reflected commit).
+
+static AP_SEC: [u8; 64];
+const APX_MODE: i64 = 0;        // 0 wpa2, 1 transition, 2 wpa3
+const APX_NCOMMIT: i64 = 4;     // SAE commits answered
+const APX_NOK: i64 = 8;         // SAE exchanges confirmed
+const APX_NFAIL: i64 = 12;      // SAE confirms that did not verify / bad commits
+const APX_NDROP: i64 = 16;      // unprotected deauth/disassoc/action from a PMF station, dropped
+const APX_NSAQ: i64 = 20;       // SA Queries sent
+const APX_NSAQTO: i64 = 24;     // SA Queries unanswered (the station really lost its keys)
+const APX_PWLEN: i64 = 28;      // passphrase length while the AP runs (0 = none kept)
+const APX_IGTK_ID: i64 = 32;    // 4 or 5
+const APX_IPN: i64 = 36;        // 6 bytes
+const APX_RSNE_N: i64 = 44;     // length of AP_RSNE in use
+const APX_LOADED: i64 = 48;     // the stored setting was read
+const APX_CAPTURE: i64 = 52;    // 1 = ap_send records frames instead of sending (self-test)
+const APX_CAPN: i64 = 56;       // frames recorded
+// recorded frames: up to 4, each +0 length (u32), +4 the frame (up to 300)
+static APX_CAP: [u8; 1232];
+fn ap_capture(len: i64) -> i64 {
+  let n: i64 = apx_get(APX_CAPN) as i64;
+  if (n >= 4) || (len > 300) { return 0 - 1; }
+  let b: i64 = APX_CAP + n * 308;
+  let _ = mmio_write_u32(b, len as u32);
+  let k: i64 = 0;
+  while k < len { let _ = mmio_write_u8(b + 4 + k, buf_read_byte(addr_ref(AP_TX), k as u32) as u8); k = k + 1; }
+  let _ = apx_set(APX_CAPN, (n + 1) as u32);
+  return 0;
+}
+static AP_SAEPW: [u8; 64];      // the passphrase (SAE needs it per station), zeroed on stop
+static AP_IGTK: [u8; 16];
+
+// per-station SAE / PMF state (ap_auth.vani's AP_STA entries index it)
+const SA_SZ: i64 = 448;
+const SA_STATE: i64 = 0;        // 0 none, 1 committed (ours sent), 2 accepted
+const SA_SC: i64 = 4;           // our send-confirm
+const SA_RAND: i64 = 16;
+const SA_OS: i64 = 48;          // our scalar, element
+const SA_OX: i64 = 80;
+const SA_OY: i64 = 112;
+const SA_PS: i64 = 144;         // the peer's
+const SA_PX: i64 = 176;
+const SA_PY: i64 = 208;
+const SA_KEYS: i64 = 240;       // KCK 32 | PMK 32 | PMKID 16
+const SA_PWX: i64 = 320;        // the password element
+const SA_PWY: i64 = 352;
+const SA_MRXPN: i64 = 384;      // highest protected management PN received (6)
+const SA_QID: i64 = 392;        // SA Query transaction id (u32, 0 = none pending)
+const SA_QT: i64 = 396;         // when it was sent (us)
+static AP_SAE: [u8; 1792];      // AP_STA_N * SA_SZ
+// station entry bytes this file uses (ap_auth.vani leaves 176.. free)
+const APS_AKM: i64 = 176;       // 2 PSK, 8 SAE
+const APS_MFP: i64 = 177;       // 1 = management frame protection in use
+
+fn apx_get(o: i64) -> u32 { return mmio_read_u32(AP_SEC + o); }
+fn apx_set(o: i64, v: u32) -> i64 { return mmio_write_u32(AP_SEC + o, v); }
+fn apx_inc(o: i64) -> i64 { return apx_set(o, wrapping_add(apx_get(o), 1 as u32)); }
+fn ap_sec_mode() -> u32 { return apx_get(APX_MODE); }
+fn sa(i: i64) -> i64 { return AP_SAE + i * SA_SZ; }
+fn sa_get(i: i64, o: i64) -> u32 { return mmio_read_u32(sa(i) + o); }
+fn sa_set(i: i64, o: i64, v: u32) -> i64 { return mmio_write_u32(sa(i) + o, v); }
+fn sa_clear(i: i64) -> i64 {
+  let z: i64 = 0;
+  while z < SA_SZ { let _ = mmio_write_u8(sa(i) + z, 0 as u8); z = z + 1; }
+  return 0;
+}
+fn apx_a32(a: i64) -> [u8; 32] {
+  let o: [u8; 32] = [0 as u8; 32];
+  let i: i64 = 0;
+  while i < 32 { o[i] = mmio_read_u8(a + i); i = i + 1; }
+  return o;
+}
+fn apx_put32(a: i64, v: ref [u8; 32]) -> i64 {
+  let i: i64 = 0;
+  while i < 32 { let _ = mmio_write_u8(a + i, v[i]); i = i + 1; }
+  return 0;
+}
+fn apx_keys(i: i64) -> [u8; 80] {
+  let o: [u8; 80] = [0 as u8; 80];
+  let k: i64 = 0;
+  while k < 80 { o[k] = mmio_read_u8(sa(i) + SA_KEYS + k); k = k + 1; }
+  return o;
+}
+fn ap_sta_mfp(i: i64) -> bool { return buf_read_byte(ap_sta(i), APS_MFP as u32) == (1 as u32); }
+fn ap_sta_akm(i: i64) -> u32 { return buf_read_byte(ap_sta(i), APS_AKM as u32); }
+
+// ---- the AP's RSNE ------------------------------------------------------------------
+// wpa2: 30 14 0100 000fac04 0100 000fac04 0100 000fac02 0000
+// transition: two AKMs (02, 08), capabilities MFPC; wpa3: AKM 08, MFPC + MFPR
+fn ap_rsne_build() -> i64 {
+  let m: u32 = ap_sec_mode();
+  let b: i64 = AP_RSNE;
+  let hdr: [u8; 14] = [0x30 as u8, 0 as u8, 1 as u8, 0 as u8, 0x00 as u8, 0x0f as u8, 0xac as u8, 0x04 as u8,
+                       1 as u8, 0 as u8, 0x00 as u8, 0x0f as u8, 0xac as u8, 0x04 as u8];
+  let i: i64 = 0;
+  while i < 14 { let _ = mmio_write_u8(b + i, hdr[i]); i = i + 1; }
+  let o: i64 = 14;
+  let nakm: i64 = if m == (1 as u32) { 2 } else { 1 };
+  let _ = mmio_write_u8(b + o, nakm as u8); let _ = mmio_write_u8(b + o + 1, 0 as u8);
+  o = o + 2;
+  if m != (2 as u32) {
+    let _ = mmio_write_u8(b + o, 0x00 as u8); let _ = mmio_write_u8(b + o + 1, 0x0f as u8); let _ = mmio_write_u8(b + o + 2, 0xac as u8); let _ = mmio_write_u8(b + o + 3, 0x02 as u8);
+    o = o + 4;
+  }
+  if m != (0 as u32) {
+    let _ = mmio_write_u8(b + o, 0x00 as u8); let _ = mmio_write_u8(b + o + 1, 0x0f as u8); let _ = mmio_write_u8(b + o + 2, 0xac as u8); let _ = mmio_write_u8(b + o + 3, 0x08 as u8);
+    o = o + 4;
+  }
+  let caps: u32 = if m == (0 as u32) { 0 as u32 } else { if m == (1 as u32) { 0x80 as u32 } else { 0xC0 as u32 } };
+  let _ = mmio_write_u8(b + o, caps as u8); let _ = mmio_write_u8(b + o + 1, 0 as u8);
+  o = o + 2;
+  let _ = mmio_write_u8(b + 1, (o - 2) as u8);
+  return apx_set(APX_RSNE_N, o as u32);
+}
+fn ap_rsne_len() -> i64 { let n: i64 = apx_get(APX_RSNE_N) as i64; return if n == 0 { 22 } else { n }; }
+
+// the station's RSNE (from its Association Request): its AKM (2 or 8; 0 if
+// none we offer or more than one), PMF capable/required, a PMKID if present
+struct StaRsn { ok: i64, akm: u32, mfpc: u32, mfpr: u32, pmkid_at: i64 }
+fn ap_rsne_parse(e: mut ref i64, base: i64, n: i64) -> StaRsn {
+  let bad: StaRsn = StaRsn { ok: 0, akm: 0 as u32, mfpc: 0 as u32, mfpr: 0 as u32, pmkid_at: 0 - 1 };
+  if n < 8 { return bad; }
+  let p: i64 = base + 2;
+  let end: i64 = base + n;
+  if (buf_read_byte(e, p as u32) != (1 as u32)) || (buf_read_byte(e, (p + 1) as u32) != (0 as u32)) { return bad; }
+  p = p + 2;
+  if (p + 4) > end { return bad; }
+  if buf_read_byte(e, (p + 3) as u32) != (4 as u32) { return bad; }              // group cipher CCMP
+  p = p + 4;
+  if (p + 2) > end { return bad; }
+  let npc: i64 = buf_read_u16_le(e, p) as i64;
+  p = p + 2;
+  let ccmp: bool = false;
+  let k: i64 = 0;
+  while (k < npc) && ((p + 4) <= end) {
+    if (buf_read_byte(e, p as u32) == (0 as u32)) && (buf_read_byte(e, (p + 1) as u32) == (0x0f as u32)) && (buf_read_byte(e, (p + 3) as u32) == (4 as u32)) { ccmp = true; }
+    p = p + 4;
+    k = k + 1;
+  }
+  if !ccmp || (k != npc) || ((p + 2) > end) { return bad; }
+  let nakm: i64 = buf_read_u16_le(e, p) as i64;
+  p = p + 2;
+  if (nakm != 1) || ((p + 4) > end) { return bad; }
+  let akm: u32 = if (buf_read_byte(e, p as u32) == (0 as u32)) && (buf_read_byte(e, (p + 1) as u32) == (0x0f as u32)) && (buf_read_byte(e, (p + 2) as u32) == (0xac as u32)) { buf_read_byte(e, (p + 3) as u32) } else { 0 as u32 };
+  p = p + 4;
+  let caps: u32 = if (p + 2) <= end { buf_read_u16_le(e, p) } else { 0 as u32 };
+  p = p + 2;
+  let pk: i64 = 0 - 1;
+  if (p + 2) <= end {
+    let npm: i64 = buf_read_u16_le(e, p) as i64;
+    if (npm >= 1) && ((p + 2 + 16) <= end) { pk = p + 2; }
+    p = p + 2 + npm * 16;
+  }
+  if (p + 4) <= end {                                                  // group management cipher: BIP-CMAC-128 only
+    if buf_read_byte(e, (p + 3) as u32) != (6 as u32) { return bad; }
+  }
+  return StaRsn { ok: 1, akm: akm, mfpc: (caps >> (7 as u32)) & (1 as u32), mfpr: (caps >> (6 as u32)) & (1 as u32), pmkid_at: pk };
+}
+
+// (Re)Association: the station's choices against the mode; sets its AKM and
+// PMF. 0 or an 802.11 status code.
+fn ap_sec_assoc_check(si: i64) -> u32 {
+  let m: u32 = ap_sec_mode();
+  let e: mut ref i64 = ap_sta(si);
+  let rl: i64 = buf_read_byte(e, APS_RSNE_LEN as u32) as i64;
+  if m == (0 as u32) {                                                // milestone-1 behaviour
+    let _ = buf_write_byte(e, APS_AKM as u32, 2 as u32);
+    let _ = buf_write_byte(e, APS_MFP as u32, 0 as u32);
+    return 0 as u32;
+  }
+  let r: StaRsn = ap_rsne_parse(e, APS_RSNE, rl);
+  if r.ok != 1 { return 72 as u32; }                                  // invalid RSNE
+  if (r.akm != (2 as u32)) && (r.akm != (8 as u32)) { return 43 as u32; }   // invalid AKMP
+  if (r.akm == (2 as u32)) && (m == (2 as u32)) { return 43 as u32; }
+  let sae_ok: bool = sa_get(si, SA_STATE) == (2 as u32);
+  if (r.akm == (8 as u32)) && !sae_ok { return 43 as u32; }           // AKM 8 without an SAE exchange
+  if (r.akm == (2 as u32)) && (sa_get(si, SA_STATE) != (0 as u32)) { return 43 as u32; }   // did SAE, asks for PSK
+  if (r.akm == (8 as u32)) && (r.mfpc != (1 as u32)) { return 31 as u32; }   // WPA3 needs PMF
+  if (m == (2 as u32)) && (r.mfpc != (1 as u32)) { return 31 as u32; }
+  if (r.pmkid_at >= 0) && (r.akm == (8 as u32)) {
+    if !ap_equal(e, r.pmkid_at, addr_ref(sa(si) + SA_KEYS + 64), 0, 16) { return 53 as u32; }   // invalid PMKID
+  }
+  let _ = buf_write_byte(e, APS_AKM as u32, r.akm);
+  let _ = buf_write_byte(e, APS_MFP as u32, r.mfpc);
+  return 0 as u32;
+}
+
+// ---- SAE in Authentication frames -------------------------------------------------
+// our Commit (transaction 1) to station i; status 0 with group, scalar, element
+fn ap_sae_send_commit(i: i64, status: u32) -> i64 {
+  let e: mut ref i64 = ap_sta(i);
+  let _ = ap_mgmt_hdr(0xB0 as u32, e, APS_MAC);
+  let _ = ap_put(24, 3 as u32); let _ = ap_put(25, 0 as u32);
+  let _ = ap_put(26, 1 as u32); let _ = ap_put(27, 0 as u32);
+  let _ = ap_put(28, status & (255 as u32)); let _ = ap_put(29, status >> (8 as u32));
+  let _ = ap_put(30, 19 as u32); let _ = ap_put(31, 0 as u32);
+  if status != (0 as u32) { return ap_send(32, false); }
+  let k: i64 = 0;
+  while k < 32 {
+    let _ = ap_put(32 + k, mmio_read_u8(sa(i) + SA_OS + k) as u32);
+    let _ = ap_put(64 + k, mmio_read_u8(sa(i) + SA_OX + k) as u32);
+    let _ = ap_put(96 + k, mmio_read_u8(sa(i) + SA_OY + k) as u32);
+    k = k + 1;
+  }
+  return ap_send(128, false);
+}
+// a commit refused before any station state (bad group, ...): to the frame's sender
+fn ap_sae_refuse(f: mut ref i64, status: u32) -> i64 {
+  let _ = ap_mgmt_hdr(0xB0 as u32, f, 10);
+  let _ = ap_put(24, 3 as u32); let _ = ap_put(25, 0 as u32);
+  let _ = ap_put(26, 1 as u32); let _ = ap_put(27, 0 as u32);
+  let _ = ap_put(28, status & (255 as u32)); let _ = ap_put(29, status >> (8 as u32));
+  let _ = ap_put(30, 19 as u32); let _ = ap_put(31, 0 as u32);
+  return ap_send(32, false);
+}
+fn ap_sae_send_confirm(i: i64) -> i64 {
+  let e: mut ref i64 = ap_sta(i);
+  let keys: [u8; 80] = apx_keys(i);
+  let os: [u8; 32] = apx_a32(sa(i) + SA_OS);
+  let ox: [u8; 32] = apx_a32(sa(i) + SA_OX);
+  let oy: [u8; 32] = apx_a32(sa(i) + SA_OY);
+  let ps: [u8; 32] = apx_a32(sa(i) + SA_PS);
+  let px: [u8; 32] = apx_a32(sa(i) + SA_PX);
+  let py: [u8; 32] = apx_a32(sa(i) + SA_PY);
+  let sc: u32 = sa_get(i, SA_SC);
+  let c: [u8; 32] = sae_confirm(ref keys, sc, ref os, ref ox, ref oy, ref ps, ref px, ref py);
+  let _ = ap_mgmt_hdr(0xB0 as u32, e, APS_MAC);
+  let _ = ap_put(24, 3 as u32); let _ = ap_put(25, 0 as u32);
+  let _ = ap_put(26, 2 as u32); let _ = ap_put(27, 0 as u32);
+  let _ = ap_put(28, 0 as u32); let _ = ap_put(29, 0 as u32);
+  let _ = ap_put(30, sc & (255 as u32)); let _ = ap_put(31, (sc >> (8 as u32)) & (255 as u32));
+  let k: i64 = 0;
+  while k < 32 { let _ = ap_put(32 + k, c[k] as u32); k = k + 1; }
+  return ap_send(64, false);
+}
+// a random scalar 2 <= v < r
+fn apx_rand_scalar() -> [u8; 32] {
+  let v: [u8; 32] = [0 as u8; 32];
+  let tries: i64 = 0;
+  while tries < 16 {
+    let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), addr_ref(AP_SAE_RB), 32);
+    v = apx_a32(AP_SAE_RB);
+    if p256_scalar_valid(ref v) && ((v[31] > (1 as u8)) || (v[30] != (0 as u8))) { return v; }
+    tries = tries + 1;
+  }
+  return v;
+}
+static AP_SAE_RB: [u8; 32];
+
+// Authentication with algorithm 3 (SAE). Frame f, n bytes.
+fn ap_sae_rx_auth(f: mut ref i64, n: i64) -> i64 {
+  if (ap_sec_mode() == (0 as u32)) || (apx_get(APX_PWLEN) == (0 as u32)) { return ap_send_auth_resp(f, 10, 13 as u32); }
+  if n < 30 { return 0; }
+  let seq: u32 = buf_read_u16_le(f, 26);
+  let status: u32 = buf_read_u16_le(f, 28);
+  let si: i64 = ap_sta_find(f, 10);
+  if seq == (1 as u32) {
+    if status != (0 as u32) { return ap_sae_refuse(f, 1 as u32); }    // H2E (126) etc.: not offered
+    if n < 32 { return 0; }
+    if buf_read_u16_le(f, 30) != (19 as u32) { let _ = apx_inc(APX_NFAIL); return ap_sae_refuse(f, 77 as u32); }   // unsupported group
+    if n < 128 { let _ = apx_inc(APX_NFAIL); return 0; }
+    // a resent commit (identical to the one we answered): the same answer again
+    if (si >= 0) && (sa_get(si, SA_STATE) == (1 as u32)) && ap_equal(f, 32, addr_ref(sa(si) + SA_PS), 0, 96) {
+      return ap_sae_send_commit(si, 0 as u32);
+    }
+    // a PMF station already up keeps its association (and keys) until a
+    // new association replaces it (SA Query); a new SAE runs alongside
+    let keep: bool = (si >= 0) && (ap_sta_state(si) == AP_S_UP) && ap_sta_mfp(si);
+    let i: i64 = if keep { si } else { ap_sta_add(f, 10) };
+    if i < 0 { let _ = ap_inc(AP_FAILS); return ap_sae_refuse(f, 17 as u32); }
+    if !keep { let _ = ap_sta_set_state(i, AP_S_SAE); }
+    let _ = sa_clear(i);
+    // the password element for (our address, the station's), then our commit
+    let a1: [u8; 6] = ap_mac_arr(addr_ref(AP_OWN), 0);
+    let a2: [u8; 6] = ap_mac_arr(f, 10);
+    let pw: [u8; 64] = [0 as u8; 64];
+    let k: i64 = 0;
+    while k < 64 { pw[k] = mmio_read_u8(AP_SAEPW + k); k = k + 1; }
+    let px: [u8; 32] = [0 as u8; 32];
+    let py: [u8; 32] = [0 as u8; 32];
+    let found: bool = sae_pwe_hnp(ref a1, ref a2, ref pw, apx_get(APX_PWLEN) as i64, mut ref px, mut ref py);
+    k = 0;
+    while k < 64 { pw[k] = 0 as u8; k = k + 1; }
+    if !found { let _ = apx_inc(APX_NFAIL); return ap_sae_refuse(f, 1 as u32); }
+    let rand: [u8; 32] = apx_rand_scalar();
+    let mask: [u8; 32] = apx_rand_scalar();
+    let os: [u8; 32] = [0 as u8; 32];
+    let ox: [u8; 32] = [0 as u8; 32];
+    let oy: [u8; 32] = [0 as u8; 32];
+    if !sae_commit_make(ref px, ref py, ref rand, ref mask, mut ref os, mut ref ox, mut ref oy) { return ap_sae_refuse(f, 1 as u32); }
+    let ps: [u8; 32] = [0 as u8; 32];
+    let pex: [u8; 32] = [0 as u8; 32];
+    let pey: [u8; 32] = [0 as u8; 32];
+    k = 0;
+    while k < 32 {
+      ps[k] = buf_read_byte(f, (32 + k) as u32) as u8;
+      pex[k] = buf_read_byte(f, (64 + k) as u32) as u8;
+      pey[k] = buf_read_byte(f, (96 + k) as u32) as u8;
+      k = k + 1;
+    }
+    let keys: [u8; 80] = [0 as u8; 80];
+    let dr: i64 = sae_derive(ref px, ref py, ref rand, ref os, ref ox, ref oy, ref ps, ref pex, ref pey, mut ref keys);
+    if dr != 0 {
+      let _ = apx_inc(APX_NFAIL);
+      if !keep { let _ = ap_sta_remove(i); }
+      return ap_sae_refuse(f, 1 as u32);
+    }
+    let b: i64 = sa(i);
+    let _ = apx_put32(b + SA_RAND, ref rand);
+    let _ = apx_put32(b + SA_OS, ref os);
+    let _ = apx_put32(b + SA_OX, ref ox);
+    let _ = apx_put32(b + SA_OY, ref oy);
+    let _ = apx_put32(b + SA_PS, ref ps);
+    let _ = apx_put32(b + SA_PX, ref pex);
+    let _ = apx_put32(b + SA_PY, ref pey);
+    let _ = apx_put32(b + SA_PWX, ref px);
+    let _ = apx_put32(b + SA_PWY, ref py);
+    k = 0;
+    while k < 80 { let _ = mmio_write_u8(b + SA_KEYS + k, keys[k]); keys[k] = 0 as u8; k = k + 1; }
+    let _ = sa_set(i, SA_STATE, 1 as u32);
+    let _ = sa_set(i, SA_SC, 1 as u32);
+    let _ = apx_inc(APX_NCOMMIT);
+    return ap_sae_send_commit(i, 0 as u32);
+  }
+  if seq == (2 as u32) {
+    if (si < 0) || (n < 64) || (status != (0 as u32)) { return 0; }
+    let stt: u32 = sa_get(si, SA_STATE);
+    if stt == (2 as u32) { return ap_sae_send_confirm(si); }          // our confirm was lost: again
+    if stt != (1 as u32) { return 0; }
+    let keys2: [u8; 80] = apx_keys(si);
+    let os2: [u8; 32] = apx_a32(sa(si) + SA_OS);
+    let ox2: [u8; 32] = apx_a32(sa(si) + SA_OX);
+    let oy2: [u8; 32] = apx_a32(sa(si) + SA_OY);
+    let ps2: [u8; 32] = apx_a32(sa(si) + SA_PS);
+    let px2: [u8; 32] = apx_a32(sa(si) + SA_PX);
+    let py2: [u8; 32] = apx_a32(sa(si) + SA_PY);
+    let psc: u32 = buf_read_u16_le(f, 30);
+    let want: [u8; 32] = sae_confirm(ref keys2, psc, ref ps2, ref px2, ref py2, ref os2, ref ox2, ref oy2);
+    let d: u32 = 0;
+    let k2: i64 = 0;
+    while k2 < 32 { d = d | ((want[k2] as u32) ^ buf_read_byte(f, (32 + k2) as u32)); k2 = k2 + 1; }
+    if d != (0 as u32) { let _ = apx_inc(APX_NFAIL); return 0; }     // wrong password (or forged): silently dropped
+    let _ = sa_set(si, SA_STATE, 2 as u32);
+    let _ = apx_inc(APX_NOK);
+    if ap_sta_state(si) == AP_S_SAE { let _ = ap_sta_set_state(si, AP_S_AUTH); }
+    return ap_sae_send_confirm(si);
+  }
+  return 0;
+}
+
+// ---- the AKM-8 4-way handshake pieces ------------------------------------------------
+// PTK = KDF-SHA256(PMK, "Pairwise key expansion", min(AA,SPA) | max | min(ANonce,SNonce) | max, 384)
+static APX_PD: [u8; 80];
+fn ap_ptk_sae(i: i64, snonce: mut ref i64) -> i64 {
+  let e: mut ref i64 = ap_sta(i);
+  let d: mut ref i64 = addr_ref(APX_PD);
+  let own_lt: bool = wpa_bytes_less_than(ap_own(), addr_ref(AP_STA + i * AP_STA_SZ + APS_MAC), 6) == 1;
+  let _ = ap_copy(d, 0, if own_lt { ap_own() } else { e }, if own_lt { 0 } else { APS_MAC }, 6);
+  let _ = ap_copy(d, 6, if own_lt { e } else { ap_own() }, if own_lt { APS_MAC } else { 0 }, 6);
+  let an_lt: bool = wpa_bytes_less_than(addr_ref(AP_STA + i * AP_STA_SZ + APS_ANONCE), snonce, 32) == 1;
+  let _ = ap_copy(d, 12, if an_lt { e } else { snonce }, if an_lt { APS_ANONCE } else { 0 }, 32);
+  let _ = ap_copy(d, 44, if an_lt { snonce } else { e }, if an_lt { 0 } else { APS_ANONCE }, 32);
+  let pmk: [u8; 32] = apx_a32(sa(i) + SA_KEYS + 32);
+  let lb: Str = "Pairwise key expansion";
+  let lab: [u8; 22] = [0 as u8; 22];
+  let k: i64 = 0;
+  while k < 22 { lab[k] = str_byte_at(lb, k) as u8; k = k + 1; }
+  let out: [u8; 64] = [0 as u8; 64];
+  let blk: i64 = 1;
+  while blk <= 2 {
+    let hd: [u8; 2] = [blk as u8, 0 as u8];
+    let tl: [u8; 2] = [0x80 as u8, 0x01 as u8];                      // 384 bits, little-endian
+    let h0: HmacSha256 = hmac_sha256_init(ref pmk);
+    let h1: HmacSha256 = hmac_sha256_update(ref h0, ref hd);
+    let h2: HmacSha256 = hmac_sha256_update(ref h1, ref lab);
+    let h3: HmacSha256 = hmac_sha256_update(ref h2, addr_slice(APX_PD, 76 as u64));
+    let h4: HmacSha256 = hmac_sha256_update(ref h3, ref tl);
+    let hv: [u8; 32] = hmac_sha256_final(ref h4);
+    let j: i64 = 0;
+    while j < 32 { out[(blk - 1) * 32 + j] = hv[j]; j = j + 1; }
+    blk = blk + 1;
+  }
+  k = 0;
+  while k < 16 {
+    let _ = buf_write_byte(e, (APS_KCK + k) as u32, out[k] as u32);
+    let _ = buf_write_byte(e, (APS_KEK + k) as u32, out[16 + k] as u32);
+    let _ = buf_write_byte(e, (APS_TK + k) as u32, out[32 + k] as u32);
+    k = k + 1;
+  }
+  return 0;
+}
+// AES-128-CMAC MIC over an EAPOL-Key frame (MIC field zeroed while computed)
+fn ap_eapol_cmac(f: mut ref i64, flen: i64, kck: mut ref i64, set: bool) -> bool {
+  let saved: [u8; 16] = [0 as u8; 16];
+  let k: i64 = 0;
+  while k < 16 { saved[k] = buf_read_byte(f, (EAPOL_KEY_MIC_OFF + k) as u32) as u8; let _ = buf_write_byte(f, (EAPOL_KEY_MIC_OFF + k) as u32, 0 as u32); k = k + 1; }
+  let key: [u8; 16] = [0 as u8; 16];
+  k = 0;
+  while k < 16 { key[k] = buf_read_byte(kck, k as u32) as u8; k = k + 1; }
+  let mac: [u8; 16] = [0 as u8; 16];
+  let _ = aes_cmac_slice(ref key, addr_slice(ref_addr(f), flen as u64), mut ref mac);
+  let d: u32 = 0;
+  k = 0;
+  while k < 16 {
+    if set { let _ = buf_write_byte(f, (EAPOL_KEY_MIC_OFF + k) as u32, mac[k] as u32); }
+    else { d = d | ((mac[k] ^ saved[k]) as u32); let _ = buf_write_byte(f, (EAPOL_KEY_MIC_OFF + k) as u32, saved[k] as u32); }
+    k = k + 1;
+  }
+  return set || (d == (0 as u32));
+}
+
+// the KDEs for message 3 after the RSNE: GTK, and the IGTK when the station
+// uses PMF; padded to a multiple of 8. Returns the plaintext key data length.
+fn ap_msg3_keydata(i: i64, kd: mut ref i64) -> i64 {
+  let rn: i64 = ap_rsne_len();
+  let _ = ap_copy(kd, 0, addr_ref(AP_RSNE), 0, rn);
+  let o: i64 = rn;
+  let g: [u8; 8] = [0xdd as u8, 22 as u8, 0x00 as u8, 0x0f as u8, 0xac as u8, 0x01 as u8, 0 as u8, 0 as u8];
+  let k: i64 = 0;
+  while k < 8 { let _ = buf_write_byte(kd, (o + k) as u32, g[k] as u32); k = k + 1; }
+  let _ = buf_write_byte(kd, (o + 6) as u32, ap_gtk_keyid() & (3 as u32));
+  let _ = ap_copy(kd, o + 8, ap_gtk(), 0, 16);
+  o = o + 24;
+  if ap_sta_mfp(i) {
+    // IGTK KDE: dd 1c 00-0f-ac 09 | KeyID (2, LE) | IPN (6) | IGTK (16)
+    let h: [u8; 6] = [0xdd as u8, 28 as u8, 0x00 as u8, 0x0f as u8, 0xac as u8, 0x09 as u8];
+    k = 0;
+    while k < 6 { let _ = buf_write_byte(kd, (o + k) as u32, h[k] as u32); k = k + 1; }
+    let _ = buf_write_byte(kd, (o + 6) as u32, apx_get(APX_IGTK_ID) & (255 as u32));
+    let _ = buf_write_byte(kd, (o + 7) as u32, 0 as u32);
+    k = 0;
+    while k < 6 { let _ = buf_write_byte(kd, (o + 8 + k) as u32, mmio_read_u8(AP_SEC + APX_IPN + k) as u32); k = k + 1; }
+    let _ = ap_copy(kd, o + 14, addr_ref(AP_IGTK), 0, 16);
+    o = o + 30;
+  }
+  if (o % 8) != 0 {
+    let _ = buf_write_byte(kd, o as u32, 0xdd as u32);
+    o = o + 1;
+    while (o % 8) != 0 { let _ = buf_write_byte(kd, o as u32, 0 as u32); o = o + 1; }
+  }
+  return o;
+}
+
+// ---- protected management frames (802.11w) -------------------------------------------
+static APX_AAD: [u8; 32];
+static APX_NONCE: [u8; 16];
+static APX_BODY: [u8; 64];
+static APX_TAG: [u8; 16];
+// AAD and nonce for a management frame: subtype not masked, the nonce's
+// Management flag set (IEEE 802.11-2020 12.5.2.3.3-4)
+fn ap_mgmt_aad_nonce(f: mut ref i64) -> i64 {
+  let _ = wifi_ccmp_build_aad_nonce(f, 24, 0, addr_ref(APX_AAD), addr_ref(APX_NONCE));
+  let _ = buf_write_byte(addr_ref(APX_AAD), 0 as u32, buf_read_byte(f, 0 as u32));
+  let _ = buf_write_byte(addr_ref(APX_NONCE), 0 as u32, 0x10 as u32);
+  return 22;
+}
+// protect the management frame in AP_TX (24-byte header + blen body bytes)
+// to station i in place: CCMP header after the header, MIC after the body.
+// Returns the new length.
+fn ap_mgmt_protect(i: i64, blen: i64) -> i64 {
+  let f: mut ref i64 = addr_ref(AP_TX);
+  let k: i64 = 0;
+  while k < blen { let _ = buf_write_byte(addr_ref(APX_BODY), k as u32, buf_read_byte(f, (24 + k) as u32)); k = k + 1; }
+  let _ = ap_put(1, buf_read_byte(f, 1 as u32) | (0x40 as u32));       // Protected
+  let e: mut ref i64 = ap_sta(i);
+  let _ = apd_pn_next(e, APS_TXPN);
+  let _ = ap_put(24, buf_read_byte(e, APS_TXPN as u32));
+  let _ = ap_put(25, buf_read_byte(e, (APS_TXPN + 1) as u32));
+  let _ = ap_put(26, 0 as u32);
+  let _ = ap_put(27, 0x20 as u32);
+  k = 2;
+  while k < 6 { let _ = ap_put(26 + k, buf_read_byte(e, (APS_TXPN + k) as u32)); k = k + 1; }
+  let aad: i64 = ap_mgmt_aad_nonce(f);
+  if aes_ccmp_encrypt_in_place(addr_ref(AP_STA + i * AP_STA_SZ + APS_TK), addr_ref(APX_NONCE), addr_ref(APX_AAD), aad,
+                               addr_ref(APX_BODY), blen, addr_ref(APX_TAG)) != 0 { return 0 - 1; }
+  k = 0;
+  while k < blen { let _ = ap_put(32 + k, buf_read_byte(addr_ref(APX_BODY), k as u32)); k = k + 1; }
+  k = 0;
+  while k < 8 { let _ = ap_put(32 + blen + k, buf_read_byte(addr_ref(APX_TAG), k as u32)); k = k + 1; }
+  return 32 + blen + 8;
+}
+// a protected management frame from station i (f, n bytes): decrypted body
+// into APX_BODY, its length; < 0 if it does not verify or is a replay
+fn ap_mgmt_unprotect(i: i64, f: mut ref i64, n: i64) -> i64 {
+  let blen: i64 = n - 24 - 8 - 8;
+  if (blen < 0) || (blen > 64) { return 0 - 1; }
+  if (buf_read_byte(f, 27 as u32) & (0x20 as u32)) == (0 as u32) { return 0 - 1; }
+  let aad: i64 = ap_mgmt_aad_nonce(f);
+  let k: i64 = 0;
+  while k < blen { let _ = buf_write_byte(addr_ref(APX_BODY), k as u32, buf_read_byte(f, (32 + k) as u32)); k = k + 1; }
+  k = 0;
+  while k < 8 { let _ = buf_write_byte(addr_ref(APX_TAG), k as u32, buf_read_byte(f, (32 + blen + k) as u32)); k = k + 1; }
+  if aes_ccmp_decrypt_in_place(addr_ref(AP_STA + i * AP_STA_SZ + APS_TK), addr_ref(APX_NONCE), addr_ref(APX_AAD), aad,
+                               addr_ref(APX_BODY), blen, addr_ref(APX_TAG)) != 0 { return 0 - 2; }
+  // replay: the PN must grow (management frames have their own counter)
+  let _ = wifi_ccmp_read_pn(f, 24, addr_ref(APX_TAG));
+  if wifi_pn_greater(addr_ref(APX_TAG), 0, addr_ref(sa(i) + SA_MRXPN), 0) != 1 { return 0 - 3; }
+  k = 0;
+  while k < 6 { let _ = mmio_write_u8(sa(i) + SA_MRXPN + k, mmio_read_u8(APX_TAG + k)); k = k + 1; }
+  return blen;
+}
+// Deauthentication to station i: protected when it uses PMF
+fn ap_send_deauth_sta(i: i64, reason: u32) -> i64 {
+  let e: mut ref i64 = ap_sta(i);
+  let _ = ap_mgmt_hdr(0xC0 as u32, e, APS_MAC);
+  let _ = ap_put(24, reason); let _ = ap_put(25, 0 as u32);
+  if ap_sta_mfp(i) && (ap_sta_state(i) == AP_S_UP) {
+    let pl: i64 = ap_mgmt_protect(i, 2);
+    if pl < 0 { return 0 - 1; }
+    return ap_send(pl, false);
+  }
+  return ap_send(26, false);
+}
+// SA Query (category 8): action 0 request / 1 response, transaction id
+fn ap_send_saq(i: i64, action: u32, tid: u32) -> i64 {
+  let e: mut ref i64 = ap_sta(i);
+  let _ = ap_mgmt_hdr(0xD0 as u32, e, APS_MAC);
+  let _ = ap_put(24, 8 as u32); let _ = ap_put(25, action);
+  let _ = ap_put(26, tid & (255 as u32)); let _ = ap_put(27, (tid >> (8 as u32)) & (255 as u32));
+  let pl: i64 = ap_mgmt_protect(i, 4);
+  if pl < 0 { return 0 - 1; }
+  return ap_send(pl, false);
+}
+
+// a (Re)Association Request from station si that is up with PMF: the old
+// association stays until a protected SA Query goes unanswered (802.11-2020
+// 11.3.5.2 / 11.13). True = answered here (status 30); false = proceed.
+fn ap_sec_assoc_saquery(si: i64, reassoc: bool) -> bool {
+  if !((ap_sta_state(si) == AP_S_UP) && ap_sta_mfp(si)) { return false; }
+  if sa_get(si, SA_QID) == (0 as u32) {
+    let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), addr_ref(AP_SAE_RB), 4);
+    let tid: u32 = (mmio_read_u32(AP_SAE_RB) & (0xFFFF as u32)) | (0x10000 as u32);   // +0x10000: never 0
+    let _ = sa_set(si, SA_QID, tid);
+    let _ = sa_set(si, SA_QT, timer_now_us());
+    let _ = apx_inc(APX_NSAQ);
+    let _ = ap_send_saq(si, 0 as u32, tid & (0xFFFF as u32));
+  }
+  // status 30 + Timeout Interval (type 3, association comeback: 1000 TU)
+  let e: mut ref i64 = ap_sta(si);
+  let _ = ap_mgmt_hdr(if reassoc { 0x30 as u32 } else { 0x10 as u32 }, e, APS_MAC);
+  let _ = ap_put(24, 0x11 as u32); let _ = ap_put(25, 0 as u32);
+  let _ = ap_put(26, 30 as u32); let _ = ap_put(27, 0 as u32);
+  let _ = ap_put(28, 0 as u32); let _ = ap_put(29, 0 as u32);
+  let ti: [u8; 7] = [56 as u8, 5 as u8, 3 as u8, 0xe8 as u8, 0x03 as u8, 0 as u8, 0 as u8];
+  let k: i64 = 0;
+  while k < 7 { let _ = ap_put(30 + k, ti[k] as u32); k = k + 1; }
+  let _ = ap_send(37, false);
+  return true;
+}
+// every pass: an SA Query unanswered for 1 s -> the station lost its keys;
+// it falls back to authenticated (its SAE result, if any, is kept)
+fn ap_sec_timers() -> i64 {
+  let i: i64 = 0;
+  while i < AP_STA_N {
+    if (sa_get(i, SA_QID) != (0 as u32)) && (wrapping_sub(timer_now_us(), sa_get(i, SA_QT)) > (1000000 as u32)) {
+      let _ = sa_set(i, SA_QID, 0 as u32);
+      let _ = apx_inc(APX_NSAQTO);
+      let e: mut ref i64 = ap_sta(i);
+      let z: i64 = 0;
+      while z < 16 { let _ = buf_write_byte(e, (APS_TK + z) as u32, 0 as u32); z = z + 1; }
+      let _ = buf_write_byte(e, APS_MFP as u32, 0 as u32);
+      let _ = ap_sta_set_state(i, AP_S_AUTH);
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// Deauthentication / Disassociation / Action from a station using PMF:
+// true = handled here (dropped, or acted on after it verified)
+fn ap_sec_rx_robust(f: mut ref i64, n: i64, st: u32) -> bool {
+  let si: i64 = ap_sta_find(f, 10);
+  if (si < 0) || !(ap_sta_mfp(si) && (ap_sta_state(si) == AP_S_UP)) { return false; }
+  let prot: bool = (buf_read_byte(f, 1 as u32) & (0x40 as u32)) != (0 as u32);
+  if !prot {
+    // unprotected: a forged deauthentication (or a station that lost its keys,
+    // which re-associates and meets the SA Query instead)
+    if (st == (12 as u32)) || (st == (10 as u32)) || ((st == (13 as u32)) && (n > 24) && (buf_read_byte(f, 24 as u32) == (8 as u32))) {
+      let _ = apx_inc(APX_NDROP);
+      return true;
+    }
+    return false;
+  }
+  let bl: i64 = ap_mgmt_unprotect(si, f, n);
+  if bl < 0 { let _ = apx_inc(APX_NDROP); return true; }
+  if ((st == (12 as u32)) || (st == (10 as u32))) && (bl >= 2) {
+    let _ = ap_print_sta(f, 10);
+    let _ = uart_puts(" left (protected ");
+    let _ = uart_puts(if st == (12 as u32) { "deauthentication" } else { "disassociation" });
+    let _ = uart_puts(", reason ");
+    let _ = uart_put_i64(buf_read_u16_le(addr_ref(APX_BODY), 0) as i64);
+    let _ = uart_puts(")\n");
+    let _ = ap_sta_remove(si);
+    return true;
+  }
+  if (st == (13 as u32)) && (bl >= 4) && (buf_read_byte(addr_ref(APX_BODY), 0 as u32) == (8 as u32)) {
+    let act: u32 = buf_read_byte(addr_ref(APX_BODY), 1 as u32);
+    let tid: u32 = buf_read_u16_le(addr_ref(APX_BODY), 2);
+    if act == (0 as u32) { let _ = ap_send_saq(si, 1 as u32, tid); }  // its request: answer
+    else if (act == (1 as u32)) && (sa_get(si, SA_QID) != (0 as u32)) && (tid == (sa_get(si, SA_QID) & (0xFFFF as u32))) {
+      let _ = sa_set(si, SA_QID, 0 as u32);                           // it is alive: the association request was not its
+    }
+    return true;
+  }
+  return true;
+}
+
+// ---- start / stop / setting ----------------------------------------------------------
+// ap_start: keep the passphrase (SAE modes), make the IGTK, build the RSNE
+fn ap_sec_start(pw: mut ref i64, plen: i64) -> i64 {
+  let z: i64 = 0;
+  while z < 64 { let _ = mmio_write_u8(AP_SAEPW + z, if (z < plen) && (ap_sec_mode() != (0 as u32)) { buf_read_byte(pw, z as u32) as u8 } else { 0 as u8 }); z = z + 1; }
+  let _ = apx_set(APX_PWLEN, if ap_sec_mode() != (0 as u32) { plen as u32 } else { 0 as u32 });
+  let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), addr_ref(AP_IGTK), 16);
+  let _ = apx_set(APX_IGTK_ID, 4 as u32);
+  z = 0;
+  while z < 6 { let _ = mmio_write_u8(AP_SEC + APX_IPN + z, 0 as u8); z = z + 1; }
+  z = 0;
+  while z < AP_STA_N { let _ = sa_clear(z); z = z + 1; }
+  return ap_rsne_build();
+}
+fn ap_sec_stop() -> i64 {
+  let z: i64 = 0;
+  while z < 64 { let _ = mmio_write_u8(AP_SAEPW + z, 0 as u8); z = z + 1; }
+  z = 0;
+  while z < 16 { let _ = mmio_write_u8(AP_IGTK + z, 0 as u8); z = z + 1; }
+  let _ = apx_set(APX_PWLEN, 0 as u32);
+  z = 0;
+  while z < AP_STA_N { let _ = sa_clear(z); z = z + 1; }
+  return 0;
+}
+fn ap_sec_load() -> i64 {
+  if apx_get(APX_LOADED) == (1 as u32) { return 0; }
+  let _ = apx_set(APX_LOADED, 1 as u32);
+  let b: mut ref i64 = addr_ref(AP_PW);
+  if critical_config_read("ap_security", b) == 1 {
+    let m: u32 = buf_read_byte(b, 0 as u32);
+    if m <= (2 as u32) { let _ = apx_set(APX_MODE, m); }
+  }
+  return 0;
+}
+fn ap_sec_name(m: u32) -> Str {
+  if m == (1 as u32) { return "WPA2/WPA3 transition (WPA2-PSK + WPA3-SAE, PMF capable)"; }
+  if m == (2 as u32) { return "WPA3-SAE only (PMF required)"; }
+  return "WPA2-PSK";
+}
+// `wifi ap security [wpa2 | transition | wpa3]`
+fn ap_sec_cmd(line_buf: mut ref i64, a: i64, line_len: i64) -> i64 {
+  let _ = ap_sec_load();
+  if a < line_len {
+    let ae: i64 = shell_find_space(line_buf, a, line_len);
+    let m: i64 = if shell_word_matches(line_buf, a, ae, "wpa2") == 1 { 0 } else { if shell_word_matches(line_buf, a, ae, "transition") == 1 { 1 } else { if shell_word_matches(line_buf, a, ae, "wpa3") == 1 { 2 } else { 0 - 1 } } };
+    if m < 0 { return uart_puts("usage: wifi ap security [wpa2 | transition | wpa3]\n"); }
+    if wifi_ap_active() { return uart_puts("wifi ap security: stop the access point first (`wifi ap stop`)\n"); }
+    let _ = apx_set(APX_MODE, m as u32);
+    let b: mut ref i64 = addr_ref(AP_PW);
+    let _ = buf_write_byte(b, 0 as u32, m as u32);
+    let _ = critical_config_write("ap_security", b, 1, 0 as u32);
+  }
+  let _ = uart_puts("wifi ap security: ");
+  let _ = uart_puts(ap_sec_name(ap_sec_mode()));
+  let _ = uart_puts("\n  SAE commits ");
+  let _ = uart_put_i64(apx_get(APX_NCOMMIT) as i64);
+  let _ = uart_puts(", confirmed ");
+  let _ = uart_put_i64(apx_get(APX_NOK) as i64);
+  let _ = uart_puts(", failed ");
+  let _ = uart_put_i64(apx_get(APX_NFAIL) as i64);
+  let _ = uart_puts("; unprotected management frames dropped ");
+  let _ = uart_put_i64(apx_get(APX_NDROP) as i64);
+  let _ = uart_puts(", SA Queries ");
+  let _ = uart_put_i64(apx_get(APX_NSAQ) as i64);
+  let _ = uart_puts(" (unanswered ");
+  let _ = uart_put_i64(apx_get(APX_NSAQTO) as i64);
+  return uart_puts(")\n");
+}

@@ -114,6 +114,28 @@ The fixed-array functions are unchanged, so existing callers keep
 working. `test/host_slice_test.vani` checks the slice API against FIPS
 180-4 vectors and against the array API.
 
+## HMAC-SHA-256 (v0.5.0)
+
+RFC 2104 / FIPS 198-1 on slices, streaming or one shot. The key may be
+any length (longer than the 64-byte block is hashed first, as the RFC
+says).
+
+| Function | Result |
+|---|---|
+| `hmac_sha256_digest(key: ref [u8], data: ref [u8]) -> [u8; 32]` | one shot |
+| `hmac_sha256_init(key: ref [u8]) -> HmacSha256` | start |
+| `hmac_sha256_update(h: ref HmacSha256, data: ref [u8]) -> HmacSha256` | any number of parts |
+| `hmac_sha256_final(h: ref HmacSha256) -> [u8; 32]` | the MAC |
+
+Streaming lets a caller MAC several fields (a counter, a label, a
+context) without copying them into one buffer, as KDFs do (IEEE 802.11
+KDF, HKDF, TLS). `test/host_hmac_test.vani` checks RFC 4231 test cases 1,
+2, 6 and 7 (a key longer than the block, data longer than the block),
+one shot and split across two updates. Not constant time in the key
+length (a public value in every protocol that uses it); the comparison of
+a received MAC against an expected one is the caller's, and should be
+constant time.
+
 ## Using it as a dependency
 
 ```toml

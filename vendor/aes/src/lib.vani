@@ -1659,3 +1659,85 @@ fn aes_cmac_self_test() -> i64 {
   if same == 16 { bad = bad + 1; }
   return bad;
 }
+
+// ---- 0.4.0: AES key wrap (RFC 3394) on slices -----------------------------------------
+// Any length that is a multiple of 8 and at least 16 bytes (802.11 key data
+// with GTK, IGTK and RSNE is 80 bytes and more; the fixed-array functions
+// above stop at 64). The counter t is XORed into A as the RFC's 64-bit
+// big-endian value (the array versions use its low byte, enough there).
+#[bounded_stack(bytes = 72)]
+fn aes_kw_xor_t(a: mut ref [u8; 8], t: u64) -> i64 {
+  let k: i64 = 0;
+  while k < 8 { a[7 - k] = a[7 - k] ^ (((t >> ((k * 8) as u64)) & (0xFF as u64)) as u8); k = k + 1; }
+  return 0;
+}
+// wraps plaintext (len a multiple of 8, >= 16) into out[0 .. len + 8);
+// 0 ok, -1 a bad length or out too short
+#[bounded_stack(bytes = 3832)]
+fn aes_key_wrap_slice(kek: ref [u8; 16], plaintext: ref [u8], out: mut ref [u8]) -> i64 {
+  let plen: u64 = len(plaintext);
+  if ((plen % 8) != 0) || (plen < 16) || (len(out) < (plen + 8)) { return 0 - 1; }
+  let n: u64 = plen / 8;
+  let a: [u8; 8] = [0xa6 as u8; 8];
+  let i: u64 = 0;
+  while i < plen { out[8 + i] = plaintext[i]; i = i + 1; }
+  let w: [u8; 176] = [0 as u8; 176];
+  let _ = aes128_key_expansion(kek, mut ref w);
+  let j: u64 = 0;
+  while j < 6 {
+    let ii: u64 = 1;
+    while ii <= n {
+      let bin: [u8; 16] = [0 as u8; 16];
+      let bi: i64 = 0;
+      while bi < 8 { bin[bi] = a[bi]; bin[8 + bi] = out[8 + (ii - 1) * 8 + (bi as u64)]; bi = bi + 1; }
+      let bout: [u8; 16] = [0 as u8; 16];
+      let _ = aes128_encrypt_block_w(ref w, ref bin, mut ref bout);
+      bi = 0;
+      while bi < 8 { a[bi] = bout[bi]; out[8 + (ii - 1) * 8 + (bi as u64)] = bout[8 + bi]; bi = bi + 1; }
+      let _ = aes_kw_xor_t(mut ref a, n * j + ii);
+      ii = ii + 1;
+    }
+    j = j + 1;
+  }
+  i = 0;
+  while i < 8 { out[i] = a[i]; i = i + 1; }
+  return 0;
+}
+// unwraps ciphertext (len a multiple of 8, >= 24) into out[0 .. len - 8);
+// 0 ok, -1 a bad length or the integrity check failed (out is then zeroed)
+#[bounded_stack(bytes = 1024)]
+fn aes_key_unwrap_slice(kek: ref [u8; 16], ciphertext: ref [u8], out: mut ref [u8]) -> i64 {
+  let clen: u64 = len(ciphertext);
+  if ((clen % 8) != 0) || (clen < 24) || (len(out) < (clen - 8)) { return 0 - 1; }
+  let n: u64 = (clen / 8) - 1;
+  let a: [u8; 8] = [0 as u8; 8];
+  let i: u64 = 0;
+  while i < 8 { a[i] = ciphertext[i]; i = i + 1; }
+  i = 0;
+  while i < (n * 8) { out[i] = ciphertext[8 + i]; i = i + 1; }
+  let j: i64 = 5;
+  while j >= 0 {
+    let ii: u64 = n;
+    while ii >= 1 {
+      let _ = aes_kw_xor_t(mut ref a, n * (j as u64) + ii);
+      let bin: [u8; 16] = [0 as u8; 16];
+      let bi: i64 = 0;
+      while bi < 8 { bin[bi] = a[bi]; bin[8 + bi] = out[(ii - 1) * 8 + (bi as u64)]; bi = bi + 1; }
+      let bout: [u8; 16] = [0 as u8; 16];
+      let _ = aes128_decrypt_block(kek, ref bin, mut ref bout);
+      bi = 0;
+      while bi < 8 { a[bi] = bout[bi]; out[(ii - 1) * 8 + (bi as u64)] = bout[8 + bi]; bi = bi + 1; }
+      ii = ii - 1;
+    }
+    j = j - 1;
+  }
+  let d: u32 = 0;
+  i = 0;
+  while i < 8 { d = d | ((a[i] ^ (0xa6 as u8)) as u32); i = i + 1; }
+  if d != (0 as u32) {
+    i = 0;
+    while i < (n * 8) { out[i] = 0 as u8; i = i + 1; }
+    return 0 - 1;
+  }
+  return 0;
+}

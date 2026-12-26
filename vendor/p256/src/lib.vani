@@ -491,3 +491,128 @@ fn p256_self_test() -> i64 {
   if p256_public_key(ref v_n).ok != 0 { bad = bad + 1; }
   return bad;
 }
+
+// ---- 0.2.0: group operations for password-authenticated key exchange --------------
+// (WPA3-SAE / Dragonfly, RFC 7664; PAKEs in general). All constant time in
+// their secret inputs; every point argument is validated first.
+
+// a^e for a public exponent e (Montgomery in and out)
+#[bounded_stack(bytes = 836)]
+fn p256_pow(a: ref [u32; 8], e: ref [u32; 8]) -> [u32; 8] {
+  let r: [u32; 8] = p256_mont_one();
+  let i: i64 = 255;
+  while i >= 0 {
+    r = p256_mul(ref r, ref r);
+    let bit: u32 = (e[i / 32] >> ((i % 32) as u32)) & (1 as u32);
+    let t: [u32; 8] = p256_mul(ref r, a);
+    r = p256_select(p256_mask(bit), ref t, ref r);              // same work whatever the bit
+    i = i - 1;
+  }
+  return r;
+}
+
+// equal field elements -> 1 (no data-dependent branch)
+#[bounded_stack(bytes = 108)]
+fn p256_fe_eq(a: ref [u32; 8], b: ref [u32; 8]) -> u32 {
+  let d: u32 = 0;
+  let i: i64 = 0;
+  while i < 8 { d = d | (a[i] ^ b[i]); i = i + 1; }
+  return ((wrapping_sub(d as u64, 1 as u64) >> (63 as u64)) & (1 as u64)) as u32;   // 1 iff d == 0
+}
+
+// x^3 - 3x + b (Montgomery in and out)
+#[bounded_stack(bytes = 872)]
+fn p256_rhs(xm: ref [u32; 8]) -> [u32; 8] {
+  let x2: [u32; 8] = p256_mul(xm, xm);
+  let x3: [u32; 8] = p256_mul(ref x2, xm);
+  let x3x: [u32; 8] = p256_add(xm, xm);
+  x3x = p256_add(ref x3x, xm);
+  let rhs: [u32; 8] = p256_sub(ref x3, ref x3x);
+  let bm: [u32; 8] = p256_mont_b();
+  return p256_add(ref rhs, ref bm);
+}
+
+// 1 if v (32 bytes, below p) is a non-zero square mod p (Euler's criterion,
+// v^((p-1)/2) == 1); constant time. 0 also for v >= p.
+#[bounded_stack(bytes = 1073)]
+fn p256_is_square(v: ref [u8; 32]) -> bool {
+  let vl: [u32; 8] = p256_from_bytes(v);
+  let p: [u32; 8] = p256_p();
+  let inrange: u32 = p256_lt(ref vl, ref p);
+  let vm: [u32; 8] = p256_to_mont(ref vl);
+  // (p - 1) / 2 = 7FFFFFFF 80000000 80000000 00000000 00000000 7FFFFFFF FFFFFFFF FFFFFFFF (high limb first)
+  let e: [u32; 8] = [0xFFFFFFFF as u32, 0xFFFFFFFF as u32, 0x7FFFFFFF as u32, 0 as u32, 0 as u32, 0x80000000 as u32, 0x80000000 as u32, 0x7FFFFFFF as u32];
+  let r: [u32; 8] = p256_pow(ref vm, ref e);
+  let one: [u32; 8] = p256_mont_one();
+  return (p256_fe_eq(ref r, ref one) & inrange) == (1 as u32);
+}
+
+// the point with this x and the y of the given parity (odd = 1: odd y), if
+// x < p and x^3 - 3x + b is a square; ok = 0 otherwise. Constant time in x.
+#[bounded_stack(bytes = 1384)]
+fn p256_point_from_x(x: ref [u8; 32], odd: u32) -> P256Result {
+  let xl: [u32; 8] = p256_from_bytes(x);
+  let p: [u32; 8] = p256_p();
+  let inrange: u32 = p256_lt(ref xl, ref p);
+  let xm: [u32; 8] = p256_to_mont(ref xl);
+  let rhs: [u32; 8] = p256_rhs(ref xm);
+  // p = 3 mod 4: sqrt = rhs^((p+1)/4); (p+1)/4 = 3FFFFFFF C0000000 40000000 00000000 00000000 40000000 00000000 00000000
+  let e: [u32; 8] = [0 as u32, 0 as u32, 0x40000000 as u32, 0 as u32, 0 as u32, 0x40000000 as u32, 0xC0000000 as u32, 0x3FFFFFFF as u32];
+  let ym: [u32; 8] = p256_pow(ref rhs, ref e);
+  let y2: [u32; 8] = p256_mul(ref ym, ref ym);
+  let found: u32 = p256_fe_eq(ref y2, ref rhs) & inrange;
+  let ya: [u32; 8] = p256_from_mont(ref ym);
+  let zero: [u32; 8] = p256_fe_zero();
+  let yn: [u32; 8] = p256_sub(ref zero, ref ym);              // -y (Montgomery)
+  let yna: [u32; 8] = p256_from_mont(ref yn);
+  let swap: u32 = (ya[0] & (1 as u32)) ^ (odd & (1 as u32));  // y's parity differs from the one asked
+  let yo: [u32; 8] = p256_select(p256_mask(swap), ref yna, ref ya);
+  return P256Result { ok: found as i64, x: p256_to_bytes(ref xl), y: p256_to_bytes(ref yo) };
+}
+
+// a + b of two valid points (affine bytes); ok = 0 for an invalid input or
+// a result at infinity (b = -a)
+#[bounded_stack(bytes = 2856)]
+fn p256_point_add(ax: ref [u8; 32], ay: ref [u8; 32], bx: ref [u8; 32], by: ref [u8; 32]) -> P256Result {
+  let bad: P256Result = P256Result { ok: 0, x: p256_zero32_bytes(), y: p256_zero32_bytes() };
+  if !p256_point_valid(ax, ay) || !p256_point_valid(bx, by) { return bad; }
+  let axl: [u32; 8] = p256_from_bytes(ax);
+  let ayl: [u32; 8] = p256_from_bytes(ay);
+  let bxl: [u32; 8] = p256_from_bytes(bx);
+  let byl: [u32; 8] = p256_from_bytes(by);
+  let pa: P256Proj = P256Proj { x: p256_to_mont(ref axl), y: p256_to_mont(ref ayl), z: p256_mont_one() };
+  let pb: P256Proj = P256Proj { x: p256_to_mont(ref bxl), y: p256_to_mont(ref byl), z: p256_mont_one() };
+  let s: P256Proj = p256_padd(ref pa, ref pb);
+  return p256_affine(ref s);
+}
+
+// -a of a valid point: (x, p - y)
+#[bounded_stack(bytes = 1530)]
+fn p256_point_neg(ax: ref [u8; 32], ay: ref [u8; 32]) -> P256Result {
+  if !p256_point_valid(ax, ay) { return P256Result { ok: 0, x: p256_zero32_bytes(), y: p256_zero32_bytes() }; }
+  let yl: [u32; 8] = p256_from_bytes(ay);
+  let zero: [u32; 8] = p256_fe_zero();
+  let yn: [u32; 8] = p256_sub(ref zero, ref yl);              // 0 - y mod p (the subtraction reduces; no Montgomery needed)
+  let xl: [u32; 8] = p256_from_bytes(ax);
+  return P256Result { ok: 1, x: p256_to_bytes(ref xl), y: p256_to_bytes(ref yn) };
+}
+
+// (a + b) mod n for a, b < n (32-byte big-endian scalars); constant time
+#[bounded_stack(bytes = 552)]
+fn p256_scalar_add(a: ref [u8; 32], b: ref [u8; 32]) -> [u8; 32] {
+  let al: [u32; 8] = p256_from_bytes(a);
+  let bl: [u32; 8] = p256_from_bytes(b);
+  let nn: [u32; 8] = p256_n();
+  let s: [u32; 8] = p256_fe_zero();
+  let c: u64 = 0;
+  let i: i64 = 0;
+  while i < 8 { let t: u64 = (al[i] as u64) + (bl[i] as u64) + c; s[i] = (t & (0xFFFFFFFF as u64)) as u32; c = t >> (32 as u64); i = i + 1; }
+  let d: [u32; 8] = p256_fe_zero();
+  let br: u64 = 0;
+  i = 0;
+  while i < 8 { let t2: u64 = wrapping_sub(wrapping_sub(s[i] as u64, nn[i] as u64), br); d[i] = (t2 & (0xFFFFFFFF as u64)) as u32; br = (t2 >> (63 as u64)) & (1 as u64); i = i + 1; }
+  // use s - n when the sum carried out or did not borrow
+  let use_d: u32 = ((c as u32) | ((br as u32) ^ (1 as u32))) & (1 as u32);
+  let r: [u32; 8] = p256_select(p256_mask(use_d), ref d, ref s);
+  return p256_to_bytes(ref r);
+}

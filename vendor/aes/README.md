@@ -60,6 +60,20 @@ budget went up 80 bytes, to 3969, for the extra frame.
 `test/host_slice_test.vani` checks the RFC 4493 vectors and compares
 every length from 0 to 256 against `aes_cmac`.
 
+## Key wrap on slices (v0.4.0)
+
+| Function | Result |
+|---|---|
+| `aes_key_wrap_slice(kek: ref [u8; 16], plaintext: ref [u8], out: mut ref [u8]) -> i64` | RFC 3394 wrap: `len(plaintext)` a multiple of 8, at least 16; writes `len + 8` bytes |
+| `aes_key_unwrap_slice(kek: ref [u8; 16], ciphertext: ref [u8], out: mut ref [u8]) -> i64` | unwrap; `-1` (and `out` zeroed) when the integrity check fails |
+
+Any length, unlike the fixed-array `aes_key_wrap` (64 bytes at most): an
+802.11 message 3 carrying an RSNE, a GTK and an IGTK (management frame
+protection) needs 80 bytes. The step counter `t` is XORed into `A` as the
+RFC's 64-bit big-endian value. `test/host_kw_slice_test.vani` checks RFC
+3394 section 4.1 and Python `cryptography`'s key wrap (an independent
+implementation) at 24 to 96 bytes, and that a tampered wrap is refused.
+
 ## Correctness
 
 - `aes128_encrypt_block`/`aes128_decrypt_block`: FIPS-197 Appendix B's

@@ -8,10 +8,12 @@ Two independent peers (test/wg_peer.py, written from the protocol):
 Checks:
   - two peers in `wg`; `wg listen` stored
   - A: the board initiates, ping through A
-  - B: B's initiation is answered ("answered, not yet confirmed"), its first
-    data message confirms it; the endpoint is learned; ping from the board
+  - B: B's initiation is answered (a next keypair), its first data message
+    promotes it; the endpoint is learned; ping from the board
     to 10.77.0.1 goes to B, to 10.66.0.1 to A (longest-prefix routing)
   - B pings the board through the tunnel (inbound, responder session)
+  - B rekeys; a packet still in flight on the old session is received
+    (previous keypair) and answered on the new one
   - a replayed initiation from B is refused (no new handshake); an
     initiation from an unknown static key is counted as "for no peer"
   - cryptokey routing per peer: B may not speak for A's range
@@ -145,6 +147,46 @@ def main():
                     got = pk
             time.sleep(0.3)
         check(got is not None, "B pings the board through the tunnel: the echo reply comes back to B")
+
+        # 2026-12-26: a rekey keeps the old session receivable (WireGuard's
+        # previous keypair). Found on the real board against Linux: packets
+        # in flight on the replaced session were dropped as "for no peer".
+        # B rekeys (its first message on the new session promotes it), then
+        # sends a ping on the OLD session: the board must take it, and answer
+        # on the new one.
+        with B.lock:
+            old_sess, old_ctr = B.session, B.send_ctr
+        r1 = B.responses
+        B.initiate(("127.0.0.1", FWD_B))
+        end = time.time() + 15
+        while time.time() < end and B.responses == r1:
+            time.sleep(0.3)
+        time.sleep(1.0)
+        new_sess = B.session
+        check(B.responses == r1 + 1 and new_sess is not None and new_sess[0] != old_sess[0], "B rekeys: a new session (the board answered)")
+        nd0 = re.search(r"messages for no peer, dropped (\d+)", wg_status())
+        nd0 = int(nd0.group(1)) if nd0 else 0
+        r2 = len(B.inner)
+        echo2 = wg.ip4(socket.inet_aton("10.77.0.1"), socket.inet_aton("10.66.0.2"), 1,
+                       b"\x08\x00" + struct.pack("!H", wg.csum(b"\x08\x00\x00\x00\x00\x08\x00\x01inflight")) + b"\x00\x08\x00\x01inflight")
+        with B.lock:
+            new_ctr = B.send_ctr
+            B.session, B.send_ctr = old_sess, old_ctr + 100
+        B.send_inner(echo2)                      # on the previous session
+        with B.lock:
+            B.session, B.send_ctr = new_sess, new_ctr
+        got2 = None
+        end = time.time() + 15
+        while time.time() < end and got2 is None:
+            for pk in B.inner[r2:]:
+                if len(pk) >= 28 and pk[9] == 1 and pk[20] == 0 and pk[24:26] == b"\x00\x08":
+                    got2 = pk
+            time.sleep(0.3)
+        st = wg_status()
+        nd1 = re.search(r"messages for no peer, dropped (\d+)", st)
+        nd1 = int(nd1.group(1)) if nd1 else 0
+        check(got2 is not None and nd1 == nd0 and "previous session still received" in st,
+              f"a packet in flight on the replaced session is still received, and answered on the new one (no-peer drops {nd0} -> {nd1})", st)
 
         # a replayed initiation: same timestamp -> refused
         def hs_of(text, which):

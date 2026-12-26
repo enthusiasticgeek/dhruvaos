@@ -174,6 +174,13 @@ The tunnel sits in the network stack like the IPv6 translator does:
   from then on, and `wg` shows `roamed N time(s), now at ...`. A forged
   message changes nothing, because it never authenticates.
 - **Pings through the tunnel** are answered like pings on the wire.
+- **Rekeying loses nothing:** like WireGuard everywhere, the board keeps
+  up to three sessions per peer. A session it answered waits as *next*
+  (sending stays on the current one) until the peer's first message on it.
+  The session it replaced stays readable as *previous* for packets still in
+  flight. Both sides rekeying at once (crossing handshakes) works too. `wg`
+  says "a new answered session waits for its first message" or "previous
+  session still received" while that is the case.
 
 `wg selftest` checks the handshake and data steps against fixed vectors
 made by an independent implementation (Python, with its key derivation

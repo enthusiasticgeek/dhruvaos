@@ -210,9 +210,11 @@ itself at boot, and joins again with backoff if the link drops.
 | `wifi rxhw on\|off` | Decrypt in the radio chip (default on) or in software. |
 | `wifi selftest` | Frame and crypto self-tests (no radio needed). |
 | `wifi reg <hex addr> [hex value]` / `wifi reg8 ...` | Read, or write and read back, one radio chip register below 0x1000 (32-bit or 8-bit). Diagnosis only. |
-| `wifi ap config <ssid> <passphrase 8-63> [channel 1-11]` | Set up the access point (WPA2-PSK). Stored encrypted. |
+| `wifi ap config <ssid> <passphrase 8-63> [channel 1-11]` | Set up the access point. Stored encrypted. |
 | `wifi ap test [seconds 10-600]` | Run the board as an access point (192.168.4.1, with DHCP) for a limited time, then return to the home network automatically. Never starts at boot. |
 | `wifi ap stop` / `wifi ap` | Stop the access point early / show its state and counters. |
+| `wifi ap security [wpa2 \| transition \| wpa3]` | Access point security, kept across reboots (default `wpa2`). `transition`: WPA2-PSK and WPA3-SAE side by side, management frame protection (802.11w) capable; `wpa3`: SAE only, PMF required. Shows SAE commits/confirms/failures, dropped unprotected management frames and SA Queries. Change it while the access point is stopped. |
+| `wifi ap selftest` | Runs a whole simulated WPA3 station against the access point's code (no radio): SAE with the IEEE 802.11-2020 J.10 vectors, a wrong password, the AKM-8 4-way handshake with GTK + IGTK, a forged deauthentication, the SA Query, a protected deauthentication. |
 | `ip6` / `ip6 on\|off` / `ip6 selftest` | IPv6 (on by default): the link-local and SLAAC addresses (RFC 7217 interface IDs), routers, DNS servers from router advertisements, neighbors, counters (translated TCP/UDP, drops by reason). `off`/`on` is kept across reboots. `selftest`: hostile frames and the firewall decisions for IPv6. |
 | `ping6 <ipv6-address> [count]` | Ping over IPv6 (default 3). |
 | `fw6 add <allow\|deny> <any\|icmp6\|tcp\|udp> <prefix/len\|any> <port\|any>` / `fw6 list` / `fw6 flush` | IPv6 address rules (8, RAM). Port rules with source `any` in `fw` already cover IPv6 peers; with no rule, the stateful policy shared with IPv4 decides. Neighbor Discovery is never filtered. |

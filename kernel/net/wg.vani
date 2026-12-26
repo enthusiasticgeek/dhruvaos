@@ -305,8 +305,8 @@ fn wg_selftest_body() -> i64 {
 // controller mutex: one user of the shared scratch and peer selection.
 
 const WG_NPEERS: i64 = 4;
-const WG_PE: i64 = 1024;            // bytes per peer; slot WG_NPEERS is the self-test's scratch
-static WG_P: [u8; 5120];
+const WG_PE: i64 = 1280;            // bytes per peer (1224 used); slot WG_NPEERS is the self-test's scratch
+static WG_P: [u8; 6400];            // (WG_NPEERS + 1) * WG_PE
 static WG_CUR: [u8; 4];             // the peer the current entry point works on
 static WG_G: [u8; 128];             // global state
 const WGG_UP: i64 = 64;
@@ -357,6 +357,29 @@ const WGP_LTS: i64 = 832;           // the newest initiation timestamp seen from
 const WGP_COOKIE: i64 = 864;        // a cookie this peer gave us (16), for mac2 (protocol 5.4.7)
 const WGP_COOKIE_T: i64 = 880;      // when it came (s) + 1; 0 = none
 const WGP_LMAC1: i64 = 884;         // the mac1 of our last initiation to this peer (16): the cookie reply's AD
+// 2026-12-26: three keypairs per peer, as WireGuard keeps them (whitepaper
+// 5.4.x, "previous / current / next"). Found on the real board against
+// Linux: with one slot, an answered handshake replaced the session that
+// packets were still arriving on, and crossing initiations (both sides
+// rekeying at once) left each side sending to an index the other had just
+// overwritten -- "messages for no peer", SSH through the tunnel stalled.
+//   next: a session we ANSWERED; current keeps sending until the initiator's
+//         first data message on next arrives, which promotes it
+//   previous: the session current replaced; still received on (in-flight
+//         packets) until it is older than REJECT_AFTER_TIME
+const WGN_OK: i64 = 960;
+const WGN_LIDX: i64 = 964;
+const WGN_PIDX: i64 = 968;
+const WGN_T: i64 = 972;
+const WGN_SEND: i64 = 976;          // 32
+const WGN_RECV: i64 = 1008;         // 32
+const WGV_OK: i64 = 1040;
+const WGV_LIDX: i64 = 1044;
+const WGV_RVALID: i64 = 1048;
+const WGV_RMAX: i64 = 1052;         // 8
+const WGV_T: i64 = 1060;
+const WGV_RECV: i64 = 1064;         // 32
+const WGV_RW: i64 = 1096;           // 128
 static WG_R: [u8; 64];              // responder cookies: +0 secret (32), +32 made (s) + 1, +36 mode (0 auto, 1 on, 2 off), +40 initiations in second +44
 const WGG_NCK_TX: i64 = 96;         // cookie replies sent (we were under load)
 const WGG_NCK_RX: i64 = 100;        // cookie replies received (a peer under load)
@@ -646,10 +669,12 @@ fn wg_output_locked(f: mut ref i64, n: i64) -> i64 {
 
 // replay window (RFC 6479 style, 1024 counters): true = new, now recorded.
 // Called only after the packet authenticated.
-fn wg_replay_ok(c: i64) -> bool {
-  let w: i64 = wgb() + WGP_RW;
-  let maxc: i64 = ((wgc(WGC_RMAX + 4) as i64) << 32) | (wgc(WGC_RMAX) as i64);
-  if wgc(WGC_RVALID) != (1 as u32) {
+fn wg_replay_ok(c: i64) -> bool { return wg_replay_at(c, WGP_RW, WGC_RMAX, WGC_RVALID); }
+// the same check on any keypair's window (offsets in the peer's block)
+fn wg_replay_at(c: i64, rwo: i64, rmaxo: i64, rvo: i64) -> bool {
+  let w: i64 = wgb() + rwo;
+  let maxc: i64 = ((wgc(rmaxo + 4) as i64) << 32) | (wgc(rmaxo) as i64);
+  if wgc(rvo) != (1 as u32) {
     let k: i64 = 0;
     while k < 128 { let _ = mmio_write_u8(w + k, 0 as u8); k = k + 1; }
   } else if c <= maxc {
@@ -673,9 +698,9 @@ fn wg_replay_ok(c: i64) -> bool {
   }
   let b2: i64 = c % 1024;
   let _ = mmio_write_u8(w + b2 / 8, ((mmio_read_u8(w + b2 / 8) as u32) | ((1 as u32) << ((b2 % 8) as u32))) as u8);
-  let _ = wgc_set(WGC_RMAX, (c & 0xFFFFFFFF) as u32);
-  let _ = wgc_set(WGC_RMAX + 4, ((c >> 32) & 0xFFFFFFFF) as u32);
-  let _ = wgc_set(WGC_RVALID, 1 as u32);
+  let _ = wgc_set(rmaxo, (c & 0xFFFFFFFF) as u32);
+  let _ = wgc_set(rmaxo + 4, ((c >> 32) & 0xFFFFFFFF) as u32);
+  let _ = wgc_set(rvo, 1 as u32);
   return true;
 }
 
@@ -728,6 +753,43 @@ fn wg_peer_by_pub(key_at: i64) -> i64 {
   return 0 - 1;
 }
 // a fresh session's counters (send counter, replay window)
+// current -> previous (receive side only), before current is replaced
+fn wg_prev_save() -> i64 {
+  if wgc(WGC_EST) != (1 as u32) { return wgc_set(WGV_OK, 0 as u32); }
+  let _ = wg_copy(wgb() + WGV_RECV, wg_pk(WGK_RECV), 32);
+  let _ = wg_copy(wgb() + WGV_RW, wgb() + WGP_RW, 128);
+  let _ = wgc_set(WGV_LIDX, wgc(WGC_LIDX));
+  let _ = wgc_set(WGV_RVALID, wgc(WGC_RVALID));
+  let _ = wgc_set(WGV_RMAX, wgc(WGC_RMAX));
+  let _ = wgc_set(WGV_RMAX + 4, wgc(WGC_RMAX + 4));
+  let _ = wgc_set(WGV_T, wgc(WGC_EST_T));
+  return wgc_set(WGV_OK, 1 as u32);
+}
+// next -> current: the initiator's first data message on an answered session
+fn wg_next_promote() -> i64 {
+  let _ = wg_prev_save();
+  let _ = wg_copy(wg_pk(WGK_RECV), wgb() + WGN_RECV, 32);
+  let _ = wg_copy(wg_pk(WGK_SEND), wgb() + WGN_SEND, 32);
+  let _ = wgc_set(WGC_LIDX, wgc(WGN_LIDX));
+  let _ = wgc_set(WGC_PIDX, wgc(WGN_PIDX));
+  let _ = wgc_set(WGC_ROLE, 2 as u32);
+  let _ = wgc_set(WGC_CONF, 1 as u32);
+  let _ = wgc_set(WGN_OK, 0 as u32);
+  let z: i64 = 0;
+  while z < 64 { let _ = mmio_write_u8(wgb() + WGN_SEND + z, 0 as u8); z = z + 1; }
+  return wg_session_reset();
+}
+// the peer with a live next / previous keypair of this index (-1 none)
+fn wg_peer_by_slot(idx: u32, oko: i64, lio: i64) -> i64 {
+  let i: i64 = 0;
+  while i < WG_NPEERS {
+    let b: i64 = WG_P + i * WG_PE;
+    if wg_used(i) && (mmio_read_u32(b + oko) == (1 as u32)) && (mmio_read_u32(b + lio) == idx) { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
 fn wg_session_reset() -> i64 {
   let _ = wgc_set(WGC_SCTR, 0 as u32);
   let _ = wgc_set(WGC_SCTR + 4, 0 as u32);
@@ -893,12 +955,13 @@ fn wg_consume_initiation(f: mut ref i64, msg: i64) -> i64 {
   let z: i64 = 0;
   while z < 16 { let _ = mmio_write_u8(out + 76 + z, 0 as u8); z = z + 1; }   // mac2: no cookie
   // transport keys: the responder receives with the first, sends with the second
-  let _ = wg_kdf3(2, wg_pk(WGK_RECV), wg_pk(WGK_SEND), wgw(WGW_T3), c, wgw(WGW_EMPTY), 0);
-  let _ = wgc_set(WGC_LIDX, ridx);
-  let _ = wgc_set(WGC_PIDX, mmio_read_u32(msg + 4));
-  let _ = wgc_set(WGC_ROLE, 2 as u32);
-  let _ = wgc_set(WGC_CONF, 0 as u32);
-  let _ = wg_session_reset();
+  // 2026-12-26: into the NEXT slot; current keeps sending until the
+  // initiator's first data message on it (wg_next_promote)
+  let _ = wg_kdf3(2, wgb() + WGN_RECV, wgb() + WGN_SEND, wgw(WGW_T3), c, wgw(WGW_EMPTY), 0);
+  let _ = wgc_set(WGN_LIDX, ridx);
+  let _ = wgc_set(WGN_PIDX, mmio_read_u32(msg + 4));
+  let _ = wgc_set(WGN_T, wg_now_s());
+  let _ = wgc_set(WGN_OK, 1 as u32);
   let _ = wgc_set(WGC_NRESP, wrapping_add(wgc(WGC_NRESP), 1 as u32));
   let _ = wgg_set(WGG_NRESP, wrapping_add(wgg(WGG_NRESP), 1 as u32));
   // forget the ephemeral and the chaining key
@@ -939,6 +1002,7 @@ fn wg_input(f: mut ref i64, n: i64) -> i64 {
     if pr < 0 { return wg_drop_global(); }
     let _ = wg_sel(pr);
     let newidx: u32 = mmio_read_u32(wg_hs() + 128);
+    let _ = wg_prev_save();                                             // the replaced session stays receivable
     if wg_consume_response(p, wg_spriv(), wg_spub(), wg_pk(WGK_PSK), wg_pk(WGK_SEND)) != 0 { return wg_drop(); }
     let _ = wg_roam(f);
     let _ = wgc_set(WGC_PIDX, mmio_read_u32(wg_pk(WGK_RIDX)));
@@ -953,15 +1017,36 @@ fn wg_input(f: mut ref i64, n: i64) -> i64 {
     return 0 - 1;
   }
   if (t != (4 as u32)) || (ulen < 32) || (((ulen - 16) % 16) != 0) { return wg_drop_global(); }
-  let pd: i64 = wg_peer_by_lidx(mmio_read_u32(p + 4));
-  if pd < 0 { return wg_drop_global(); }
-  let _ = wg_sel(pd);
-  if wgc(WGC_EST) != (1 as u32) { return wg_drop(); }
+  let ridx2: u32 = mmio_read_u32(p + 4);
   let ctr_lo: u32 = mmio_read_u32(p + 8);
   let ctr_hi: u32 = mmio_read_u32(p + 12);
+  let ctr: i64 = ((ctr_hi as i64) << 32) | (ctr_lo as i64);
   let clen: i64 = ulen - 32;
-  if wg_open(wg_pk(WGK_RECV), ctr_lo, ctr_hi, p + 16, clen, wgw(WGW_EMPTY), 0) != 0 { return wg_drop(); }
-  if !wg_replay_ok(((ctr_hi as i64) << 32) | (ctr_lo as i64)) { return wg_drop(); }
+  // the keypair this index names: current, next (promoted by this, its
+  // first message), or previous (in-flight packets after a rekey)
+  let pd: i64 = wg_peer_by_lidx(ridx2);
+  if pd >= 0 {
+    let _ = wg_sel(pd);
+    if wgc(WGC_EST) != (1 as u32) { return wg_drop(); }
+    if wg_open(wg_pk(WGK_RECV), ctr_lo, ctr_hi, p + 16, clen, wgw(WGW_EMPTY), 0) != 0 { return wg_drop(); }
+    if !wg_replay_ok(ctr) { return wg_drop(); }
+  } else {
+    let pn: i64 = wg_peer_by_slot(ridx2, WGN_OK, WGN_LIDX);
+    if pn >= 0 {
+      let _ = wg_sel(pn);
+      if wrapping_sub(wg_now_s(), wgc(WGN_T)) >= WG_REJECT_S { let _ = wgc_set(WGN_OK, 0 as u32); return wg_drop(); }
+      if wg_open(wgb() + WGN_RECV, ctr_lo, ctr_hi, p + 16, clen, wgw(WGW_EMPTY), 0) != 0 { return wg_drop(); }
+      let _ = wg_next_promote();
+      if !wg_replay_ok(ctr) { return wg_drop(); }
+    } else {
+      let pv: i64 = wg_peer_by_slot(ridx2, WGV_OK, WGV_LIDX);
+      if pv < 0 { return wg_drop_global(); }
+      let _ = wg_sel(pv);
+      if wrapping_sub(wg_now_s(), wgc(WGV_T)) >= WG_REJECT_S { let _ = wgc_set(WGV_OK, 0 as u32); return wg_drop(); }
+      if wg_open(wgb() + WGV_RECV, ctr_lo, ctr_hi, p + 16, clen, wgw(WGW_EMPTY), 0) != 0 { return wg_drop(); }
+      if !wg_replay_at(ctr, WGV_RW, WGV_RMAX, WGV_RVALID) { return wg_drop(); }
+    }
+  }
   let _ = wg_roam(f);
   if wgc(WGC_CONF) == (0 as u32) { let _ = wgc_set(WGC_CONF, 1 as u32); }   // the initiator confirmed our answer
   let _ = wgc_set(WGC_RX_T, wg_now_s());
@@ -1216,8 +1301,10 @@ fn wg_status() -> i64 {
       let _ = uart_puts("\n    ");
       if wgc(WGC_EST) == (1 as u32) {
         let _ = uart_puts("handshake "); let _ = uart_put_i64(wrapping_sub(wg_now_s(), wgc(WGC_EST_T)) as i64); let _ = uart_puts(" s ago");
-        if wgc(WGC_ROLE) == (2 as u32) { let _ = uart_puts(if wgc(WGC_CONF) == (1 as u32) { " (answered)" } else { " (answered, not yet confirmed)" }); }
+        if wgc(WGC_ROLE) == (2 as u32) { let _ = uart_puts(" (answered)"); }
       } else { let _ = uart_puts("no session yet"); }
+      if wgc(WGN_OK) == (1 as u32) { let _ = uart_puts(" (a new answered session waits for its first message)"); }
+      if (wgc(WGV_OK) == (1 as u32)) && (wrapping_sub(wg_now_s(), wgc(WGV_T)) < WG_REJECT_S) { let _ = uart_puts(" (previous session still received)"); }
       let _ = uart_puts(", handshakes "); let _ = uart_put_i64(wgc(WGC_NHS) as i64);
       let _ = uart_puts(" (initiations "); let _ = uart_put_i64(wgc(WGC_NINIT) as i64);
       let _ = uart_puts(", answered "); let _ = uart_put_i64(wgc(WGC_NRESP) as i64);

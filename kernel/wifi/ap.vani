@@ -98,8 +98,9 @@ fn ap_append_ies(off0: i64, tim: bool) -> i64 {
     o = o + 6;
   }
   let i: i64 = 0;
-  while i < 22 { let _ = ap_put(o + i, buf_read_byte(addr_ref(AP_RSNE), i as u32)); i = i + 1; }
-  o = o + 22;
+  let rn: i64 = ap_rsne_len();                                       // 2026-12-26: 22 or 26 (ap_sae.vani)
+  while i < rn { let _ = ap_put(o + i, buf_read_byte(addr_ref(AP_RSNE), i as u32)); i = i + 1; }
+  o = o + rn;
   let xr: [u8; 8] = [0x0c as u8, 0x12 as u8, 0x18 as u8, 0x24 as u8, 0x30 as u8, 0x48 as u8, 0x60 as u8, 0x6c as u8];
   let _ = ap_put(o, 50 as u32); let _ = ap_put(o + 1, 8 as u32);
   i = 0;
@@ -120,6 +121,7 @@ fn ap_seq_next() -> i64 {
   return s as i64;
 }
 fn ap_send(len: i64, bcast: bool) -> i64 {
+  if apx_get(APX_CAPTURE) == (1 as u32) { return ap_capture(len); }  // 2026-12-26: ap_sae_self_test (no radio)
   let st: i64 = wifi_radio_tx_frame(ap_dev(), ap_mps_out(), addr_ref(AP_TX), len, if bcast { 1 } else { 0 }, ap_seq_next());
   if st < 0 { let _ = ap_inc(AP_TXERR); let _ = ap_set(AP_TXLAST, st as u32); }
   return st;
@@ -249,7 +251,8 @@ fn ap_station_connected(i: i64) -> i64 {
   let _ = uart_puts("wifi ap: station ");
   let k: i64 = 0;
   while k < 6 { if k > 0 { let _ = uart_puts(":"); } let _ = uart_put_hex_byte(buf_read_byte(e, (APS_MAC + k) as u32)); k = k + 1; }
-  return uart_puts(" connected (WPA2 handshake complete)\n");
+  let _ = uart_puts(if ap_sta_akm(i) == (8 as u32) { " connected (WPA3-SAE" } else { " connected (WPA2-PSK" });
+  return uart_puts(if ap_sta_mfp(i) { ", management frames protected)\n" } else { ")\n" });
 }
 
 fn ap_rx_mgmt(f: mut ref i64, n: i64, st: u32) -> i64 {
@@ -267,8 +270,13 @@ fn ap_rx_mgmt(f: mut ref i64, n: i64, st: u32) -> i64 {
     if n < 30 { return 0; }
     let alg: u32 = buf_read_u16_le(f, 24);
     let seq: u32 = buf_read_u16_le(f, 26);
-    if (alg != (0 as u32)) || (seq != (1 as u32)) { return ap_send_auth_resp(f, 10, 13 as u32); }   // unsupported algorithm
+    if alg == (3 as u32) { return ap_sae_rx_auth(f, n); }             // 2026-12-26: WPA3-SAE (ap_sae.vani)
+    if (alg != (0 as u32)) || (seq != (1 as u32)) || (ap_sec_mode() == (2 as u32)) { return ap_send_auth_resp(f, 10, 13 as u32); }   // unsupported algorithm (WPA3-only: SAE)
     let prev: i64 = ap_sta_find(f, 10);
+    // a station up with management frame protection keeps its association
+    // through an (unprotected, possibly forged) Authentication; a new
+    // association then meets the SA Query
+    if (prev >= 0) && (ap_sta_state(prev) == AP_S_UP) && ap_sta_mfp(prev) { return ap_send_auth_resp(f, 10, 0 as u32); }
     if prev >= 0 {
       let _ = ap_print_sta(f, 10);
       let _ = uart_puts(" authenticating again (was ");
@@ -282,13 +290,17 @@ fn ap_rx_mgmt(f: mut ref i64, n: i64, st: u32) -> i64 {
   if (st == (0 as u32)) || (st == (2 as u32)) {                      // (Re)Association Request
     let si: i64 = ap_sta_find(f, 10);
     if si < 0 { return ap_send_deauth(f, 10, 6 as u32); }             // class 2 frame from an unauthenticated station
+    if ap_sta_state(si) == AP_S_SAE { return ap_send_deauth(f, 10, 6 as u32); }   // SAE not finished
+    if ap_sec_assoc_saquery(si, st == (2 as u32)) { return 0; }       // PMF: the old association first (status 30)
     let am: i64 = ap_to_arr(f, n);
     let aa: [u8; 256] = ap_arr_val();
     let ass: [u8; 32] = [0 as u8; 32];
     let body: i64 = if st == (2 as u32) { 34 } else { 28 };          // reassoc carries the current AP address
     let ar: AssocReqInfo = assoc_request_parse(ref aa, am, mut ref ass);
     if (ar.ok != 1) || !ap_ssid_matches(ref ass, ar.ssid_len) { let _ = ap_inc(AP_FAILS); return ap_send_assoc_resp(si, st == (2 as u32), 1 as u32); }
-    if ar.has_rsn != 1 { let _ = ap_inc(AP_FAILS); return ap_send_assoc_resp(si, st == (2 as u32), 43 as u32); }   // invalid AKMP
+    // has_rsn = "offers WPA2-PSK/CCMP" (AKM 2); in the WPA3 modes an SAE
+    // station offers AKM 8 and ap_sec_assoc_check judges its RSNE instead
+    if (ar.has_rsn != 1) && (ap_sec_mode() == (0 as u32)) { let _ = ap_inc(AP_FAILS); return ap_send_assoc_resp(si, st == (2 as u32), 43 as u32); }   // invalid AKMP
     // remember the station's RSNE exactly (msg2 must repeat it)
     let p: i64 = body;
     let got: bool = false;
@@ -300,11 +312,16 @@ fn ap_rx_mgmt(f: mut ref i64, n: i64, st: u32) -> i64 {
       else { p = p + 2 + ln; }
     }
     if !got { let _ = ap_inc(AP_FAILS); return ap_send_assoc_resp(si, st == (2 as u32), 43 as u32); }
+    let sec: u32 = ap_sec_assoc_check(si);                            // AKM / PMF against the mode
+    if sec != (0 as u32) { let _ = ap_inc(AP_FAILS); return ap_send_assoc_resp(si, st == (2 as u32), sec); }
     let _ = ap_sta_set_state(si, AP_S_ASSOC);
     let _ = ap_inc(AP_ASSOCS);
     let _ = ap_send_assoc_resp(si, st == (2 as u32), 0 as u32);
     let m1: i64 = ap_build_msg1(si, addr_ref(AP_EAP));
     return ap_send_eapol(si, m1);
+  }
+  if (st == (12 as u32)) || (st == (10 as u32)) || (st == (13 as u32)) {   // robust frames from a PMF station
+    if ap_sec_rx_robust(f, n, st) { return 0; }
   }
   if (st == (12 as u32)) || (st == (10 as u32)) {                    // Deauthentication / Disassociation
     let di: i64 = ap_sta_find(f, 10);
@@ -378,6 +395,7 @@ fn ap_rx_one(f: mut ref i64, n: i64) -> i64 {
 // handshake messages not answered within 1 s are sent again (3 times),
 // then the station is dropped
 fn ap_handshake_timers() -> i64 {
+  let _ = ap_sec_timers();                                           // 2026-12-26: SA Query timeouts (ap_sae.vani)
   let now: u32 = timer_now_us();
   let i: i64 = 0;
   while i < AP_STA_N {
@@ -410,6 +428,7 @@ fn ap_revert(why: Str) -> i64 {
   let was: bool = wifi_ap_active();
   let _ = router_stop();                                             // 2026-12-22 (net/router.vani)
   let _ = ap_set(AP_ON, 0 as u32);
+  let _ = ap_sec_stop();                                             // 2026-12-26: the kept passphrase, IGTK, SAE state zeroed
   if was {
     // the access point's address goes; the station's DHCP client takes over
     let _ = dhcp_state_set_leased_ip(0 as u32);
@@ -492,6 +511,8 @@ fn ap_start() -> i64 {
   let _ = usb_hc_release(took);
   let _ = uart_puts("wifi ap: deriving the key (PBKDF2, ~2 s)...\n");
   let _ = pbkdf2_hmac_sha1(addr_ref(AP_PW), pl, addr_ref(AP_SSID), sl, 4096, addr_ref(AP_PMKB), 32);
+  let _ = ap_sec_load();
+  let _ = ap_sec_start(addr_ref(AP_PW), pl);                           // 2026-12-26: SAE keeps the passphrase while up; IGTK; RSNE
   let z: i64 = 0;
   while z < 200 { let _ = buf_write_byte(addr_ref(AP_PW), z as u32, 0 as u32); z = z + 1; }
   // the access point's address: ours with the locally-administered bit set
@@ -538,7 +559,9 @@ fn ap_start() -> i64 {
   let _ = uart_puts("wifi ap: up -- SSID \"");
   let k3: i64 = 0;
   while k3 < sl { let _ = uart_putc(buf_read_byte(addr_ref(AP_SSID), k3 as u32) as i64); k3 = k3 + 1; }
-  let _ = uart_puts("\", WPA2-PSK, channel ");
+  let _ = uart_puts("\", ");
+  let _ = uart_puts(ap_sec_name(ap_sec_mode()));
+  let _ = uart_puts(", channel ");
   let _ = uart_put_i64(ap_get(AP_CHAN) as i64);
   let _ = uart_puts(", for ");
   let _ = uart_put_i64(secs as i64);
@@ -637,7 +660,12 @@ fn ap_print_status() -> i64 {
       let _ = uart_puts("  station ");
       let k: i64 = 0;
       while k < 6 { if k > 0 { let _ = uart_puts(":"); } let _ = uart_put_hex_byte(buf_read_byte(ap_sta(i), (APS_MAC + k) as u32)); k = k + 1; }
-      let _ = uart_puts(if s == AP_S_UP { " connected\n" } else { if s >= AP_S_MSG1 { " in handshake\n" } else { " associating\n" } });
+      if s == AP_S_UP {
+        let _ = uart_puts(if ap_sta_akm(i) == (8 as u32) { " connected (WPA3-SAE" } else { " connected (WPA2-PSK" });
+        let _ = uart_puts(if ap_sta_mfp(i) { ", PMF)\n" } else { ")\n" });
+      } else {
+        let _ = uart_puts(if s == AP_S_SAE { " in SAE\n" } else { if s >= AP_S_MSG1 { " in handshake\n" } else { " associating\n" } });
+      }
     }
     i = i + 1;
   }
@@ -649,6 +677,15 @@ fn wifi_ap_cmd(line_buf: mut ref i64, a0: i64, line_len: i64) -> i64 {
   if a0 >= line_len { return ap_print_status(); }
   let a0e: i64 = shell_find_space(line_buf, a0, line_len);
   if !cred_has_cap(CAP_SYS) { return uart_puts("wifi ap: needs CAP_SYS\n"); }
+  if shell_word_matches(line_buf, a0, a0e, "selftest") == 1 {     // 2026-12-26: WPA3 (ap_sae_test.vani)
+    let tk: bool = usb_hc_hold();
+    let r: i64 = ap_wpa3_self_test();
+    let _ = usb_hc_release(tk);
+    return r;
+  }
+  if shell_word_matches(line_buf, a0, a0e, "security") == 1 {     // 2026-12-26 (ap_sae.vani)
+    return ap_sec_cmd(line_buf, a0e + 1, line_len);
+  }
   if shell_word_matches(line_buf, a0, a0e, "stop") == 1 {
     let _ = ap_set(AP_REQ, 2 as u32);
     return uart_puts("wifi ap: stopping\n");

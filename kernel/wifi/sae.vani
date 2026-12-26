@@ -1,0 +1,228 @@
+// kernel/wifi/sae.vani -- WPA3-SAE core (IEEE 802.11-2020 12.4), 2026-12-26
+//
+// Simultaneous Authentication of Equals (the Dragonfly PAKE, RFC 7664) on
+// group 19 (NIST P-256): both sides prove they know the network password
+// without sending anything an eavesdropper could test guesses against
+// offline, and each connection gets a fresh PMK (forward secrecy). WPA2's
+// PSK lets anyone who captured one 4-way handshake brute-force the
+// passphrase at leisure; SAE does not.
+//
+// This file is the arithmetic, radio-independent (ap_sae.vani moves the
+// Authentication frames):
+//   sae_pwe_hnp      the password element by hunting and pecking
+//                    (12.4.4.2.2): all 40 rounds always run, the square test
+//                    and the selection are constant time (p256_is_square /
+//                    masks), so timing does not tell which round hit
+//                    (the "Dragonblood" side channels, CVE-2019-9494)
+//   sae_commit_make  scalar = (rand + mask) mod r, element = -(mask * PWE)
+//   sae_derive       K = rand * (peer scalar * PWE + peer element);
+//                    keyseed = H(0^32, x(K)); KCK | PMK = KDF-512(keyseed,
+//                    "SAE KCK and PMK", (s1 + s2) mod r); PMKID; refuses a
+//                    peer scalar outside [2, r), an element not on the curve,
+//                    and a reflected commit (12.4.5.4)
+//   sae_confirm      HMAC-SHA-256(KCK, send-confirm | s1 | E1 | s2 | E2)
+// Checked at boot by sae_self_test against IEEE 802.11-2020 Annex J.10
+// (the commit message, KCK, PMK and PMKID). Group 19 only; H2E (hash to
+// element, 12.4.4.2.3) is not implemented (6 GHz needs it; 2.4 GHz WPA3
+// transition mode uses hunting and pecking).
+// Generic pieces: vendor/p256 0.2.0 (point add/negate, square test, point
+// from x, scalar add mod n), vendor/crypto_hash 0.5.0 (HMAC-SHA-256).
+
+static SAE_W: [u8; 256];        // scratch: HMAC input assembly
+
+fn sae_p_bytes() -> [u8; 32] {
+  let p: [u32; 8] = p256_p();
+  return p256_to_bytes(ref p);
+}
+fn sae_n_bytes() -> [u8; 32] {
+  let n: [u32; 8] = p256_n();
+  return p256_to_bytes(ref n);
+}
+fn sae_eq32(a: ref [u8; 32], b: ref [u8; 32]) -> bool {
+  let d: u32 = 0;
+  let i: i64 = 0;
+  while i < 32 { d = d | ((a[i] ^ b[i]) as u32); i = i + 1; }
+  return d == (0 as u32);
+}
+// KDF-Hash-Length (12.7.1.7.2), SHA-256: HMAC(key, i | label | context | L),
+// i and L 16-bit little-endian; `bits` 256 or 512 -> out (32 or 64 bytes)
+fn sae_kdf(key: ref [u8; 32], label: Str, ctx: ref [u8; 32], bits: i64, out: mut ref [u8; 64]) -> i64 {
+  let ln: i64 = str_len_bytes(label);
+  let lb: [u8; 32] = [0 as u8; 32];
+  let k: i64 = 0;
+  while (k < ln) && (k < 32) { lb[k] = str_byte_at(label, k) as u8; k = k + 1; }
+  let blocks: i64 = bits / 256;
+  let i: i64 = 1;
+  while i <= blocks {
+    let hd: [u8; 2] = [(i & 255) as u8, (i >> 8) as u8];
+    let tl: [u8; 2] = [(bits & 255) as u8, (bits >> 8) as u8];
+    let h0: HmacSha256 = hmac_sha256_init(key);
+    let h1: HmacSha256 = hmac_sha256_update(ref h0, ref hd);
+    let h2: HmacSha256 = hmac_sha256_update(ref h1, slice(ref lb, 0 as u64, ln as u64));
+    let h3: HmacSha256 = hmac_sha256_update(ref h2, ctx);
+    let h4: HmacSha256 = hmac_sha256_update(ref h3, ref tl);
+    let d: [u8; 32] = hmac_sha256_final(ref h4);
+    let j: i64 = 0;
+    while j < 32 { out[(i - 1) * 32 + j] = d[j]; j = j + 1; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// the password element for stations a and b (6 bytes each) and a password
+// (pw, plen bytes, 1..64); false if none was found in 40 rounds (about
+// 2^-40 for any password)
+fn sae_pwe_hnp(a: ref [u8; 6], b: ref [u8; 6], pw: ref [u8; 64], plen: i64, ox: mut ref [u8; 32], oy: mut ref [u8; 32]) -> bool {
+  if (plen < 1) || (plen > 64) { return false; }
+  // key = max(a, b) | min(a, b)
+  let a_gt: bool = false;
+  let i: i64 = 0;
+  let decided: bool = false;
+  while i < 6 {
+    if !decided && (a[i] != b[i]) { a_gt = a[i] > b[i]; decided = true; }
+    i = i + 1;
+  }
+  let key: [u8; 12] = [0 as u8; 12];
+  i = 0;
+  while i < 6 { key[i] = if a_gt { a[i] } else { b[i] }; key[6 + i] = if a_gt { b[i] } else { a[i] }; i = i + 1; }
+  let pb: [u8; 32] = sae_p_bytes();
+  let found: u32 = 0;
+  let fx: [u8; 32] = [0 as u8; 32];
+  let fy: [u8; 32] = [0 as u8; 32];
+  let counter: i64 = 1;
+  while counter <= 40 {
+    let cb: [u8; 1] = [counter as u8];
+    let h0: HmacSha256 = hmac_sha256_init(ref key);
+    let h1: HmacSha256 = hmac_sha256_update(ref h0, slice(pw, 0 as u64, plen as u64));
+    let h2: HmacSha256 = hmac_sha256_update(ref h1, ref cb);
+    let seed: [u8; 32] = hmac_sha256_final(ref h2);
+    let xv: [u8; 64] = [0 as u8; 64];
+    let _ = sae_kdf(ref seed, "SAE Hunting and Pecking", ref pb, 256, mut ref xv);
+    let x: [u8; 32] = [0 as u8; 32];
+    let j: i64 = 0;
+    while j < 32 { x[j] = xv[j]; j = j + 1; }
+    let r: P256Result = p256_point_from_x(ref x, (seed[31] & (1 as u8)) as u32);
+    // take this one if it is a point and none was found before (masks, no branch on secrets)
+    let take: u32 = (r.ok as u32) & (found ^ (1 as u32));
+    let m: u8 = (take * (255 as u32)) as u8;               // 0xFF or 0, no branch
+    j = 0;
+    while j < 32 { fx[j] = (r.x[j] & m) | (fx[j] & (m ^ (0xFF as u8))); fy[j] = (r.y[j] & m) | (fy[j] & (m ^ (0xFF as u8))); j = j + 1; }
+    found = found | (r.ok as u32);
+    counter = counter + 1;
+  }
+  i = 0;
+  while i < 32 { ox[i] = fx[i]; oy[i] = fy[i]; i = i + 1; }
+  return found == (1 as u32);
+}
+
+// our commit from rand and mask (both 2 <= v < r, random): scalar and
+// element. false if the scalar came out below 2 (choose new values).
+fn sae_commit_make(px: ref [u8; 32], py: ref [u8; 32], rand: ref [u8; 32], mask: ref [u8; 32], os: mut ref [u8; 32], ox: mut ref [u8; 32], oy: mut ref [u8; 32]) -> bool {
+  let s: [u8; 32] = p256_scalar_add(rand, mask);
+  let me: P256Result = p256_ecdh(mask, px, py);
+  if (me.ok != 1) || !p256_scalar_valid(ref s) { return false; }
+  let one: [u8; 32] = [0 as u8; 32];
+  one[31] = 1 as u8;
+  if sae_eq32(ref s, ref one) { return false; }
+  let ne: P256Result = p256_point_neg(ref me.x, ref me.y);
+  let i: i64 = 0;
+  while i < 32 { os[i] = s[i]; ox[i] = ne.x[i]; oy[i] = ne.y[i]; i = i + 1; }
+  return true;
+}
+
+// from the peer's commit: KCK (32), PMK (32), PMKID (16) into keys (80).
+// 0 ok; -1 a bad peer scalar or element; -2 a reflected commit; -3 K at infinity
+fn sae_derive(px: ref [u8; 32], py: ref [u8; 32], rand: ref [u8; 32], own_s: ref [u8; 32], own_x: ref [u8; 32], own_y: ref [u8; 32],
+              peer_s: ref [u8; 32], peer_x: ref [u8; 32], peer_y: ref [u8; 32], keys: mut ref [u8; 80]) -> i64 {
+  let one: [u8; 32] = [0 as u8; 32];
+  one[31] = 1 as u8;
+  if !p256_scalar_valid(peer_s) || sae_eq32(peer_s, ref one) || !p256_point_valid(peer_x, peer_y) { return 0 - 1; }
+  if sae_eq32(peer_s, own_s) && sae_eq32(peer_x, own_x) && sae_eq32(peer_y, own_y) { return 0 - 2; }
+  let t: P256Result = p256_ecdh(peer_s, px, py);
+  if t.ok != 1 { return 0 - 3; }
+  let s2: P256Result = p256_point_add(ref t.x, ref t.y, peer_x, peer_y);
+  if s2.ok != 1 { return 0 - 3; }
+  let k: P256Result = p256_ecdh(rand, ref s2.x, ref s2.y);
+  if k.ok != 1 { return 0 - 3; }
+  let z: [u8; 32] = [0 as u8; 32];
+  let keyseed: [u8; 32] = hmac_sha256_digest(ref z, ref k.x);
+  let ctx: [u8; 32] = p256_scalar_add(own_s, peer_s);
+  let kp: [u8; 64] = [0 as u8; 64];
+  let _ = sae_kdf(ref keyseed, "SAE KCK and PMK", ref ctx, 512, mut ref kp);
+  let i: i64 = 0;
+  while i < 64 { keys[i] = kp[i]; i = i + 1; }
+  i = 0;
+  while i < 16 { keys[64 + i] = ctx[i]; i = i + 1; }
+  return 0;
+}
+
+// confirm = HMAC-SHA-256(KCK, send-confirm (16-bit LE) | s1 | E1 | s2 | E2)
+fn sae_confirm(keys: ref [u8; 80], sc: u32, s1: ref [u8; 32], x1: ref [u8; 32], y1: ref [u8; 32], s2: ref [u8; 32], x2: ref [u8; 32], y2: ref [u8; 32]) -> [u8; 32] {
+  let kck: [u8; 32] = [0 as u8; 32];
+  let i: i64 = 0;
+  while i < 32 { kck[i] = keys[i]; i = i + 1; }
+  let scb: [u8; 2] = [(sc & (255 as u32)) as u8, ((sc >> (8 as u32)) & (255 as u32)) as u8];
+  let h0: HmacSha256 = hmac_sha256_init(ref kck);
+  let h1: HmacSha256 = hmac_sha256_update(ref h0, ref scb);
+  let h2: HmacSha256 = hmac_sha256_update(ref h1, s1);
+  let h3: HmacSha256 = hmac_sha256_update(ref h2, x1);
+  let h4: HmacSha256 = hmac_sha256_update(ref h3, y1);
+  let h5: HmacSha256 = hmac_sha256_update(ref h4, s2);
+  let h6: HmacSha256 = hmac_sha256_update(ref h5, x2);
+  let h7: HmacSha256 = hmac_sha256_update(ref h6, y2);
+  return hmac_sha256_final(ref h7);
+}
+
+// ---- self-test: IEEE 802.11-2020 Annex J.10 ----------------------------------------
+fn sae_hex32(s: Str) -> [u8; 32] {
+  let o: [u8; 32] = [0 as u8; 32];
+  let i: i64 = 0;
+  while i < 32 {
+    let hi: i64 = str_byte_at(s, 2 * i);
+    let lo: i64 = str_byte_at(s, 2 * i + 1);
+    let h: i64 = if hi >= 97 { hi - 87 } else { hi - 48 };
+    let l: i64 = if lo >= 97 { lo - 87 } else { lo - 48 };
+    o[i] = ((h << 4) | l) as u8;
+    i = i + 1;
+  }
+  return o;
+}
+// 0 = PASS; else the failing step (1 PWE, 2 commit, 3 derive, 4 keys, 5 confirm round trip)
+fn sae_self_test() -> i64 {
+  let a1: [u8; 6] = [0x4d as u8, 0x3f as u8, 0x2f as u8, 0xff as u8, 0xe3 as u8, 0x87 as u8];
+  let a2: [u8; 6] = [0xa5 as u8, 0xd8 as u8, 0xaa as u8, 0x95 as u8, 0x8e as u8, 0x3c as u8];
+  let pw: [u8; 64] = [0 as u8; 64];
+  let pws: Str = "mekmitasdigoat";
+  let i: i64 = 0;
+  while i < 14 { pw[i] = str_byte_at(pws, i) as u8; i = i + 1; }
+  let px: [u8; 32] = [0 as u8; 32];
+  let py: [u8; 32] = [0 as u8; 32];
+  if !sae_pwe_hnp(ref a1, ref a2, ref pw, 14, mut ref px, mut ref py) { return 1; }
+  let rand: [u8; 32] = sae_hex32("992465fd3daa3c60aa6565b7f62a2a7f2e12dd12f198faf4fbed89d7ff1ace94");
+  let mask: [u8; 32] = sae_hex32("9507a90f777a044d6a0830b91ea3d5dd70bece44e1acffb86983b5e1bf9fb322");
+  let os: [u8; 32] = [0 as u8; 32];
+  let ox: [u8; 32] = [0 as u8; 32];
+  let oy: [u8; 32] = [0 as u8; 32];
+  if !sae_commit_make(ref px, ref py, ref rand, ref mask, mut ref os, mut ref ox, mut ref oy) { return 2; }
+  let es: [u8; 32] = sae_hex32("2e2c0f0db52440ad146d967114ce005ce1eab0aa2c2e5c2871b774f6c2575c65");
+  let ex: [u8; 32] = sae_hex32("d5ad9e00829707aa36ba8b859738fc961d08243505f47c035376d7ac4bc8d7b9");
+  let ey: [u8; 32] = sae_hex32("5083bf43827d0fc31ed778dd3671fd21a46d1091d64b6f9a1e1272621325dbe1");
+  if !sae_eq32(ref os, ref es) || !sae_eq32(ref ox, ref ex) || !sae_eq32(ref oy, ref ey) { return 2; }
+  let ps: [u8; 32] = sae_hex32("591b96f3397fb945100848e7b550543b6720d88337ee93fc49fd6df7e08b5223");
+  let pex: [u8; 32] = sae_hex32("e71b9bb048d3873f20556953a96c91536fd8ee6ca9b4a68a148b056a909be03e");
+  let pey: [u8; 32] = sae_hex32("83ae208f60f8ef5537858074db06687032399862999b511e0a1552a5fea317c2");
+  let keys: [u8; 80] = [0 as u8; 80];
+  if sae_derive(ref px, ref py, ref rand, ref os, ref ox, ref oy, ref ps, ref pex, ref pey, mut ref keys) != 0 { return 3; }
+  let kck: [u8; 32] = sae_hex32("1e733f6d9bd53256287304338831b09a39406d121017073a5c30db36f36cb81a");
+  let pmk: [u8; 32] = sae_hex32("4e4dfab1a2dd8ac1a91790f953faaa452ae5c6873ab75b63605ba663f8a7fe59");
+  let pmkid: [u8; 32] = sae_hex32("8747a600eea3f9f22475df58ca1e549800000000000000000000000000000000");
+  i = 0;
+  let bad: bool = false;
+  while i < 32 { if (keys[i] != kck[i]) || (keys[32 + i] != pmk[i]) { bad = true; } i = i + 1; }
+  i = 0;
+  while i < 16 { if keys[64 + i] != pmkid[i] { bad = true; } i = i + 1; }
+  if bad { return 4; }
+  // a reflected commit is refused
+  if sae_derive(ref px, ref py, ref rand, ref os, ref ox, ref oy, ref os, ref ox, ref oy, mut ref keys) != (0 - 2) { return 5; }
+  return 0;
+}
