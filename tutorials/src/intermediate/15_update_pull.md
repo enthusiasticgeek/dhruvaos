@@ -72,6 +72,10 @@ Once:
 $ update ca <the CA's public key>
 ```
 
+The server can be an IPv4 address, an `[IPv6]` address or a host name;
+names are looked up with the board's DNS servers (`net dns`, or the
+ones DHCP gave).
+
 Then, from the console:
 
 ```text
@@ -133,6 +137,7 @@ Each refusal names its reason, and the running kernel is never touched:
 | `only https:// URLs` | plain http would let anyone on the path swap the file |
 | `TLS: the server's certificate is not from the CA this board trusts` | wrong server, or `update ca` not set |
 | `the server answered HTTP 404 (not 200)` | wrong path |
+| `... and the name did not resolve` | no DNS answer for the host name (check `net dns`) |
 | `TCP connect to ... failed: no answer (a firewall in the way?)` | the server cannot be reached (counted as "server unreachable") |
 
 ## The format
@@ -166,10 +171,12 @@ checked against cbor2 and pycose.
 
 ## Tests
 
-- `test/qemu_update_pull_test.py` (18 checks) runs HTTPS servers on the
+- `test/qemu_update_pull_test.py` (20 checks) runs HTTPS servers on the
   PC. It checks a good manifest over IPv4 (slot B) and then over IPv6
-  (slot A), the same manifest again (up to date, no download), and the
-  twelve refusals in the table, each leaving the running slot unchanged.
+  (slot A), then by host name (a DNS responder on the test's own network
+  segment answers `updates.test`), the same manifest again (up to date,
+  no download), and thirteen refusals, each leaving the running slot
+  unchanged.
 - `test/qemu_kernel_update_ssh_test.py` step 2b checks the real kernel
   pulled over `ssh ... update pull ... reboot`: the board reboots by
   itself, the pulled kernel boots on trial, reaches the network and
@@ -177,8 +184,6 @@ checked against cbor2 and pycose.
 
 ## Limits
 
-- Address literals only (`a.b.c.d` or `[IPv6]`): names are not resolved
-  yet.
 - An interrupted image download starts again from the beginning (the push
   path can resume; HTTP Range is not used yet).
 - No periodic polling yet: run `update pull` from a script or over SSH.

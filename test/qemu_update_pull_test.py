@@ -21,6 +21,9 @@ Checks:
     server whose certificate is from a CA the board does not trust; an
     image signed by an untrusted key behind a correctly signed manifest
   - a good manifest (sequence 7) over IPv6: slot A
+  - a good manifest (sequence 8) by host name: `updates.test`, answered by
+    a DNS responder on the raw segment (the board's `net dns` server), in
+    both the manifest URL and the image URL inside it
   - no SD transfer without the DharaFS mutex, no mutex misuse
 
 Usage: python3 test/qemu_update_pull_test.py build/dhruva.elf
@@ -46,8 +49,11 @@ sys.path.insert(0, os.path.join(REPO, "test"))
 import phase4_milestone as p4  # noqa: E402
 import kernel_sign  # noqa: E402
 import suit_manifest as sm  # noqa: E402
+import qemu_mdns_test as mt  # noqa: E402  (raw-segment helpers)
 
 PORT, ROGUE_PORT = 18443, 18444
+GUEST_PORT, HOST_PORT = 21564, 21565       # the raw segment (a DNS responder for `updates.test`)
+DNS_IP = "192.168.77.53"                   # off QEMU's subnet: the query goes to the router's MAC, onto the hub
 FILES = {}          # path -> bytes, served by every server
 HITS = []           # (port, path) requests seen
 
@@ -120,6 +126,35 @@ def main() -> int:
     def publish(path, seq, img, uri, signer=key, **kw):
         FILES[path] = sm.envelope(signer, seq, hashlib.sha256(img).digest(), len(img), uri, **kw)
 
+    mt.GUEST_PORT, mt.HOST_PORT = GUEST_PORT, HOST_PORT
+    seg = mt.Seg()
+    dns_seen = []
+
+    def dns_responder():
+        # answers A queries for updates.test (-> 10.0.2.2, QEMU's host) sent to DNS_IP
+        done = 0
+        while seg.run:
+            fr = seg.since(done)
+            done += len(fr)
+            for f in fr:
+                if len(f) < 42 or f[12:14] != b"\x08\x00" or f[23] != 17 or f[30:34] != socket.inet_aton(DNS_IP):
+                    continue
+                ihl = (f[14] & 15) * 4
+                u = 14 + ihl
+                if struct.unpack("!H", f[u + 2:u + 4])[0] != 53:
+                    continue
+                q = f[u + 8:]
+                name, p = mt.read_name(q, 12)
+                dns_seen.append(name)
+                if name.lower().rstrip(".") != "updates.test":
+                    continue
+                ans = q[:2] + b"\x81\x80" + b"\x00\x01\x00\x01\x00\x00\x00\x00" + q[12:p + 4] \
+                    + b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04" + socket.inet_aton("10.0.2.2")
+                udp = mt.udp4(DNS_IP, socket.inet_ntoa(f[26:30]), 53, struct.unpack("!H", f[u:u + 2])[0], ans)
+                seg.send(f[6:12] + f[0:6] + b"\x08\x00" + mt.ip4(DNS_IP, socket.inet_ntoa(f[26:30]), 17, udp, ttl=64))
+            time.sleep(0.05)
+    threading.Thread(target=dns_responder, daemon=True).start()
+
     sd = os.path.join(tmp, "sd.img")
     with open(sd, "wb") as f:
         f.truncate(64 * 1024 * 1024)
@@ -128,7 +163,11 @@ def main() -> int:
     run(*py, f"{REPO}/test/kernel_slot_layout.py", sd, "seed", seed, "--slot", "a")
     q = subprocess.Popen([p4.QEMU_BIN, "-M", p4.MACHINE, "-nographic", "-kernel", elf,
                           "-drive", f"file={sd},if=sd,format=raw,cache=writethrough",
-                          "-device", "usb-net,netdev=n0", "-netdev", "user,id=n0,ipv4=on,ipv6=on"],
+                          "-device", "usb-net,netdev=b0", "-netdev", "hubport,id=b0,hubid=0",
+                          "-netdev", "user,id=u0,ipv4=on,ipv6=on", "-netdev", "hubport,id=b1,hubid=0,netdev=u0",
+                          "-netdev", f"dgram,id=d0,local.type=inet,local.host=127.0.0.1,local.port={GUEST_PORT},"
+                                     f"remote.type=inet,remote.host=127.0.0.1,remote.port={HOST_PORT}",
+                          "-netdev", "hubport,id=b2,hubid=0,netdev=d0"],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     buf = p4._wait_for_boot_ready(q, p4.BOOT_READY_TIMEOUT_S)
     buf = p4._wait_for_recovery_complete(q, buf, p4.BOOT_READY_TIMEOUT_S)
@@ -269,11 +308,24 @@ def main() -> int:
         v6hits = [p for port, p in HITS]
         check("a signed manifest (sequence 7) over IPv6: slot A activated", "installed and activated" in out and pref == "A", out + st)
 
+        # 4. by host name (DNS)
+        cmd(f"net dns {DNS_IP}", b"DNS servers set", 30)
+        bn = f"https://updates.test:{PORT}"
+        img8 = image(90 * 1024 + 9)
+        FILES["/k8.dku"] = dku(img8)
+        publish("/m8.suit", 8, img8, f"{bn}/k8.dku")
+        out = pull(f"{bn}/m8.suit")
+        pref, st = slots()
+        check("a signed manifest (sequence 8) by host name: resolved with `net dns`, slot B activated",
+              "updates.test is 10.0.2.2" in out and "installed and activated (sequence 8)" in out and pref == "B", out + st + str(dns_seen))
+        refused("a name that does not resolve", f"https://nowhere.test:{PORT}/m8.suit", r"did not resolve")
+
         out = cmd("tasks", b"mutex 3", 20)
         check("no SD transfer without the DharaFS mutex (lock assertion)", "lock assert" not in out, out[-400:])
         check("no mutex unlocked by a non-owner", "lock misuse" not in out, out[-400:])
     finally:
         q.kill()
+        seg.run = False
         if os.environ.get("UPULL_GUEST_LOG"):      # the board's console, e.g. for the tutorial's transcripts
             with open(os.environ["UPULL_GUEST_LOG"], "wb") as f:
                 f.write(state["buf"])
@@ -281,7 +333,7 @@ def main() -> int:
             s.shutdown()
         shutil.rmtree(tmp, ignore_errors=True)
 
-    ok = all(g for _, g, _ in results) and len(results) == 18
+    ok = all(g for _, g, _ in results) and len(results) == 20
     print("PASS" if ok else f"FAIL ({sum(1 for _, g, _ in results if g)}/{len(results)})")
     return 0 if ok else 1
 

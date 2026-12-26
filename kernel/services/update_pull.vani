@@ -28,8 +28,8 @@
 //
 // Both downloads use the board's TLS 1.3 client (net/tlsc.vani): the server
 // certificate must be issued by the CA the board trusts (`update ca <hex>`,
-// the same trust anchor as `mqtt ca`). Addresses are literals
-// (IPv4 or [IPv6]); no DNS yet.
+// the same trust anchor as `mqtt ca`). The server is an IPv4 or [IPv6]
+// literal or a name resolved with the `net dns` / DHCP servers.
 
 static UPL: [u8; 128];
 const UPL_IP: i64 = 0;          // parsed URL: address (IPv6 as its translator alias)
@@ -105,7 +105,37 @@ fn update_pull_header_matches(line_buf: mut ref i64) -> i64 {
 
 // ---- the URL ------------------------------------------------------------------
 // "https://" host [":" port] [path] in b[s, e). 0, or -1 with the reason printed.
-fn upl_url_parse(b: mut ref i64, s: i64, e: i64) -> i64 {
+static UPL_NAME: [u8; 256];     // a host name being resolved
+// 2026-12-25: a host name (letters, digits, '-', '.') [":" port] in b[hs, host_end)
+// resolved with the `net dns` / DHCP servers. HostPort, ip 0 = not resolved.
+fn upl_resolve(my_mac: mut ref i64, b: mut ref i64, hs: i64, host_end: i64) -> HostPort {
+  let bad: HostPort = HostPort { ip: 0, port: 0 - 1 };
+  let ne: i64 = hs;
+  while (ne < host_end) && (buf_read_byte(b, ne as u32) != (58 as u32)) { ne = ne + 1; }
+  let n: i64 = ne - hs;
+  if (n < 1) || (n > 253) { return bad; }
+  let k: i64 = 0;
+  while k < n {
+    let c: u32 = buf_read_byte(b, (hs + k) as u32);
+    let ok: bool = ((c >= (97 as u32)) && (c <= (122 as u32))) || ((c >= (65 as u32)) && (c <= (90 as u32))) || ((c >= (48 as u32)) && (c <= (57 as u32))) || (c == (45 as u32)) || (c == (46 as u32));
+    if !ok { return bad; }
+    let _ = mmio_write_u8(UPL_NAME + k, c as u8);
+    k = k + 1;
+  }
+  let port: i64 = if ne < host_end { shell_parse_decimal(b, ne + 1, host_end) } else { 0 - 1 };
+  if (ne < host_end) && (port <= 0) { return bad; }
+  if net_dns_server() == (0 as u32) { return bad; }
+  let ip: u32 = net_dns_resolve(my_mac, dhcp_state_get_leased_ip(), addr_ref(UPL_NAME), n);
+  if ip == (0 as u32) { return bad; }
+  let _ = uart_puts("update pull: ");
+  let j: i64 = 0;
+  while j < n { let _ = uart_putc(mmio_read_u8(UPL_NAME + j) as i64); j = j + 1; }
+  let _ = uart_puts(" is ");
+  let _ = uart_put_ip(ip);
+  let _ = uart_puts("\n");
+  return HostPort { ip: ip as i64, port: port };
+}
+fn upl_url_parse(my_mac: mut ref i64, b: mut ref i64, s: i64, e: i64) -> i64 {
   let pre: Str = "https://";
   if (e - s) < 9 { return upl_refuse("the URL must be https://<address>[:port]/<path>"); }
   let k: i64 = 0;
@@ -116,25 +146,26 @@ fn upl_url_parse(b: mut ref i64, s: i64, e: i64) -> i64 {
     k = k + 1;
   }
   let hs: i64 = s + 8;
-  let he: i64 = hs;
+  let host_end: i64 = hs;
   let in_br: bool = false;
-  while he < e {
-    let c2: u32 = buf_read_byte(b, he as u32);
+  while host_end < e {
+    let c2: u32 = buf_read_byte(b, host_end as u32);
     if c2 == (91 as u32) { in_br = true; }
     if c2 == (93 as u32) { in_br = false; }
     if (c2 == (47 as u32)) && !in_br { break; }
-    he = he + 1;
+    host_end = host_end + 1;
   }
-  if he == hs { return upl_refuse("no address in the URL"); }
-  let hp: HostPort = net_host_port_parse(b, hs, he);
-  if hp.ip <= 0 { return upl_refuse("the address must be a literal (a.b.c.d or [IPv6]); names are not resolved yet"); }
+  if host_end == hs { return upl_refuse("no address in the URL"); }
+  let lit: HostPort = net_host_port_parse(b, hs, host_end);
+  let hp: HostPort = if (lit.ip > 0) || (buf_read_byte(b, hs as u32) == (91 as u32)) { lit } else { upl_resolve(my_mac, b, hs, host_end) };
+  if hp.ip <= 0 { return upl_refuse("the server's address: not an IPv4/[IPv6] literal, and the name did not resolve (`net dns`)"); }
   let port: i64 = if hp.port >= 0 { hp.port } else { 443 };
   if (port <= 0) || (port > 65535) { return upl_refuse("bad port in the URL"); }
   let _ = upl_set(UPL_IP, hp.ip as u32);
   let _ = upl_set(UPL_PORT, port as u32);
   let _ = upl_set(UPL_HS, hs as u32);
-  let _ = upl_set(UPL_HE, he as u32);
-  let _ = upl_set(UPL_PS, he as u32);
+  let _ = upl_set(UPL_HE, host_end as u32);
+  let _ = upl_set(UPL_PS, host_end as u32);
   let _ = upl_set(UPL_PE, e as u32);
   return 0;
 }
@@ -176,7 +207,7 @@ fn upl_hdr_find(n: i64, name: Str) -> i64 {
 // the record buffer at [UPL_POS, UPL_N); or -1 (printed). The stream stays
 // open on success; closed on failure.
 fn upl_https_get(my_mac: mut ref i64, b: mut ref i64, s: i64, e: i64) -> i64 {
-  if upl_url_parse(b, s, e) != 0 { return 0 - 1; }
+  if upl_url_parse(my_mac, b, s, e) != 0 { return 0 - 1; }
   let ip: u32 = upl_get(UPL_IP);
   let port: u32 = upl_get(UPL_PORT);
   let _ = tls_role_set_client(false);

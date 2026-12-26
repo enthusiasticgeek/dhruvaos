@@ -84,51 +84,56 @@ fn dns_resolve_start(my_mac: mut ref i64, my_ip: u32, dns_server_ip: u32, hostna
 fn dns_resolve_poll(expect_xid: u32, server_ip: u32, out_ip: mut ref i64) -> i64 {
   let frame: mut ref i64 = dns_resp_scratch_get();
   let frame_len: i64 = netif_recv_frame(frame, netif_frame_slot_size());
-  if frame_len < 0 {
-    return 0;
+  if frame_len <= 0 {
+    return 0;                      // nothing received: the caller may wait
   }
+  // 2026-12-25: from here on a frame WAS received; when it is not our
+  // answer the result is 4 and the caller reads the next one at once.
+  // (It used to sleep after every unrelated frame: with a backlog -- the
+  // last segments of a TLS session just closed -- the answer sat behind
+  // them until the 3 s budget ran out; seen with `update pull` by name.)
   if buf_read_u16_be(frame, 12) != (0x0800 as u32) {
-    return 0;
+    return 4;
   }
   // 2026-12-18: the server (or a router) says port unreachable: 2, stop waiting
   if (icmp_unreach_udp_src_port(frame, frame_len) == dns_client_port()) && (icmp_unreach_code(frame, frame_len) == (3 as u32)) {
     return 2;
   }
   if ipv4_get_protocol(frame, 14) != (17 as u32) {
-    return 0;
+    return 4;
   }
   if udp_get_dst_port(frame, 34) != dns_client_port() {
-    return 0;
+    return 4;
   }
   // 2026-12-19 (RFC 5452): only the server we asked, from port 53
   if (ipv4_get_src_ip(frame, 14) != server_ip) || (udp_get_src_port(frame, 34) != dns_server_port()) {
-    return 0;
+    return 4;
   }
   let udp_len: u32 = udp_get_length(frame, 34);
   let dns_len: i64 = (udp_len as i64) - 8;
   if dns_len < 12 {
-    return 0;
+    return 4;
   }
   // 2026-12-19: a UDP reply is at most 512 bytes (RFC 1035 4.2.1, no
   // EDNS0 here). A longer datagram -- any host on the network can send
   // one to this port during a lookup -- overran the 512-byte copy below.
   if (dns_len > 512) || ((42 + dns_len) > frame_len) {
-    return 0;
+    return 4;
   }
   // the reply must echo our question exactly (RFC 5452 s9.1)
   let qlen: i64 = mmio_read_u32(DNS_QLEN) as i64;
-  if (qlen < 12) || (dns_len < qlen) { return 0; }
+  if (qlen < 12) || (dns_len < qlen) { return 4; }
   let query: mut ref i64 = dns_query_scratch_get();
   let qk: i64 = 12;
   while qk < qlen {
-    if buf_read_byte(frame, (42 + qk) as u32) != buf_read_byte(query, qk as u32) { return 0; }
+    if buf_read_byte(frame, (42 + qk) as u32) != buf_read_byte(query, qk as u32) { return 4; }
     qk = qk + 1;
   }
   // a reply to our query (ID and QR bit) that has no usable record of the
   // asked type ends the wait: 3 (before, the lookup waited out its 3 s)
   let is_reply: bool = (buf_read_u16_be(frame, 42) == expect_xid) && ((buf_read_byte(frame, 44 as u32) & (0x80 as u32)) != (0 as u32));
   if mmio_read_u32(DNS_MODE) == (1 as u32) {
-    if !is_reply { return 0; }
+    if !is_reply { return 4; }
     let a: u32 = dns_parse_aaaa(frame, 42, dns_len, qlen);
     if a == (0 as u32) { return 3; }
     let _ = buf_write_u32_be(out_ip, 0, a);
@@ -142,7 +147,7 @@ fn dns_resolve_poll(expect_xid: u32, server_ip: u32, out_ip: mut ref i64) -> i64
   }
   let result: DnsResolveResult = netstack_dns_parse_response(ref local, 0, dns_len, expect_xid);
   if result.ok != 1 {
-    return if is_reply { 3 } else { 0 };
+    return if is_reply { 3 } else { 4 };
   }
   let _ = buf_write_u32_be(out_ip, 0, result.resolved_ip);
   return 1;
@@ -239,8 +244,8 @@ fn dns_resolve_body(my_mac: mut ref i64, my_ip: u32, dns_server_ip: u32, hostnam
       resolved = 2;
     } else if got == 3 {
       resolved = 3;
-    } else {
-      let _ = netep_wait_ms(200);
+    } else if got == 0 {
+      let _ = netep_wait_ms(200);  // nothing received; got 4 (another frame) reads on at once
     }
   }
   let _ = mmio_write_u32(DNS_LAST, resolved as u32);
@@ -378,7 +383,7 @@ fn dns_resolve_self_test() -> i64 {
   let _ = buf_write_u32_be(out_ip, 0, 0 as u32);
   let _ = udp_send(my_mac, my_mac, 0xC0A80103 as u32, my_ip, dns_server_port(), dns_client_port(), reply_payload, dns_payload_len);
   let spoofed: i64 = dns_resolve_poll(xid, dns_server_ip, out_ip);
-  if (spoofed != 0) || (buf_read_u32_be(out_ip, 0) != (0 as u32)) { ok = 0; }
+  if (spoofed != 4) || (buf_read_u32_be(out_ip, 0) != (0 as u32)) { ok = 0; }   // received and refused
 
   let _ = uart_puts("DNS: dns_resolve_start/poll live round trip");
   if ok == 1 {
