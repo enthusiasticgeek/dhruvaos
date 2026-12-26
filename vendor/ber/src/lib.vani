@@ -1,0 +1,323 @@
+// vani-ber: bounded, heap-free ASN.1 BER/DER (ITU-T X.690) reader and DER
+// writer on slices. Written for SNMP (RFC 3416/3412/3414), usable for any
+// BER/DER protocol.
+//
+// Reader: ber_read(doc, pos, end) reads one TLV header starting at pos and
+// checks that its contents end at or before `end`; nothing is built.
+// Constructed values are walked by calling ber_read again on their contents
+// (pos = t.off, end = t.off + t.len), so there is no recursion and every
+// loop is bounded by the input length. Accepted: low and high tag numbers
+// (up to 28 bits), definite lengths in short or long form (up to 4 length
+// octets; BER allows a non-minimal long form, which SNMP managers send).
+// Refused: the indefinite length (0x80), which SNMP and DER forbid.
+//
+// Writer: every ber_w_* takes the output slice and the current position and
+// returns the new position, or -1 when the value does not fit. It writes
+// DER: minimal lengths, minimal integers, minimal OID sub-identifiers.
+// Constructed values: ber_w_open writes the identifier and a one-byte length
+// placeholder and returns where the contents start; write the contents, then
+// ber_w_close(out, start, pos) fixes the length (moving the contents right if
+// the length needs the long form) and returns the end.
+
+// errors (BerTlv.err)
+const BER_OK: u32 = 0;
+const BER_E_TRUNCATED: u32 = 1;      // header or contents run past `end`
+const BER_E_INDEFINITE: u32 = 2;     // length octet 0x80
+const BER_E_LENGTH: u32 = 3;         // more than 4 length octets, or 0xFF
+const BER_E_TAG: u32 = 4;            // high tag number too long or not minimal
+const BER_E_VALUE: u32 = 5;          // contents not valid for the type asked
+
+// classes (BerTlv.cls)
+const BER_UNIVERSAL: u32 = 0;
+const BER_APPLICATION: u32 = 1;
+const BER_CONTEXT: u32 = 2;
+const BER_PRIVATE: u32 = 3;
+
+// common identifier octets (low tag numbers)
+const BER_ID_INTEGER: u32 = 0x02;
+const BER_ID_OCTETS: u32 = 0x04;
+const BER_ID_NULL: u32 = 0x05;
+const BER_ID_OID: u32 = 0x06;
+const BER_ID_SEQUENCE: u32 = 0x30;
+
+// One TLV header. id = the identifier octet for tag numbers below 31 (class,
+// constructed bit and number, as on the wire), else 0; cls/cons/num always.
+// off = first contents byte, len = contents length, next = off + len.
+struct BerTlv { err: u32, id: u32, cls: u32, cons: u32, num: u32, off: u64, len: u64, next: u64 }
+
+fn ber_bad(e: u32) -> BerTlv {
+  return BerTlv { err: e, id: 0 as u32, cls: 0 as u32, cons: 0 as u32, num: 0 as u32, off: 0 as u64, len: 0 as u64, next: 0 as u64 };
+}
+
+// read the TLV header at pos; its contents must end at or before `end`
+// (end is clamped to len(doc))
+fn ber_read(doc: ref [u8], pos: u64, end_in: u64) -> BerTlv {
+  let end: u64 = if end_in > len(doc) { len(doc) } else { end_in };
+  if pos >= end { return ber_bad(BER_E_TRUNCATED); }
+  let b0: u32 = doc[pos] as u32;
+  let cls: u32 = b0 >> (6 as u32);
+  let cons: u32 = (b0 >> (5 as u32)) & (1 as u32);
+  let num: u32 = b0 & (0x1F as u32);
+  let p: u64 = pos + 1;
+  let id: u32 = b0;
+  if num == (0x1F as u32) {                     // high tag number: base 128, at most 4 octets
+    id = 0 as u32;
+    num = 0 as u32;
+    let k: u64 = 0;
+    let done: bool = false;
+    while (k < 4) && !done {
+      if p >= end { return ber_bad(BER_E_TRUNCATED); }
+      let c: u32 = doc[p] as u32;
+      if (k == 0) && (c == (0x80 as u32)) { return ber_bad(BER_E_TAG); }   // leading zero group
+      num = (num << (7 as u32)) | (c & (0x7F as u32));
+      p = p + 1;
+      k = k + 1;
+      if (c & (0x80 as u32)) == (0 as u32) { done = true; }
+    }
+    if !done { return ber_bad(BER_E_TAG); }
+    if num < (31 as u32) { return ber_bad(BER_E_TAG); }               // must have used the low form
+  }
+  if p >= end { return ber_bad(BER_E_TRUNCATED); }
+  let l0: u32 = doc[p] as u32;
+  p = p + 1;
+  let clen: u64 = 0;
+  if l0 < (0x80 as u32) { clen = l0 as u64; }
+  else if l0 == (0x80 as u32) { return ber_bad(BER_E_INDEFINITE); }
+  else {
+    let n: u32 = l0 & (0x7F as u32);
+    if (n > (4 as u32)) { return ber_bad(BER_E_LENGTH); }
+    let k: u32 = 0;
+    while k < n {
+      if p >= end { return ber_bad(BER_E_TRUNCATED); }
+      clen = (clen << (8 as u64)) | (doc[p] as u64);
+      p = p + 1;
+      k = k + 1;
+    }
+  }
+  if clen > (end - p) { return ber_bad(BER_E_TRUNCATED); }
+  return BerTlv { err: BER_OK, id: id, cls: cls, cons: cons, num: num, off: p, len: clen, next: p + clen };
+}
+
+// ---- value decoders (on a TLV ber_read returned) -----------------------------
+
+struct BerI64 { ok: u32, v: i64 }
+struct BerU64 { ok: u32, v: u64 }
+
+// a two's-complement INTEGER (any tag) of 1..8 contents octets
+fn ber_int(doc: ref [u8], t: ref BerTlv) -> BerI64 {
+  if (t.err != BER_OK) || (t.cons != (0 as u32)) || (t.len == 0) || (t.len > 8) { return BerI64 { ok: 0 as u32, v: 0 }; }
+  let v: u64 = if (doc[t.off] & (0x80 as u8)) != (0 as u8) { 0xFFFFFFFFFFFFFFFF as u64 } else { 0 as u64 };
+  let i: u64 = 0;
+  while i < t.len { v = (v << (8 as u64)) | (doc[t.off + i] as u64); i = i + 1; }
+  return BerI64 { ok: 1 as u32, v: v as i64 };
+}
+
+// a non-negative INTEGER (any tag) up to 2^64 - 1: 1..8 octets, or 9 with a
+// leading 0x00 (SNMP Counter64). Negative values are refused.
+fn ber_uint(doc: ref [u8], t: ref BerTlv) -> BerU64 {
+  if (t.err != BER_OK) || (t.cons != (0 as u32)) || (t.len == 0) || (t.len > 9) { return BerU64 { ok: 0 as u32, v: 0 as u64 }; }
+  if (doc[t.off] & (0x80 as u8)) != (0 as u8) { return BerU64 { ok: 0 as u32, v: 0 as u64 }; }
+  if (t.len == 9) && (doc[t.off] != (0 as u8)) { return BerU64 { ok: 0 as u32, v: 0 as u64 }; }
+  let v: u64 = 0;
+  let i: u64 = 0;
+  while i < t.len { v = (v << (8 as u64)) | (doc[t.off + i] as u64); i = i + 1; }
+  return BerU64 { ok: 1 as u32, v: v };
+}
+
+// an OBJECT IDENTIFIER into arcs (each below 2^32); returns the number of
+// arcs, or -1 (malformed, an arc too large, or more arcs than fit)
+fn ber_oid(doc: ref [u8], t: ref BerTlv, arcs: mut ref [u32]) -> i64 {
+  if (t.err != BER_OK) || (t.cons != (0 as u32)) || (t.len == 0) || (len(arcs) < 2) { return 0 - 1; }
+  let n: u64 = 0;
+  let i: u64 = 0;
+  while i < t.len {
+    let v: u64 = 0;
+    let k: u64 = 0;
+    let done: bool = false;
+    if doc[t.off + i] == (0x80 as u8) { return 0 - 1; }          // sub-identifier not minimal
+    while (i < t.len) && !done {
+      let c: u64 = doc[t.off + i] as u64;
+      v = (v << (7 as u64)) | (c & (0x7F as u64));
+      i = i + 1;
+      k = k + 1;
+      if k > 5 { return 0 - 1; }
+      if (c & (0x80 as u64)) == (0 as u64) { done = true; }
+    }
+    if !done { return 0 - 1; }                                     // truncated sub-identifier
+    if n == 0 {
+      // the first sub-identifier carries two arcs: 40 * a + b
+      let a: u64 = if v < 40 { 0 as u64 } else { if v < 80 { 1 as u64 } else { 2 as u64 } };
+      let b: u64 = v - a * 40;
+      if b > (0xFFFFFFFF as u64) { return 0 - 1; }
+      arcs[0] = a as u32;
+      arcs[1] = b as u32;
+      n = 2;
+    } else {
+      if v > (0xFFFFFFFF as u64) { return 0 - 1; }
+      if n >= len(arcs) { return 0 - 1; }
+      arcs[n] = v as u32;
+      n = n + 1;
+    }
+  }
+  return n as i64;
+}
+
+// ---- writer (DER) -------------------------------------------------------------------
+
+fn ber_len_octets(n: u64) -> u64 {
+  if n < 128 { return 1; }
+  if n < 256 { return 2; }
+  if n < 65536 { return 3; }
+  if n < 16777216 { return 4; }
+  return 5;
+}
+
+// identifier octet (low tag numbers only) and a minimal length
+fn ber_w_hdr(out: mut ref [u8], pos: i64, id: u32, clen: u64) -> i64 {
+  if (pos < 0) || (id > (0xFF as u32)) || ((id & (0x1F as u32)) == (0x1F as u32)) || (clen > (0xFFFFFFFF as u64)) { return 0 - 1; }
+  let p: u64 = pos as u64;
+  let ln: u64 = ber_len_octets(clen);
+  if p > len(out) { return 0 - 1; }
+  if (len(out) - p) < (1 + ln) { return 0 - 1; }
+  out[p] = id as u8;
+  if ln == 1 { out[p + 1] = clen as u8; return (p + 2) as i64; }
+  out[p + 1] = ((0x80 as u64) | (ln - 1)) as u8;
+  let k: u64 = 0;
+  while k < (ln - 1) {
+    out[p + 2 + k] = ((clen >> ((ln - 2 - k) * 8)) & (0xFF as u64)) as u8;
+    k = k + 1;
+  }
+  return (p + 1 + ln) as i64;
+}
+
+// contents octets of an integer in minimal two's complement
+fn ber_int_octets(v: i64) -> u64 {
+  let n: u64 = 8;
+  let u: u64 = v as u64;
+  while n > 1 {
+    let top: u64 = (u >> ((n - 1) * 8)) & (0xFF as u64);
+    let next_hi: u64 = (u >> ((n - 2) * 8 + 7)) & (1 as u64);
+    if (top == 0) && (next_hi == 0) { n = n - 1; }
+    else if (top == (0xFF as u64)) && (next_hi == 1) { n = n - 1; }
+    else { return n; }
+  }
+  return 1;
+}
+
+fn ber_w_int(out: mut ref [u8], pos: i64, id: u32, v: i64) -> i64 {
+  let n: u64 = ber_int_octets(v);
+  let p: i64 = ber_w_hdr(out, pos, id, n);
+  if p < 0 { return 0 - 1; }
+  let q: u64 = p as u64;
+  if (len(out) - q) < n { return 0 - 1; }
+  let k: u64 = 0;
+  while k < n { out[q + k] = (((v as u64) >> ((n - 1 - k) * 8)) & (0xFF as u64)) as u8; k = k + 1; }
+  return (q + n) as i64;
+}
+
+// an unsigned value (SNMP Counter32, Gauge32, TimeTicks, Counter64): a
+// leading 0x00 when the top bit is set
+fn ber_w_uint(out: mut ref [u8], pos: i64, id: u32, v: u64) -> i64 {
+  let n: u64 = 1;
+  while (n < 8) && ((v >> (n * 8)) != 0) { n = n + 1; }
+  let pad: u64 = if ((v >> ((n - 1) * 8 + 7)) & (1 as u64)) == 1 { 1 as u64 } else { 0 as u64 };
+  let p: i64 = ber_w_hdr(out, pos, id, n + pad);
+  if p < 0 { return 0 - 1; }
+  let q: u64 = p as u64;
+  if (len(out) - q) < (n + pad) { return 0 - 1; }
+  if pad == 1 { out[q] = 0 as u8; }
+  let k: u64 = 0;
+  while k < n { out[q + pad + k] = ((v >> ((n - 1 - k) * 8)) & (0xFF as u64)) as u8; k = k + 1; }
+  return (q + pad + n) as i64;
+}
+
+fn ber_w_octets(out: mut ref [u8], pos: i64, id: u32, data: ref [u8]) -> i64 {
+  let p: i64 = ber_w_hdr(out, pos, id, len(data));
+  if p < 0 { return 0 - 1; }
+  let q: u64 = p as u64;
+  if (len(out) - q) < len(data) { return 0 - 1; }
+  let i: u64 = 0;
+  while i < len(data) { out[q + i] = data[i]; i = i + 1; }
+  return (q + len(data)) as i64;
+}
+
+fn ber_w_null(out: mut ref [u8], pos: i64, id: u32) -> i64 { return ber_w_hdr(out, pos, id, 0 as u64); }
+
+fn ber_subid_octets(v: u64) -> u64 {
+  let n: u64 = 1;
+  while (n < 10) && ((v >> (n * 7)) != 0) { n = n + 1; }
+  return n;
+}
+fn ber_w_subid(out: mut ref [u8], q: u64, v: u64) -> u64 {
+  let n: u64 = ber_subid_octets(v);
+  let k: u64 = 0;
+  while k < n {
+    let g: u64 = (v >> ((n - 1 - k) * 7)) & (0x7F as u64);
+    out[q + k] = (if k < (n - 1) { g | (0x80 as u64) } else { g }) as u8;
+    k = k + 1;
+  }
+  return q + n;
+}
+
+// an OBJECT IDENTIFIER from its first `n` arcs (n >= 2; arc 0 at most 2, and
+// arc 1 below 40 unless arc 0 is 2)
+fn ber_w_oid(out: mut ref [u8], pos: i64, arcs: ref [u32], n: u64) -> i64 {
+  if (n < 2) || (n > len(arcs)) || (arcs[0] > (2 as u32)) { return 0 - 1; }
+  if (arcs[0] < (2 as u32)) && (arcs[1] >= (40 as u32)) { return 0 - 1; }
+  let first: u64 = (arcs[0] as u64) * 40 + (arcs[1] as u64);
+  let clen: u64 = ber_subid_octets(first);
+  let i: u64 = 2;
+  while i < n { clen = clen + ber_subid_octets(arcs[i] as u64); i = i + 1; }
+  let p: i64 = ber_w_hdr(out, pos, BER_ID_OID, clen);
+  if p < 0 { return 0 - 1; }
+  let q: u64 = p as u64;
+  if (len(out) - q) < clen { return 0 - 1; }
+  q = ber_w_subid(out, q, first);
+  i = 2;
+  while i < n { q = ber_w_subid(out, q, arcs[i] as u64); i = i + 1; }
+  return q as i64;
+}
+
+// start a constructed value; returns where its contents start (pass that to
+// ber_w_close as `start`)
+fn ber_w_open(out: mut ref [u8], pos: i64, id: u32) -> i64 {
+  if (pos < 0) || (id > (0xFF as u32)) || ((id & (0x1F as u32)) == (0x1F as u32)) { return 0 - 1; }
+  let p: u64 = pos as u64;
+  if (p > len(out)) || ((len(out) - p) < 2) { return 0 - 1; }
+  out[p] = id as u8;
+  out[p + 1] = 0 as u8;
+  return (p + 2) as i64;
+}
+
+// end the constructed value whose contents run from `start` (what
+// ber_w_open returned) to `pos`; returns the new end
+fn ber_w_close(out: mut ref [u8], start: i64, pos: i64) -> i64 {
+  if (start < 2) || (pos < start) { return 0 - 1; }
+  let s: u64 = start as u64;
+  let e: u64 = pos as u64;
+  if e > len(out) { return 0 - 1; }
+  let clen: u64 = e - s;
+  let ln: u64 = ber_len_octets(clen);
+  if ln > 4 { return 0 - 1; }
+  let extra: u64 = ln - 1;
+  if (len(out) - e) < extra { return 0 - 1; }
+  if extra > 0 {
+    let i: u64 = clen;
+    while i > 0 { out[s + extra + i - 1] = out[s + i - 1]; i = i - 1; }   // move right, from the end
+  }
+  let _ = ber_w_hdr(out, (s - 2) as i64, out[s - 2] as u32, clen);
+  return (e + extra) as i64;
+}
+
+// compare two arc lists (lexicographic, a shorter prefix first): -1, 0, 1
+fn ber_oid_cmp(a: ref [u32], an: u64, b: ref [u32], bn: u64) -> i64 {
+  let i: u64 = 0;
+  while (i < an) && (i < bn) {
+    if a[i] < b[i] { return 0 - 1; }
+    if a[i] > b[i] { return 1; }
+    i = i + 1;
+  }
+  if an < bn { return 0 - 1; }
+  if an > bn { return 1; }
+  return 0;
+}

@@ -95,6 +95,65 @@ never shown; `wg` only says `preshared key`. `wg psk off` removes it. If
 only one end has it, no handshake completes (the QEMU test checks both
 cases).
 
+## Several peers, and the board as server
+
+The board keeps up to four peers. Each has its own keys, counters, replay
+window and allowed ranges; a packet goes to the peer whose allowed range
+matches its destination most precisely (the longest prefix), as in Linux
+WireGuard.
+
+The board is also a responder: a peer can dial in. Give it the board's
+UDP port (`wg listen`, default 51820, kept across reboots) and configure
+that peer without an endpoint (`-`); its address is learned from its first
+authenticated handshake:
+
+```text
+$ wg listen 51830
+$ wg peer <laptop public key> - 10.77.0.0/24
+$ wg
+wg: up, public key ..., listening on UDP 51830
+  address 10.66.0.2/16
+  peer Kf/EZAkCZ/0z+nd5VxVr6EoCwiJGLI50MQxYbfhtBmQ=
+    endpoint 10.0.2.2:51840, allowed 10.66.0.0/24, keepalive every 5 s
+    handshake 42 s ago, handshakes 1 (initiations 1, answered 0), sent 10, received 1, dropped 0
+  peer mXNK/8mc4Fp2cfkiPA53pjT5NN5OI/AQ9FVnuPL+fHU=
+    endpoint learned 10.0.2.2:51842, allowed 10.77.0.0/24
+    handshake 41 s ago (answered), handshakes 1 (initiations 0, answered 1), sent 1, received 4, dropped 1
+```
+
+(That is the QEMU test: the first peer is a server the board dials, the
+second dialled in.) An answered session carries no data from the board
+until the peer's first data message confirmed it (the protocol's rule).
+A replayed initiation is ignored: each peer's last handshake timestamp
+must grow. An initiation from a key that is not configured is dropped
+and counted ("messages for no peer").
+
+- `wg peer <key> <endpoint | -> <net>/<p>[,<net>/<p>...] [keepalive]` adds
+  a peer or changes the one with that key (up to 4 ranges per peer).
+- `wg peer remove <key>` removes it.
+- `wg psk <key> <peer key>` sets a preshared key for one peer; without
+  the peer key, the first peer.
+
+## Under load: cookies
+
+A WireGuard responder that receives more handshakes than it can afford
+answers with a *cookie reply* instead. The initiator decrypts it
+(XChaCha20-Poly1305), and its next initiation carries a second MAC made
+with the cookie. That proves the initiator really is at its source
+address before the responder does any expensive work. The board does both
+sides:
+
+- as initiator, it follows a server's cookie reply;
+- as responder, it sends cookie replies when it is under load. That is
+  more than 8 initiations a second with `wg cookie auto`, the default.
+  `wg cookie on` makes every initiation need one (for tests), and
+  `wg cookie off` never does.
+
+```text
+$ wg cookie on
+wg cookie: on (every initiation needs a cookie round); sent 0, received 0
+```
+
 ## How it works on the board
 
 The tunnel sits in the network stack like the IPv6 translator does:
@@ -114,6 +173,7 @@ The tunnel sits in the network stack like the IPv6 translator does:
   port (the server moved, or a NAT remapped it), the board sends there
   from then on, and `wg` shows `roamed N time(s), now at ...`. A forged
   message changes nothing, because it never authenticates.
+- **Pings through the tunnel** are answered like pings on the wire.
 
 `wg selftest` checks the handshake and data steps against fixed vectors
 made by an independent implementation (Python, with its key derivation
@@ -134,14 +194,14 @@ endpoint), and the tunnel back after a reboot, preshared key included.
 
 ## Limits
 
-- One peer, IPv4 inside the tunnel (the server may be reached over IPv4
-  or IPv6).
-- No cookie replies: a server under load that answers with a cookie is
-  not followed yet.
+- Up to 4 peers. IPv4 inside the tunnel (the server may be reached over
+  IPv4 or IPv6).
 - MTU 1420: TCP's maximum segment is clamped to 1380 in both directions.
 - The handshake carries a timestamp the server must see grow. The board
   has no battery clock: after a reboot it uses NTP time once it has it;
   before that, a server that saw a later timestamp ignores the handshake
   until the clock is set (a few seconds after the network comes up).
-- Tested against an independent implementation in QEMU; not yet against
-  the Linux kernel's WireGuard on the real board.
+- Tested against an independent implementation in QEMU (handshakes in
+  both roles, cookies both ways, the data path), and on the real board
+  against Linux's WireGuard (wireguard-go): handshakes and ping through
+  the tunnel.

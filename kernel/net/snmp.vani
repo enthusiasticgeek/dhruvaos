@@ -1,0 +1,1009 @@
+// kernel/net/snmp.vani -- SNMPv3 agent (read-only), 2026-12-26
+//
+// What it is: the board answers network-management queries on UDP 161
+// (IPv4, and IPv6 through the translator), so net-snmp's snmpget/snmpwalk,
+// pysnmp, Zabbix, LibreNMS or any SNMPv3 manager can read its uptime,
+// interface and traffic counters. Agent only, never a manager.
+//
+// Security: SNMPv3 with the User-based Security Model (RFC 3414) only, and
+// only authPriv:
+//   - authentication HMAC-SHA-256-192 (usmHMAC192SHA256AuthProtocol,
+//     RFC 7860), net-snmp `-a SHA-256`;
+//   - privacy AES-128-CFB (usmAesCfb128Protocol, RFC 3826), `-x AES`.
+// v1/v2c (a community string sent in clear) are refused and counted as bad
+// versions, so no one can read the board without the user's keys, and no
+// one on the network sees what was read. One user, set with
+// `snmp user <name> <auth pass> <priv pass>`: the passwords (8+ characters)
+// are turned into keys localized to this board's engine ID (RFC 3414 A.2,
+// SHA-256 over 1 MiB of the password, then Kul = H(Ku | engineID | Ku)) and
+// only the localized keys are stored, encrypted under the device key.
+//
+// Read-only: a Set is answered noAccess. What the board serves:
+//   system      1.3.6.1.2.1.1   sysDescr, sysObjectID, sysUpTime, sysContact,
+//                               sysName (the host name), sysLocation, sysServices
+//   interfaces  1.3.6.1.2.1.2   ifNumber and one ifTable row (the active
+//                               interface: wlan0, ap0 or eth0)
+//   snmp        1.3.6.1.2.1.11  snmpInPkts, snmpInBadVersions, snmpInASNParseErrs
+//   snmpEngine  1.3.6.1.6.3.10.2.1  engine ID, boots, time, max message size
+//   usmStats    1.3.6.1.6.3.15.1.1  the six USM error counters
+// Get, GetNext and GetBulk (a walk), with the RFC 3416 exceptions
+// noSuchObject / noSuchInstance / endOfMibView and tooBig.
+//
+// Engine: the engine ID is 80 00 7E D9 05 + the board serial (RFC 3411
+// format 5, enterprise 32473, the IANA number reserved for documentation
+// and examples); engineBoots counts reboots (kept in the config store) and
+// engineTime is seconds since boot, so a captured message can't be replayed
+// after 150 s or across a reboot (RFC 3414 3.2 step 7). Discovery
+// (unknown engine ID), wrong user, wrong digest, out-of-window time and
+// decryption failures get the RFC's Report PDUs; the time report is
+// authenticated so a manager can trust it.
+//
+// A task of its own (USR, priority 3) owns UDP 161 as an endpoint, like
+// CoAP. `snmp on|off|status`, `snmp user ...`, `snmp contact|location`.
+// Encoding: vendor/ber (kosh ber).
+
+static SN: [u8; 128];
+const SN_ON: i64 = 0;
+const SN_TASK: i64 = 4;
+const SN_INIT: i64 = 8;
+const SN_BOOTS: i64 = 12;
+const SN_USER: i64 = 16;        // 1 = a user is configured
+const SN_NLEN: i64 = 20;        // its name's length
+const SN_ENGOK: i64 = 24;       // 1 = engine ID known
+const SN_SALT: i64 = 28;        // privacy salt counter (64 bits: +28 low, +32 high)
+const SN_NIN: i64 = 36;         // snmpInPkts
+const SN_NVER: i64 = 40;        // snmpInBadVersions (v1, v2c, others)
+const SN_NASN: i64 = 44;        // snmpInASNParseErrs
+const SN_NSECLVL: i64 = 48;     // usmStatsUnsupportedSecLevels
+const SN_NTIME: i64 = 52;       // usmStatsNotInTimeWindows
+const SN_NUSER: i64 = 56;       // usmStatsUnknownUserNames
+const SN_NENG: i64 = 60;        // usmStatsUnknownEngineIDs
+const SN_NDIG: i64 = 64;        // usmStatsWrongDigests
+const SN_NDEC: i64 = 68;        // usmStatsDecryptionErrors
+const SN_NRESP: i64 = 72;       // responses sent
+const SN_NSET: i64 = 76;        // writes refused
+const SN_NREP: i64 = 80;        // reports sent
+const SN_NCTX: i64 = 84;        // unknown contexts
+const SN_CLEN: i64 = 88;        // sysContact length
+const SN_LLEN: i64 = 92;        // sysLocation length
+const SN_MAX: i64 = 96;         // the current request's response size limit
+const SN_RETRY: i64 = 100;      // when the user's keys were last tried (s)
+const SN_PORT: u32 = 161;
+const SN_ENG_LEN: i64 = 13;
+const SN_MAXMSG: i64 = 1400;    // our msgMaxSize (fits IPv6 through the translator)
+static SN_ENG: [u8; 16];        // engine ID
+static SN_NAME: [u8; 32];
+static SN_AKEY: [u8; 32];       // localized auth key (HMAC-SHA-256)
+static SN_PKEY: [u8; 16];       // localized privacy key (AES-128)
+static SN_W: [u8; 176];         // its AES key schedule
+static SN_CONTACT: [u8; 64];
+static SN_LOC: [u8; 64];
+static SN_RX: [u8; 1520];       // the request frame
+static SN_TX: [u8; 1500];       // the response message
+static SN_PDU: [u8; 1450];      // the response scoped PDU (plain), encrypted in place
+static SN_DEC: [u8; 1450];      // the request scoped PDU, decrypted
+static SN_HB: [u8; 128];        // HMAC pads / inner hash, AES blocks, value strings (scratch: any call may overwrite it)
+static SN_SC: [u8; 96];         // +0/+4 scopedPDU/PDU starts being built, +8 privacy parameters' offset,
+                                // +12 msgData's offset, +16 the request-id, +32 the received digest (24), +64 IV (16)
+static SN_MACS: [u8; 16];
+static SN_CFG: [u8; 208];       // config store values
+static SN_PW: [u8; 64];         // `snmp user`: a password while its key is made (zeroed after)
+static SN_K2: [u8; 32];         // `snmp user`: the privacy Kul (zeroed after)
+// the request's varbinds: up to SN_VBS, each up to SN_ARCS arcs (u32), plus counts
+const SN_VBS: i64 = 24;
+const SN_ARCS: i64 = 32;
+static SN_VB: [u8; 3072];       // SN_VBS * SN_ARCS * 4
+static SN_VBN: [u8; 96];
+
+fn sn_get(o: i64) -> u32 { return mmio_read_u32(SN + o); }
+fn sn_set(o: i64, v: u32) -> i64 { return mmio_write_u32(SN + o, v); }
+fn sn_inc(o: i64) -> i64 { return sn_set(o, wrapping_add(sn_get(o), 1 as u32)); }
+fn snmp_enabled() -> bool { return sn_get(SN_ON) == (1 as u32); }
+fn sn_now_s() -> u32 { return (uptime_us64() / 1000000) as u32; }
+fn sn_sl(a: i64, n: i64) -> mut ref [u8] { return addr_slice(a, n as u64); }
+fn sn_eq(a: i64, b: i64, n: i64) -> bool {
+  let d: u32 = 0;
+  let i: i64 = 0;
+  while i < n { d = d | ((mmio_read_u8(a + i) ^ mmio_read_u8(b + i)) as u32); i = i + 1; }
+  return d == (0 as u32);
+}
+fn sn_copy(dst: i64, src: i64, n: i64) -> i64 {
+  let i: i64 = 0;
+  while i < n { let _ = mmio_write_u8(dst + i, mmio_read_u8(src + i)); i = i + 1; }
+  return 0;
+}
+
+// ---- crypto --------------------------------------------------------------------------
+// HMAC-SHA-256 with a 32-byte key over n bytes at m (any length); 32 bytes to out
+fn sn_hmac(key: i64, m: i64, n: i64, out: i64) -> i64 {
+  let pad: i64 = SN_HB;
+  let i: i64 = 0;
+  while i < 64 { let kb: u32 = if i < 32 { mmio_read_u8(key + i) as u32 } else { 0 as u32 }; let _ = mmio_write_u8(pad + i, (kb ^ (0x36 as u32)) as u8); i = i + 1; }
+  let c: Sha256Ctx = sha256_init();
+  c = sha256_update_heap_off(c, addr_ref(pad), 0, 64);
+  c = sha256_update_heap_off(c, addr_ref(m), 0, n);
+  let inner: [u8; 32] = sha256_finalize(ref c);
+  i = 0;
+  while i < 64 { let kb2: u32 = if i < 32 { mmio_read_u8(key + i) as u32 } else { 0 as u32 }; let _ = mmio_write_u8(pad + i, (kb2 ^ (0x5c as u32)) as u8); i = i + 1; }
+  i = 0;
+  while i < 32 { let _ = mmio_write_u8(pad + 64 + i, inner[i]); i = i + 1; }
+  let c2: Sha256Ctx = sha256_init();
+  c2 = sha256_update_heap_off(c2, addr_ref(pad), 0, 96);
+  let o: [u8; 32] = sha256_finalize(ref c2);
+  i = 0;
+  while i < 32 { let _ = mmio_write_u8(out + i, o[i]); i = i + 1; }
+  return 0;
+}
+
+// RFC 3414 A.2 with SHA-256 (RFC 7860): Ku = H(1 MiB of the password repeated),
+// Kul = H(Ku | engineID | Ku); 32 bytes to out
+fn sn_localize(pw: i64, plen: i64, out: i64) -> i64 {
+  let c: Sha256Ctx = sha256_init();
+  let chunk: [u8; 256] = [0 as u8; 256];
+  let pi: i64 = 0;
+  let k: i64 = 0;
+  while k < 4096 {
+    let i: i64 = 0;
+    while i < 256 { chunk[i] = mmio_read_u8(pw + pi); pi = pi + 1; if pi == plen { pi = 0; } i = i + 1; }
+    c = sha256_update(ref c, mut ref chunk, 256);
+    k = k + 1;
+  }
+  let ku: [u8; 32] = sha256_finalize(ref c);
+  let i2: i64 = 0;
+  while i2 < 32 { chunk[i2] = ku[i2]; chunk[32 + SN_ENG_LEN + i2] = ku[i2]; i2 = i2 + 1; }
+  i2 = 0;
+  while i2 < SN_ENG_LEN { chunk[32 + i2] = mmio_read_u8(SN_ENG + i2); i2 = i2 + 1; }
+  let c2: Sha256Ctx = sha256_init();
+  c2 = sha256_update(ref c2, mut ref chunk, 64 + SN_ENG_LEN);
+  let kul: [u8; 32] = sha256_finalize(ref c2);
+  i2 = 0;
+  while i2 < 32 { let _ = mmio_write_u8(out + i2, kul[i2]); i2 = i2 + 1; }
+  return 0;
+}
+
+// AES-128-CFB (RFC 3826 3.1.3) over n bytes at buf, in place; IV = boots |
+// time | salt (16 bytes at iv). enc: encrypt, else decrypt.
+fn sn_cfb(iv: i64, buf: i64, n: i64, enc: bool) -> i64 {
+  let fb: i64 = SN_HB;          // the feedback block
+  let ks: i64 = SN_HB + 16;     // its encryption
+  let _ = sn_copy(fb, iv, 16);
+  let p: i64 = 0;
+  while p < n {
+    let _ = aes128_encrypt_block_heap_w(addr_ref(SN_W), addr_ref(fb), addr_ref(ks));
+    let k: i64 = 0;
+    while (k < 16) && ((p + k) < n) {
+      let inb: u32 = mmio_read_u8(buf + p + k) as u32;
+      let ob: u32 = inb ^ (mmio_read_u8(ks + k) as u32);
+      let _ = mmio_write_u8(buf + p + k, ob as u8);
+      let _ = mmio_write_u8(fb + k, (if enc { ob } else { inb }) as u8);   // feedback = ciphertext
+      k = k + 1;
+    }
+    p = p + 16;
+  }
+  return 0;
+}
+
+// ---- the MIB: N instances in OID order -----------------------------------------------
+const SN_NOBJ: i64 = 32;
+// ifTable columns served
+fn sn_ifcol(i: i64) -> u32 {
+  if i == 0 { return 1 as u32; } if i == 1 { return 2 as u32; } if i == 2 { return 3 as u32; } if i == 3 { return 4 as u32; }
+  if i == 4 { return 6 as u32; } if i == 5 { return 7 as u32; } if i == 6 { return 8 as u32; } if i == 7 { return 10 as u32; }
+  if i == 8 { return 11 as u32; } if i == 9 { return 16 as u32; }
+  return 17 as u32;
+}
+fn sn_arcs6(a: mut ref [u32; 32], x0: u32, x1: u32, x2: u32, x3: u32, x4: u32, x5: u32) -> i64 {
+  a[0] = x0; a[1] = x1; a[2] = x2; a[3] = x3; a[4] = x4; a[5] = x5;
+  return 6;
+}
+// the k-th instance's OID into a; its length
+fn sn_oid(k: i64, a: mut ref [u32; 32]) -> i64 {
+  if k < 7 {                                    // system: 1.3.6.1.2.1.1.<k+1>.0
+    let _ = sn_arcs6(a, 1 as u32, 3 as u32, 6 as u32, 1 as u32, 2 as u32, 1 as u32);
+    a[6] = 1 as u32; a[7] = (k + 1) as u32; a[8] = 0 as u32;
+    return 9;
+  }
+  if k == 7 {                                   // ifNumber 1.3.6.1.2.1.2.1.0
+    let _ = sn_arcs6(a, 1 as u32, 3 as u32, 6 as u32, 1 as u32, 2 as u32, 1 as u32);
+    a[6] = 2 as u32; a[7] = 1 as u32; a[8] = 0 as u32;
+    return 9;
+  }
+  if k < 19 {                                   // ifTable 1.3.6.1.2.1.2.2.1.<col>.1
+    let _ = sn_arcs6(a, 1 as u32, 3 as u32, 6 as u32, 1 as u32, 2 as u32, 1 as u32);
+    a[6] = 2 as u32; a[7] = 2 as u32; a[8] = 1 as u32; a[9] = sn_ifcol(k - 8); a[10] = 1 as u32;
+    return 11;
+  }
+  if k < 22 {                                   // snmp 1.3.6.1.2.1.11.{1,3,6}.0
+    let _ = sn_arcs6(a, 1 as u32, 3 as u32, 6 as u32, 1 as u32, 2 as u32, 1 as u32);
+    a[6] = 11 as u32; a[7] = (if k == 19 { 1 } else { if k == 20 { 3 } else { 6 } }) as u32; a[8] = 0 as u32;
+    return 9;
+  }
+  if k < 26 {                                   // snmpEngine 1.3.6.1.6.3.10.2.1.<1..4>.0
+    let _ = sn_arcs6(a, 1 as u32, 3 as u32, 6 as u32, 1 as u32, 6 as u32, 3 as u32);
+    a[6] = 10 as u32; a[7] = 2 as u32; a[8] = 1 as u32; a[9] = (k - 21) as u32; a[10] = 0 as u32;
+    return 11;
+  }
+  // usmStats 1.3.6.1.6.3.15.1.1.<1..6>.0
+  let _ = sn_arcs6(a, 1 as u32, 3 as u32, 6 as u32, 1 as u32, 6 as u32, 3 as u32);
+  a[6] = 15 as u32; a[7] = 1 as u32; a[8] = 1 as u32; a[9] = (k - 25) as u32; a[10] = 0 as u32;
+  return 11;
+}
+
+const SN_COUNTER32: u32 = 0x41;
+const SN_GAUGE32: u32 = 0x42;
+const SN_TIMETICKS: u32 = 0x43;
+
+// the interface: 1 = wlan0 (WiFi client), 2 = ap0 (access point), 3 = eth0 (wired)
+fn sn_ifkind() -> i64 {
+  if wifi_ap_active() { return 2; }
+  if wifi_link_is_up() == 1 { return 1; }
+  return 3;
+}
+fn sn_wstr(out: mut ref [u8], p: i64, s: Str) -> i64 {
+  let n: i64 = str_len_bytes(s);
+  let b: i64 = ref_addr(addr_ref(SN_HB));
+  let i: i64 = 0;
+  while (i < n) && (i < 120) { let _ = mmio_write_u8(b + i, str_byte_at(s, i) as u8); i = i + 1; }
+  return ber_w_octets(out, p, BER_ID_OCTETS, sn_sl(b, i));
+}
+fn sn_usm_ctr(i: i64) -> u32 {
+  if i == 1 { return sn_get(SN_NSECLVL); } if i == 2 { return sn_get(SN_NTIME); } if i == 3 { return sn_get(SN_NUSER); }
+  if i == 4 { return sn_get(SN_NENG); } if i == 5 { return sn_get(SN_NDIG); }
+  return sn_get(SN_NDEC);
+}
+// the k-th instance's value
+fn sn_val(k: i64, out: mut ref [u8], p: i64) -> i64 {
+  if k == 0 {
+    let b: i64 = ref_addr(addr_ref(SN_HB));
+    let s1: Str = "DhruvaOS on ";
+    let n1: i64 = str_len_bytes(s1);
+    let i: i64 = 0;
+    while i < n1 { let _ = mmio_write_u8(b + i, str_byte_at(s1, i) as u8); i = i + 1; }
+    let s2: Str = board_model_name();
+    let n2: i64 = str_len_bytes(s2);
+    let j: i64 = 0;
+    while (j < n2) && ((n1 + j) < 120) { let _ = mmio_write_u8(b + n1 + j, str_byte_at(s2, j) as u8); j = j + 1; }
+    return ber_w_octets(out, p, BER_ID_OCTETS, sn_sl(b, n1 + j));
+  }
+  if k == 1 {                                   // sysObjectID: 1.3.6.1.4.1.32473.1 (documentation PEN)
+    let a: [u32; 8] = [1 as u32, 3 as u32, 6 as u32, 1 as u32, 4 as u32, 1 as u32, 32473 as u32, 1 as u32];
+    return ber_w_oid(out, p, ref a, 8 as u64);
+  }
+  if k == 2 { return ber_w_uint(out, p, SN_TIMETICKS, ((uptime_us64() / 10000) as u64) & (0xFFFFFFFF as u64)); }
+  if k == 3 { return ber_w_octets(out, p, BER_ID_OCTETS, sn_sl(SN_CONTACT, sn_get(SN_CLEN) as i64)); }
+  if k == 4 {
+    let hn: i64 = net_hostname_copy(addr_ref(SN_HB), 0);
+    return ber_w_octets(out, p, BER_ID_OCTETS, sn_sl(SN_HB, if hn < 0 { 0 } else { hn }));
+  }
+  if k == 5 { return ber_w_octets(out, p, BER_ID_OCTETS, sn_sl(SN_LOC, sn_get(SN_LLEN) as i64)); }
+  if k == 6 { return ber_w_int(out, p, BER_ID_INTEGER, 72); }       // sysServices: end-to-end + applications
+  if k == 7 { return ber_w_int(out, p, BER_ID_INTEGER, 1); }        // ifNumber
+  if k < 19 {
+    let col: u32 = sn_ifcol(k - 8);
+    let kind: i64 = sn_ifkind();
+    if col == (1 as u32) { return ber_w_int(out, p, BER_ID_INTEGER, 1); }
+    if col == (2 as u32) { return sn_wstr(out, p, if kind == 1 { "wlan0" } else { if kind == 2 { "ap0" } else { "eth0" } }); }
+    if col == (3 as u32) { return ber_w_int(out, p, BER_ID_INTEGER, if kind == 3 { 6 } else { 71 }); }   // ethernetCsmacd / ieee80211
+    if col == (4 as u32) { return ber_w_int(out, p, BER_ID_INTEGER, 1500); }
+    if col == (6 as u32) {
+      let _ = netif_get_mac(addr_ref(SN_HB));
+      return ber_w_octets(out, p, BER_ID_OCTETS, sn_sl(SN_HB, 6));
+    }
+    if col == (7 as u32) { return ber_w_int(out, p, BER_ID_INTEGER, 1); }                                   // up
+    if col == (8 as u32) { return ber_w_int(out, p, BER_ID_INTEGER, if netif_link_up() { 1 } else { 2 }); }
+    if col == (10 as u32) { return ber_w_uint(out, p, SN_COUNTER32, (net_prof_bytes(true) as u64) & (0xFFFFFFFF as u64)); }
+    if col == (11 as u32) { return ber_w_uint(out, p, SN_COUNTER32, net_prof_frames(true) as u64); }
+    if col == (16 as u32) { return ber_w_uint(out, p, SN_COUNTER32, (net_prof_bytes(false) as u64) & (0xFFFFFFFF as u64)); }
+    return ber_w_uint(out, p, SN_COUNTER32, net_prof_frames(false) as u64);
+  }
+  if k == 19 { return ber_w_uint(out, p, SN_COUNTER32, sn_get(SN_NIN) as u64); }
+  if k == 20 { return ber_w_uint(out, p, SN_COUNTER32, sn_get(SN_NVER) as u64); }
+  if k == 21 { return ber_w_uint(out, p, SN_COUNTER32, sn_get(SN_NASN) as u64); }
+  if k == 22 { return ber_w_octets(out, p, BER_ID_OCTETS, sn_sl(SN_ENG, SN_ENG_LEN)); }
+  if k == 23 { return ber_w_int(out, p, BER_ID_INTEGER, sn_get(SN_BOOTS) as i64); }
+  if k == 24 { return ber_w_int(out, p, BER_ID_INTEGER, sn_now_s() as i64); }
+  if k == 25 { return ber_w_int(out, p, BER_ID_INTEGER, SN_MAXMSG); }
+  return ber_w_uint(out, p, SN_COUNTER32, sn_usm_ctr(k - 25) as u64);
+}
+
+// ---- request varbinds ---------------------------------------------------------------
+fn sn_vb_n(i: i64) -> i64 { return mmio_read_u32(SN_VBN + i * 4) as i64; }
+fn sn_vb_load(i: i64, a: mut ref [u32; 32]) -> i64 {
+  let n: i64 = sn_vb_n(i);
+  let j: i64 = 0;
+  while j < n { a[j] = mmio_read_u32(SN_VB + (i * SN_ARCS + j) * 4); j = j + 1; }
+  return n;
+}
+fn sn_vb_store(i: i64, a: ref [u32; 32], n: i64) -> i64 {
+  let j: i64 = 0;
+  while j < n { let _ = mmio_write_u32(SN_VB + (i * SN_ARCS + j) * 4, a[j]); j = j + 1; }
+  return mmio_write_u32(SN_VBN + i * 4, n as u32);
+}
+fn sn_cmp(a: ref [u32; 32], an: i64, b: ref [u32; 32], bn: i64) -> i64 {
+  return ber_oid_cmp(a, an as u64, b, bn as u64);
+}
+// the instance equal to a: k, else -1 (noSuchInstance) or -2 (noSuchObject)
+fn sn_find(a: ref [u32; 32], n: i64) -> i64 {
+  let o: [u32; 32] = [0 as u32; 32];
+  let k: i64 = 0;
+  let obj: bool = false;
+  while k < SN_NOBJ {
+    let on: i64 = sn_oid(k, mut ref o);
+    if sn_cmp(ref o, on, a, n) == 0 { return k; }
+    if (n >= (on - 1)) && (sn_cmp(ref o, on - 1, a, on - 1) == 0) { obj = true; }
+    k = k + 1;
+  }
+  return if obj { 0 - 1 } else { 0 - 2 };
+}
+// the first instance after a, or -1 (end of the MIB view)
+fn sn_next(a: ref [u32; 32], n: i64) -> i64 {
+  let o: [u32; 32] = [0 as u32; 32];
+  let k: i64 = 0;
+  while k < SN_NOBJ {
+    let on: i64 = sn_oid(k, mut ref o);
+    if sn_cmp(ref o, on, a, n) > 0 { return k; }
+    k = k + 1;
+  }
+  return 0 - 1;
+}
+// one varbind for instance k (k < 0: the request OID with an exception:
+// -1 noSuchInstance 0x81, -2 noSuchObject 0x80, -3 endOfMibView 0x82)
+fn sn_w_vb(out: mut ref [u8], p: i64, k: i64, a: ref [u32; 32], n: i64) -> i64 {
+  let s: i64 = ber_w_open(out, p, BER_ID_SEQUENCE);
+  let q: i64 = 0;
+  if k >= 0 {
+    let o: [u32; 32] = [0 as u32; 32];
+    let on: i64 = sn_oid(k, mut ref o);
+    q = ber_w_oid(out, s, ref o, on as u64);
+    q = sn_val(k, out, q);
+  } else {
+    q = ber_w_oid(out, s, a, n as u64);
+    q = ber_w_null(out, q, if k == (0 - 1) { 0x81 as u32 } else { if k == (0 - 2) { 0x80 as u32 } else { 0x82 as u32 } });
+  }
+  return ber_w_close(out, s, q);
+}
+
+// ---- the response scoped PDU --------------------------------------------------------
+// opens scopedPDU + PDU + varbind list in SN_PDU; returns the varbind
+// list's content start (the two outer starts in SN_HB +96/+100)
+fn sn_pdu_open(pdu_type: u32, reqid: i64, err: i64, eidx: i64) -> i64 {
+  let out: mut ref [u8] = sn_sl(SN_PDU, 1450);
+  let s0: i64 = ber_w_open(out, 0, BER_ID_SEQUENCE);
+  let p: i64 = ber_w_octets(out, s0, BER_ID_OCTETS, sn_sl(SN_ENG, SN_ENG_LEN));
+  p = ber_w_octets(out, p, BER_ID_OCTETS, sn_sl(SN_ENG, 0));
+  let s1: i64 = ber_w_open(out, p, pdu_type);
+  p = ber_w_int(out, s1, BER_ID_INTEGER, reqid);
+  p = ber_w_int(out, p, BER_ID_INTEGER, err);
+  p = ber_w_int(out, p, BER_ID_INTEGER, eidx);
+  let s2: i64 = ber_w_open(out, p, BER_ID_SEQUENCE);
+  let _ = mmio_write_u32(SN_SC + 0, s0 as u32);
+  let _ = mmio_write_u32(SN_SC + 4, s1 as u32);
+  return s2;
+}
+fn sn_pdu_close(s2: i64, p: i64) -> i64 {
+  let out: mut ref [u8] = sn_sl(SN_PDU, 1450);
+  let s0: i64 = mmio_read_u32(SN_SC + 0) as i64;
+  let s1: i64 = mmio_read_u32(SN_SC + 4) as i64;
+  // close inside out: each close may move what follows its start, so close
+  // innermost first (the outer starts are before the inner ones and stay put)
+  let q: i64 = ber_w_close(out, s2, p);
+  q = ber_w_close(out, s1, q);
+  return ber_w_close(out, s0, q);
+}
+
+// a Report PDU with one counter varbind (usmStats.<i>.0, or snmpUnknownContexts)
+fn sn_report_pdu(reqid: i64, which: i64) -> i64 {
+  let s2: i64 = sn_pdu_open(0xA8 as u32, reqid, 0, 0);
+  let out: mut ref [u8] = sn_sl(SN_PDU, 1450);
+  let a: [u32; 32] = [0 as u32; 32];
+  let s: i64 = ber_w_open(out, s2, BER_ID_SEQUENCE);
+  let n: i64 = 0;
+  let v: u32 = 0;
+  if which > 0 {
+    let _ = sn_arcs6(mut ref a, 1 as u32, 3 as u32, 6 as u32, 1 as u32, 6 as u32, 3 as u32);
+    a[6] = 15 as u32; a[7] = 1 as u32; a[8] = 1 as u32; a[9] = which as u32; a[10] = 0 as u32;
+    n = 11;
+    v = sn_usm_ctr(which);
+  } else {                                      // snmpUnknownContexts 1.3.6.1.6.3.12.1.5.0
+    let _ = sn_arcs6(mut ref a, 1 as u32, 3 as u32, 6 as u32, 1 as u32, 6 as u32, 3 as u32);
+    a[6] = 12 as u32; a[7] = 1 as u32; a[8] = 5 as u32; a[9] = 0 as u32;
+    n = 10;
+    v = sn_get(SN_NCTX);
+  }
+  let q: i64 = ber_w_oid(out, s, ref a, n as u64);
+  q = ber_w_uint(out, q, SN_COUNTER32, v as u64);
+  q = ber_w_close(out, s, q);
+  return sn_pdu_close(s2, q);
+}
+
+// ---- the whole message -------------------------------------------------------------
+// the offset of the msgAuthenticationParameters contents in a message, and
+// (via SN_HB +104/+108) the privacy parameters' and msgData's offsets; -1 if malformed
+fn sn_locate(doc: ref [u8]) -> i64 {
+  let n: u64 = len(doc);
+  let m: BerTlv = ber_read(doc, 0 as u64, n);
+  if (m.err != BER_OK) || (m.id != BER_ID_SEQUENCE) { return 0 - 1; }
+  let v: BerTlv = ber_read(doc, m.off, m.next);
+  let g: BerTlv = ber_read(doc, v.next, m.next);
+  let sp: BerTlv = ber_read(doc, g.next, m.next);
+  if (v.err != BER_OK) || (g.err != BER_OK) || (sp.err != BER_OK) || (sp.id != BER_ID_OCTETS) { return 0 - 1; }
+  let us: BerTlv = ber_read(doc, sp.off, sp.next);
+  if (us.err != BER_OK) || (us.id != BER_ID_SEQUENCE) { return 0 - 1; }
+  let e: BerTlv = ber_read(doc, us.off, us.next);
+  let b: BerTlv = ber_read(doc, e.next, us.next);
+  let t: BerTlv = ber_read(doc, b.next, us.next);
+  let u: BerTlv = ber_read(doc, t.next, us.next);
+  let ap: BerTlv = ber_read(doc, u.next, us.next);
+  let pp: BerTlv = ber_read(doc, ap.next, us.next);
+  if (pp.err != BER_OK) || (ap.id != BER_ID_OCTETS) || (pp.id != BER_ID_OCTETS) { return 0 - 1; }
+  let _ = mmio_write_u32(SN_SC + 8, pp.off as u32);
+  let _ = mmio_write_u32(SN_SC + 12, sp.next as u32);
+  return ap.off as i64;
+}
+
+// builds the response message in SN_TX from the scoped PDU in SN_PDU (plen
+// bytes). flags: 0 noAuthNoPriv, 1 authNoPriv, 3 authPriv. user = n bytes
+// at ua. Returns the message length or -1.
+fn sn_message(msgid: i64, flags: u32, ua: i64, un: i64, plen: i64) -> i64 {
+  let out: mut ref [u8] = sn_sl(SN_TX, 1500);
+  let boots: u32 = sn_get(SN_BOOTS);
+  let tim: u32 = sn_now_s();
+  let salt: i64 = ref_addr(addr_ref(SN_HB)) + 64;
+  if flags == (3 as u32) {
+    // a fresh 64-bit salt (RFC 3826 3.1.1.1), then encrypt the scoped PDU in place
+    let lo: u32 = wrapping_add(sn_get(SN_SALT), 1 as u32);
+    let _ = sn_set(SN_SALT, lo);
+    if lo == (0 as u32) { let _ = sn_set(SN_SALT + 4, wrapping_add(sn_get(SN_SALT + 4), 1 as u32)); }
+    let hi: u32 = sn_get(SN_SALT + 4);
+    let i: i64 = 0;
+    while i < 4 {
+      let _ = mmio_write_u8(salt + i, ((hi >> ((24 - i * 8) as u32)) & (255 as u32)) as u8);
+      let _ = mmio_write_u8(salt + 4 + i, ((lo >> ((24 - i * 8) as u32)) & (255 as u32)) as u8);
+      let _ = mmio_write_u8(salt - 32 + i, ((boots >> ((24 - i * 8) as u32)) & (255 as u32)) as u8);
+      let _ = mmio_write_u8(salt - 28 + i, ((tim >> ((24 - i * 8) as u32)) & (255 as u32)) as u8);
+      i = i + 1;
+    }
+    let _ = sn_copy(salt - 24, salt, 8);                     // IV = boots | time | salt at SN_HB +32
+    let _ = sn_cfb(salt - 32, SN_PDU, plen, true);
+  }
+  let s0: i64 = ber_w_open(out, 0, BER_ID_SEQUENCE);
+  let p: i64 = ber_w_int(out, s0, BER_ID_INTEGER, 3);
+  let s1: i64 = ber_w_open(out, p, BER_ID_SEQUENCE);
+  p = ber_w_int(out, s1, BER_ID_INTEGER, msgid);
+  p = ber_w_int(out, p, BER_ID_INTEGER, SN_MAXMSG);
+  let fl: [u8; 1] = [flags as u8];
+  p = ber_w_octets(out, p, BER_ID_OCTETS, ref fl);
+  p = ber_w_int(out, p, BER_ID_INTEGER, 3);
+  p = ber_w_close(out, s1, p);
+  let s2: i64 = ber_w_open(out, p, BER_ID_OCTETS);             // msgSecurityParameters
+  let s3: i64 = ber_w_open(out, s2, BER_ID_SEQUENCE);
+  p = ber_w_octets(out, s3, BER_ID_OCTETS, sn_sl(SN_ENG, SN_ENG_LEN));
+  p = ber_w_int(out, p, BER_ID_INTEGER, boots as i64);
+  p = ber_w_int(out, p, BER_ID_INTEGER, tim as i64);
+  p = ber_w_octets(out, p, BER_ID_OCTETS, sn_sl(ua, un));
+  let z: [u8; 24] = [0 as u8; 24];
+  p = ber_w_octets(out, p, BER_ID_OCTETS, slice(ref z, 0 as u64, if (flags & (1 as u32)) != (0 as u32) { 24 as u64 } else { 0 as u64 }));
+  p = ber_w_octets(out, p, BER_ID_OCTETS, sn_sl(salt, if flags == (3 as u32) { 8 } else { 0 }));
+  p = ber_w_close(out, s3, p);
+  p = ber_w_close(out, s2, p);
+  if flags == (3 as u32) { p = ber_w_octets(out, p, BER_ID_OCTETS, sn_sl(SN_PDU, plen)); }
+  else {
+    if (p < 0) || ((p + plen) > 1500) { return 0 - 1; }
+    let _ = sn_copy(SN_TX + p, SN_PDU, plen);
+    p = p + plen;
+  }
+  p = ber_w_close(out, s0, p);
+  if p < 0 { return 0 - 1; }
+  if (flags & (1 as u32)) != (0 as u32) {
+    let ao: i64 = sn_locate(sn_sl(SN_TX, p));
+    if ao < 0 { return 0 - 1; }
+    let _ = sn_hmac(SN_AKEY, SN_TX, p, SN_HB + 32);
+    let _ = sn_copy(SN_TX + ao, SN_HB + 32, 24);
+  }
+  return p;
+}
+
+// ---- request processing -------------------------------------------------------------
+// a Report (when the request is reportable); returns the message length or 0
+fn sn_report(rep: bool, msgid: i64, reqid: i64, which: i64, flags: u32, ua: i64, un: i64) -> i64 {
+  if !rep { return 0; }
+  let pl: i64 = sn_report_pdu(reqid, which);
+  if pl < 0 { return 0; }
+  let _ = sn_inc(SN_NREP);
+  let r: i64 = sn_message(msgid, flags, ua, un, pl);
+  return if r < 0 { 0 } else { r };
+}
+
+// the request-id of a plain scoped PDU at [p, end) into SN_SC +16 (0 if
+// unreadable); nothing else is done with an unauthenticated PDU
+fn sn_reqid(doc: ref [u8], p: u64, end: u64) -> i64 {
+  let sc: BerTlv = ber_read(doc, p, end);
+  if (sc.err != BER_OK) || (sc.id != BER_ID_SEQUENCE) { return 0; }
+  let ce: BerTlv = ber_read(doc, sc.off, sc.next);
+  let cn: BerTlv = ber_read(doc, ce.next, sc.next);
+  let pd: BerTlv = ber_read(doc, cn.next, sc.next);
+  if (ce.err != BER_OK) || (cn.err != BER_OK) || (pd.err != BER_OK) || (pd.cls != BER_CONTEXT) { return 0; }
+  let rq: BerTlv = ber_read(doc, pd.off, pd.next);
+  let ri: BerI64 = ber_int(doc, ref rq);
+  if ri.ok == (1 as u32) { let _ = mmio_write_u32(SN_SC + 16, ri.v as u32); }
+  return 0;
+}
+
+// the PDU in a plain scoped PDU (doc): the response scoped PDU into SN_PDU;
+// its length, or -1 (malformed), or -2 (unknown context: report)
+fn sn_pdu(base: i64, nlen: i64) -> i64 {
+  let doc: mut ref [u8] = sn_sl(base, nlen);
+  let n: u64 = nlen as u64;
+  let sc: BerTlv = ber_read(doc, 0 as u64, n);
+  if (sc.err != BER_OK) || (sc.id != BER_ID_SEQUENCE) { return 0 - 1; }
+  let ce: BerTlv = ber_read(doc, sc.off, sc.next);
+  let cn: BerTlv = ber_read(doc, ce.next, sc.next);
+  let pd: BerTlv = ber_read(doc, cn.next, sc.next);
+  if (ce.id != BER_ID_OCTETS) || (cn.id != BER_ID_OCTETS) || (pd.err != BER_OK) || (pd.cls != BER_CONTEXT) || (pd.cons != (1 as u32)) { return 0 - 1; }
+  let rq: BerTlv = ber_read(doc, pd.off, pd.next);
+  let e1: BerTlv = ber_read(doc, rq.next, pd.next);
+  let e2: BerTlv = ber_read(doc, e1.next, pd.next);
+  let vl: BerTlv = ber_read(doc, e2.next, pd.next);
+  let ri: BerI64 = ber_int(doc, ref rq);
+  let a1: BerI64 = ber_int(doc, ref e1);
+  let a2: BerI64 = ber_int(doc, ref e2);
+  if (ri.ok == (0 as u32)) || (a1.ok == (0 as u32)) || (a2.ok == (0 as u32)) || (vl.id != BER_ID_SEQUENCE) { return 0 - 1; }
+  let _ = mmio_write_u32(SN_SC + 16, ri.v as u32);           // for a report about this request
+  // our context only: our engine ID (or empty) and the default (empty) name
+  let ctx_ok: bool = (cn.len == 0) && ((ce.len == 0) || ((ce.len == (SN_ENG_LEN as u64)) && sn_eq(base + (ce.off as i64), SN_ENG, SN_ENG_LEN)));
+  if !ctx_ok { let _ = sn_inc(SN_NCTX); return 0 - 2; }
+  // the varbinds' OIDs
+  let a: [u32; 32] = [0 as u32; 32];
+  let nvb: i64 = 0;
+  let p: u64 = vl.off;
+  while p < vl.next {
+    let vb: BerTlv = ber_read(doc, p, vl.next);
+    if (vb.err != BER_OK) || (vb.id != BER_ID_SEQUENCE) || (nvb >= SN_VBS) { return 0 - 1; }
+    let ot: BerTlv = ber_read(doc, vb.off, vb.next);
+    if ot.id != BER_ID_OID { return 0 - 1; }
+    let on: i64 = ber_oid(doc, ref ot, mut ref a);
+    if on < 2 { return 0 - 1; }
+    let _ = sn_vb_store(nvb, ref a, on);
+    nvb = nvb + 1;
+    p = vb.next;
+  }
+  let typ: u32 = pd.num;
+  let lim: i64 = sn_get(SN_MAX) as i64;
+  if typ == (3 as u32) {                       // Set: read-only agent, noAccess on the first varbind
+    let _ = sn_inc(SN_NSET);
+    let s2s: i64 = sn_pdu_open(0xA2 as u32, ri.v, 6, if nvb > 0 { 1 } else { 0 });
+    let outs: mut ref [u8] = sn_sl(SN_PDU, 1450);
+    let q: i64 = s2s;
+    let i: i64 = 0;
+    while i < nvb {
+      let on2: i64 = sn_vb_load(i, mut ref a);
+      let s: i64 = ber_w_open(outs, q, BER_ID_SEQUENCE);
+      q = ber_w_close(outs, s, ber_w_null(outs, ber_w_oid(outs, s, ref a, on2 as u64), BER_ID_NULL));
+      i = i + 1;
+    }
+    return sn_pdu_close(s2s, q);
+  }
+  if (typ != (0 as u32)) && (typ != (1 as u32)) && (typ != (5 as u32)) { return 0 - 1; }   // Get, GetNext, GetBulk only
+  let out: mut ref [u8] = sn_sl(SN_PDU, 1450);
+  let s2: i64 = sn_pdu_open(0xA2 as u32, ri.v, 0, 0);
+  let q2: i64 = s2;
+  let nonrep: i64 = if typ == (5 as u32) { (if a1.v < 0 { 0 } else { if a1.v > nvb { nvb } else { a1.v } }) } else { nvb };
+  let reps: i64 = if typ == (5 as u32) { (if a2.v < 0 { 0 } else { if a2.v > 64 { 64 } else { a2.v } }) } else { 0 };
+  let toobig: bool = false;
+  let i2: i64 = 0;
+  while (i2 < nonrep) && !toobig {
+    let on3: i64 = sn_vb_load(i2, mut ref a);
+    let k: i64 = if typ == (0 as u32) { sn_find(ref a, on3) } else { sn_next(ref a, on3) };
+    let kk: i64 = if (typ != (0 as u32)) && (k < 0) { 0 - 3 } else { k };
+    let q3: i64 = sn_w_vb(out, q2, kk, ref a, on3);
+    if (q3 < 0) || (q3 > lim) { toobig = true; } else { q2 = q3; }
+    i2 = i2 + 1;
+  }
+  if toobig && (typ != (5 as u32)) {
+    // tooBig: the request's varbinds don't fit; an empty list (RFC 3416 4.2.1)
+    let s2b: i64 = sn_pdu_open(0xA2 as u32, ri.v, 1, 0);
+    return sn_pdu_close(s2b, s2b);
+  }
+  // GetBulk repetitions: each round advances every repeater's OID; stop when
+  // the next varbind wouldn't fit (a shorter answer, not an error)
+  let r: i64 = 0;
+  let total: i64 = nonrep;
+  while (r < reps) && !toobig && (nvb > nonrep) {
+    let j: i64 = nonrep;
+    let all_end: bool = true;
+    while (j < nvb) && !toobig {
+      let on4: i64 = sn_vb_load(j, mut ref a);
+      let k2: i64 = sn_next(ref a, on4);
+      let q4: i64 = sn_w_vb(out, q2, if k2 < 0 { 0 - 3 } else { k2 }, ref a, on4);
+      if (q4 < 0) || (q4 > lim) || (total >= 120) { toobig = true; }
+      else {
+        q2 = q4;
+        total = total + 1;
+        if k2 >= 0 {
+          all_end = false;
+          let o: [u32; 32] = [0 as u32; 32];
+          let onn: i64 = sn_oid(k2, mut ref o);
+          let _ = sn_vb_store(j, ref o, onn);
+        }
+      }
+      j = j + 1;
+    }
+    if all_end { r = reps; }
+    r = r + 1;
+  }
+  return sn_pdu_close(s2, q2);
+}
+
+// one request message at m (n bytes, our buffer: modified); the response in
+// SN_TX, its length or 0 (nothing to send)
+fn sn_process(m: i64, n: i64) -> i64 {
+  let doc: mut ref [u8] = sn_sl(m, n);
+  let mt: BerTlv = ber_read(doc, 0 as u64, n as u64);
+  if (mt.err != BER_OK) || (mt.id != BER_ID_SEQUENCE) { let _ = sn_inc(SN_NASN); return 0; }
+  let vt: BerTlv = ber_read(doc, mt.off, mt.next);
+  let ver: BerI64 = ber_int(doc, ref vt);
+  if ver.ok == (0 as u32) { let _ = sn_inc(SN_NASN); return 0; }
+  if ver.v != 3 { let _ = sn_inc(SN_NVER); return 0; }        // v1 / v2c (community in clear) refused
+  let gt: BerTlv = ber_read(doc, vt.next, mt.next);
+  if (gt.err != BER_OK) || (gt.id != BER_ID_SEQUENCE) { let _ = sn_inc(SN_NASN); return 0; }
+  let it: BerTlv = ber_read(doc, gt.off, gt.next);
+  let xt: BerTlv = ber_read(doc, it.next, gt.next);
+  let ft: BerTlv = ber_read(doc, xt.next, gt.next);
+  let st: BerTlv = ber_read(doc, ft.next, gt.next);
+  let msgid: BerI64 = ber_int(doc, ref it);
+  let maxsz: BerI64 = ber_int(doc, ref xt);
+  let secm: BerI64 = ber_int(doc, ref st);
+  if (msgid.ok == (0 as u32)) || (maxsz.ok == (0 as u32)) || (secm.ok == (0 as u32)) || (ft.id != BER_ID_OCTETS) || (ft.len != 1) || (msgid.v < 0) || (maxsz.v < 484) {
+    let _ = sn_inc(SN_NASN); return 0;
+  }
+  if secm.v != 3 { let _ = sn_inc(SN_NASN); return 0; }       // not USM
+  let flags: u32 = doc[ft.off] as u32;
+  let rep: bool = (flags & (4 as u32)) != (0 as u32);
+  if (flags & (3 as u32)) == (2 as u32) { let _ = sn_inc(SN_NASN); return 0; }   // priv without auth: invalid
+  // the response's limit: the manager's and ours, minus the message around the PDU
+  let mx: i64 = if maxsz.v < SN_MAXMSG { maxsz.v } else { SN_MAXMSG };
+  let _ = sn_set(SN_MAX, (mx - 140) as u32);
+  let ao: i64 = sn_locate(doc);
+  if ao < 0 { let _ = sn_inc(SN_NASN); return 0; }
+  let ppo: i64 = mmio_read_u32(SN_SC + 8) as i64;
+  let mdo: i64 = mmio_read_u32(SN_SC + 12) as i64;
+  // the USM parameters
+  let spt: BerTlv = ber_read(doc, st.next, mt.next);
+  let us: BerTlv = ber_read(doc, spt.off, spt.next);
+  let et: BerTlv = ber_read(doc, us.off, us.next);
+  let bt: BerTlv = ber_read(doc, et.next, us.next);
+  let tt: BerTlv = ber_read(doc, bt.next, us.next);
+  let ut: BerTlv = ber_read(doc, tt.next, us.next);
+  let apt: BerTlv = ber_read(doc, ut.next, us.next);
+  let ppt: BerTlv = ber_read(doc, apt.next, us.next);
+  let mboots: BerI64 = ber_int(doc, ref bt);
+  let mtime: BerI64 = ber_int(doc, ref tt);
+  if (et.id != BER_ID_OCTETS) || (et.len > 32) || (ut.id != BER_ID_OCTETS) || (ut.len > 32) || (mboots.ok == (0 as u32)) || (mtime.ok == (0 as u32)) {
+    let _ = sn_inc(SN_NASN); return 0;
+  }
+  let ua: i64 = m + (ut.off as i64);
+  let un: i64 = ut.len as i64;
+  // a plain scoped PDU's request-id, for reports before authentication
+  let _ = mmio_write_u32(SN_SC + 16, 0 as u32);
+  if (flags & (2 as u32)) == (0 as u32) { let _ = sn_reqid(doc, mdo as u64, mt.next); }
+  let reqid0: i64 = mmio_read_u32(SN_SC + 16) as i64;
+  // RFC 3414 3.2: engine, user, level, digest, time window, decryption
+  if (et.len != (SN_ENG_LEN as u64)) || !sn_eq(m + (et.off as i64), SN_ENG, SN_ENG_LEN) {
+    let _ = sn_inc(SN_NENG);
+    return sn_report(rep, msgid.v, reqid0, 4, 0 as u32, ua, un);
+  }
+  if (sn_get(SN_USER) != (1 as u32)) || (un != (sn_get(SN_NLEN) as i64)) || !sn_eq(ua, SN_NAME, un) {
+    let _ = sn_inc(SN_NUSER);
+    return sn_report(rep, msgid.v, reqid0, 3, 0 as u32, ua, un);
+  }
+  if (flags & (3 as u32)) != (3 as u32) {                       // authPriv only
+    let _ = sn_inc(SN_NSECLVL);
+    return sn_report(rep, msgid.v, reqid0, 1, 0 as u32, ua, un);
+  }
+  if apt.len != 24 { let _ = sn_inc(SN_NDIG); return sn_report(rep, msgid.v, reqid0, 5, 0 as u32, ua, un); }
+  let _ = sn_copy(SN_SC + 32, m + ao, 24);
+  let z: i64 = 0;
+  while z < 24 { let _ = mmio_write_u8(m + ao + z, 0 as u8); z = z + 1; }
+  let _ = sn_hmac(SN_AKEY, m, n, SN_HB + 32);
+  if !sn_eq(SN_HB + 32, SN_SC + 32, 24) {
+    let _ = sn_inc(SN_NDIG);
+    return sn_report(rep, msgid.v, reqid0, 5, 0 as u32, ua, un);
+  }
+  let boots: u32 = sn_get(SN_BOOTS);
+  let now: i64 = sn_now_s() as i64;
+  let dt: i64 = mtime.v - now;
+  if (boots == (0x7FFFFFFF as u32)) || (mboots.v != (boots as i64)) || (dt > 150) || (dt < (0 - 150)) {
+    let _ = sn_inc(SN_NTIME);
+    return sn_report(rep, msgid.v, reqid0, 2, 1 as u32, ua, un);   // authenticated: the manager can trust our time
+  }
+  // decrypt: IV = the message's boots | time | its salt (RFC 3826 3.1.2.1)
+  let dct: BerTlv = ber_read(doc, mdo as u64, mt.next);
+  if (ppt.len != 8) || (dct.err != BER_OK) || (dct.id != BER_ID_OCTETS) || (dct.len > 1440) {
+    let _ = sn_inc(SN_NDEC);
+    return sn_report(rep, msgid.v, 0, 6, 1 as u32, ua, un);
+  }
+  let iv: i64 = SN_SC + 64;
+  let i: i64 = 0;
+  while i < 4 {
+    let _ = mmio_write_u8(iv + i, (((mboots.v as u64) >> ((24 - i * 8) as u64)) & (255 as u64)) as u8);
+    let _ = mmio_write_u8(iv + 4 + i, (((mtime.v as u64) >> ((24 - i * 8) as u64)) & (255 as u64)) as u8);
+    i = i + 1;
+  }
+  let _ = sn_copy(iv + 8, m + ppo, 8);
+  let dl: i64 = dct.len as i64;
+  let _ = sn_copy(SN_DEC, m + (dct.off as i64), dl);
+  let _ = sn_cfb(iv, SN_DEC, dl, false);
+  // the decrypted scoped PDU may carry padding after it (RFC 3826 allows
+  // none, but some encoders pad): parse only its own TLV
+  let dt2: BerTlv = ber_read(sn_sl(SN_DEC, dl), 0 as u64, dl as u64);
+  if (dt2.err != BER_OK) || (dt2.id != BER_ID_SEQUENCE) {
+    let _ = sn_inc(SN_NDEC);
+    return sn_report(rep, msgid.v, 0, 6, 1 as u32, ua, un);
+  }
+  let pl: i64 = sn_pdu(SN_DEC, dt2.next as i64);
+  if pl == (0 - 2) {
+    let rp: i64 = sn_report_pdu(mmio_read_u32(SN_SC + 16) as i64, 0);
+    if (rp < 0) || !rep { return 0; }
+    let _ = sn_inc(SN_NREP);
+    let rr: i64 = sn_message(msgid.v, 3 as u32, ua, un, rp);
+    return if rr < 0 { 0 } else { rr };
+  }
+  if pl < 0 { let _ = sn_inc(SN_NASN); return 0; }
+  let _ = sn_inc(SN_NRESP);
+  let r: i64 = sn_message(msgid.v, 3 as u32, ua, un, pl);
+  return if r < 0 { 0 } else { r };
+}
+
+// ---- transport ---------------------------------------------------------------------
+fn sn_send(f: mut ref i64, len: i64) -> i64 {
+  let src: u32 = buf_read_u32_be(f, 26);
+  let dst: u32 = buf_read_u32_be(f, 30);
+  let ihl: i64 = ((buf_read_byte(f, 14 as u32) & (15 as u32)) as i64) * 4;
+  let sport: u32 = buf_read_u16_be(f, 14 + ihl);
+  let macs: mut ref i64 = addr_ref(SN_MACS);
+  let _ = netif_get_mac(macs);
+  let _ = buf_copy_bytes(addr_ref(SN_MACS + 8), 0 as u32, f, 6 as u32, 6 as u32);
+  let tk: bool = usb_hc_hold();
+  let r: i64 = udp_send(macs, addr_ref(SN_MACS + 8), dst, src, SN_PORT, sport, addr_ref(SN_TX), len);
+  let _ = usb_hc_release(tk);
+  return r;
+}
+fn sn_handle(f: mut ref i64, n: i64) -> i64 {
+  if (n < 42) || (buf_read_u16_be(f, 12) != (0x0800 as u32)) || (buf_read_byte(f, 23 as u32) != (17 as u32)) { return 0; }
+  if !snmp_enabled() || (sn_get(SN_ENGOK) != (1 as u32)) { return 0; }
+  let ihl: i64 = ((buf_read_byte(f, 14 as u32) & (15 as u32)) as i64) * 4;
+  let u: i64 = 14 + ihl;
+  let ulen: i64 = buf_read_u16_be(f, u + 4) as i64;
+  if (ulen < 10) || ((u + ulen) > n) { let _ = sn_inc(SN_NASN); return 0; }
+  let _ = sn_inc(SN_NIN);
+  let rl: i64 = sn_process(ref_addr(f) + u + 8, ulen - 8);
+  if rl <= 0 { return 0; }
+  return sn_send(f, rl);
+}
+fn task_snmp() -> i64 {
+  let _ = netep_bind(NETEP_PROTO_UDP, SN_PORT);
+  let me: u32 = current_task_get();
+  let f: mut ref i64 = addr_ref(SN_RX);
+  while true {
+    let n: i64 = netep_pop_mine(me, f, 1514);
+    if n > 0 { let _ = sn_handle(f, n); } else { let _ = netep_wait_ms(1000); }
+  }
+  return 0;
+}
+fn snmp_start() -> i64 {
+  let _ = fw_udp_open(SN_PORT);
+  if sn_get(SN_TASK) != (0 as u32) { return 0; }
+  let t: u32 = task_spawn_usr(task_snmp, 8192 as u32, 24576 as u32, 3 as u32);
+  if t != (0xFFFFFFFF as u32) { let _ = sn_set(SN_TASK, wrapping_add(t, 1 as u32)); }
+  return 0;
+}
+
+// ---- settings --------------------------------------------------------------------
+// engine ID: 80 00 7E D9 05 + the board serial (8 bytes)
+fn sn_engine_init() -> i64 {
+  if sn_get(SN_ENGOK) == (1 as u32) { return 0; }
+  if devkey_serial_read(addr_ref(SN_CFG)) != 0 { return 0 - 1; }
+  let _ = mmio_write_u8(SN_ENG, 0x80 as u8);
+  let _ = mmio_write_u8(SN_ENG + 1, 0x00 as u8);
+  let _ = mmio_write_u8(SN_ENG + 2, 0x7E as u8);
+  let _ = mmio_write_u8(SN_ENG + 3, 0xD9 as u8);
+  let _ = mmio_write_u8(SN_ENG + 4, 0x05 as u8);
+  let _ = sn_copy(SN_ENG + 5, SN_CFG, 8);
+  return sn_set(SN_ENGOK, 1 as u32);
+}
+fn sn_load_user() -> i64 {
+  let b: mut ref i64 = addr_ref(SN_CFG);
+  let n: i64 = critical_config_read("snmp_user", b);
+  let nl: i64 = buf_read_byte(b, 0 as u32) as i64;
+  if (n != (1 + nl + 48)) || (nl < 1) || (nl > 32) { return sn_set(SN_USER, 0 as u32); }
+  let _ = sn_copy(SN_NAME, SN_CFG + 1, nl);
+  let _ = sn_copy(SN_AKEY, SN_CFG + 1 + nl, 32);
+  let _ = sn_copy(SN_PKEY, SN_CFG + 1 + nl + 32, 16);
+  let _ = aes128_key_expand_heap(addr_ref(SN_PKEY), addr_ref(SN_W));
+  let _ = sn_set(SN_NLEN, nl as u32);
+  return sn_set(SN_USER, 1 as u32);
+}
+fn sn_load_sys() -> i64 {
+  let b: mut ref i64 = addr_ref(SN_CFG);
+  let n: i64 = critical_config_read("snmp_sys", b);
+  if n < 2 { return 0; }
+  let cl: i64 = buf_read_byte(b, 0 as u32) as i64;
+  if (cl > 64) || ((1 + cl + 1) > n) { return 0; }
+  let ll: i64 = buf_read_byte(b, (1 + cl) as u32) as i64;
+  if (ll > 64) || ((2 + cl + ll) != n) { return 0; }
+  let _ = sn_copy(SN_CONTACT, SN_CFG + 1, cl);
+  let _ = sn_copy(SN_LOC, SN_CFG + 2 + cl, ll);
+  let _ = sn_set(SN_CLEN, cl as u32);
+  return sn_set(SN_LLEN, ll as u32);
+}
+fn sn_save_sys() -> i64 {
+  let cl: i64 = sn_get(SN_CLEN) as i64;
+  let ll: i64 = sn_get(SN_LLEN) as i64;
+  let _ = mmio_write_u8(SN_CFG, cl as u8);
+  let _ = sn_copy(SN_CFG + 1, SN_CONTACT, cl);
+  let _ = mmio_write_u8(SN_CFG + 1 + cl, ll as u8);
+  let _ = sn_copy(SN_CFG + 2 + cl, SN_LOC, ll);
+  return critical_config_write("snmp_sys", addr_ref(SN_CFG), 2 + cl + ll, 0 as u32);
+}
+
+// task_e's DharaFS section: the stored setting once (and engineBoots + 1,
+// kept), then start the task while on
+fn snmp_maintain() -> i64 {
+  if sn_get(SN_INIT) == (0 as u32) {
+    if dharafs_recovery_active_get() != (0 as u32) { return 0; }
+    let _ = sn_set(SN_INIT, 1 as u32);
+    let b: mut ref i64 = addr_ref(SN_CFG);
+    if (critical_config_read("snmp", b) == 1) && (buf_read_byte(b, 0 as u32) == (1 as u32)) {
+      let _ = sn_set(SN_ON, 1 as u32);
+    }
+    if snmp_enabled() {
+      let _ = sn_boots_next();
+      let _ = sn_load_user();
+      let _ = sn_load_sys();
+    }
+  }
+  if !snmp_enabled() { return 0; }
+  if sn_get(SN_ENGOK) != (1 as u32) { let _ = sn_engine_init(); }
+  // the user's keys are stored under the device key: if that wasn't ready
+  // at boot, try again every 30 s
+  if (sn_get(SN_USER) == (0 as u32)) && (wrapping_sub(sn_now_s(), sn_get(SN_RETRY)) >= (30 as u32)) {
+    let _ = sn_set(SN_RETRY, sn_now_s());
+    let _ = sn_load_user();
+  }
+  if (sn_get(SN_TASK) == (0 as u32)) && sched_started() && (sn_get(SN_ENGOK) == (1 as u32)) { let _ = snmp_start(); }
+  return 0;
+}
+// engineBoots: the stored count + 1, stored (RFC 3414 2.2.2); stays at 2^31-1
+fn sn_boots_next() -> i64 {
+  let b: mut ref i64 = addr_ref(SN_CFG);
+  let old: u32 = if critical_config_read("snmp_boots", b) == 4 { buf_read_u32_be(b, 0) } else { 0 as u32 };
+  let nb: u32 = if old >= (0x7FFFFFFF as u32) { 0x7FFFFFFF as u32 } else { old + (1 as u32) };
+  let _ = buf_write_byte(b, 0 as u32, (nb >> (24 as u32)) & (255 as u32));
+  let _ = buf_write_byte(b, 1 as u32, (nb >> (16 as u32)) & (255 as u32));
+  let _ = buf_write_byte(b, 2 as u32, (nb >> (8 as u32)) & (255 as u32));
+  let _ = buf_write_byte(b, 3 as u32, nb & (255 as u32));
+  let _ = critical_config_write("snmp_boots", b, 4, 0 as u32);
+  return sn_set(SN_BOOTS, nb);
+}
+
+// ---- `snmp` ----------------------------------------------------------------------------
+fn sn_put_hex(a: i64, n: i64) -> i64 {
+  let i: i64 = 0;
+  while i < n { let _ = uart_put_hex_byte(mmio_read_u8(a + i) as u32); i = i + 1; }
+  return 0;
+}
+fn sn_word_copy(line_buf: mut ref i64, a: i64, e: i64, dst: i64) -> i64 {
+  let i: i64 = 0;
+  while (a + i) < e { let _ = mmio_write_u8(dst + i, buf_read_byte(line_buf, (a + i) as u32) as u8); i = i + 1; }
+  return i;
+}
+fn snmp_status() -> i64 {
+  let _ = uart_puts("snmp: ");
+  if !snmp_enabled() { return uart_puts("off (`snmp user <name> <auth pass> <priv pass>`, then `snmp on`: an SNMPv3 agent on UDP 161)\n"); }
+  let _ = uart_puts("agent on UDP 161, SNMPv3 only, read-only, authPriv (HMAC-SHA-256-192 + AES-128)\n  engine ID ");
+  if sn_get(SN_ENGOK) == (1 as u32) { let _ = sn_put_hex(SN_ENG, SN_ENG_LEN); } else { let _ = uart_puts("(not yet)"); }
+  let _ = uart_puts(", boots "); let _ = uart_put_i64(sn_get(SN_BOOTS) as i64);
+  let _ = uart_puts(", time "); let _ = uart_put_i64(sn_now_s() as i64);
+  let _ = uart_puts("\n  user ");
+  if sn_get(SN_USER) == (1 as u32) {
+    let i: i64 = 0;
+    while i < (sn_get(SN_NLEN) as i64) { let _ = uart_putc(mmio_read_u8(SN_NAME + i) as i64); i = i + 1; }
+  } else { let _ = uart_puts("none (every request is refused until `snmp user ...`)"); }
+  let _ = uart_puts("\n  messages "); let _ = uart_put_i64(sn_get(SN_NIN) as i64);
+  let _ = uart_puts(", answered "); let _ = uart_put_i64(sn_get(SN_NRESP) as i64);
+  let _ = uart_puts(", reports "); let _ = uart_put_i64(sn_get(SN_NREP) as i64);
+  let _ = uart_puts(", writes refused "); let _ = uart_put_i64(sn_get(SN_NSET) as i64);
+  let _ = uart_puts("\n  refused: v1/v2c "); let _ = uart_put_i64(sn_get(SN_NVER) as i64);
+  let _ = uart_puts(", malformed "); let _ = uart_put_i64(sn_get(SN_NASN) as i64);
+  let _ = uart_puts(", unknown engine "); let _ = uart_put_i64(sn_get(SN_NENG) as i64);
+  let _ = uart_puts(", unknown user "); let _ = uart_put_i64(sn_get(SN_NUSER) as i64);
+  let _ = uart_puts(", not authPriv "); let _ = uart_put_i64(sn_get(SN_NSECLVL) as i64);
+  let _ = uart_puts(", wrong digest "); let _ = uart_put_i64(sn_get(SN_NDIG) as i64);
+  let _ = uart_puts(", outside time window "); let _ = uart_put_i64(sn_get(SN_NTIME) as i64);
+  let _ = uart_puts(", decryption "); let _ = uart_put_i64(sn_get(SN_NDEC) as i64);
+  return uart_puts("\n");
+}
+// `snmp [on | off | status | user <name> <auth pass> <priv pass> | user remove
+//        | contact <text> | location <text>]`
+fn snmp_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  if (cmd_end + 1) >= line_len { return snmp_status(); }
+  let a: i64 = cmd_end + 1;
+  let ae: i64 = shell_find_space(line_buf, a, line_len);
+  let b: mut ref i64 = addr_ref(SN_CFG);
+  if shell_word_matches(line_buf, a, ae, "on") == 1 {
+    let _ = buf_write_byte(b, 0 as u32, 1 as u32);
+    let _ = critical_config_write("snmp", b, 1, 0 as u32);
+    if !snmp_enabled() {
+      let _ = sn_set(SN_ON, 1 as u32);
+      let _ = sn_boots_next();
+      let _ = sn_load_user();
+      let _ = sn_load_sys();
+    }
+    let _ = sn_engine_init();
+    let _ = snmp_start();
+    return snmp_status();
+  }
+  if shell_word_matches(line_buf, a, ae, "off") == 1 {
+    let _ = sn_set(SN_ON, 0 as u32);
+    let _ = buf_write_byte(b, 0 as u32, 0 as u32);
+    let _ = critical_config_write("snmp", b, 1, 0 as u32);
+    let _ = fw_udp_close(SN_PORT);
+    return snmp_status();
+  }
+  if shell_word_matches(line_buf, a, ae, "status") == 1 { return snmp_status(); }
+  if (shell_word_matches(line_buf, a, ae, "contact") == 1) || (shell_word_matches(line_buf, a, ae, "location") == 1) {
+    let is_c: bool = shell_word_matches(line_buf, a, ae, "contact") == 1;
+    let t0: i64 = ae + 1;
+    let tl: i64 = if t0 < line_len { line_len - t0 } else { 0 };
+    if tl > 64 { return uart_puts("snmp: at most 64 characters\n"); }
+    let _ = sn_word_copy(line_buf, t0, t0 + tl, if is_c { SN_CONTACT } else { SN_LOC });
+    let _ = sn_set(if is_c { SN_CLEN } else { SN_LLEN }, tl as u32);
+    let _ = sn_save_sys();
+    return uart_puts(if is_c { "snmp: sysContact set\n" } else { "snmp: sysLocation set\n" });
+  }
+  if shell_word_matches(line_buf, a, ae, "user") == 1 {
+    let n0: i64 = ae + 1;
+    let n1: i64 = if n0 < line_len { shell_find_space(line_buf, n0, line_len) } else { n0 };
+    if (n0 < line_len) && (shell_word_matches(line_buf, n0, n1, "remove") == 1) {
+      let _ = sn_set(SN_USER, 0 as u32);
+      let ks: Str = "snmp_user";
+      let kb: mut ref i64 = addr_ref(SN_HB);
+      let i0: i64 = 0;
+      while i0 < 9 { let _ = buf_write_byte(kb, i0 as u32, str_byte_at(ks, i0) as u32); i0 = i0 + 1; }
+      let _ = critical_config_delete_raw(kb, 9);
+      return uart_puts("snmp: user removed; every request is refused until a new `snmp user ...`\n");
+    }
+    let p0: i64 = n1 + 1;
+    let p1: i64 = if p0 < line_len { shell_find_space(line_buf, p0, line_len) } else { p0 };
+    let q0: i64 = p1 + 1;
+    let q1: i64 = if q0 < line_len { shell_find_space(line_buf, q0, line_len) } else { q0 };
+    if (n1 <= n0) || ((n1 - n0) > 32) || (p1 <= p0) || (q1 <= q0) || (q1 != line_len) {
+      return uart_puts("usage: snmp user <name> <auth password> <privacy password> (name up to 32, passwords 8 to 64 characters, no spaces)\n");
+    }
+    if ((p1 - p0) < 8) || ((q1 - q0) < 8) || ((p1 - p0) > 64) || ((q1 - q0) > 64) {
+      return uart_puts("snmp: passwords must be 8 to 64 characters (RFC 3414 11.2)\n");
+    }
+    if sn_engine_init() != 0 { return uart_puts("snmp: the board serial (engine ID) could not be read\n"); }
+    let _ = uart_puts("snmp: localizing the keys to this engine (SHA-256 over 1 MiB per password)...\n");
+    // name, then the two localized keys (the privacy key is the first 16
+    // bytes of its Kul); the passwords are not kept
+    let pw: i64 = SN_PW;
+    let nl: i64 = n1 - n0;
+    let _ = mmio_write_u8(SN_CFG, nl as u8);
+    let _ = sn_word_copy(line_buf, n0, n1, SN_CFG + 1);
+    let pl: i64 = sn_word_copy(line_buf, p0, p1, pw);
+    let _ = sn_localize(pw, pl, SN_CFG + 1 + nl);
+    let ql: i64 = sn_word_copy(line_buf, q0, q1, pw);
+    let _ = sn_localize(pw, ql, SN_K2);
+    let _ = sn_copy(SN_CFG + 1 + nl + 32, SN_K2, 16);
+    let z: i64 = 0;
+    while z < 64 { let _ = mmio_write_u8(pw + z, 0 as u8); z = z + 1; }
+    z = 0;
+    while z < 32 { let _ = mmio_write_u8(SN_K2 + z, 0 as u8); z = z + 1; }
+    if critical_config_write("snmp_user", b, 1 + nl + 48, 1 as u32) < 0 { return uart_puts("snmp: could not store the user (device key?)\n"); }
+    let _ = sn_load_user();
+    let _ = uart_puts("snmp: user set; net-snmp: snmpget -v3 -l authPriv -u <name> -a SHA-256 -A <auth> -x AES -X <priv> <board> sysUpTime.0\n");
+    return 0;
+  }
+  return uart_puts("usage: snmp [on | off | status | user <name> <auth pass> <priv pass> | user remove | contact <text> | location <text>]\n");
+}

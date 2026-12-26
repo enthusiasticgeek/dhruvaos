@@ -14,7 +14,7 @@ import subprocess
 
 FULL = "FULL"
 
-NET = ["qemu_mdns_test", "qemu_acd_test", "qemu_syslog_test", "qemu_wg_test", "qemu_coap_test", "qemu_ethrx_test", "qemu_tcp_cc_test", "qemu_sshd_test", "qemu_tcpsink_test", "qemu_net_icmp_test", "qemu_netfuzz_test", "qemu_ipv6_test",
+NET = ["qemu_mdns_test", "qemu_acd_test", "qemu_syslog_test", "qemu_wg_test", "qemu_wg_multi_test", "qemu_coap_test", "qemu_snmp_test", "qemu_ethrx_test", "qemu_tcp_cc_test", "qemu_sshd_test", "qemu_tcpsink_test", "qemu_net_icmp_test", "qemu_netfuzz_test", "qemu_ipv6_test",
        "qemu_router_test", "qemu_protodemo_test", "qemu_kernel_upload_net_test", "qemu_time_test"]
 TLS = ["qemu_mqtt_test", "qemu_mqtt_ha_test", "qemu_mqtt_qos_test", "qemu_clientfuzz_test", "qemu_tlsc_deep_fuzz_test"]
 SSH = ["qemu_sshd_test", "qemu_console_login_test", "qemu_kernel_update_ssh_test", "qemu_heap_soak_test"]
@@ -73,7 +73,7 @@ RULES = [
     ("kernel/services/profile", SCHED), ("kernel/app/protodemo", ["qemu_protodemo_test"]),
     ("kernel/app/busdemo", ["qemu_busdemo_test"]), ("kernel/app/selftest", ["phase4_milestone", "qemu_bootdebug_test"]),
     # vendored kosh packages (vendor/README.md); unlisted ones select the full suite
-    ("vendor/cbor/", ["qemu_coap_test", "qemu_update_pull_test"]), ("vendor/cose/", ["qemu_update_pull_test"]), ("vendor/suit/", ["qemu_update_pull_test"]), ("vendor/ssh/", SSH), ("vendor/tls13/", TLS), ("vendor/mqtt/", TLS), ("vendor/netstack/", NET),
+    ("vendor/ber/", ["qemu_snmp_test"]), ("vendor/cbor/", ["qemu_coap_test", "qemu_update_pull_test"]), ("vendor/cose/", ["qemu_update_pull_test"]), ("vendor/suit/", ["qemu_update_pull_test"]), ("vendor/ssh/", SSH), ("vendor/tls13/", TLS), ("vendor/mqtt/", TLS), ("vendor/netstack/", NET),
     ("vendor/curve25519/", SSH + TLS), ("vendor/p256/", TLS + BT), ("vendor/pki/", TLS + UPDATE),
     ("vendor/slhdsa/", UPDATE + TLS), ("vendor/crypto_hash/", UPDATE + SSH + TLS),
     ("vendor/chacha20_poly1305/", SSH), ("vendor/aes/", ["qemu_media_crypto_test"] + SSH + TLS + BT),

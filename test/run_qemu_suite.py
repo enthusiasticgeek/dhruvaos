@@ -89,7 +89,9 @@ TESTS = [
     ("qemu_many_tasks_test", [], 1.5),     # 2026-12-22: `app start swarm 48`: slots 16-63 all used, rate-monotonic bands, no misses, 49th refused
     ("qemu_ipv6_test", [], 1.5),           # 2026-12-23: IPv6: SLAAC/DAD/router, ping6, hostile frames, firewall decisions (selftest)
     ("qemu_wg_test", [], 3.0),             # 2026-12-25: WireGuard client vs an independent Python peer: handshake, ping + syslog through the tunnel, replay/forgery/cryptokey routing, reboot
+    ("qemu_wg_multi_test", [], 3.0),       # 2026-12-25: WireGuard several peers, the board as responder, longest-prefix routing, replay, slots, reboot
     ("qemu_coap_test", [], 2.0),           # 2026-12-25: CoAP server (RFC 7252): discovery, resources, CON/NON, duplicates, error codes, ping/RST, IPv6, multicast, aiocoap if installed
+    ("qemu_snmp_test", [], 3.0),           # 2026-12-26: SNMPv3 agent: USM authPriv (SHA-256 + AES), discovery, walk, GetBulk, refusals/reports, net-snmp + pysnmp, IPv6, reboot (engineBoots)
     ("qemu_ethrx_test", [], 1.5),          # 2026-12-25: wired NIC interrupt-driven receive ring (DWC2 channel 4): ARP at once with sshd off
     ("qemu_syslog_test", [], 2.0),         # 2026-12-25: remote syslog: RFC 5424 over UDP to listeners on the PC, IPv4 + IPv6, kept across reboot
     ("qemu_acd_test", [], 1.5),            # 2026-12-25: RFC 5227 address conflict detection: probe, decline, announce, defend (raw segment beside slirp)

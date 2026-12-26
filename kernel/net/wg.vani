@@ -34,7 +34,7 @@ const WGW_MAC: i64 = 384;     // 16
 const WGW_EMPTY: i64 = 400;   // 16: zero-length input / scratch
 
 // handshake state (one session): chaining key C, hash H, ephemeral key pair
-static WG_HS: [u8; 160];      // +0 C, +32 H, +64 e_priv, +96 e_pub, +128 sender idx, +132 state (0 none, 1 initiation sent)
+// the handshake state is per peer (wg_hs(), Part 2): +0 C, +32 H, +64 e_priv, +96 e_pub, +128 sender idx, +132 state (0 none, 1 initiation sent)
 
 fn wgw(o: i64) -> i64 { return ref_addr(addr_ref(WG_W)) + o; }
 fn wgs(a: i64, n: i64) -> mut ref [u8] { return addr_slice(a, n as u64); }
@@ -109,7 +109,7 @@ fn wg_pubkey(out: i64, priv_key: i64) -> i64 {
 // peer's static public key, an ephemeral private key, our index and a
 // TAI64N timestamp (12). Leaves C and H in WG_HS for the response.
 fn wg_build_initiation(out: i64, s_priv: i64, s_pub: i64, r_pub: i64, e_priv: i64, sender: u32, ts: i64) -> i64 {
-  let hs: i64 = ref_addr(addr_ref(WG_HS));
+  let hs: i64 = wg_hs();
   let c: i64 = hs;
   let h: i64 = hs + 32;
   let a: i64 = wgw(WGW_A);
@@ -145,7 +145,7 @@ fn wg_build_initiation(out: i64, s_priv: i64, s_pub: i64, r_pub: i64, e_priv: i6
 // type / index, -2 bad mac1, -3 the empty payload does not authenticate.
 // The responder's index goes to `keys + 64` (u32).
 fn wg_consume_response(msg: i64, s_priv: i64, s_pub: i64, psk: i64, keys: i64) -> i64 {
-  let hs: i64 = ref_addr(addr_ref(WG_HS));
+  let hs: i64 = wg_hs();
   let c: i64 = hs;
   let h: i64 = hs + 32;
   if (mmio_read_u32(hs + 132) != (1 as u32)) || ((mmio_read_u32(msg) & (0xFF as u32)) != (2 as u32)) || (mmio_read_u32(msg + 8) != mmio_read_u32(hs + 128)) { return 0 - 1; }
@@ -219,7 +219,15 @@ fn wg_t(ok: bool, what: Str) -> i64 {
   if !ok { let _ = uart_puts("wg selftest: FAIL "); let _ = uart_puts(what); let _ = uart_puts("\n"); return 1; }
   return 0;
 }
+// on its own scratch slot (a live peer's handshake state is untouched)
 fn wg_selftest() -> i64 {
+  let keep: i64 = wg_cur();
+  let _ = wg_sel(WG_NPEERS);
+  let r: i64 = wg_selftest_body();
+  let _ = wg_sel(keep);
+  return r;
+}
+fn wg_selftest_body() -> i64 {
   let t: i64 = ref_addr(addr_ref(WG_T));
   let si: i64 = t;          // static private, initiator: 01 02 .. 20
   let sp: i64 = t + 32;     // its public key
@@ -242,7 +250,7 @@ fn wg_selftest() -> i64 {
   bad = bad + wg_t(wg_hex_eq(msg + 40, "fa6ff1a71203eaf305dc6260f1911ba7d914db25d127ce39ef62f6c6467fb8a777377a28376c744882e58802dabbe088"), "initiation: encrypted static key (KDF2 + AEAD with H)");
   bad = bad + wg_t(wg_hex_eq(msg + 88, "2d2440df187f7bcf48c957f50102cc1eb57a0dff92ab5b2ed3c7e994"), "initiation: encrypted timestamp");
   bad = bad + wg_t(wg_hex_eq(msg + 116, "e59016127fd640ccd6bb5f787607a41500000000000000000000000000000000"), "initiation: mac1 and zero mac2");
-  let hs: i64 = ref_addr(addr_ref(WG_HS));
+  let hs: i64 = wg_hs();
   bad = bad + wg_t(wg_hex_eq(hs, "aaec92d463425cc9b31a7cb684e62d3b8802fb2b287ce175d6a853478571713c") && wg_hex_eq(hs + 32, "6b372331bb5a9885071d7c8e8c95c7713e9b954b4b857082128ad5d004ad9a61"), "chaining key and hash after the initiation");
   let _ = wg_hex_to(resp, "0200000088776655443322113a553d74792d727efa9b9a4cde3da1ad93f1a2d0c09cb639b1a3c0fda14cbe24da54bd6f8dd302a649bec822ab3c7aa5292b6aabfbb107ad0cd126bf7932ed9f00000000000000000000000000000000");
   // a forged response first: one flipped bit in the empty payload's tag
@@ -268,60 +276,95 @@ fn wg_selftest() -> i64 {
   return uart_puts("wg selftest: FAILED\n");
 }
 
-// ---- Part 2: the tunnel (one peer) ---------------------------------------------
+// ---- Part 2: the tunnel (up to 4 peers; initiator and responder) ----------------
 //
 // Like the IPv6 translator, the tunnel rewrites addresses so every service
 // works through it unchanged:
-//   out: an IPv4 frame to the peer's allowed range leaves netif_send_frame
+//   out: an IPv4 frame to a peer's allowed range leaves netif_send_frame
 //        here (net/core.vani): source rewritten from the board's address
 //        to its tunnel address, checksums redone, the packet sealed in a
-//        data message and sent by UDP to the peer's endpoint;
+//        data message and sent by UDP to that peer's endpoint;
 //   in:  a data message to our UDP port (net/core.vani's receive path) is
 //        authenticated, checked against the replay window, its source must
-//        lie in the peer's allowed range (cryptokey routing), its
+//        lie in that peer's allowed ranges (cryptokey routing), its
 //        destination is rewritten to the board's address, and the frame
 //        then goes through the inbound firewall like any other.
-// Timers (WireGuard protocol section 6): a new handshake every 120 s
-// (REKEY_AFTER_TIME), retried every 5 s (REKEY_TIMEOUT); keys unusable
-// after 180 s (REJECT_AFTER_TIME); optional persistent keepalive.
-// TCP's MSS is clamped to 1380 in both directions (1420-byte tunnel MTU).
+// 2026-12-25: up to WG_NPEERS peers, each with its own keys, counters,
+// replay window, handshake and endpoint, and up to 4 allowed ranges; an
+// outgoing packet goes to the peer with the longest matching range. The
+// board is initiator towards peers with an endpoint and responder to any
+// configured peer that initiates (a peer without an endpoint is reached
+// once it has: its source becomes the endpoint). A responder session sends
+// nothing until the initiator's first data message confirmed it (protocol
+// section 5.4.7).
+// Timers (protocol section 6): a new handshake every 120 s
+// (REKEY_AFTER_TIME) by the session's initiator, retried every 5 s
+// (REKEY_TIMEOUT); keys unusable after 180 s (REJECT_AFTER_TIME); optional
+// persistent keepalive. TCP's MSS is clamped to 1380 in both directions.
+// Every entry point (input, output, service, command) holds the USB host
+// controller mutex: one user of the shared scratch and peer selection.
 
-static WG_C: [u8; 256];
-const WGC_UP: i64 = 0;
-const WGC_TIP: i64 = 4;        // our tunnel address
-const WGC_TPFX: i64 = 8;       // its prefix length
-const WGC_ANET: i64 = 12;      // the peer's allowed network
-const WGC_APFX: i64 = 16;      // its prefix length
-const WGC_EIP: i64 = 20;       // endpoint (resolved; an IPv6 stand-in for IPv6)
-const WGC_EPORT: i64 = 24;
-const WGC_KA: i64 = 28;        // persistent keepalive (s), 0 off
-const WGC_LPORT: i64 = 32;     // our UDP port
-const WGC_LIDX: i64 = 36;      // our index (current handshake / session)
-const WGC_PIDX: i64 = 40;      // the peer's index
-const WGC_EST: i64 = 44;       // 1 = transport keys valid
-const WGC_EST_T: i64 = 48;     // when they were made (s)
-const WGC_SCTR: i64 = 52;      // send counter (low; high at +56)
-const WGC_RMAX: i64 = 60;      // highest counter received (low; high at +64)
-const WGC_RVALID: i64 = 68;
-const WGC_INIT_T: i64 = 72;    // last initiation sent (ms)
-const WGC_TX_T: i64 = 80;      // last data sent (s)
-const WGC_RX_T: i64 = 84;      // last data received (s)
-const WGC_NTX: i64 = 88;
-const WGC_NRX: i64 = 92;
-const WGC_NDROP: i64 = 96;     // forged, replayed, not ours, outside the allowed range
-const WGC_NHS: i64 = 100;      // handshakes completed
-const WGC_ELEN: i64 = 104;     // endpoint text length
-const WGC_WANT: i64 = 108;     // 1 = traffic waiting for a handshake
-const WGC_CFG: i64 = 112;      // 1 = configuration loaded
-const WGC_NINIT: i64 = 116;    // initiations sent
-const WGC_WANT_UP: i64 = 120;  // the stored setting says up (applied once the key loads)
-const WGC_NROAM: i64 = 124;    // 2026-12-25: the peer's address changed (roaming), times
-const WGC_ETXT: i64 = 128;     // endpoint text (64)
-static WG_K: [u8; 256];        // +0 s_priv, +32 s_pub, +64 peer_pub, +96 psk, +128 send key, +160 recv key, +192 peer idx (from the response)
-static WG_RW: [u8; 128];       // replay window: 1024 bits
-static WG_TX: [u8; 1600];      // the inner packet being sealed
-static WG_OUT: [u8; 1664];     // the message being sent
-static WG_FRM: [u8; 1664];     // its Ethernet / IPv4 / UDP frame
+const WG_NPEERS: i64 = 4;
+const WG_PE: i64 = 1024;            // bytes per peer; slot WG_NPEERS is the self-test's scratch
+static WG_P: [u8; 5120];
+static WG_CUR: [u8; 4];             // the peer the current entry point works on
+static WG_G: [u8; 128];             // global state
+const WGG_UP: i64 = 64;
+const WGG_TIP: i64 = 68;            // our tunnel address
+const WGG_TPFX: i64 = 72;
+const WGG_LPORT: i64 = 76;          // our UDP port (listen)
+const WGG_CFG: i64 = 80;            // 1 = configuration loaded
+const WGG_WANT_UP: i64 = 84;        // the stored setting says up (applied once the key loads)
+const WGG_NDROP: i64 = 88;          // messages for no peer (unknown index / static key, malformed)
+const WGG_NRESP: i64 = 92;          // handshakes answered as responder
+// per-peer fields (from the peer's base)
+const WGC_USED: i64 = 0;
+const WGC_NALLOW: i64 = 8;          // allowed ranges (1..4): (net, prefix) pairs at WGC_ALLOW
+const WGC_ALLOW: i64 = 12;
+const WGC_EIP: i64 = 44;            // endpoint (an IPv6 stand-in for IPv6); 0 = none yet
+const WGC_EPORT: i64 = 48;
+const WGC_KA: i64 = 52;             // persistent keepalive (s), 0 off
+const WGC_LIDX: i64 = 56;           // our index (current handshake / session)
+const WGC_PIDX: i64 = 60;           // the peer's index
+const WGC_EST: i64 = 64;            // 1 = transport keys valid
+const WGC_EST_T: i64 = 68;          // when they were made (s)
+const WGC_SCTR: i64 = 72;           // send counter (low; high at +4)
+const WGC_RMAX: i64 = 80;           // highest counter received (low; high at +4)
+const WGC_RVALID: i64 = 88;
+const WGC_INIT_T: i64 = 92;         // last initiation sent (ms)
+const WGC_TX_T: i64 = 96;           // last data sent (s)
+const WGC_RX_T: i64 = 100;          // last data received (s)
+const WGC_NTX: i64 = 104;
+const WGC_NRX: i64 = 108;
+const WGC_NDROP: i64 = 112;         // forged, replayed, outside the allowed ranges
+const WGC_NHS: i64 = 116;           // handshakes completed
+const WGC_ELEN: i64 = 120;          // endpoint text length
+const WGC_WANT: i64 = 124;          // 1 = traffic waiting for a handshake
+const WGC_NINIT: i64 = 128;         // initiations sent
+const WGC_NROAM: i64 = 132;         // the peer's address changed (roaming), times
+const WGC_ROLE: i64 = 136;          // the session: 1 we initiated, 2 we answered
+const WGC_CONF: i64 = 140;          // responder session confirmed by the initiator's first data
+const WGC_NRESP: i64 = 144;         // handshakes answered as responder
+const WGC_ETXT: i64 = 160;          // endpoint text (64)
+const WGK_PUB: i64 = 256;           // the peer's static public key (32)
+const WGK_PSK: i64 = 288;           // preshared key (32; all zero = none)
+const WGK_SEND: i64 = 320;          // transport keys (32 + 32)
+const WGK_RECV: i64 = 352;
+const WGK_RIDX: i64 = 384;          // the responder's index from a response
+const WGP_RW: i64 = 512;            // replay window: 1024 bits
+const WGP_HS: i64 = 640;            // handshake state (160): C, H, e_priv, e_pub, sender idx, state
+const WGP_LTS: i64 = 832;           // the newest initiation timestamp seen from this peer (12)
+const WGP_COOKIE: i64 = 864;        // a cookie this peer gave us (16), for mac2 (protocol 5.4.7)
+const WGP_COOKIE_T: i64 = 880;      // when it came (s) + 1; 0 = none
+const WGP_LMAC1: i64 = 884;         // the mac1 of our last initiation to this peer (16): the cookie reply's AD
+static WG_R: [u8; 64];              // responder cookies: +0 secret (32), +32 made (s) + 1, +36 mode (0 auto, 1 on, 2 off), +40 initiations in second +44
+const WGG_NCK_TX: i64 = 96;         // cookie replies sent (we were under load)
+const WGG_NCK_RX: i64 = 100;        // cookie replies received (a peer under load)
+const WG_COOKIE_S: u32 = 120;
+const WG_LOAD_PER_S: u32 = 8;       // `wg cookie auto`: more initiations than this in one second = under load
+static WG_TX: [u8; 1600];           // the inner packet being sealed
+static WG_OUT: [u8; 1664];          // the message being sent
+static WG_FRM: [u8; 1664];          // its Ethernet / IPv4 / UDP frame
 static WG_MACB: [u8; 8];
 static WG_DMAC: [u8; 8];
 static WG_TS: [u8; 16];
@@ -332,26 +375,71 @@ const WG_REKEY_S: u32 = 120;
 const WG_REJECT_S: u32 = 180;
 const WG_RETRY_MS: u32 = 5000;
 
-fn wgc(o: i64) -> u32 { return mmio_read_u32(WG_C + o); }
-fn wgc_set(o: i64, v: u32) -> i64 { return mmio_write_u32(WG_C + o, v); }
+fn wg_cur() -> i64 { return mmio_read_u32(WG_CUR) as i64; }
+fn wg_sel(i: i64) -> i64 { return mmio_write_u32(WG_CUR, i as u32); }
+fn wgb() -> i64 { return WG_P + wg_cur() * WG_PE; }
+fn wgc(o: i64) -> u32 { return mmio_read_u32(wgb() + o); }
+fn wgc_set(o: i64, v: u32) -> i64 { return mmio_write_u32(wgb() + o, v); }
+fn wgg(o: i64) -> u32 { return mmio_read_u32(WG_G + o); }
+fn wgg_set(o: i64, v: u32) -> i64 { return mmio_write_u32(WG_G + o, v); }
+fn wg_hs() -> i64 { return wgb() + WGP_HS; }
 fn wg_now_s() -> u32 { return (uptime_us64() / 1000000) as u32; }
 fn wg_now_ms() -> u32 { return (uptime_ms() & 0xFFFFFFFF) as u32; }
-fn wg_k(o: i64) -> i64 { return ref_addr(addr_ref(WG_K)) + o; }
+// our key pair (global): +0 private, +32 public
+fn wg_spriv() -> i64 { return WG_G; }
+fn wg_spub() -> i64 { return WG_G + 32; }
+fn wg_pk(o: i64) -> i64 { return wgb() + o; }
 fn wg_mask(pfx: u32) -> u32 { return if pfx == (0 as u32) { 0 as u32 } else { (0xFFFFFFFF as u32) << ((32 as u32) - pfx) }; }
-fn wg_up() -> bool { return wgc(WGC_UP) == (1 as u32); }
+fn wg_up() -> bool { return wgg(WGG_UP) == (1 as u32); }
+fn wg_lport() -> u32 { return wgg(WGG_LPORT); }
+fn wg_used(i: i64) -> bool { return mmio_read_u32(WG_P + i * WG_PE + WGC_USED) == (1 as u32); }
+// the session may carry data: established and, for one we answered, confirmed
+fn wg_can_send() -> bool {
+  if (wgc(WGC_EST) != (1 as u32)) || (wrapping_sub(wg_now_s(), wgc(WGC_EST_T)) >= WG_REJECT_S) { return false; }
+  return (wgc(WGC_ROLE) == (1 as u32)) || (wgc(WGC_CONF) == (1 as u32));
+}
+
+// does `ip` lie in the current peer's allowed ranges? the longest prefix
+// that matches (-1 none)
+fn wg_match_len(ip: u32) -> i64 {
+  let best: i64 = 0 - 1;
+  let n: i64 = wgc(WGC_NALLOW) as i64;
+  let k: i64 = 0;
+  while (k < n) && (k < 4) {
+    let net: u32 = wgc(WGC_ALLOW + k * 8);
+    let pfx: u32 = wgc(WGC_ALLOW + k * 8 + 4);
+    let m: u32 = wg_mask(pfx);
+    if ((ip & m) == (net & m)) && ((pfx as i64) > best) { best = pfx as i64; }
+    k = k + 1;
+  }
+  return best;
+}
+// the peer for an outgoing packet to `ip`: longest matching range (-1 none)
+fn wg_peer_for(ip: u32) -> i64 {
+  let keep: i64 = wg_cur();
+  let best: i64 = 0 - 1;
+  let bestlen: i64 = 0 - 1;
+  let i: i64 = 0;
+  while i < WG_NPEERS {
+    if wg_used(i) {
+      let _ = wg_sel(i);
+      let ml: i64 = wg_match_len(ip);
+      if ml > bestlen { bestlen = ml; best = i; }
+    }
+    i = i + 1;
+  }
+  let _ = wg_sel(keep);
+  return best;
+}
 // does this outgoing IPv4 frame go through the tunnel? Its destination is
-// in the peer's allowed range -- and it is not our own WireGuard datagram
+// in a peer's allowed ranges -- and it is not our own WireGuard datagram
 // (with an allowed range of 0.0.0.0/0 the endpoint is inside it too)
 fn wg_takes(f: mut ref i64, n: i64) -> bool {
   if !wg_up() || (n < 42) { return false; }
-  if (buf_read_byte(f, 23 as u32) == (17 as u32)) && (buf_read_u16_be(f, 34) == wgc(WGC_LPORT)) { return false; }
-  return wg_routes(buf_read_u32_be(f, 30));
+  if (buf_read_byte(f, 23 as u32) == (17 as u32)) && (buf_read_u16_be(f, 34) == wg_lport()) { return false; }
+  return wg_peer_for(buf_read_u32_be(f, 30)) >= 0;
 }
-fn wg_routes(ip: u32) -> bool {
-  if !wg_up() { return false; }
-  let m: u32 = wg_mask(wgc(WGC_APFX));
-  return (ip & m) == (wgc(WGC_ANET) & m);
-}
+fn wg_routes(ip: u32) -> bool { return wg_up() && (wg_peer_for(ip) >= 0); }
 
 // checksums of an IPv4 packet at f[14..] after an address change
 fn wg_fix_checksums(f: mut ref i64, n: i64) -> i64 {
@@ -421,10 +509,13 @@ fn wg_tai64n(out: i64) -> i64 {
   return mmio_write_u8(out + 11, (ns & 255) as u8);
 }
 
-// send `len` bytes of WG_OUT to the endpoint; never waits (ARP: next time)
-fn wg_udp_out(len: i64) -> i64 {
+// send `len` bytes of WG_OUT to the current peer's endpoint; never waits
+// (ARP: next time)
+fn wg_udp_out(len: i64) -> i64 { return wg_udp_out_to(wgc(WGC_EIP), wgc(WGC_EPORT), len); }
+// ... or to (ep, eport): a cookie reply goes to an initiation's source
+// without making it any peer's endpoint (it is not authenticated)
+fn wg_udp_out_to(ep: u32, eport: u32, len: i64) -> i64 {
   let my_ip: u32 = dhcp_state_get_leased_ip();
-  let ep: u32 = wgc(WGC_EIP);
   if (my_ip == (0 as u32)) || (ep == (0 as u32)) { return 0 - 1; }
   let mm: mut ref i64 = addr_ref(WG_MACB);
   let _ = netif_get_mac(mm);
@@ -449,7 +540,7 @@ fn wg_udp_out(len: i64) -> i64 {
   let _ = buf_copy_from(fr, 0, dm, 0, 6);
   let _ = buf_copy_from(fr, 6, mm, 0, 6);
   let _ = buf_write_u16_be(fr, 12, 0x0800 as u32);
-  let ul: i64 = udp_build(fr, 34, wgc(WGC_LPORT), wgc(WGC_EPORT), addr_ref(WG_OUT), len, my_ip, ep);
+  let ul: i64 = udp_build(fr, 34, wg_lport(), eport, addr_ref(WG_OUT), len, my_ip, ep);
   let _ = ipv4_build_header(fr, 14, 20 + ul, 17 as u32, my_ip, ep);
   let tk: bool = usb_hc_hold();
   let r: i64 = if v6x_is_alias(ep) { ip6_translate_out(fr, 34 + ul) } else { netif_send_backend(fr, 34 + ul) };
@@ -458,46 +549,63 @@ fn wg_udp_out(len: i64) -> i64 {
 }
 
 fn wg_send_initiation() -> i64 {
+  if wgc(WGC_EIP) == (0 as u32) { return 0 - 1; }   // a responder-only peer: it dials in
   let e: i64 = ref_addr(addr_ref(WG_HB));
   let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), addr_ref(e), 36);   // ephemeral 32 + index 4
   let idx: u32 = mmio_read_u32(e + 32);
   let _ = wg_tai64n(ref_addr(addr_ref(WG_TS)));
-  let _ = wg_build_initiation(ref_addr(addr_ref(WG_OUT)), wg_k(0), wg_k(32), wg_k(64), e, idx, ref_addr(addr_ref(WG_TS)));
+  let out: i64 = ref_addr(addr_ref(WG_OUT));
+  let _ = wg_build_initiation(out, wg_spriv(), wg_spub(), wg_pk(WGK_PUB), e, idx, ref_addr(addr_ref(WG_TS)));
+  // 2026-12-25 (protocol 5.4.7): with a fresh cookie from this peer, mac2;
+  // the mac1 is kept as the AD of a cookie reply to this initiation
+  let _ = wg_copy(wgb() + WGP_LMAC1, out + 116, 16);
+  let ct: u32 = wgc(WGP_COOKIE_T);
+  if (ct != (0 as u32)) && (wrapping_sub(wg_now_s(), ct - (1 as u32)) < WG_COOKIE_S) {
+    let _ = blake2s(wgs(out + 132, 16), wgs(wgb() + WGP_COOKIE, 16), wgs(out, 132));
+  }
   let k: i64 = 0;
-  while k < 32 { let _ = mmio_write_u8(e + k, 0 as u8); k = k + 1; }   // the ephemeral lives on only in WG_HS
-  let _ = wgc_set(WGC_LIDX, idx);
+  while k < 32 { let _ = mmio_write_u8(e + k, 0 as u8); k = k + 1; }   // the ephemeral lives on only in the peer's handshake state
   let _ = wgc_set(WGC_INIT_T, wg_now_ms());
   let _ = wgc_set(WGC_NINIT, wrapping_add(wgc(WGC_NINIT), 1 as u32));
   return wg_udp_out(148);
 }
 
-// task_e, every pass (USB host mutex held). Handshakes and keepalives.
+// task_e, every pass (USB host mutex held). Handshakes and keepalives, per peer.
 fn wg_service() -> i64 {
   if !wg_up() { return 0; }
   if dhcp_state_get_leased_ip() == (0 as u32) { return 0; }
-  let now: u32 = wg_now_s();
-  let est: bool = wgc(WGC_EST) == (1 as u32);
-  let age: u32 = wrapping_sub(now, wgc(WGC_EST_T));
-  if est && (age >= WG_REJECT_S) { let _ = wgc_set(WGC_EST, 0 as u32); }
-  let need: bool = (!est) || (age >= WG_REKEY_S);
-  if need && (wrapping_sub(wg_now_ms(), wgc(WGC_INIT_T)) >= WG_RETRY_MS) { let _ = wg_send_initiation(); }
-  let ka: u32 = wgc(WGC_KA);
-  if (wgc(WGC_EST) == (1 as u32)) && (ka > (0 as u32)) && (wrapping_sub(now, wgc(WGC_TX_T)) >= ka) {
-    let _ = wg_send_data(ref_addr(addr_ref(WG_TX)), 0);   // keepalive: an empty data message
+  let tk: bool = usb_hc_hold();
+  let i: i64 = 0;
+  while i < WG_NPEERS {
+    if wg_used(i) {
+      let _ = wg_sel(i);
+      let now: u32 = wg_now_s();
+      let est: bool = wgc(WGC_EST) == (1 as u32);
+      let age: u32 = wrapping_sub(now, wgc(WGC_EST_T));
+      if est && (age >= WG_REJECT_S) { let _ = wgc_set(WGC_EST, 0 as u32); }
+      // a new session: none (a peer we can reach), traffic waiting, or ours aging out
+      let need: bool = (!est) || ((wgc(WGC_ROLE) == (1 as u32)) && (age >= WG_REKEY_S)) || ((wgc(WGC_WANT) == (1 as u32)) && !wg_can_send());
+      if need && (wgc(WGC_EIP) != (0 as u32)) && (wrapping_sub(wg_now_ms(), wgc(WGC_INIT_T)) >= WG_RETRY_MS) { let _ = wg_send_initiation(); }
+      let ka: u32 = wgc(WGC_KA);
+      if wg_can_send() && (ka > (0 as u32)) && (wrapping_sub(now, wgc(WGC_TX_T)) >= ka) {
+        let _ = wg_send_data(ref_addr(addr_ref(WG_TX)), 0);   // keepalive: an empty data message
+      }
+    }
+    i = i + 1;
   }
+  let _ = usb_hc_release(tk);
   return 0;
 }
 // ms until wg_service has something to do (task_e's sleep), 0xFFFFFFFF none
 fn wg_next_ms() -> u32 {
   if !wg_up() { return 0xFFFFFFFF as u32; }
-  if wgc(WGC_EST) != (1 as u32) { return 1000 as u32; }
-  return 1000 as u32;   // keepalive / rekey granularity
+  return 1000 as u32;   // handshake / keepalive / rekey granularity
 }
 
 fn wg_send_data(pkt: i64, len: i64) -> i64 {
   let lo: u32 = wgc(WGC_SCTR);
   let hi: u32 = wgc(WGC_SCTR + 4);
-  let n: i64 = wg_seal_data(ref_addr(addr_ref(WG_OUT)), wgc(WGC_PIDX), wg_k(128), lo, hi, pkt, len);
+  let n: i64 = wg_seal_data(ref_addr(addr_ref(WG_OUT)), wgc(WGC_PIDX), wg_pk(WGK_SEND), lo, hi, pkt, len);
   let nlo: u32 = wrapping_add(lo, 1 as u32);
   let _ = wgc_set(WGC_SCTR, nlo);
   if nlo == (0 as u32) { let _ = wgc_set(WGC_SCTR + 4, wrapping_add(hi, 1 as u32)); }
@@ -507,17 +615,26 @@ fn wg_send_data(pkt: i64, len: i64) -> i64 {
   return r;
 }
 
-// net/core.vani, netif_send_frame_inner: an IPv4 frame to the peer's range.
+// net/core.vani, netif_send_frame_inner: an IPv4 frame to a peer's range.
 // 0 sent (or dropped while a handshake is made: like a lost packet), -1 error.
 fn wg_output(f: mut ref i64, n: i64) -> i64 {
-  if (wgc(WGC_EST) != (1 as u32)) || (wrapping_sub(wg_now_s(), wgc(WGC_EST_T)) >= WG_REJECT_S) {
+  let tk: bool = usb_hc_hold();
+  let r: i64 = wg_output_locked(f, n);
+  let _ = usb_hc_release(tk);
+  return r;
+}
+fn wg_output_locked(f: mut ref i64, n: i64) -> i64 {
+  let pi: i64 = wg_peer_for(buf_read_u32_be(f, 30));
+  if pi < 0 { return 0 - 1; }
+  let _ = wg_sel(pi);
+  if !wg_can_send() {
     let _ = wgc_set(WGC_WANT, 1 as u32);
     let _ = net_mc_wake();   // task_e starts the handshake
     return 0;
   }
   let total: i64 = buf_read_u16_be(f, 16) as i64;
   if (total < 20) || ((14 + total) > n) || (total > WG_MTU) { return 0 - 1; }
-  if buf_read_u32_be(f, 26) == dhcp_state_get_leased_ip() { let _ = buf_write_u32_be(f, 26, wgc(WGC_TIP)); }
+  if buf_read_u32_be(f, 26) == dhcp_state_get_leased_ip() { let _ = buf_write_u32_be(f, 26, wgg(WGG_TIP)); }
   let _ = wg_clamp_mss(f, n);
   if wg_fix_checksums(f, n) != 0 { return 0 - 1; }
   let tx: i64 = ref_addr(addr_ref(WG_TX));
@@ -530,7 +647,7 @@ fn wg_output(f: mut ref i64, n: i64) -> i64 {
 // replay window (RFC 6479 style, 1024 counters): true = new, now recorded.
 // Called only after the packet authenticated.
 fn wg_replay_ok(c: i64) -> bool {
-  let w: i64 = ref_addr(addr_ref(WG_RW));
+  let w: i64 = wgb() + WGP_RW;
   let maxc: i64 = ((wgc(WGC_RMAX + 4) as i64) << 32) | (wgc(WGC_RMAX) as i64);
   if wgc(WGC_RVALID) != (1 as u32) {
     let k: i64 = 0;
@@ -563,66 +680,300 @@ fn wg_replay_ok(c: i64) -> bool {
 }
 
 fn wg_drop() -> i64 { let _ = wgc_set(WGC_NDROP, wrapping_add(wgc(WGC_NDROP), 1 as u32)); return 0 - 1; }
+fn wg_drop_global() -> i64 { let _ = wgg_set(WGG_NDROP, wrapping_add(wgg(WGG_NDROP), 1 as u32)); return 0 - 1; }
 
-// 2026-12-25: roaming (WireGuard whitepaper 2.1): after a message from the
-// peer AUTHENTICATED, its source becomes the endpoint -- a server that
-// moved (new address, a NAT that remapped its port) is followed. Only
-// authenticated messages count, so a forged source changes nothing.
+// roaming (WireGuard whitepaper 2.1): after a message from the peer
+// AUTHENTICATED, its source becomes the endpoint -- a peer that moved (new
+// address, a NAT that remapped its port), or one without a configured
+// endpoint that dialled in, is followed. Only authenticated messages count,
+// so a forged source changes nothing.
 fn wg_roam(f: mut ref i64) -> i64 {
   let sip: u32 = buf_read_u32_be(f, 26);
   let sport: u32 = buf_read_u16_be(f, 34);
   if (sip == wgc(WGC_EIP)) && (sport == wgc(WGC_EPORT)) { return 0; }
   if (sip == (0 as u32)) || (sport == (0 as u32)) { return 0; }
+  let had: bool = wgc(WGC_EIP) != (0 as u32);
   let _ = wgc_set(WGC_EIP, sip);
   let _ = wgc_set(WGC_EPORT, sport);
-  let _ = wgc_set(WGC_NROAM, wrapping_add(wgc(WGC_NROAM), 1 as u32));
+  if had { let _ = wgc_set(WGC_NROAM, wrapping_add(wgc(WGC_NROAM), 1 as u32)); }
   return 1;
 }
 
-// net/core.vani receive path: a UDP frame from the endpoint to our port.
+// the peer with a pending initiation whose sender index is `idx` (-1 none)
+fn wg_peer_by_pending(idx: u32) -> i64 {
+  let i: i64 = 0;
+  while i < WG_NPEERS {
+    let hs: i64 = WG_P + i * WG_PE + WGP_HS;
+    if wg_used(i) && (mmio_read_u32(hs + 132) == (1 as u32)) && (mmio_read_u32(hs + 128) == idx) { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+// the peer whose session index is `idx` (-1 none)
+fn wg_peer_by_lidx(idx: u32) -> i64 {
+  let i: i64 = 0;
+  while i < WG_NPEERS {
+    if wg_used(i) && (mmio_read_u32(WG_P + i * WG_PE + WGC_LIDX) == idx) { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+// the peer with static public key at key_at (-1 none)
+fn wg_peer_by_pub(key_at: i64) -> i64 {
+  let i: i64 = 0;
+  while i < WG_NPEERS {
+    if wg_used(i) && wg_eq(WG_P + i * WG_PE + WGK_PUB, key_at, 32) { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+// a fresh session's counters (send counter, replay window)
+fn wg_session_reset() -> i64 {
+  let _ = wgc_set(WGC_SCTR, 0 as u32);
+  let _ = wgc_set(WGC_SCTR + 4, 0 as u32);
+  let _ = wgc_set(WGC_RVALID, 0 as u32);
+  let _ = wgc_set(WGC_EST_T, wg_now_s());
+  let _ = wgc_set(WGC_EST, 1 as u32);
+  return wgc_set(WGC_NHS, wrapping_add(wgc(WGC_NHS), 1 as u32));
+}
+
+// ---- cookies (protocol section 5.4.7) ------------------------------------------
+// key = HASH("cookie--" || public key)
+fn wg_cookie_key(out: i64, pubkey: i64) -> i64 {
+  let a: i64 = wgw(WGW_A);
+  let ln: i64 = wg_str_to(a, "cookie--");
+  return wg_hash2(out, a, ln, pubkey, 32);
+}
+// XChaCha20-Poly1305 (vendor/chacha20_poly1305) on 16 bytes at buf, in place
+fn wg_xseal16(key: i64, nonce: i64, ad: i64, buf: i64, tag_out: i64) -> i64 {
+  let k: [u8; 32] = [0 as u8; 32];
+  let n: [u8; 24] = [0 as u8; 24];
+  let i: i64 = 0;
+  while i < 32 { k[i] = mmio_read_u8(key + i); i = i + 1; }
+  i = 0;
+  while i < 24 { n[i] = mmio_read_u8(nonce + i); i = i + 1; }
+  let t: [u8; 16] = xchacha20_poly1305_seal(ref k, ref n, wgs(ad, 16), wgs(buf, 16));
+  i = 0;
+  while i < 16 { let _ = mmio_write_u8(tag_out + i, t[i]); i = i + 1; }
+  return 0;
+}
+fn wg_xopen16(key: i64, nonce: i64, ad: i64, buf: i64, tag: i64) -> bool {
+  let k: [u8; 32] = [0 as u8; 32];
+  let n: [u8; 24] = [0 as u8; 24];
+  let t: [u8; 16] = [0 as u8; 16];
+  let i: i64 = 0;
+  while i < 32 { k[i] = mmio_read_u8(key + i); i = i + 1; }
+  i = 0;
+  while i < 24 { n[i] = mmio_read_u8(nonce + i); i = i + 1; }
+  i = 0;
+  while i < 16 { t[i] = mmio_read_u8(tag + i); i = i + 1; }
+  let r: i64 = xchacha20_poly1305_open(ref k, ref n, wgs(ad, 16), wgs(buf, 16), ref t);
+  return r == 1;
+}
+// under load: `wg cookie on`, or (auto) more than WG_LOAD_PER_S initiations
+// in the current second; counts this initiation
+fn wg_under_load() -> bool {
+  let now: u32 = wg_now_s();
+  if mmio_read_u32(WG_R + 44) != now { let _ = mmio_write_u32(WG_R + 44, now); let _ = mmio_write_u32(WG_R + 40, 0 as u32); }
+  let _ = mmio_write_u32(WG_R + 40, wrapping_add(mmio_read_u32(WG_R + 40), 1 as u32));
+  let mode: u32 = mmio_read_u32(WG_R + 36);
+  if mode == (1 as u32) { return true; }
+  if mode == (2 as u32) { return false; }
+  return mmio_read_u32(WG_R + 40) > WG_LOAD_PER_S;
+}
+// the cookie for a source: MAC(R, ip || port), R random, renewed every 2 minutes
+fn wg_cookie_for(out: i64, ip: u32, port: u32) -> i64 {
+  let rt: u32 = mmio_read_u32(WG_R + 32);
+  if (rt == (0 as u32)) || (wrapping_sub(wg_now_s(), rt - (1 as u32)) >= WG_COOKIE_S) {
+    let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), addr_ref(WG_R), 32);
+    let _ = mmio_write_u32(WG_R + 32, wrapping_add(wg_now_s(), 1 as u32));
+  }
+  let a: i64 = wgw(WGW_NONCE);
+  let _ = mmio_write_u8(a, ((ip >> (24 as u32)) & (255 as u32)) as u8);
+  let _ = mmio_write_u8(a + 1, ((ip >> (16 as u32)) & (255 as u32)) as u8);
+  let _ = mmio_write_u8(a + 2, ((ip >> (8 as u32)) & (255 as u32)) as u8);
+  let _ = mmio_write_u8(a + 3, (ip & (255 as u32)) as u8);
+  let _ = mmio_write_u8(a + 4, ((port >> (8 as u32)) & (255 as u32)) as u8);
+  let _ = mmio_write_u8(a + 5, (port & (255 as u32)) as u8);
+  return blake2s(wgs(out, 16), wgs(WG_R, 32), wgs(a, 6));
+}
+// under load, an initiation without a valid mac2 gets a cookie reply
+// instead of an answer (sent to its source; no peer state changes).
+// true = it may proceed.
+fn wg_cookie_gate(f: mut ref i64, msg: i64) -> bool {
+  if !wg_under_load() { return true; }
+  let sip: u32 = buf_read_u32_be(f, 26);
+  let sport: u32 = buf_read_u16_be(f, 34);
+  let ck: i64 = wgw(WGW_T2);
+  let _ = wg_cookie_for(ck, sip, sport);
+  let _ = blake2s(wgs(wgw(WGW_T3), 16), wgs(ck, 16), wgs(msg, 132));
+  if wg_eq(wgw(WGW_T3), msg + 132, 16) { return true; }
+  // the cookie reply: type 3, receiver = the initiation's sender, nonce, sealed cookie
+  let out: i64 = ref_addr(addr_ref(WG_OUT));
+  let _ = mmio_write_u32(out, 3 as u32);
+  let _ = mmio_write_u32(out + 4, mmio_read_u32(msg + 4));
+  let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), addr_ref(out + 8), 24);
+  let _ = wg_copy(out + 32, ck, 16);
+  let _ = wg_cookie_key(wgw(WGW_K), wg_spub());
+  let _ = wg_xseal16(wgw(WGW_K), out + 8, msg + 116, out + 32, out + 48);
+  let _ = wgg_set(WGG_NCK_TX, wrapping_add(wgg(WGG_NCK_TX), 1 as u32));
+  let _ = wg_udp_out_to(sip, sport, 64);
+  return false;
+}
+
+// RESPONDER (protocol section 5.4.2-5.4.3): an initiation (148 bytes at
+// `msg`) from a configured peer. Checks mac1, opens the static key (it must
+// be a configured peer's) and the timestamp (newer than the last from that
+// peer: a replayed initiation is ignored), answers with a response and
+// keeps the session as "answered, not yet confirmed". Returns the peer
+// index, or < 0 (dropped).
+fn wg_consume_initiation(f: mut ref i64, msg: i64) -> i64 {
+  let a: i64 = wgw(WGW_A);
+  let _ = wg_mac1(wgw(WGW_MAC), wg_spub(), msg, 116);
+  if !wg_eq(wgw(WGW_MAC), msg + 116, 16) { return 0 - 2; }
+  if !wg_cookie_gate(f, msg) { return 0 - 7; }                       // under load: a cookie first
+  // C, H as the initiator built them, with our static key as S_pub_r
+  let hb: i64 = ref_addr(addr_ref(WG_HB));    // +0 C, +32 H, +64 initiator static, +96 e_priv_r, +128 E_pub_r
+  let c: i64 = hb;
+  let h: i64 = hb + 32;
+  let ln: i64 = wg_str_to(a, "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s");
+  let _ = wg_hash2(c, a, ln, 0, 0);
+  let ln2: i64 = wg_str_to(a, "WireGuard v1 zx2c4 Jason@zx2c4.com");
+  let _ = wg_hash2(h, c, 32, a, ln2);
+  let _ = wg_hash2(h, h, 32, wg_spub(), 32);
+  let ei: i64 = msg + 8;
+  let _ = wg_kdf3(1, c, wgw(WGW_T2), wgw(WGW_T3), c, ei, 32);         // C = KDF1(C, E_pub_i)
+  let _ = wg_hash2(h, h, 32, ei, 32);
+  let _ = wg_x25519(wgw(WGW_DH), wg_spriv(), ei);
+  let _ = wg_kdf3(2, c, wgw(WGW_K), wgw(WGW_T3), c, wgw(WGW_DH), 32); // (C, k) = KDF2(C, DH(S_priv_r, E_pub_i))
+  // the static key: open a copy (the message stays as it came, for H)
+  let _ = wg_copy(hb + 64, msg + 40, 48);
+  if wg_open(wgw(WGW_K), 0 as u32, 0 as u32, hb + 64, 32, h, 32) != 0 { return 0 - 3; }
+  let _ = wg_hash2(h, h, 32, msg + 40, 48);
+  let pi: i64 = wg_peer_by_pub(hb + 64);
+  if pi < 0 { return 0 - 4; }                                         // not a configured peer
+  let _ = wg_sel(pi);
+  let _ = wg_x25519(wgw(WGW_DH), wg_spriv(), hb + 64);
+  let _ = wg_kdf3(2, c, wgw(WGW_K), wgw(WGW_T3), c, wgw(WGW_DH), 32); // (C, k) = KDF2(C, DH(S_priv_r, S_pub_i))
+  let _ = wg_copy(wgw(WGW_DH), msg + 88, 28);
+  if wg_open(wgw(WGW_K), 0 as u32, 0 as u32, wgw(WGW_DH), 12, h, 32) != 0 { return 0 - 5; }
+  // the timestamp must be newer than the last accepted from this peer
+  let lts: i64 = wgb() + WGP_LTS;
+  let newer: i64 = 0;
+  let k: i64 = 0;
+  while (k < 12) && (newer == 0) {
+    let x: u32 = mmio_read_u8(wgw(WGW_DH) + k) as u32;
+    let y: u32 = mmio_read_u8(lts + k) as u32;
+    if x > y { newer = 1; } else if x < y { newer = 0 - 1; }
+    k = k + 1;
+  }
+  if newer != 1 { return 0 - 6; }                                     // replayed (or not newer)
+  let _ = wg_copy(lts, wgw(WGW_DH), 12);
+  let _ = wg_hash2(h, h, 32, msg + 88, 28);
+  // the response: our ephemeral, our index, the initiator's index
+  let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), addr_ref(hb + 96), 36);
+  let er_priv: i64 = hb + 96;
+  let ridx: u32 = mmio_read_u32(hb + 128);
+  let out: i64 = ref_addr(addr_ref(WG_OUT));
+  let _ = mmio_write_u32(out, 2 as u32);
+  let _ = mmio_write_u32(out + 4, ridx);
+  let _ = mmio_write_u32(out + 8, mmio_read_u32(msg + 4));
+  let _ = wg_pubkey(out + 12, er_priv);                               // E_pub_r
+  let _ = wg_kdf3(1, c, wgw(WGW_T2), wgw(WGW_T3), c, out + 12, 32);   // C = KDF1(C, E_pub_r)
+  let _ = wg_hash2(h, h, 32, out + 12, 32);
+  let _ = wg_x25519(wgw(WGW_DH), er_priv, ei);
+  let _ = wg_kdf3(1, c, wgw(WGW_T2), wgw(WGW_T3), c, wgw(WGW_DH), 32);   // C = KDF1(C, DH(E_priv_r, E_pub_i))
+  let _ = wg_x25519(wgw(WGW_DH), er_priv, hb + 64);
+  let _ = wg_kdf3(1, c, wgw(WGW_T2), wgw(WGW_T3), c, wgw(WGW_DH), 32);   // C = KDF1(C, DH(E_priv_r, S_pub_i))
+  let _ = wg_kdf3(3, c, wgw(WGW_T1), wgw(WGW_K), c, wg_pk(WGK_PSK), 32);   // (C, tau, k) = KDF3(C, Q)
+  let _ = wg_hash2(h, h, 32, wgw(WGW_T1), 32);
+  let _ = wg_seal(wgw(WGW_K), 0 as u32, 0 as u32, wgw(WGW_EMPTY), 0, h, 32, out + 44);   // empty: just the tag
+  let _ = wg_hash2(h, h, 32, out + 44, 16);
+  let _ = wg_mac1(out + 60, hb + 64, out, 60);
+  let z: i64 = 0;
+  while z < 16 { let _ = mmio_write_u8(out + 76 + z, 0 as u8); z = z + 1; }   // mac2: no cookie
+  // transport keys: the responder receives with the first, sends with the second
+  let _ = wg_kdf3(2, wg_pk(WGK_RECV), wg_pk(WGK_SEND), wgw(WGW_T3), c, wgw(WGW_EMPTY), 0);
+  let _ = wgc_set(WGC_LIDX, ridx);
+  let _ = wgc_set(WGC_PIDX, mmio_read_u32(msg + 4));
+  let _ = wgc_set(WGC_ROLE, 2 as u32);
+  let _ = wgc_set(WGC_CONF, 0 as u32);
+  let _ = wg_session_reset();
+  let _ = wgc_set(WGC_NRESP, wrapping_add(wgc(WGC_NRESP), 1 as u32));
+  let _ = wgg_set(WGG_NRESP, wrapping_add(wgg(WGG_NRESP), 1 as u32));
+  // forget the ephemeral and the chaining key
+  let w: i64 = 0;
+  while w < 160 { let _ = mmio_write_u8(hb + w, 0 as u8); w = w + 1; }
+  let _ = wg_roam(f);                                                 // answer where it came from
+  let _ = wg_udp_out(92);
+  return pi;
+}
+
+// net/core.vani receive path: a UDP frame to our port (USB host mutex held).
 // Returns the length of the inner frame now in f (an IPv4 frame for the
-// board), or -1 when it was consumed (handshake response, keepalive) or
+// board), or -1 when it was consumed (handshake message, keepalive) or
 // dropped.
 fn wg_input(f: mut ref i64, n: i64) -> i64 {
   let ulen: i64 = (buf_read_u16_be(f, 38) as i64) - 8;
-  if (ulen < 4) || ((42 + ulen) > n) { return wg_drop(); }
+  if (ulen < 4) || ((42 + ulen) > n) { return wg_drop_global(); }
   let p: i64 = ref_addr(f) + 42;
   let t: u32 = mmio_read_u8(p) as u32;
+  if (t == (1 as u32)) && (ulen == 148) {
+    if wg_consume_initiation(f, p) < 0 { return wg_drop_global(); }
+    return 0 - 1;
+  }
+  if (t == (3 as u32)) && (ulen == 64) {                             // a cookie reply to our initiation
+    let pc: i64 = wg_peer_by_pending(mmio_read_u32(p + 4));
+    if pc < 0 { return wg_drop_global(); }
+    let _ = wg_sel(pc);
+    let _ = wg_cookie_key(wgw(WGW_K), wg_pk(WGK_PUB));
+    let _ = wg_copy(wgw(WGW_DH), p + 32, 16);
+    if !wg_xopen16(wgw(WGW_K), p + 8, wgb() + WGP_LMAC1, wgw(WGW_DH), p + 48) { return wg_drop(); }
+    let _ = wg_copy(wgb() + WGP_COOKIE, wgw(WGW_DH), 16);
+    let _ = wgc_set(WGP_COOKIE_T, wrapping_add(wg_now_s(), 1 as u32));
+    let _ = wgg_set(WGG_NCK_RX, wrapping_add(wgg(WGG_NCK_RX), 1 as u32));
+    return 0 - 1;
+  }
   if (t == (2 as u32)) && (ulen == 92) {
-    if wg_consume_response(p, wg_k(0), wg_k(32), wg_k(96), wg_k(128)) != 0 { return wg_drop(); }
+    let pr: i64 = wg_peer_by_pending(mmio_read_u32(p + 8));
+    if pr < 0 { return wg_drop_global(); }
+    let _ = wg_sel(pr);
+    let newidx: u32 = mmio_read_u32(wg_hs() + 128);
+    if wg_consume_response(p, wg_spriv(), wg_spub(), wg_pk(WGK_PSK), wg_pk(WGK_SEND)) != 0 { return wg_drop(); }
     let _ = wg_roam(f);
-    let _ = wgc_set(WGC_PIDX, mmio_read_u32(wg_k(192)));
-    let _ = wgc_set(WGC_SCTR, 0 as u32);
-    let _ = wgc_set(WGC_SCTR + 4, 0 as u32);
-    let _ = wgc_set(WGC_RVALID, 0 as u32);
-    let _ = wgc_set(WGC_EST_T, wg_now_s());
-    let _ = wgc_set(WGC_EST, 1 as u32);
-    let _ = wgc_set(WGC_NHS, wrapping_add(wgc(WGC_NHS), 1 as u32));
+    let _ = wgc_set(WGC_PIDX, mmio_read_u32(wg_pk(WGK_RIDX)));
+    let _ = wgc_set(WGC_LIDX, newidx);                                  // the new session's index from now on
+    let _ = wgc_set(WGC_ROLE, 1 as u32);
+    let _ = wgc_set(WGC_CONF, 1 as u32);
+    let _ = wg_session_reset();
     // WireGuard: the initiator confirms the session with the first data
     // message; with nothing to send, a keepalive
     let _ = wg_send_data(ref_addr(addr_ref(WG_TX)), 0);
     let _ = wgc_set(WGC_WANT, 0 as u32);
     return 0 - 1;
   }
-  if (t != (4 as u32)) || (ulen < 32) || (((ulen - 16) % 16) != 0) { return wg_drop(); }
-  if (wgc(WGC_EST) != (1 as u32)) || (mmio_read_u32(p + 4) != wgc(WGC_LIDX)) { return wg_drop(); }
+  if (t != (4 as u32)) || (ulen < 32) || (((ulen - 16) % 16) != 0) { return wg_drop_global(); }
+  let pd: i64 = wg_peer_by_lidx(mmio_read_u32(p + 4));
+  if pd < 0 { return wg_drop_global(); }
+  let _ = wg_sel(pd);
+  if wgc(WGC_EST) != (1 as u32) { return wg_drop(); }
   let ctr_lo: u32 = mmio_read_u32(p + 8);
   let ctr_hi: u32 = mmio_read_u32(p + 12);
   let clen: i64 = ulen - 32;
-  if wg_open(wg_k(160), ctr_lo, ctr_hi, p + 16, clen, wgw(WGW_EMPTY), 0) != 0 { return wg_drop(); }
+  if wg_open(wg_pk(WGK_RECV), ctr_lo, ctr_hi, p + 16, clen, wgw(WGW_EMPTY), 0) != 0 { return wg_drop(); }
   if !wg_replay_ok(((ctr_hi as i64) << 32) | (ctr_lo as i64)) { return wg_drop(); }
   let _ = wg_roam(f);
+  if wgc(WGC_CONF) == (0 as u32) { let _ = wgc_set(WGC_CONF, 1 as u32); }   // the initiator confirmed our answer
   let _ = wgc_set(WGC_RX_T, wg_now_s());
   let _ = wgc_set(WGC_NRX, wrapping_add(wgc(WGC_NRX), 1 as u32));
   if clen == 0 { return 0 - 1; }   // keepalive
-  // the inner packet: IPv4, from the peer's range, to our tunnel address
+  // the inner packet: IPv4, from the peer's ranges, to our tunnel address
   if (clen < 20) || ((mmio_read_u8(p + 16) as u32) != (0x45 as u32)) { return wg_drop(); }
   let total: i64 = ((mmio_read_u8(p + 18) as i64) << 8) | (mmio_read_u8(p + 19) as i64);
   if (total < 20) || (total > clen) { return wg_drop(); }
   let src: u32 = ((mmio_read_u8(p + 28) as u32) << (24 as u32)) | ((mmio_read_u8(p + 29) as u32) << (16 as u32)) | ((mmio_read_u8(p + 30) as u32) << (8 as u32)) | (mmio_read_u8(p + 31) as u32);
   let dst: u32 = ((mmio_read_u8(p + 32) as u32) << (24 as u32)) | ((mmio_read_u8(p + 33) as u32) << (16 as u32)) | ((mmio_read_u8(p + 34) as u32) << (8 as u32)) | (mmio_read_u8(p + 35) as u32);
-  let am: u32 = wg_mask(wgc(WGC_APFX));
-  if ((src & am) != (wgc(WGC_ANET) & am)) || (dst != wgc(WGC_TIP)) { return wg_drop(); }   // cryptokey routing
+  if (wg_match_len(src) < 0) || (dst != wgg(WGG_TIP)) { return wg_drop(); }   // cryptokey routing
   // move it down to f[14..] (forward copy: destination below source)
   let k: i64 = 0;
   while k < total { let _ = buf_write_byte(f, (14 + k) as u32, mmio_read_u8(p + 16 + k) as u32); k = k + 1; }
@@ -636,10 +987,12 @@ fn wg_input(f: mut ref i64, n: i64) -> i64 {
 // ---- Part 3: configuration and the `wg` command ------------------------------------
 //
 // Kept in the critical config store: "wg_key" (our private key, ENCRYPTED --
-// refused without a device key, like every secret), "wg_peer" ("<public key
-// base64> <endpoint> <allowed net>/<prefix> [keepalive s]"), "wg_addr"
-// ("<tunnel ip>/<prefix>"), "wg_up", "wg_psk" (2026-12-25: the optional
-// preshared key, ENCRYPTED; all zero = none, as WireGuard without one).
+// refused without a device key, like every secret), "wg_peer0".."wg_peer3"
+// ("<public key base64> <endpoint | -> <net>/<prefix>[,<net>/<prefix>...]
+// [keepalive s]"), "wg_psk0".."wg_psk3" (the optional preshared keys,
+// ENCRYPTED; all zero = none), "wg_addr" ("<tunnel ip>/<prefix>"),
+// "wg_listen" (our UDP port, 2 bytes), "wg_up". The single-peer keys of
+// before ("wg_peer", "wg_psk") are read as peer 0.
 
 static WG_LINE: [u8; 208];
 
@@ -658,7 +1011,18 @@ fn wg_put_b64(a: i64, n: i64) -> i64 {
   }
   return 0;
 }
-// "a.b.c.d/p" in b[s, e) -> ip (0 bad), prefix into *pfx_out (WG_HB+152)
+// "a.b.c.d/p" in b[s, e) -> ip (0 bad), prefix into WG_HB+152
+// -1 = malformed (0.0.0.0/0 is valid: "everything")
+fn wg_parse_cidr_i(b: mut ref i64, s: i64, e: i64) -> i64 {
+  let sl: i64 = s;
+  while (sl < e) && (buf_read_byte(b, sl as u32) != (47 as u32)) { sl = sl + 1; }
+  let ip: i64 = ip_parse_dotted_quad(b, s, sl);
+  if ip < 0 { return 0 - 1; }
+  let pfx: i64 = if sl < e { shell_parse_decimal(b, sl + 1, e) } else { 32 };
+  if (pfx < 0) || (pfx > 32) { return 0 - 1; }
+  let _ = mmio_write_u32(WG_HB + 152, pfx as u32);
+  return ip;
+}
 fn wg_parse_cidr(b: mut ref i64, s: i64, e: i64) -> u32 {
   let sl: i64 = s;
   while (sl < e) && (buf_read_byte(b, sl as u32) != (47 as u32)) { sl = sl + 1; }
@@ -669,43 +1033,78 @@ fn wg_parse_cidr(b: mut ref i64, s: i64, e: i64) -> u32 {
   let _ = mmio_write_u32(WG_HB + 152, pfx as u32);
   return ip as u32;
 }
-// apply a "wg_peer" line (in WG_LINE, n bytes); true if valid
+fn wg_peer_cfg(i: i64) -> Str { return if i == 0 { "wg_peer0" } else { if i == 1 { "wg_peer1" } else { if i == 2 { "wg_peer2" } else { "wg_peer3" } } }; }
+fn wg_psk_cfg(i: i64) -> Str { return if i == 0 { "wg_psk0" } else { if i == 1 { "wg_psk1" } else { if i == 2 { "wg_psk2" } else { "wg_psk3" } } }; }
+// remove a key from the critical config store
+fn wg_cfg_delete(key: Str) -> i64 {
+  let kb: mut ref i64 = addr_ref(WG_HB + 64);
+  let n: i64 = str_len_bytes(key);
+  let k: i64 = 0;
+  while k < n { let _ = buf_write_byte(kb, k as u32, str_byte_at(key, k) as u32); k = k + 1; }
+  return critical_config_delete_raw(kb, n);
+}
+// apply a peer line (in WG_LINE, n bytes) to the current peer; true if valid.
+// "<public key> <endpoint | -> <net>/<p>[,<net>/<p>...] [keepalive s]"
 fn wg_apply_peer(n: i64) -> bool {
   let b: mut ref i64 = addr_ref(WG_LINE);
   let f0: i64 = 0;
   let f0e: i64 = shell_find_space(b, f0, n);
-  if ssh_b64_decode(b, f0, f0e - f0, addr_ref(wg_k(64)), 32) != 32 { return false; }
+  if ssh_b64_decode(b, f0, f0e - f0, addr_ref(wg_pk(WGK_PUB)), 32) != 32 { return false; }
   let f1: i64 = f0e + 1;
   if f1 >= n { return false; }
   let f1e: i64 = shell_find_space(b, f1, n);
-  let hp: HostPort = net_host_port_parse(b, f1, f1e);
-  if (hp.ip <= 0) || (hp.port <= 0) || (hp.port > 65535) { return false; }
+  let eip: u32 = 0 as u32;
+  let eport: u32 = 0 as u32;
+  if !((f1e == (f1 + 1)) && (buf_read_byte(b, f1 as u32) == (45 as u32))) {   // "-": no endpoint (it dials in)
+    let hp: HostPort = net_host_port_parse(b, f1, f1e);
+    if (hp.ip <= 0) || (hp.port <= 0) || (hp.port > 65535) { return false; }
+    eip = hp.ip as u32;
+    eport = hp.port as u32;
+  }
   let f2: i64 = f1e + 1;
   if f2 >= n { return false; }
   let f2e: i64 = shell_find_space(b, f2, n);
-  let anet: u32 = wg_parse_cidr(b, f2, f2e);
-  if anet == (0 as u32) { return false; }
+  // allowed ranges, comma separated (up to 4)
+  let na: i64 = 0;
+  let s: i64 = f2;
+  while (s < f2e) && (na < 4) {
+    let ce: i64 = s;
+    while (ce < f2e) && (buf_read_byte(b, ce as u32) != (44 as u32)) { ce = ce + 1; }
+    let neti: i64 = wg_parse_cidr_i(b, s, ce);
+    if neti < 0 { return false; }
+    let _ = wgc_set(WGC_ALLOW + na * 8, neti as u32);
+    let _ = wgc_set(WGC_ALLOW + na * 8 + 4, mmio_read_u32(WG_HB + 152));
+    na = na + 1;
+    s = ce + 1;
+  }
+  if na == 0 { return false; }
+  let _ = wgc_set(WGC_NALLOW, na as u32);
   let ka: i64 = if (f2e + 1) < n { shell_parse_decimal(b, f2e + 1, shell_find_space(b, f2e + 1, n)) } else { 0 };
-  let _ = wgc_set(WGC_EIP, hp.ip as u32);
-  let _ = wgc_set(WGC_EPORT, hp.port as u32);
-  let _ = wgc_set(WGC_ANET, anet);
-  let _ = wgc_set(WGC_APFX, mmio_read_u32(WG_HB + 152));
+  let _ = wgc_set(WGC_EIP, eip);
+  let _ = wgc_set(WGC_EPORT, eport);
   let _ = wgc_set(WGC_KA, (if (ka > 0) && (ka < 3600) { ka } else { 0 }) as u32);
   let k: i64 = 0;
-  while (k < (f1e - f1)) && (k < 63) { let _ = mmio_write_u8(WG_C + WGC_ETXT + k, buf_read_byte(b, (f1 + k) as u32) as u8); k = k + 1; }
+  while (k < (f1e - f1)) && (k < 63) { let _ = mmio_write_u8(wgb() + WGC_ETXT + k, buf_read_byte(b, (f1 + k) as u32) as u8); k = k + 1; }
   let _ = wgc_set(WGC_ELEN, k as u32);
+  let _ = wgc_set(WGC_USED, 1 as u32);
   return true;
+}
+// clear the current peer's slot
+fn wg_peer_clear() -> i64 {
+  let k: i64 = 0;
+  while k < WG_PE { let _ = mmio_write_u8(wgb() + k, 0 as u8); k = k + 1; }
+  return 0;
 }
 
 // the configuration, once: task_e's DharaFS section (DharaFS mutex held, not
-// the USB one) or the shell
-// The private key is encrypted with the device key; if that is not there
-// yet (QEMU's stand-in is provisioned after boot) the key is tried again on
-// each call until it loads, and a tunnel that was up comes up then.
-// 2026-12-25: the optional preshared key ("wg_psk", ENCRYPTED like the
-// private key) into the handshake's PSK slot; all zero = none
-fn wg_load_psk(b: mut ref i64) -> i64 {
-  if critical_config_read("wg_psk", b) == 32 { let _ = wg_copy(wg_k(96), ref_addr(b), 32); }
+// the USB one) or the shell. The private key and the preshared keys are
+// encrypted with the device key; if that is not there yet (QEMU's stand-in
+// is provisioned after boot) they are tried again on each call until they
+// load, and a tunnel that was up comes up then.
+fn wg_load_psk(b: mut ref i64, i: i64) -> i64 {
+  let n: i64 = critical_config_read(wg_psk_cfg(i), b);
+  let n0: i64 = if (n != 32) && (i == 0) { critical_config_read("wg_psk", b) } else { n };   // before 2026-12-25: one peer
+  if n0 == 32 { let _ = wg_copy(wg_pk(WGK_PSK), ref_addr(b), 32); }
   let z: i64 = 0;
   while z < 32 { let _ = buf_write_byte(b, z as u32, 0 as u32); z = z + 1; }
   return 0;
@@ -713,86 +1112,146 @@ fn wg_load_psk(b: mut ref i64) -> i64 {
 fn wg_have_psk() -> bool {
   let k: i64 = 0;
   let any: u32 = 0 as u32;
-  while k < 32 { any = any | (mmio_read_u8(wg_k(96) + k) as u32); k = k + 1; }
+  while k < 32 { any = any | (mmio_read_u8(wg_pk(WGK_PSK) + k) as u32); k = k + 1; }
   return any != (0 as u32);
+}
+fn wg_load_secrets(b: mut ref i64) -> i64 {
+  if critical_config_read("wg_key", b) != 32 { return 0; }
+  let _ = wg_copy(wg_spriv(), ref_addr(b), 32);
+  let _ = wg_pubkey(wg_spub(), wg_spriv());
+  let z: i64 = 0;
+  while z < 32 { let _ = buf_write_byte(b, z as u32, 0 as u32); z = z + 1; }
+  let i: i64 = 0;
+  while i < WG_NPEERS {
+    if wg_used(i) { let _ = wg_sel(i); let _ = wg_load_psk(b, i); }
+    i = i + 1;
+  }
+  return 1;
 }
 fn wg_init() -> i64 {
   if dharafs_recovery_active_get() != (0 as u32) { return 0; }
   let b: mut ref i64 = addr_ref(WG_LINE);
-  if (wgc(WGC_CFG) == (1 as u32)) && !wg_have_key() && (wgc(WGC_WANT_UP) == (1 as u32)) {
-    if critical_config_read("wg_key", b) == 32 {
-      let _ = wg_copy(wg_k(0), ref_addr(b), 32);
-      let _ = wg_pubkey(wg_k(32), wg_k(0));
-      let z: i64 = 0;
-      while z < 32 { let _ = buf_write_byte(b, z as u32, 0 as u32); z = z + 1; }
-      let _ = wg_load_psk(b);        // encrypted with the same device key
-      if wg_ready() { let _ = wgc_set(WGC_UP, 1 as u32); let _ = fw_udp_open(wgc(WGC_LPORT)); }
-    }
+  if (wgg(WGG_CFG) == (1 as u32)) && !wg_have_key() && (wgg(WGG_WANT_UP) == (1 as u32)) {
+    let tk0: bool = usb_hc_hold();
+    if (wg_load_secrets(b) == 1) && wg_ready() { let _ = wgg_set(WGG_UP, 1 as u32); let _ = fw_udp_open(wg_lport()); }
+    let _ = usb_hc_release(tk0);
     return 0;
   }
-  if wgc(WGC_CFG) == (1 as u32) { return 0; }
-  let _ = wgc_set(WGC_CFG, 1 as u32);
-  let _ = wgc_set(WGC_LPORT, 51820 as u32);
-  if critical_config_read("wg_key", b) == 32 {
-    let _ = wg_copy(wg_k(0), ref_addr(b), 32);
-    let _ = wg_pubkey(wg_k(32), wg_k(0));
-    let _ = wg_load_psk(b);
+  if wgg(WGG_CFG) == (1 as u32) { return 0; }
+  let tk: bool = usb_hc_hold();
+  let _ = wgg_set(WGG_CFG, 1 as u32);
+  let _ = wgg_set(WGG_LPORT, 51820 as u32);
+  if critical_config_read("wg_listen", b) == 2 {
+    let lp: u32 = (buf_read_byte(b, 0 as u32) << (8 as u32)) | buf_read_byte(b, 1 as u32);
+    if lp != (0 as u32) { let _ = wgg_set(WGG_LPORT, lp); }
   }
-  let n: i64 = critical_config_read("wg_peer", b);
-  if (n > 0) && (n < 200) { let _ = wg_apply_peer(n); }
+  let i: i64 = 0;
+  while i < WG_NPEERS {
+    let _ = wg_sel(i);
+    let n: i64 = critical_config_read(wg_peer_cfg(i), b);
+    let n0: i64 = if ((n <= 0) || (n >= 200)) && (i == 0) { critical_config_read("wg_peer", b) } else { n };
+    if (n0 > 0) && (n0 < 200) { let _ = wg_apply_peer(n0); }
+    i = i + 1;
+  }
+  let _ = wg_load_secrets(b);
   let n2: i64 = critical_config_read("wg_addr", b);
   if (n2 > 0) && (n2 < 32) {
     let ip: u32 = wg_parse_cidr(b, 0, n2);
-    if ip != (0 as u32) { let _ = wgc_set(WGC_TIP, ip); let _ = wgc_set(WGC_TPFX, mmio_read_u32(WG_HB + 152)); }
+    if ip != (0 as u32) { let _ = wgg_set(WGG_TIP, ip); let _ = wgg_set(WGG_TPFX, mmio_read_u32(WG_HB + 152)); }
   }
   let n3: i64 = critical_config_read("wg_up", b);
   let want: bool = (n3 == 1) && (buf_read_byte(b, 0 as u32) == (1 as u32));
-  let _ = wgc_set(WGC_WANT_UP, if want { 1 as u32 } else { 0 as u32 });
-  if want && wg_ready() { let _ = wgc_set(WGC_UP, 1 as u32); let _ = fw_udp_open(wgc(WGC_LPORT)); }
-  let k: i64 = 0;
-  while k < 32 { let _ = buf_write_byte(b, k as u32, 0 as u32); k = k + 1; }   // the private key's copy
+  let _ = wgg_set(WGG_WANT_UP, if want { 1 as u32 } else { 0 as u32 });
+  if want && wg_ready() { let _ = wgg_set(WGG_UP, 1 as u32); let _ = fw_udp_open(wg_lport()); }
+  let _ = usb_hc_release(tk);
   return 0;
 }
 fn wg_have_key() -> bool {
   let k: i64 = 0;
   let any: u32 = 0 as u32;
-  while k < 32 { any = any | (mmio_read_u8(wg_k(0) + k) as u32); k = k + 1; }
+  while k < 32 { any = any | (mmio_read_u8(wg_spriv() + k) as u32); k = k + 1; }
   return any != (0 as u32);
 }
-fn wg_ready() -> bool { return wg_have_key() && (wgc(WGC_EIP) != (0 as u32)) && (wgc(WGC_TIP) != (0 as u32)); }
+fn wg_npeers() -> i64 {
+  let c: i64 = 0;
+  let i: i64 = 0;
+  while i < WG_NPEERS { if wg_used(i) { c = c + 1; } i = i + 1; }
+  return c;
+}
+fn wg_ready() -> bool { return wg_have_key() && (wg_npeers() > 0) && (wgg(WGG_TIP) != (0 as u32)); }
 
 fn wg_status() -> i64 {
   let _ = uart_puts("wg: ");
   let _ = uart_puts(if wg_up() { "up" } else { "down" });
-  if wg_have_key() { let _ = uart_puts(", public key "); let _ = wg_put_b64(wg_k(32), 32); } else { let _ = uart_puts(", no key (`wg genkey`)"); }
-  if wgc(WGC_TIP) != (0 as u32) { let _ = uart_puts("\n  address "); let _ = uart_put_ip(wgc(WGC_TIP)); let _ = uart_puts("/"); let _ = uart_put_i64(wgc(WGC_TPFX) as i64); }
-  if wgc(WGC_EIP) != (0 as u32) {
-    let _ = uart_puts("\n  peer "); let _ = wg_put_b64(wg_k(64), 32);
-    let _ = uart_puts("\n    endpoint ");
-    let k: i64 = 0;
-    while k < (wgc(WGC_ELEN) as i64) { let _ = uart_putc(mmio_read_u8(WG_C + WGC_ETXT + k) as i64); k = k + 1; }
-    let _ = uart_puts(", allowed "); let _ = uart_put_ip(wgc(WGC_ANET)); let _ = uart_puts("/"); let _ = uart_put_i64(wgc(WGC_APFX) as i64);
-    if wgc(WGC_KA) != (0 as u32) { let _ = uart_puts(", keepalive every "); let _ = uart_put_i64(wgc(WGC_KA) as i64); let _ = uart_puts(" s"); }
-    if wg_have_psk() { let _ = uart_puts(", preshared key"); }
-    if wgc(WGC_NROAM) != (0 as u32) {
-      let _ = uart_puts("\n    roamed "); let _ = uart_put_i64(wgc(WGC_NROAM) as i64);
-      let _ = uart_puts(" time(s), now at "); let _ = uart_put_ip(wgc(WGC_EIP)); let _ = uart_puts(":"); let _ = uart_put_i64(wgc(WGC_EPORT) as i64);
+  if wg_have_key() { let _ = uart_puts(", public key "); let _ = wg_put_b64(wg_spub(), 32); } else { let _ = uart_puts(", no key (`wg genkey`)"); }
+  let _ = uart_puts(", listening on UDP "); let _ = uart_put_i64(wg_lport() as i64);
+  if wgg(WGG_TIP) != (0 as u32) { let _ = uart_puts("\n  address "); let _ = uart_put_ip(wgg(WGG_TIP)); let _ = uart_puts("/"); let _ = uart_put_i64(wgg(WGG_TPFX) as i64); }
+  let i: i64 = 0;
+  while i < WG_NPEERS {
+    if wg_used(i) {
+      let _ = wg_sel(i);
+      let _ = uart_puts("\n  peer "); let _ = wg_put_b64(wg_pk(WGK_PUB), 32);
+      let _ = uart_puts("\n    endpoint ");
+      let noep: bool = (wgc(WGC_ELEN) == (0 as u32)) || ((wgc(WGC_ELEN) == (1 as u32)) && (mmio_read_u8(wgb() + WGC_ETXT) == (45 as u8)));
+      if noep {
+        if wgc(WGC_EIP) == (0 as u32) { let _ = uart_puts("none (it dials in)"); }
+        else { let _ = uart_puts("learned "); let _ = uart_put_ip(wgc(WGC_EIP)); let _ = uart_puts(":"); let _ = uart_put_i64(wgc(WGC_EPORT) as i64); }
+      } else {
+        let k: i64 = 0;
+        while k < (wgc(WGC_ELEN) as i64) { let _ = uart_putc(mmio_read_u8(wgb() + WGC_ETXT + k) as i64); k = k + 1; }
+      }
+      let _ = uart_puts(", allowed ");
+      let a: i64 = 0;
+      while a < (wgc(WGC_NALLOW) as i64) {
+        if a > 0 { let _ = uart_puts(","); }
+        let _ = uart_put_ip(wgc(WGC_ALLOW + a * 8)); let _ = uart_puts("/"); let _ = uart_put_i64(wgc(WGC_ALLOW + a * 8 + 4) as i64);
+        a = a + 1;
+      }
+      if wgc(WGC_KA) != (0 as u32) { let _ = uart_puts(", keepalive every "); let _ = uart_put_i64(wgc(WGC_KA) as i64); let _ = uart_puts(" s"); }
+      if wg_have_psk() { let _ = uart_puts(", preshared key"); }
+      if wgc(WGC_NROAM) != (0 as u32) {
+        let _ = uart_puts("\n    roamed "); let _ = uart_put_i64(wgc(WGC_NROAM) as i64);
+        let _ = uart_puts(" time(s), now at "); let _ = uart_put_ip(wgc(WGC_EIP)); let _ = uart_puts(":"); let _ = uart_put_i64(wgc(WGC_EPORT) as i64);
+      }
+      let _ = uart_puts("\n    ");
+      if wgc(WGC_EST) == (1 as u32) {
+        let _ = uart_puts("handshake "); let _ = uart_put_i64(wrapping_sub(wg_now_s(), wgc(WGC_EST_T)) as i64); let _ = uart_puts(" s ago");
+        if wgc(WGC_ROLE) == (2 as u32) { let _ = uart_puts(if wgc(WGC_CONF) == (1 as u32) { " (answered)" } else { " (answered, not yet confirmed)" }); }
+      } else { let _ = uart_puts("no session yet"); }
+      let _ = uart_puts(", handshakes "); let _ = uart_put_i64(wgc(WGC_NHS) as i64);
+      let _ = uart_puts(" (initiations "); let _ = uart_put_i64(wgc(WGC_NINIT) as i64);
+      let _ = uart_puts(", answered "); let _ = uart_put_i64(wgc(WGC_NRESP) as i64);
+      let _ = uart_puts("), sent "); let _ = uart_put_i64(wgc(WGC_NTX) as i64);
+      let _ = uart_puts(", received "); let _ = uart_put_i64(wgc(WGC_NRX) as i64);
+      let _ = uart_puts(", dropped "); let _ = uart_put_i64(wgc(WGC_NDROP) as i64);
     }
-    let _ = uart_puts("\n    ");
-    if wgc(WGC_EST) == (1 as u32) { let _ = uart_puts("handshake "); let _ = uart_put_i64(wrapping_sub(wg_now_s(), wgc(WGC_EST_T)) as i64); let _ = uart_puts(" s ago"); }
-    else { let _ = uart_puts("no session yet"); }
-    let _ = uart_puts(", handshakes "); let _ = uart_put_i64(wgc(WGC_NHS) as i64);
-    let _ = uart_puts(" (initiations "); let _ = uart_put_i64(wgc(WGC_NINIT) as i64);
-    let _ = uart_puts("), sent "); let _ = uart_put_i64(wgc(WGC_NTX) as i64);
-    let _ = uart_puts(", received "); let _ = uart_put_i64(wgc(WGC_NRX) as i64);
-    let _ = uart_puts(", dropped "); let _ = uart_put_i64(wgc(WGC_NDROP) as i64);
+    i = i + 1;
+  }
+  if wgg(WGG_NDROP) != (0 as u32) { let _ = uart_puts("\n  messages for no peer, dropped "); let _ = uart_put_i64(wgg(WGG_NDROP) as i64); }
+  if (wgg(WGG_NCK_TX) != (0 as u32)) || (wgg(WGG_NCK_RX) != (0 as u32)) {
+    let _ = uart_puts("\n  cookie replies: sent "); let _ = uart_put_i64(wgg(WGG_NCK_TX) as i64);
+    let _ = uart_puts(" (under load), received "); let _ = uart_put_i64(wgg(WGG_NCK_RX) as i64);
   }
   return uart_puts("\n");
 }
 
-// `wg [genkey | pubkey | address <ip>/<p> | peer <pubkey> <endpoint> <net>/<p> [keepalive] | up | down | selftest]`
+// the peer slot named by a base64 public key in line_buf[s, e) (-1 none)
+fn wg_slot_of(line_buf: mut ref i64, s: i64, e: i64) -> i64 {
+  let tmp: mut ref i64 = addr_ref(WG_HB + 64);
+  if ((e - s) != 44) || (ssh_b64_decode(line_buf, s, e - s, tmp, 32) != 32) { return 0 - 1; }
+  return wg_peer_by_pub(WG_HB + 64);
+}
+
+// `wg [genkey | pubkey | address <ip>/<p> | listen <port> | peer <pubkey> <endpoint|-> <nets> [keepalive] |
+//      peer remove <pubkey> | psk <base64> [<peer pubkey>] | psk off [<peer pubkey>] | up | down | selftest]`
 fn wg_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   let _ = wg_init();
+  let tk: bool = usb_hc_hold();
+  let r: i64 = wg_cmd_locked(line_buf, cmd_end, line_len);
+  let _ = usb_hc_release(tk);
+  return r;
+}
+fn wg_cmd_locked(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   if cmd_end + 1 >= line_len { return wg_status(); }
   let a: i64 = cmd_end + 1;
   let ae: i64 = shell_find_space(line_buf, a, line_len);
@@ -800,7 +1259,7 @@ fn wg_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   if shell_word_matches(line_buf, a, ae, "selftest") == 1 { return wg_selftest(); }
   if shell_word_matches(line_buf, a, ae, "pubkey") == 1 {
     if !wg_have_key() { return uart_puts("wg: no key (`wg genkey`)\n"); }
-    let _ = wg_put_b64(wg_k(32), 32);
+    let _ = wg_put_b64(wg_spub(), 32);
     return uart_puts("\n");
   }
   if shell_word_matches(line_buf, a, ae, "genkey") == 1 {
@@ -810,53 +1269,115 @@ fn wg_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
       while k < 32 { let _ = buf_write_byte(b, k as u32, 0 as u32); k = k + 1; }
       return uart_puts("wg genkey: could not store the key (a device key is needed for secrets: `devkey`)\n");
     }
-    let _ = wg_copy(wg_k(0), ref_addr(b), 32);
+    let _ = wg_copy(wg_spriv(), ref_addr(b), 32);
     let k2: i64 = 0;
     while k2 < 32 { let _ = buf_write_byte(b, k2 as u32, 0 as u32); k2 = k2 + 1; }
-    let _ = wg_pubkey(wg_k(32), wg_k(0));
-    let _ = wgc_set(WGC_EST, 0 as u32);
+    let _ = wg_pubkey(wg_spub(), wg_spriv());
+    let i: i64 = 0;
+    while i < WG_NPEERS { if wg_used(i) { let _ = wg_sel(i); let _ = wgc_set(WGC_EST, 0 as u32); } i = i + 1; }
     let _ = uart_puts("wg: new key; public key ");
-    let _ = wg_put_b64(wg_k(32), 32);
+    let _ = wg_put_b64(wg_spub(), 32);
     return uart_puts("\n");
   }
-  // 2026-12-25: `wg psk <base64>` (wg genpsk on a PC) / `wg psk off`
+  // `wg cookie [auto | on | off]`: when the board, as responder, answers an
+  // initiation only after a cookie round (on: always, for tests; auto:
+  // above WG_LOAD_PER_S initiations a second)
+  if shell_word_matches(line_buf, a, ae, "cookie") == 1 {
+    if (ae + 1) < line_len {
+      let ce: i64 = shell_find_space(line_buf, ae + 1, line_len);
+      if shell_word_matches(line_buf, ae + 1, ce, "on") == 1 { let _ = mmio_write_u32(WG_R + 36, 1 as u32); }
+      else if shell_word_matches(line_buf, ae + 1, ce, "off") == 1 { let _ = mmio_write_u32(WG_R + 36, 2 as u32); }
+      else if shell_word_matches(line_buf, ae + 1, ce, "auto") == 1 { let _ = mmio_write_u32(WG_R + 36, 0 as u32); }
+      else { return uart_puts("usage: wg cookie [auto | on | off]\n"); }
+    }
+    let m: u32 = mmio_read_u32(WG_R + 36);
+    let _ = uart_puts(if m == (1 as u32) { "wg cookie: on (every initiation needs a cookie round)" } else { if m == (2 as u32) { "wg cookie: off" } else { "wg cookie: auto (under load: more than 8 initiations a second)" } });
+    let _ = uart_puts("; sent "); let _ = uart_put_i64(wgg(WGG_NCK_TX) as i64);
+    let _ = uart_puts(", received "); let _ = uart_put_i64(wgg(WGG_NCK_RX) as i64);
+    return uart_puts("\n");
+  }
+  if shell_word_matches(line_buf, a, ae, "listen") == 1 {
+    let lp: i64 = if (ae + 1) < line_len { shell_parse_decimal(line_buf, ae + 1, shell_find_space(line_buf, ae + 1, line_len)) } else { 0 - 1 };
+    if (lp < 1) || (lp > 65535) { return uart_puts("usage: wg listen <UDP port>\n"); }
+    let _ = buf_write_byte(b, 0 as u32, ((lp >> 8) & 255) as u32);
+    let _ = buf_write_byte(b, 1 as u32, (lp & 255) as u32);
+    let _ = critical_config_write("wg_listen", b, 2, 0 as u32);
+    if wg_up() { let _ = fw_udp_close(wg_lport()); }
+    let _ = wgg_set(WGG_LPORT, lp as u32);
+    if wg_up() { let _ = fw_udp_open(wg_lport()); }
+    return wg_status();
+  }
+  // `wg psk <base64> [<peer public key>]` / `wg psk off [<peer public key>]`
+  // (`wg genpsk` on a PC; without a peer key: the first peer)
   if shell_word_matches(line_buf, a, ae, "psk") == 1 {
     let ps: i64 = ae + 1;
     let pe: i64 = shell_find_space(line_buf, ps, line_len);
     let off: bool = shell_word_matches(line_buf, ps, pe, "off") == 1;
+    let slot: i64 = 0 - 1;
+    if (pe + 1) < line_len { slot = wg_slot_of(line_buf, pe + 1, shell_find_space(line_buf, pe + 1, line_len)); }
+    else { let j: i64 = 0; while (j < WG_NPEERS) && (slot < 0) { if wg_used(j) { slot = j; } j = j + 1; } }
+    if slot < 0 { return uart_puts("wg psk: no such peer (`wg peer` first)\n"); }
     if (!off) && (((pe - ps) != 44) || (ssh_b64_decode(line_buf, ps, pe - ps, b, 32) != 32)) {
-      return uart_puts("usage: wg psk <preshared key, base64 (`wg genpsk`)> | wg psk off\n");
+      return uart_puts("usage: wg psk <preshared key, base64 (`wg genpsk`)> [<peer public key>] | wg psk off [<peer public key>]\n");
     }
     if off { let z0: i64 = 0; while z0 < 32 { let _ = buf_write_byte(b, z0 as u32, 0 as u32); z0 = z0 + 1; } }
-    if critical_config_write("wg_psk", b, 32, 1 as u32) != 0 {
+    if critical_config_write(wg_psk_cfg(slot), b, 32, 1 as u32) != 0 {
       let z1: i64 = 0; while z1 < 32 { let _ = buf_write_byte(b, z1 as u32, 0 as u32); z1 = z1 + 1; }
       return uart_puts("wg psk: could not store it (a device key is needed for secrets: `devkey`)\n");
     }
-    let _ = wg_copy(wg_k(96), ref_addr(b), 32);
+    let _ = wg_sel(slot);
+    let _ = wg_copy(wg_pk(WGK_PSK), ref_addr(b), 32);
     let z2: i64 = 0; while z2 < 32 { let _ = buf_write_byte(b, z2 as u32, 0 as u32); z2 = z2 + 1; }
     let _ = wgc_set(WGC_EST, 0 as u32);
     let _ = wgc_set(WGC_INIT_T, wrapping_sub(wg_now_ms(), WG_RETRY_MS));   // a new handshake with the new key
     let _ = uart_puts(if off { "wg: preshared key removed\n" } else { "wg: preshared key set\n" });
     return wg_status();
   }
-  if (shell_word_matches(line_buf, a, ae, "address") == 1) || (shell_word_matches(line_buf, a, ae, "peer") == 1) {
-    let is_peer: bool = shell_word_matches(line_buf, a, ae, "peer") == 1;
+  if shell_word_matches(line_buf, a, ae, "peer") == 1 {
     let s: i64 = ae + 1;
+    let se: i64 = shell_find_space(line_buf, s, line_len);
+    if (s < line_len) && (shell_word_matches(line_buf, s, se, "remove") == 1) {
+      let rs: i64 = se + 1;
+      let slot2: i64 = if rs < line_len { wg_slot_of(line_buf, rs, shell_find_space(line_buf, rs, line_len)) } else { 0 - 1 };
+      if slot2 < 0 { return uart_puts("wg peer remove: <public key of a configured peer>\n"); }
+      let _ = wg_sel(slot2);
+      let _ = wg_peer_clear();
+      let _ = wg_cfg_delete(wg_peer_cfg(slot2));
+      let _ = wg_cfg_delete(wg_psk_cfg(slot2));
+      if slot2 == 0 { let _ = wg_cfg_delete("wg_peer"); let _ = wg_cfg_delete("wg_psk"); }   // the old single-peer keys
+      let _ = uart_puts("wg: peer removed\n");
+      return wg_status();
+    }
     let n: i64 = line_len - s;
-    if (n <= 0) || (n >= 200) { return uart_puts("usage: wg address <ip>/<prefix> | wg peer <public key> <endpoint ip:port> <allowed net>/<prefix> [keepalive s]\n"); }
+    if (n <= 0) || (n >= 200) { return uart_puts("usage: wg peer <public key> <endpoint ip:port | -> <net>/<prefix>[,<net>/<prefix>...] [keepalive s] | wg peer remove <public key>\n"); }
+    // the slot: this key's, else a free one
+    let slot3: i64 = wg_slot_of(line_buf, s, se);
+    if slot3 < 0 { let j2: i64 = 0; while (j2 < WG_NPEERS) && (slot3 < 0) { if !wg_used(j2) { slot3 = j2; } j2 = j2 + 1; } }
+    if slot3 < 0 { return uart_puts("wg peer: 4 peers already (`wg peer remove` one first)\n"); }
     let k: i64 = 0;
     while k < n { let _ = buf_write_byte(b, k as u32, buf_read_byte(line_buf, (s + k) as u32)); k = k + 1; }
-    if is_peer {
-      if !wg_apply_peer(n) { return uart_puts("wg peer: <public key base64> <endpoint a.b.c.d:port | [v6]:port> <allowed net>/<prefix> [keepalive s]\n"); }
-      let _ = critical_config_write("wg_peer", b, n, 0 as u32);
-    } else {
-      let ip: u32 = wg_parse_cidr(b, 0, n);
-      if ip == (0 as u32) { return uart_puts("wg address: <ip>/<prefix>\n"); }
-      let _ = wgc_set(WGC_TIP, ip);
-      let _ = wgc_set(WGC_TPFX, mmio_read_u32(WG_HB + 152));
-      let _ = critical_config_write("wg_addr", b, n, 0 as u32);
+    let _ = wg_sel(slot3);
+    let was: bool = wg_used(slot3);
+    if !was { let _ = wg_peer_clear(); }
+    if !wg_apply_peer(n) {
+      if !was { let _ = wg_peer_clear(); }
+      return uart_puts("wg peer: <public key base64> <endpoint a.b.c.d:port | [v6]:port | -> <net>/<prefix>[,<net>/<prefix>...] [keepalive s]\n");
     }
+    let _ = critical_config_write(wg_peer_cfg(slot3), b, n, 0 as u32);
     let _ = wgc_set(WGC_EST, 0 as u32);
+    return wg_status();
+  }
+  if shell_word_matches(line_buf, a, ae, "address") == 1 {
+    let s2: i64 = ae + 1;
+    let n2: i64 = line_len - s2;
+    if (n2 <= 0) || (n2 >= 32) { return uart_puts("usage: wg address <ip>/<prefix>\n"); }
+    let k3: i64 = 0;
+    while k3 < n2 { let _ = buf_write_byte(b, k3 as u32, buf_read_byte(line_buf, (s2 + k3) as u32)); k3 = k3 + 1; }
+    let ip: u32 = wg_parse_cidr(b, 0, n2);
+    if ip == (0 as u32) { return uart_puts("wg address: <ip>/<prefix>\n"); }
+    let _ = wgg_set(WGG_TIP, ip);
+    let _ = wgg_set(WGG_TPFX, mmio_read_u32(WG_HB + 152));
+    let _ = critical_config_write("wg_addr", b, n2, 0 as u32);
     return wg_status();
   }
   if (shell_word_matches(line_buf, a, ae, "up") == 1) || (shell_word_matches(line_buf, a, ae, "down") == 1) {
@@ -864,14 +1385,21 @@ fn wg_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
     if up && !wg_ready() { return uart_puts("wg up: a key, an address and a peer first (`wg genkey`, `wg address`, `wg peer`)\n"); }
     let _ = buf_write_byte(b, 0 as u32, if up { 1 as u32 } else { 0 as u32 });
     let _ = critical_config_write("wg_up", b, 1, 0 as u32);
-    let _ = wgc_set(WGC_EST, 0 as u32);
-    let _ = wgc_set(WGC_INIT_T, wrapping_sub(wg_now_ms(), WG_RETRY_MS));   // handshake at once
-    let _ = wgc_set(WGC_UP, if up { 1 as u32 } else { 0 as u32 });
-    let _ = wgc_set(WGC_WANT_UP, if up { 1 as u32 } else { 0 as u32 });
-    // the endpoint's datagrams come to our port: open it while up (every
+    let i2: i64 = 0;
+    while i2 < WG_NPEERS {
+      if wg_used(i2) {
+        let _ = wg_sel(i2);
+        let _ = wgc_set(WGC_EST, 0 as u32);
+        let _ = wgc_set(WGC_INIT_T, wrapping_sub(wg_now_ms(), WG_RETRY_MS));   // handshake at once
+      }
+      i2 = i2 + 1;
+    }
+    let _ = wgg_set(WGG_UP, if up { 1 as u32 } else { 0 as u32 });
+    let _ = wgg_set(WGG_WANT_UP, if up { 1 as u32 } else { 0 as u32 });
+    // the peers' datagrams come to our port: open it while up (every
     // message is authenticated before anything acts on it)
-    if up { let _ = fw_udp_open(wgc(WGC_LPORT)); let _ = net_mc_wake(); } else { let _ = fw_udp_close(wgc(WGC_LPORT)); }
+    if up { let _ = fw_udp_open(wg_lport()); let _ = net_mc_wake(); } else { let _ = fw_udp_close(wg_lport()); }
     return wg_status();
   }
-  return uart_puts("usage: wg [genkey | pubkey | address <ip>/<prefix> | peer <public key> <endpoint> <net>/<prefix> [keepalive] | psk <base64> | psk off | up | down | selftest]\n");
+  return uart_puts("usage: wg [genkey | pubkey | address <ip>/<prefix> | listen <port> | peer <public key> <endpoint | -> <net>/<prefix>[,...] [keepalive] | peer remove <public key> | psk <base64> [<peer key>] | psk off [<peer key>] | cookie [auto|on|off] | up | down | selftest]\n");
 }

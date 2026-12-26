@@ -91,6 +91,25 @@ checks that seal produces byte-identical output to
 and 512. It also round-trips a 5000-byte message and checks that a
 tampered message is rejected.
 
+## XChaCha20-Poly1305 (v0.4.0)
+
+This implements draft-irtf-cfrg-xchacha-03. Its 24-byte nonce is long
+enough to pick at random, which is what WireGuard's cookie reply uses.
+The API matches the slice functions above: it works in place, at any
+length.
+
+| Function | What it does |
+|---|---|
+| `hchacha20(key: ref [u8; 32], nonce16: ref [u8; 16]) -> [u8; 32]` | derives a subkey (draft section 2.2) |
+| `xchacha20_poly1305_seal(key: ref [u8; 32], nonce: ref [u8; 24], aad: ref [u8], buf: mut ref [u8]) -> [u8; 16]` | encrypts `buf` in place and returns the tag |
+| `xchacha20_poly1305_open(key: ref [u8; 32], nonce: ref [u8; 24], aad: ref [u8], buf: mut ref [u8], tag: ref [u8; 16]) -> i64` | checks the tag in constant time, then decrypts in place; returns 1 on success. On 0, `buf` is left as ciphertext. |
+
+`test/host_xchacha_test.vani` checks the draft's HChaCha20 vector
+(section 2.2.1) and AEAD vector (Appendix A.3.1). The full ciphertext
+was cross-checked with libsodium, which reproduces the draft's tag.
+The test also checks that a changed ciphertext, AAD, nonce or tag is
+each rejected without touching `buf`.
+
 ## Verification
 
 Every KAT was independently re-verified against the real

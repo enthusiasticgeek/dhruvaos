@@ -35,6 +35,7 @@
 - [WireGuard: reach the board from anywhere](intermediate/13_wireguard.md)
 - [CoAP: the board's sensors over REST-on-UDP](intermediate/14_coap.md)
 - [Pulling kernel updates over HTTPS (SUIT)](intermediate/15_update_pull.md)
+- [SNMP: monitoring the board from a network manager](intermediate/16_snmp.md)
 - [When something goes wrong: diagnosis](intermediate/07_diagnosis.md)
 
 # Advanced

@@ -22,13 +22,15 @@ not calendar time.
   the board answers at once), or `sudo ./test/capture_ra_eno1.sh`.
 - [ ] Phone on the board's access point: IPv6 address from the board's
   ULA prefix, SSH to `<prefix>:1::1`.
-- [ ] ARP from an SSH session (found 2026-12-25 on the real board, WiFi): a
-  command run over SSH cannot resolve a LAN host that is not cached yet
-  (`ping 192.168.1.73` -> "could not resolve"; `update pull` -> "no route
-  (ARP)"), the same command on the console resolves at once, and once the
-  console filled the cache SSH works. net_resolve_mac: one request, 400 ms.
-  To find: is the request sent, does the reply arrive / get cached, in the
-  sshd task's context (QEMU repro: ssh `ping` to a raw-segment host).
+- [x] "ARP from an SSH session" (2026-12-25/26): NOT a board bug. A capture
+  on the PC (`tcpdump -ni wlx5cf370243a37 arp and host 192.168.1.239`, by
+  the user) showed none of the board's broadcast ARP requests arriving at the
+  PC's USB WiFi adapter, while the board's requests reach the router, the
+  .214 box and .189 (all resolved) and the board answers the PC's own ARP
+  within ~3 ms. The PC's adapter misses group-addressed frames (likely WiFi
+  power save). The board learns the PC from the PC's ARP request (RFC 826
+  merge), which is how the WireGuard tunnel came up. PC-side fix offered to
+  the user (NetworkManager 802-11-wireless.powersave 2); not changed by us.
 - [ ] Wired NIC (CDC-ECM / LAN9512) has no background receive of its own:
   sshd reads it while running (it is on on the board); with sshd off, ARP,
   ping and mDNS answers wait for task_e's next pass (up to 10 s idle).
@@ -97,10 +99,7 @@ or listener, `fw`/`fw6` coverage, WCET budgets on receive paths.
    transition mode, some networks are WPA3-only. Medium-large.
 13. [x] **Kernel update pulled over HTTPS** DONE 2026-12-25 (services/update_pull.vani): `update pull https://...` (console, or over SSH with `reboot`) fetches a SUIT envelope (draft-ietf-suit-manifest-38, vendor/suit = new kosh package vani-suit) over the TLS 1.3 client; checks the manifest digest, the COSE_Sign1 EdDSA signature (vendor/cose = new kosh package vani-cose) with the `kernelsig` key, sequence number > the last installed ("suit_seq"), vendor id + board class id (HAL board_suit_class_byte); then fetches the DKU container it names, whose header must carry the manifest's image digest and size, through the push path's own receive/verify/commit (kunet_receive, pull mode). vani-cbor 0.2.0 got lenient parsing and cbor_tok_head for this. test/suit_manifest.py (operator tool, checked against cbor2 + pycose); test/qemu_update_pull_test.py (18 checks, IPv4 + IPv6, 12 refusals); qemu_kernel_update_ssh_test step 2b (the real kernel pulled over SSH `update pull ... reboot`, trial boot confirms). Host names in URLs (net dns) since the same day -- which found two network bugs: the DNS client slept up to 20 ms after every unrelated frame, so after a TLS session its answer could sit behind a backlog until the 3 s budget ran out (now it reads on at once and sleeps only when nothing arrived); and tlsd_close left the connection in FIN_WAIT and a background client's endpoint bound (now closed and released like stream_close). Endpoint drops are now counted in `netstat`. Open: resume of an interrupted image download (HTTP Range); periodic polling (`update auto`); a post-quantum manifest signature (the image already carries SLH-DSA).
    Was: signed image, the same trial boot and auto-revert as today's pushed updates; manifest as SUIT (RFC 9019/9124) with a COSE signature (RFC 9052), on the CBOR package. Medium.
-14. [deferred 2026-12-25: no SNMP poller to test against (user)] **SNMPv3, read-only, authPriv (SHA-2 + AES)** -- only once a poller
-   (LibreNMS, Zabbix, PRTG, ...) is named that will use it. MIB data mostly
-   from `dhdl`; BER on top of vendor/pki's DER reader. Not v1/v2c:
-   community strings travel in clear text. NEEDS THE USER: a named poller.
+14. [x] **SNMPv3 agent, read-only, authPriv** DONE 2026-12-26 (net/snmp.vani; the user overrode the deferral: agent only, tested in QEMU). USM (RFC 3414) with HMAC-SHA-256-192 (RFC 7860) and AES-128-CFB (RFC 3826), authPriv only; v1/v2c refused (community strings in clear). One user (`snmp user <name> <auth> <priv>`): keys localized to the engine ID (80 00 7E D9 05 + board serial, RFC 3411 format 5 with the documentation PEN 32473) and stored encrypted under the device key; passwords not kept. engineBoots kept across reboots, engineTime = uptime, 150 s window. Discovery and the RFC's Report PDUs (unknown engine/user, unsupported level, wrong digest, time window -- authenticated --, decryption). Get/GetNext/GetBulk over system, ifTable (one row: the active interface), snmp counters, snmpEngine, usmStats (32 instances); Set -> noAccess. BER/DER = new kosh package vani-ber (vendor/ber; X.690, 103 host checks against pyasn1 -- which encodes negative powers of two non-minimally, so INTEGER vectors come from Python's own two's complement). test/snmp_v3.py (a manager written from the RFCs, key localization cross-checked against pysnmp and RFC 3414 A.3.2) + test/qemu_snmp_test.py (40 checks, net-snmp snmpget/snmpwalk SHA-256 + AES, IPv6, reboot). Open: SNMP traps/informs (needs a manager address), more than one user, VACM views, per-interface counters (the ifTable row uses the global frame counters).
 
 ### Considered and NOT implemented (2026-12-23) -- reasons, for future audits
 
