@@ -58,11 +58,12 @@ not calendar time.
   power save). The board learns the PC from the PC's ARP request (RFC 826
   merge), which is how the WireGuard tunnel came up. PC-side fix offered to
   the user (NetworkManager 802-11-wireless.powersave 2); not changed by us.
-- [ ] Wired NIC (CDC-ECM / LAN9512) has no background receive of its own:
+- [x] Wired NIC (CDC-ECM / LAN9512) has no background receive of its own:
   sshd reads it while running (it is on on the board); with sshd off, ARP,
   ping and mDNS answers wait for task_e's next pass (up to 10 s idle).
   WiFi has task_wrx (woken by the USB interrupt); give the wired NIC the
-  same event-driven reader. Found 2026-12-24 by qemu_mdns_test.
+  same event-driven reader. Found 2026-12-24 by qemu_mdns_test. DONE
+  2026-12-25 (cf1f415): receive ring on DWC2 channel 4, task_erx_drain.
 
 ## Networking roadmap, decided 2026-12-23 (work in this order)
 
@@ -441,8 +442,12 @@ network, SSH / TLS / MQTT / NTP.
       host can reach: 300 sshd cases (random bytes, version-line abuse,
       hostile packet/padding lengths, mutated KEXINIT; every case confirmed
       to reach the parser) and 100 tlsd ClientHellos (mutated lengths,
-      truncation, flips); no fault, both servers still work. Open: DHCP/DNS
-      replies (needs a raw L2 peer instead of QEMU's user network) and USB
+      truncation, flips); no fault, both servers still work. DHCP/DNS
+      replies DONE 2026-12-26 (test/qemu_dhcpdns_fuzz_test.py, a raw L2
+      peer: ~450 hostile OFFERs, ~130 ACKs, ~230 DNS replies over IPv4 and
+      IPv6, each confirmed to reach its parser through new `netstat`
+      counters). It found that a DHCPNAK or an unanswered lease expiry left
+      the client in INIT for good; it now restarts (10 s / 1 s). Open: USB
       descriptors (a malicious gadget model).
 - [x] USB mass-storage / CDC-ECM probes allocated buffers on every hotplug
       (never freed): persistent scratch slots 40/50/67/68/83/94/95

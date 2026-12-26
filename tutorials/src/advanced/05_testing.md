@@ -131,4 +131,30 @@ The suite fails any test whose log shows a fault (`alignment fault`, `FATAL`,
   framing and the application data after the signature check -- each case
   must be refused at its own stage, and a correct handshake must still work.
 - `qemu_mqtt_qos_test`: a scripted broker for QoS 1/2 edge cases.
+- `qemu_dhcpdns_fuzz_test`: a hostile DHCP and DNS server. The guest's
+  network card is on a raw socket and nothing else, so the script is the
+  only other host. It answers every DISCOVER with offers whose options are
+  broken in seeded random ways, every REQUEST with broken ACKs, and every
+  DNS question (over IPv4 and IPv6) with broken replies: compression
+  loops, lengths past the end, reserved label lengths, absurd counts. Each
+  case is built to get past the checksum and ID checks, and `netstat`
+  counts what reached the parsers, so the test knows the parser saw it:
+
+  ```text
+  [PASS] 458 hostile OFFERs over 9 DISCOVERs: none taken
+  [PASS] every one reached the option parser (parsed 458 of 458; 82 built not to: bad checksum, short, UDP length past the frame)
+  [PASS] 12 REQUESTs answered with 10 rejects + 1 hostile ACK each (132 ACKs)
+  [PASS] a last valid ACK: the guest is BOUND to the right address
+  [PASS] queries arrived over IPv4 (39) and IPv6 (36); AAAA follow-ups 28
+  [PASS] no invalid answer record was used (answers taken from in-bounds records only, by kind: {1: 1, 4: 7, 0: 1, 9: 4})
+  [PASS] 233 hostile DNS replies, 239 reached a record parser
+  [PASS] no fault, no abort
+  ```
+
+  Its first run found a real bug. After a DHCPNAK, or a lease that expired
+  without an answer, nothing restarted the DHCP client, so one NAK (a
+  router refusing a renewal after its own reboot, or any host on the
+  network faking one) left the board without an address. It now starts
+  over: after 10 s for a NAK (RFC 2131 asks for at least that) and after
+  1 s for an expired lease. `FUZZ_SEED=<n>` runs another seed.
 

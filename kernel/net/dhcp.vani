@@ -264,6 +264,7 @@ fn dhcp_client_start(my_mac: mut ref i64, xid: u32) -> i64 {
   // for an address this client no longer holds.
   let _ = dhcp_state_set_lease_time(0 as u32);
   let _ = dhcp_state_set_lease_start_tick(0 as u32);
+  let _ = acd_set(ACD_RESTART, 0 as u32);   // 2026-12-26: a pending restart (NAK, expiry, decline) is this one
   // 2026-12-18: a fresh DISCOVER abandons the old lease -- the address goes
   // too. Real HW: after a WiFi re-join the stale address made sshd (which
   // waits for "link up + an address") take the network at once and pause
@@ -393,6 +394,12 @@ fn dhcp_client_poll(my_mac: mut ref i64) -> i64 {
 // 2026-12-04: one already-received frame (from dhcp_client_poll, or from a
 // foreground service's receive loop that owns the network -- tlsd/sshd --
 // so lease renewals still complete while e.g. an SSH session runs)
+// 2026-12-26: +0 server replies that reached the option parser (right
+// cookie, op and xid, UDP checksum good), +4 acted on (offer, ACK, NAK)
+static DHCP_PSTAT: [u8; 8];
+fn dhcp_pstat_bump(o: i64) -> i64 { return mmio_write_u32(DHCP_PSTAT + o, wrapping_add(mmio_read_u32(DHCP_PSTAT + o), 1 as u32)); }
+fn dhcp_pstat(o: i64) -> u32 { return mmio_read_u32(DHCP_PSTAT + o); }
+
 fn dhcp_client_handle_frame(my_mac: mut ref i64, frame: mut ref i64, frame_len: i64) -> i64 {
   if buf_read_u16_be(frame, 12) != (0x0800 as u32) {
     return 0;
@@ -430,6 +437,7 @@ fn dhcp_client_handle_frame(my_mac: mut ref i64, frame: mut ref i64, frame_len: 
   if dhcp_get_xid(frame, dhcp_offset) != dhcp_state_get_xid() {
     return 0;
   }
+  let _ = dhcp_pstat_bump(0);   // reaches the option parser (`netstat`; qemu_dhcpdns_fuzz_test)
   let msg_type: i64 = dhcp_find_option_byte(frame, dhcp_offset, dhcp_len, 53 as u32);
   let client_state: u32 = dhcp_state_get_client_state();
 
@@ -439,6 +447,7 @@ fn dhcp_client_handle_frame(my_mac: mut ref i64, frame: mut ref i64, frame_len: 
     if (offered_ip == (0 as u32)) || (server_ip == (0 as u32)) {
       return 0; // malformed offer, missing what's needed to request it
     }
+    let _ = dhcp_pstat_bump(4);
     let _ = dhcp_state_set_offered_ip(offered_ip);
     let _ = dhcp_state_set_server_ip(server_ip);
     let _ = dhcp_state_set_client_state(dhcp_state_requesting());
@@ -470,6 +479,7 @@ fn dhcp_client_handle_frame(my_mac: mut ref i64, frame: mut ref i64, frame_len: 
     if leased_ip == (0 as u32) {
       return 0;
     }
+    let _ = dhcp_pstat_bump(4);
     // 2026-12-25: a NEW address (from REQUESTING) is probed first (RFC
     // 5227 2.1, RFC 2131 4.4.1 "the client SHOULD probe the newly received
     // address"): CHECKING, the address not yet ours (no ARP answers, no
@@ -554,11 +564,19 @@ fn dhcp_client_handle_frame(my_mac: mut ref i64, frame: mut ref i64, frame_len: 
   // already covered.
   let nak_expected: i64 = if (client_state == dhcp_state_requesting()) || (client_state == dhcp_state_renewing()) || (client_state == dhcp_state_rebinding()) { 1 } else { 0 };
   if (nak_expected == 1) && (msg_type == (dhcp_msgtype_nak() as i64)) {
+    let _ = dhcp_pstat_bump(4);
     let _ = dhcp_state_set_client_state(dhcp_state_init());
     let _ = dhcp_state_set_offered_ip(0 as u32);
     let _ = dhcp_state_set_server_ip(0 as u32);
     let _ = dhcp_state_set_leased_ip(0 as u32);
     let _ = dhcp_state_set_lease_time(0 as u32);
+    // 2026-12-26: and start over. Nothing restarted the client from INIT:
+    // one NAK (a router NAKing a renewal after its own reboot, or any host
+    // on the network spoofing one -- the xid is in the broadcast REQUEST)
+    // left the board without an address until its link went down. Found by
+    // qemu_dhcpdns_fuzz_test. RFC 2131 3.1: wait at least 10 s after a NAK.
+    let _ = uart_puts("DHCP: the server refused the address (DHCPNAK) -- starting over in 10 s\n");
+    let _ = dhcp_restart_after(ACD_DECLINE_WAIT_MS);
     return 1;
   }
 
@@ -714,6 +732,8 @@ fn dhcp_client_check_lease(my_mac: mut ref i64) -> i64 {
     let _ = dhcp_state_set_server_ip(0 as u32);
     let _ = dhcp_state_set_leased_ip(0 as u32);
     let _ = dhcp_state_set_lease_time(0 as u32);
+    let _ = uart_puts("DHCP: the lease expired without an answer -- asking for an address again\n");
+    let _ = dhcp_restart_after(1000 as u32);   // 2026-12-26: was never restarted (see the NAK case)
     return 1;
   }
 
@@ -1689,6 +1709,12 @@ fn acd_put_mac(at: i64) -> i64 {
 // Time-driven part: probes, the decision, announcements, the restart after
 // a decline. Called from the DHCP client's periodic checks. 1 = the state
 // changed.
+// a fresh DISCOVER `ms` from now (dhcp_acd_service starts it from INIT)
+fn dhcp_restart_after(ms: u32) -> i64 {
+  let r: u32 = wrapping_add(acd_now(), ms);
+  return acd_set(ACD_RESTART, if r == (0 as u32) { 1 as u32 } else { r });
+}
+
 fn dhcp_acd_service(my_mac: mut ref i64) -> i64 {
   let st: u32 = dhcp_state_get_client_state();
   if (acd_get(ACD_RESTART) != (0 as u32)) && (st == dhcp_state_init()) && acd_due(acd_get(ACD_RESTART)) {

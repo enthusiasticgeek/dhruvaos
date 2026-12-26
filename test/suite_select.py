@@ -14,7 +14,7 @@ import subprocess
 
 FULL = "FULL"
 
-NET = ["qemu_mdns_test", "qemu_acd_test", "qemu_syslog_test", "qemu_wg_test", "qemu_wg_multi_test", "qemu_coap_test", "qemu_snmp_test", "qemu_ethrx_test", "qemu_tcp_cc_test", "qemu_sshd_test", "qemu_tcpsink_test", "qemu_net_icmp_test", "qemu_netfuzz_test", "qemu_ipv6_test",
+NET = ["qemu_mdns_test", "qemu_acd_test", "qemu_syslog_test", "qemu_wg_test", "qemu_wg_multi_test", "qemu_coap_test", "qemu_snmp_test", "qemu_ethrx_test", "qemu_tcp_cc_test", "qemu_sshd_test", "qemu_tcpsink_test", "qemu_net_icmp_test", "qemu_netfuzz_test", "qemu_dhcpdns_fuzz_test", "qemu_ipv6_test",
        "qemu_router_test", "qemu_protodemo_test", "qemu_kernel_upload_net_test", "qemu_time_test"]
 TLS = ["qemu_mqtt_test", "qemu_mqtt_ha_test", "qemu_mqtt_qos_test", "qemu_clientfuzz_test", "qemu_tlsc_deep_fuzz_test"]
 SSH = ["qemu_sshd_test", "qemu_console_login_test", "qemu_kernel_update_ssh_test", "qemu_heap_soak_test"]

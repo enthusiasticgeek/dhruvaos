@@ -96,6 +96,7 @@ TESTS = [
     ("qemu_ethrx_test", [], 1.5),          # 2026-12-25: wired NIC interrupt-driven receive ring (DWC2 channel 4): ARP at once with sshd off
     ("qemu_syslog_test", [], 2.0),         # 2026-12-25: remote syslog: RFC 5424 over UDP to listeners on the PC, IPv4 + IPv6, kept across reboot
     ("qemu_acd_test", [], 1.5),            # 2026-12-25: RFC 5227 address conflict detection: probe, decline, announce, defend (raw segment beside slirp)
+    ("qemu_dhcpdns_fuzz_test", [], 9.0),   # 2026-12-26: hostile DHCP OFFER/ACK and DNS (IPv4+IPv6) replies from a raw peer; DHCP restarts after a NAK
     ("qemu_tcp_cc_test", [], 3.0),         # 2026-12-24: TCP congestion control (NewReno, RFC 6298 timer): selftest vectors, scp under tx/rx loss
     ("qemu_mdns_test", [], 1.5),    # 2026-12-24: mDNS/DNS-SD + IGMP/MLD on a raw segment (dgram netdev hubbed with slirp)
 
