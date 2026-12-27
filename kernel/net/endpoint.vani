@@ -233,11 +233,27 @@ fn netep_enqueue(ep: u32, f: mut ref i64, n: i64) -> i64 {
 // The wait is capped at 100 ms with the interrupt, and 20 ms without it
 // (QEMU's USB Ethernet: nothing to wake us, so the old poll). Callers time
 // out by a deadline (timer_now_us), never by counting wakeups.
+// 2026-12-26: a receive path that wakes the foreground task when a frame
+// arrives (the USB receive interrupt's rings, or the access point's ring,
+// filled by the access point's own task), and what is waiting in them
+fn netif_rx_wakeable() -> bool { return usb_rxq_any_on() || wifi_ap_active(); }
+// 2026-12-26: only the ring of the interface the network stack reads now.
+// usb_rxq_pending counts the WiFi AND the wired ring; with WiFi up nothing
+// drains the wired ring (task_erx_drain stands aside), so frames left there
+// (the board: 55, plus 83 dropped for a full ring) kept this above 0 and
+// sshd's accept loop never slept -- ~70% of the CPU, idle.
+fn netif_rx_pending() -> u32 {
+  if wifi_ap_active() { return wifi_ap_rx_pending(); }
+  let wired: u32 = usb_erxq_pending();
+  if wifi_link_is_up() == 1 { return wrapping_sub(usb_rxq_pending(), wired); }
+  return wired;
+}
+
 fn netep_wait_ms(ms: i64) -> i64 {
   let me: u32 = current_task_get();
   if (me as i64) >= TASK_SLOTS { let _ = task_sleep_ms(if ms < 20 { ms } else { 20 }); return 0; }
   if netep_queued_for(me) { return 0; }
-  let irq: bool = usb_rxq_any_on();          // 2026-12-25: the WiFi or the wired ring
+  let irq: bool = netif_rx_wakeable();       // 2026-12-25: the WiFi or the wired ring; 12-26: or the access point's
   let claimed: bool = false;
   if irq {
     let crit: u32 = dhruva_crit_enter();

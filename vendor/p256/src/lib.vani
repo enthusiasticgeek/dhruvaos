@@ -616,3 +616,99 @@ fn p256_scalar_add(a: ref [u8; 32], b: ref [u8; 32]) -> [u8; 32] {
   let r: [u32; 8] = p256_select(p256_mask(use_d), ref d, ref s);
   return p256_to_bytes(ref r);
 }
+
+// ---- 0.3.0 (2026-12-26): a fast quadratic-residue test for PAKEs ----------
+// SAE's hunting and pecking (IEEE 802.11-2020 12.4.4.2.2) tests 40 candidate
+// x values per exchange. Euler's criterion (p256_is_square) costs a full
+// exponentiation each, ~1 s on a 700 MHz ARM11. The standard instead
+// blinds the value and computes its Legendre symbol: the value is multiplied
+// by a random square and, by a random coin, by a known square or non-square,
+// so the symbol of the product says nothing about the value itself and may
+// be computed in variable time.
+
+// The Legendre symbol (v / p): 1 (a non-zero square), -1 (a non-square),
+// 0 (v = 0 mod p). Any 256-bit v (reduced once: 2p > 2^256). VARIABLE TIME
+// (binary Jacobi algorithm, no division): only for blinded or public
+// values.
+#[bounded_stack(bytes = 533)]
+fn p256_legendre_vartime(v: ref [u8; 32]) -> i64 {
+  // in place on two limb arrays (no array copies per step: 2026-12-26, the
+  // first version returned a new array per shift and cost ~7.7 ms on the Pi 1)
+  let a: [u32; 8] = p256_from_bytes(v);
+  let n: [u32; 8] = p256_p();
+  if p256_lt(ref a, ref n) == (0 as u32) {
+    let br: u64 = 0;
+    let q: i64 = 0;
+    while q < 8 { let d: u64 = wrapping_sub(wrapping_sub(a[q] as u64, n[q] as u64), br); a[q] = (d & (0xFFFFFFFF as u64)) as u32; br = (d >> (63 as u64)) & (1 as u64); q = q + 1; }
+  }
+  let t: i64 = 1;
+  let guard: i64 = 0;
+  while guard < 1024 {
+    // a == 0: done
+    let nz: u32 = 0;
+    let z: i64 = 0;
+    while z < 8 { nz = nz | a[z]; z = z + 1; }
+    if nz == (0 as u32) { guard = 1024; }
+    else {
+      // strip the factors of 2 at once: whole zero words, then the bits
+      while a[0] == (0 as u32) {
+        let w: i64 = 0;
+        while w < 7 { a[w] = a[w + 1]; w = w + 1; }
+        a[7] = 0 as u32;                     // 32 halvings: an even count, t unchanged
+      }
+      let s: u32 = 0;
+      while ((a[0] >> s) & (1 as u32)) == (0 as u32) { s = s + (1 as u32); }
+      if s > (0 as u32) {
+        let w: i64 = 0;
+        while w < 7 { a[w] = (a[w] >> s) | (a[w + 1] << ((32 as u32) - s)); w = w + 1; }
+        a[7] = a[7] >> s;
+        let r8: u32 = n[0] & (7 as u32);
+        if ((s & (1 as u32)) == (1 as u32)) && ((r8 == (3 as u32)) || (r8 == (5 as u32))) { t = 0 - t; }
+      }
+      // a < n: swap (quadratic reciprocity)
+      let lt: bool = false;
+      let decided: bool = false;
+      let c: i64 = 7;
+      while (c >= 0) && !decided {
+        if a[c] != n[c] { lt = a[c] < n[c]; decided = true; }
+        c = c - 1;
+      }
+      if lt {
+        let w: i64 = 0;
+        while w < 8 { let tmp: u32 = a[w]; a[w] = n[w]; n[w] = tmp; w = w + 1; }
+        if ((a[0] & (3 as u32)) == (3 as u32)) && ((n[0] & (3 as u32)) == (3 as u32)) { t = 0 - t; }
+      }
+      // a -= n (both odd, a >= n)
+      let br: u64 = 0;
+      let q: i64 = 0;
+      while q < 8 { let d: u64 = wrapping_sub(wrapping_sub(a[q] as u64, n[q] as u64), br); a[q] = (d & (0xFFFFFFFF as u64)) as u32; br = (d >> (63 as u64)) & (1 as u64); q = q + 1; }
+      guard = guard + 1;
+    }
+  }
+  let isone: bool = (n[0] == (1 as u32)) && ((n[1] | n[2] | n[3] | n[4] | n[5] | n[6] | n[7]) == (0 as u32));
+  return if isone { t } else { 0 };
+}
+
+
+
+// x^3 - 3x + b mod p for x < p (big-endian bytes in and out); constant time
+#[bounded_stack(bytes = 1072)]
+fn p256_rhs_bytes(x: ref [u8; 32]) -> [u8; 32] {
+  let xl: [u32; 8] = p256_from_bytes(x);
+  let xm: [u32; 8] = p256_to_mont(ref xl);
+  let r: [u32; 8] = p256_rhs(ref xm);
+  let rl: [u32; 8] = p256_from_mont(ref r);
+  return p256_to_bytes(ref rl);
+}
+
+// a * b mod p for a, b < p (big-endian bytes); constant time
+#[bounded_stack(bytes = 984)]
+fn p256_mul_mod_p(a: ref [u8; 32], b: ref [u8; 32]) -> [u8; 32] {
+  let al: [u32; 8] = p256_from_bytes(a);
+  let bl: [u32; 8] = p256_from_bytes(b);
+  let am: [u32; 8] = p256_to_mont(ref al);
+  let bm: [u32; 8] = p256_to_mont(ref bl);
+  let m: [u32; 8] = p256_mul(ref am, ref bm);
+  let ml: [u32; 8] = p256_from_mont(ref m);
+  return p256_to_bytes(ref ml);
+}

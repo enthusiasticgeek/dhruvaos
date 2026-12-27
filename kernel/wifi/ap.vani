@@ -426,6 +426,9 @@ fn ap_handshake_timers() -> i64 {
 // ---- start / stop (task_wrx) --------------------------------------------
 fn ap_revert(why: Str) -> i64 {
   let was: bool = wifi_ap_active();
+  let tq: bool = usb_hc_hold();
+  let _ = wifi_rxq_release();                                        // 2026-12-26: the receive queue the access point used
+  let _ = usb_hc_release(tq);
   let _ = router_stop();                                             // 2026-12-22 (net/router.vani)
   let _ = ap_set(AP_ON, 0 as u32);
   let _ = ap_sec_stop();                                             // 2026-12-26: the kept passphrase, IGTK, SAE state zeroed
@@ -589,11 +592,16 @@ fn wifi_ap_service() -> i64 {
   let t0: u32 = timer_now_us();
   // received frames for up to 20 ms (each poll bounded by the bulk-IN cap)
   let _ = wifi_bulkin_cap_set(1500 as u32);
-  while wrapping_sub(timer_now_us(), t0) < (20000 as u32) {
+  let idle: bool = false;
+  while (wrapping_sub(timer_now_us(), t0) < (20000 as u32)) && !idle {
     let took: bool = usb_hc_hold();
     let n: i64 = wifi_radio_rx_frame(ap_dev(), wifi_radio_get_mps_in(), addr_ref(AP_RX));
     let _ = usb_hc_release(took);
     if n > 0 { let _ = ap_rx_one(addr_ref(AP_RX), n); }
+    // 2026-12-26: with the interrupt-driven receive queue running, nothing
+    // queued means sleep: the USB interrupt wakes this task (task_wrx) on
+    // the next frame
+    else { idle = usb_rxq_on_get() == (1 as u32); }
     let _ = router_service();                                        // 2026-12-22: the uplink side (net/router.vani)
   }
   let _ = wifi_bulkin_cap_set(0 as u32);
@@ -603,7 +611,7 @@ fn wifi_ap_service() -> i64 {
     let _ = ap_diag_snap();
     let _ = usb_hc_release(td);
   }
-  return 2;
+  return if usb_rxq_on_get() == (1 as u32) { 10 } else { 2 };
 }
 
 // ---- shell ----------------------------------------------------------------
@@ -686,6 +694,9 @@ fn wifi_ap_cmd(line_buf: mut ref i64, a0: i64, line_len: i64) -> i64 {
     if apx_get(APX_CAPTURE) == (1 as u32) { return uart_puts("wifi ap selftest: already running\n"); }
     return ap_wpa3_self_test();
   }
+  if (CONFIG_TEST_CMDS == 1) && (shell_word_matches(line_buf, a0, a0e, "saebench") == 1) { return sae_bench(); }   // 2026-12-26
+  if (CONFIG_TEST_CMDS == 1) && (shell_word_matches(line_buf, a0, a0e, "saepw") == 1) { return ap_sae_pw_cmd(); }
+  if (CONFIG_TEST_CMDS == 1) && (shell_word_matches(line_buf, a0, a0e, "saevec") == 1) { return ap_sae_vec_cmd(line_buf, a0e + 1, line_len); }
   if shell_word_matches(line_buf, a0, a0e, "security") == 1 {     // 2026-12-26 (ap_sae.vani)
     return ap_sec_cmd(line_buf, a0e + 1, line_len);
   }

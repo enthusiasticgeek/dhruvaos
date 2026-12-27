@@ -437,6 +437,35 @@ network, SSH / TLS / MQTT / NTP.
       LBA 100/200 of a user's stick on real hardware. The DharaFS package got
       the same capped reads (a79dafb). Not found: problems in SCP path/size
       handling, the USB config-descriptor walk, tlsd record/handshake lengths.
+- [x] WiFi receive queue OFF by default since cf1f415 (2026-12-25), found
+  2026-12-26 while a phone timed out on the board's WPA3: the flag moved
+  into the per-instance ring state and the boot code kept setting the old
+  copy. Receive ran polled (~150,000 USB interrupts/s, uploads 45 KiB/s
+  instead of ~245). Fixed (inverted flag: zero = on); the access point now
+  receives through the queue too. Same commit's usb_rxq_pending counted
+  the undrained wired ring: sshd never slept (~70% CPU idle). Fixed
+  (netif_rx_pending: the active interface's ring only).
+- [ ] Console line lost its tail (QEMU, 2026-12-26 evening, 2 of ~9
+  qemu_wpa3_test runs): the shell started `wifi ap selftest` only ~90 s
+  after it was typed (boot messages -- config load, kernel trial confirm --
+  came first), and its last line stopped at "... refused) in "; the rest
+  ("NNN ms") never appeared, and the partial line came out only with the
+  next command's output (so the test's wait ran its full 600 s). 24 runs
+  since were clean (20 in one boot). Suspects: the console line buffer's
+  accounting (CON_LINE_ST at 0 would stop the aging commit) or the shell
+  task not being rescheduled (today's sched_set_base_prio boost around SAE
+  commits). The test now keeps its guest log (GUESTLOG_LIVE).
+- [ ] USB interrupts still ~60,000/s with the CPU otherwise idle (2026-12-26,
+  board): likely NAK interrupts on the two armed receive channels (the
+  wired ring keeps running while WiFi is up, and stays full). Trace and
+  stop the wired ring while it is not the active interface.
+- [x] WPA3 on the access point with a real phone (S24), 2026-12-26: JOINED
+  (WPA3-SAE, management frames protected, DHCP 192.168.4.10). SAE was
+  too slow (~2.2 s to our commit; now 166 ms, confirm at 413 ms: blinded
+  Legendre in vani-p256 0.3.0, commit sent before deriving, raised
+  priority) and got a corrupted passphrase (ap_sec_load wrote the mode
+  byte into the password buffer). Verified by an independent
+  implementation (test/qemu_sae_interop_test.py) and `wifi ap saepw`.
 - [~] Parser fuzzing under QEMU: test/qemu_netfuzz_test.py (2026-12-21, in
       the suite) -- seeded malformed input to the two pre-auth parsers any
       host can reach: 300 sshd cases (random bytes, version-line abuse,

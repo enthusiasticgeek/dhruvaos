@@ -86,9 +86,21 @@ fn sae_pwe_hnp(a: ref [u8; 6], b: ref [u8; 6], pw: ref [u8; 64], plen: i64, ox: 
   i = 0;
   while i < 6 { key[i] = if a_gt { a[i] } else { b[i] }; key[6 + i] = if a_gt { b[i] } else { a[i] }; i = i + 1; }
   let pb: [u8; 32] = sae_p_bytes();
+  // 2026-12-26: each round tests x^3 - 3x + b with the blinded Legendre
+  // symbol (IEEE 802.11-2020 12.4.4.2.2 is_quadratic_residue_blind, as
+  // hostapd); the square root is taken once, for the x found. Euler's
+  // criterion (a full exponentiation) in every round took ~990 ms on the Pi 1
+  // and an S24 gave up waiting for our commit. Every round still does the
+  // same work, and the symbol is of a randomly blinded value.
+  // all the blinding randomness in one CSPRNG call (one draw costs ~6.7 ms
+  // on the Pi 1, whatever its length): 40 rounds x (r 32 + coin 1), then
+  // candidates for the known square and non-square
+  let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), addr_ref(SAE_RBIG), SAE_RBIG_N);
+  let qr: [u8; 32] = sae_pick_symbol(1);
+  let qnr: [u8; 32] = sae_pick_symbol(0 - 1);
   let found: u32 = 0;
   let fx: [u8; 32] = [0 as u8; 32];
-  let fy: [u8; 32] = [0 as u8; 32];
+  let fodd: u32 = 0;
   let counter: i64 = 1;
   while counter <= 40 {
     let cb: [u8; 1] = [counter as u8];
@@ -101,18 +113,106 @@ fn sae_pwe_hnp(a: ref [u8; 6], b: ref [u8; 6], pw: ref [u8; 64], plen: i64, ox: 
     let x: [u8; 32] = [0 as u8; 32];
     let j: i64 = 0;
     while j < 32 { x[j] = xv[j]; j = j + 1; }
-    let r: P256Result = p256_point_from_x(ref x, (seed[31] & (1 as u8)) as u32);
-    // take this one if it is a point and none was found before (masks, no branch on secrets)
-    let take: u32 = (r.ok as u32) & (found ^ (1 as u32));
-    let m: u8 = (take * (255 as u32)) as u8;               // 0xFF or 0, no branch
+    let inrange: u32 = sae_lt_bytes(ref x, ref pb);
+    let rhs: [u8; 32] = p256_rhs_bytes(ref x);
+    let isqr: u32 = sae_qr_blind(ref rhs, ref qr, ref qnr, counter - 1) & inrange;
+    // take this x if it is one and none was found before (masks, no branch)
+    let take: u32 = isqr & (found ^ (1 as u32));
+    let m: u8 = (take * (255 as u32)) as u8;
     j = 0;
-    while j < 32 { fx[j] = (r.x[j] & m) | (fx[j] & (m ^ (0xFF as u8))); fy[j] = (r.y[j] & m) | (fy[j] & (m ^ (0xFF as u8))); j = j + 1; }
-    found = found | (r.ok as u32);
+    while j < 32 { fx[j] = (x[j] & m) | (fx[j] & (m ^ (0xFF as u8))); j = j + 1; }
+    fodd = (((seed[31] & (1 as u8)) as u32) & take) | (fodd & (take ^ (1 as u32)));
+    found = found | isqr;
     counter = counter + 1;
   }
+  let r: P256Result = p256_point_from_x(ref fx, fodd);
   i = 0;
-  while i < 32 { ox[i] = fx[i]; oy[i] = fy[i]; i = i + 1; }
-  return found == (1 as u32);
+  while i < 32 { ox[i] = r.x[i]; oy[i] = r.y[i]; i = i + 1; }
+  return (found == (1 as u32)) && (r.ok == 1);
+}
+
+// 1 if a < b (32-byte big-endian), without a data-dependent branch
+fn sae_lt_bytes(a: ref [u8; 32], b: ref [u8; 32]) -> u32 {
+  let lt: u32 = 0;
+  let eq: u32 = 1;
+  let i: i64 = 0;
+  while i < 32 {
+    let av: u32 = a[i] as u32;
+    let bv: u32 = b[i] as u32;
+    let l: u32 = (wrapping_sub(av, bv) >> (31 as u32)) & (1 as u32);     // av < bv
+    let e: u32 = ((wrapping_sub(av ^ bv, 1 as u32)) >> (31 as u32)) & (1 as u32);   // av == bv
+    lt = lt | (eq & l);
+    eq = eq & e;
+    i = i + 1;
+  }
+  return lt;
+}
+
+static SAE_RB: [u8; 32];
+// a random field element 1 <= v < p
+fn sae_rand_fe() -> [u8; 32] {
+  let pb: [u8; 32] = sae_p_bytes();
+  let v: [u8; 32] = [0 as u8; 32];
+  let tries: i64 = 0;
+  while tries < 32 {
+    let _ = csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), addr_ref(SAE_RB), 32);
+    let i: i64 = 0;
+    let nz: u32 = 0;
+    while i < 32 { v[i] = mmio_read_u8(SAE_RB + i); nz = nz | (v[i] as u32); i = i + 1; }
+    if (sae_lt_bytes(ref v, ref pb) == (1 as u32)) && (nz != (0 as u32)) { return v; }
+    tries = tries + 1;
+  }
+  v[31] = 3 as u8;   // not reached in practice (p is just below 2^256)
+  return v;
+}
+// a random square (want 1) or non-square (want -1); public values
+fn sae_rand_symbol(want: i64) -> [u8; 32] {
+  let v: [u8; 32] = sae_rand_fe();
+  let tries: i64 = 0;
+  while (p256_legendre_vartime(ref v) != want) && (tries < 256) { v = sae_rand_fe(); tries = tries + 1; }
+  return v;
+}
+// 1 if rhs (< p) is a non-zero square: its Legendre symbol, blinded by a
+// random r^2 and, by a random coin, a known square or non-square. Round
+// `k`'s r and coin come from the batch drawn by sae_pwe_hnp.
+static SAE_RBIG: [u8; 1600];
+const SAE_RBIG_N: i64 = 1600;            // 40 x 33, then 16 candidates x 17 (+ spare)
+fn sae_batch_fe(off: i64) -> [u8; 32] {
+  let v: [u8; 32] = [0 as u8; 32];
+  let i: i64 = 0;
+  let nz: u32 = 0;
+  while i < 32 { v[i] = mmio_read_u8(SAE_RBIG + off + i); i = i + 1; }
+  v[0] = v[0] & (0x7F as u8);            // < 2^255 < p
+  i = 0;
+  while i < 32 { nz = nz | (v[i] as u32); i = i + 1; }
+  if nz == (0 as u32) { v[31] = 1 as u8; }
+  return v;
+}
+// a known square (want 1) or non-square (want -1) from the batch's
+// candidates (public values; ~2 tries each on average)
+fn sae_pick_symbol(want: i64) -> [u8; 32] {
+  let c: i64 = 0;
+  while c < 16 {
+    let v: [u8; 32] = sae_batch_fe(1320 + c * 17);
+    if p256_legendre_vartime(ref v) == want { return v; }
+    c = c + 1;
+  }
+  return sae_rand_symbol(want);          // 2^-16: draw fresh ones
+}
+fn sae_qr_blind(rhs: ref [u8; 32], qr: ref [u8; 32], qnr: ref [u8; 32], k: i64) -> u32 {
+  let r: [u8; 32] = sae_batch_fe(k * 33);
+  let coin: u32 = (mmio_read_u8(SAE_RBIG + k * 33 + 32) as u32) & (1 as u32);
+  let t1: [u8; 32] = p256_mul_mod_p(rhs, ref r);
+  let t2: [u8; 32] = p256_mul_mod_p(ref t1, ref r);
+  let kk: [u8; 32] = [0 as u8; 32];
+  let m: u8 = (coin * (255 as u32)) as u8;
+  let i: i64 = 0;
+  while i < 32 { kk[i] = (qr[i] & m) | (qnr[i] & (m ^ (0xFF as u8))); i = i + 1; }
+  let t3: [u8; 32] = p256_mul_mod_p(ref t2, ref kk);
+  let l: i64 = p256_legendre_vartime(ref t3);
+  let is1: u32 = if l == 1 { 1 as u32 } else { 0 as u32 };
+  let ism: u32 = if l == (0 - 1) { 1 as u32 } else { 0 as u32 };
+  return (coin & is1) | ((coin ^ (1 as u32)) & ism);
 }
 
 // our commit from rand and mask (both 2 <= v < r, random): scalar and
@@ -224,5 +324,72 @@ fn sae_self_test() -> i64 {
   if bad { return 4; }
   // a reflected commit is refused
   if sae_derive(ref px, ref py, ref rand, ref os, ref ox, ref oy, ref os, ref ox, ref oy, mut ref keys) != (0 - 2) { return 5; }
+  return 0;
+}
+
+// 2026-12-26: `wifi ap saebench` (test builds): what one SAE exchange's
+// pieces cost on this CPU, in microseconds per operation
+fn sae_bench_line(name: Str, t0: u32, n: i64) -> i64 {
+  let _ = uart_puts("  ");
+  let _ = uart_puts(name);
+  let _ = uart_puts(": ");
+  let _ = uart_put_i64((wrapping_sub(timer_now_us(), t0) as i64) / n);
+  return uart_puts(" us\n");
+}
+fn sae_bench() -> i64 {
+  let _ = uart_puts("sae bench (us per operation):\n");
+  let a: [u8; 32] = sae_rand_fe();
+  let b: [u8; 32] = sae_rand_fe();
+  let t0: u32 = timer_now_us();
+  let k: i64 = 0;
+  while k < 100 { a = p256_mul_mod_p(ref a, ref b); k = k + 1; }
+  let _ = sae_bench_line("p256_mul_mod_p (bytes, to/from Montgomery)", t0, 100);
+  let al: [u32; 8] = p256_from_bytes(ref a);
+  let bl: [u32; 8] = p256_from_bytes(ref b);
+  t0 = timer_now_us();
+  k = 0;
+  while k < 100 { al = p256_mul(ref al, ref bl); k = k + 1; }
+  let _ = sae_bench_line("p256_mul (Montgomery limbs)", t0, 100);
+  t0 = timer_now_us();
+  k = 0;
+  let acc: i64 = 0;
+  while k < 20 { acc = acc + p256_legendre_vartime(ref a); a[31] = a[31] ^ (k as u8); k = k + 1; }
+  let _ = sae_bench_line("p256_legendre_vartime (Jacobi)", t0, 20);
+  t0 = timer_now_us();
+  k = 0;
+  while k < 5 { if p256_is_square(ref a) { acc = acc + 1; } k = k + 1; }
+  let _ = sae_bench_line("p256_is_square (Euler, a full exponentiation)", t0, 5);
+  t0 = timer_now_us();
+  k = 0;
+  while k < 20 { a = p256_rhs_bytes(ref a); k = k + 1; }
+  let _ = sae_bench_line("p256_rhs_bytes", t0, 20);
+  t0 = timer_now_us();
+  k = 0;
+  while k < 20 { b = sae_rand_fe(); k = k + 1; }
+  let _ = sae_bench_line("sae_rand_fe (CSPRNG, 32 bytes)", t0, 20);
+  let pb: [u8; 32] = sae_p_bytes();
+  let key: [u8; 12] = [1 as u8; 12];
+  let pw: [u8; 64] = [0x61 as u8; 64];
+  t0 = timer_now_us();
+  k = 0;
+  while k < 10 {
+    let cb: [u8; 1] = [k as u8];
+    let h0: HmacSha256 = hmac_sha256_init(ref key);
+    let h1: HmacSha256 = hmac_sha256_update(ref h0, slice(ref pw, 0 as u64, 20 as u64));
+    let h2: HmacSha256 = hmac_sha256_update(ref h1, ref cb);
+    let seed: [u8; 32] = hmac_sha256_final(ref h2);
+    let xv: [u8; 64] = [0 as u8; 64];
+    let _ = sae_kdf(ref seed, "SAE Hunting and Pecking", ref pb, 256, mut ref xv);
+    k = k + 1;
+  }
+  let _ = sae_bench_line("one round's hashing (HMAC + KDF-256)", t0, 10);
+  let gx: [u32; 8] = p256_gx();
+  let gy: [u32; 8] = p256_gy();
+  let gxb: [u8; 32] = p256_to_bytes(ref gx);
+  let gyb: [u8; 32] = p256_to_bytes(ref gy);
+  t0 = timer_now_us();
+  let e: P256Result = p256_ecdh(ref a, ref gxb, ref gyb);
+  let _ = sae_bench_line("one scalar multiplication (p256_ecdh)", t0, 1);
+  let _ = uart_puts(if (acc == 0x7fffffff) || (e.ok == 7) { "" } else { "" });
   return 0;
 }

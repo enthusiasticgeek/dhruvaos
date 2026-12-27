@@ -38,7 +38,7 @@
 // (GTK and IGTK unwrapped and compared), a protected Deauthentication, and
 // the refusals (wrong password, forged deauth, reflected commit).
 
-static AP_SEC: [u8; 64];
+static AP_SEC: [u8; 80];
 const APX_MODE: i64 = 0;        // 0 wpa2, 1 transition, 2 wpa3
 const APX_NCOMMIT: i64 = 4;     // SAE commits answered
 const APX_NOK: i64 = 8;         // SAE exchanges confirmed
@@ -53,6 +53,9 @@ const APX_RSNE_N: i64 = 44;     // length of AP_RSNE in use
 const APX_LOADED: i64 = 48;     // the stored setting was read
 const APX_CAPTURE: i64 = 52;    // 1 = ap_send records frames instead of sending (self-test)
 const APX_CAPN: i64 = 56;       // frames recorded
+const APX_T_PWE: i64 = 60;      // last SAE commit answered: ms to the password element,
+const APX_T_COMMIT: i64 = 64;   //   to our commit sent,
+const APX_T_CONFIRM: i64 = 68;  //   to our confirm sent (2026-12-26)
 // recorded frames: up to 4, each +0 length (u32), +4 the frame (up to 300)
 static APX_CAP: [u8; 1232];
 fn ap_capture(len: i64) -> i64 {
@@ -107,6 +110,12 @@ fn apx_a32(a: i64) -> [u8; 32] {
   let i: i64 = 0;
   while i < 32 { o[i] = mmio_read_u8(a + i); i = i + 1; }
   return o;
+}
+fn apx_a32_from(f: mut ref i64, o: i64) -> [u8; 32] {
+  let r: [u8; 32] = [0 as u8; 32];
+  let i: i64 = 0;
+  while i < 32 { r[i] = buf_read_byte(f, (o + i) as u32) as u8; i = i + 1; }
+  return r;
 }
 fn apx_put32(a: i64, v: ref [u8; 32]) -> i64 {
   let i: i64 = 0;
@@ -286,80 +295,127 @@ fn apx_rand_scalar() -> [u8; 32] {
 static AP_SAE_RB: [u8; 32];
 
 // Authentication with algorithm 3 (SAE). Frame f, n bytes.
+// 2026-12-26: a station's SAE commit, answered under a raised priority.
+// The phone resends its commit after ~1 s and gives up after a few; while
+// the access point runs, the radio poll (task_wrx), task_e and sshd share
+// priority 3 round robin, and the SAE arithmetic got a third of the CPU
+// (board: our commit at 3 s, the S24 timed out, reason 39). For the
+// ~0.6 s of arithmetic the WiFi task runs at priority 2 -- above those
+// pollers, below every real-time band -- then returns to its own base.
+fn ap_sae_rx_commit_boosted(f: mut ref i64, n: i64, si: i64, status: u32) -> i64 {
+  let me: u32 = current_task_get();
+  let ob: u32 = sched_get_base_prio(me);
+  let boost: bool = ob == (3 as u32);
+  if boost { let _ = sched_set_base_prio(me, 2 as u32); }
+  let r: i64 = ap_sae_rx_commit(f, n, si, status);
+  if boost { let _ = sched_set_base_prio(me, ob); }
+  return r;
+}
+fn ap_sae_rx_commit(f: mut ref i64, n: i64, si: i64, status: u32) -> i64 {
+  if status != (0 as u32) { return ap_sae_refuse(f, 1 as u32); }    // H2E (126) etc.: not offered
+  if n < 32 { return 0; }
+  if buf_read_u16_le(f, 30) != (19 as u32) { let _ = apx_inc(APX_NFAIL); return ap_sae_refuse(f, 77 as u32); }   // unsupported group
+  if n < 128 { let _ = apx_inc(APX_NFAIL); return 0; }
+  // a resent commit (identical to the one we answered): the same answer again
+  if (si >= 0) && (sa_get(si, SA_STATE) == (1 as u32)) && ap_equal(f, 32, addr_ref(sa(si) + SA_PS), 0, 96) {
+    let _ = ap_sae_send_commit(si, 0 as u32);
+    return ap_sae_send_confirm(si);
+  }
+  // a PMF station already up keeps its association (and keys) until a
+  // new association replaces it (SA Query); a new SAE runs alongside
+  let keep: bool = (si >= 0) && (ap_sta_state(si) == AP_S_UP) && ap_sta_mfp(si);
+  let i: i64 = if keep { si } else { ap_sta_add(f, 10) };
+  if i < 0 { let _ = ap_inc(AP_FAILS); return ap_sae_refuse(f, 17 as u32); }
+  if !keep { let _ = ap_sta_set_state(i, AP_S_SAE); }
+  let _ = sa_clear(i);
+  // 2026-12-26 (S24 over the air: the phone gave up while the Pi 1 worked):
+  // validate the peer's commit cheaply first, answer with our commit as soon
+  // as it exists, then derive the keys and send our confirm at once (as
+  // hostapd does) instead of waiting for the station's confirm first.
+  let t0: u32 = timer_now_us();
+  let one1: [u8; 32] = [0 as u8; 32];
+  one1[31] = 1 as u8;
+  let ps0: [u8; 32] = apx_a32_from(f, 32);
+  let pex0: [u8; 32] = apx_a32_from(f, 64);
+  let pey0: [u8; 32] = apx_a32_from(f, 96);
+  if !p256_scalar_valid(ref ps0) || sae_eq32(ref ps0, ref one1) || !p256_point_valid(ref pex0, ref pey0) {
+    let _ = apx_inc(APX_NFAIL);
+    if !keep { let _ = ap_sta_remove(i); }
+    return ap_sae_refuse(f, 1 as u32);
+  }
+  // the password element for (our address, the station's), then our commit
+  let a1: [u8; 6] = ap_mac_arr(addr_ref(AP_OWN), 0);
+  let a2: [u8; 6] = ap_mac_arr(f, 10);
+  let pw: [u8; 64] = [0 as u8; 64];
+  let k: i64 = 0;
+  while k < 64 { pw[k] = mmio_read_u8(AP_SAEPW + k); k = k + 1; }
+  let px: [u8; 32] = [0 as u8; 32];
+  let py: [u8; 32] = [0 as u8; 32];
+  let found: bool = sae_pwe_hnp(ref a1, ref a2, ref pw, apx_get(APX_PWLEN) as i64, mut ref px, mut ref py);
+  k = 0;
+  while k < 64 { pw[k] = 0 as u8; k = k + 1; }
+  if !found { let _ = apx_inc(APX_NFAIL); return ap_sae_refuse(f, 1 as u32); }
+  let t1: u32 = timer_now_us();
+  let rand: [u8; 32] = apx_rand_scalar();
+  let mask: [u8; 32] = apx_rand_scalar();
+  let os: [u8; 32] = [0 as u8; 32];
+  let ox: [u8; 32] = [0 as u8; 32];
+  let oy: [u8; 32] = [0 as u8; 32];
+  if !sae_commit_make(ref px, ref py, ref rand, ref mask, mut ref os, mut ref ox, mut ref oy) { return ap_sae_refuse(f, 1 as u32); }
+  // our commit goes out now (the station's retransmit timer is ~1 s)
+  let sbase: i64 = sa(i);
+  let _ = apx_put32(sbase + SA_OS, ref os);
+  let _ = apx_put32(sbase + SA_OX, ref ox);
+  let _ = apx_put32(sbase + SA_OY, ref oy);
+  let _ = ap_sae_send_commit(i, 0 as u32);
+  let t2: u32 = timer_now_us();
+  let ps: [u8; 32] = [0 as u8; 32];
+  let pex: [u8; 32] = [0 as u8; 32];
+  let pey: [u8; 32] = [0 as u8; 32];
+  k = 0;
+  while k < 32 {
+    ps[k] = buf_read_byte(f, (32 + k) as u32) as u8;
+    pex[k] = buf_read_byte(f, (64 + k) as u32) as u8;
+    pey[k] = buf_read_byte(f, (96 + k) as u32) as u8;
+    k = k + 1;
+  }
+  let keys: [u8; 80] = [0 as u8; 80];
+  let dr: i64 = sae_derive(ref px, ref py, ref rand, ref os, ref ox, ref oy, ref ps, ref pex, ref pey, mut ref keys);
+  if dr != 0 {
+    let _ = apx_inc(APX_NFAIL);
+    if !keep { let _ = ap_sta_remove(i); }
+    return ap_sae_refuse(f, 1 as u32);
+  }
+  let b: i64 = sa(i);
+  let _ = apx_put32(b + SA_RAND, ref rand);
+  let _ = apx_put32(b + SA_OS, ref os);
+  let _ = apx_put32(b + SA_OX, ref ox);
+  let _ = apx_put32(b + SA_OY, ref oy);
+  let _ = apx_put32(b + SA_PS, ref ps);
+  let _ = apx_put32(b + SA_PX, ref pex);
+  let _ = apx_put32(b + SA_PY, ref pey);
+  let _ = apx_put32(b + SA_PWX, ref px);
+  let _ = apx_put32(b + SA_PWY, ref py);
+  k = 0;
+  while k < 80 { let _ = mmio_write_u8(b + SA_KEYS + k, keys[k]); keys[k] = 0 as u8; k = k + 1; }
+  let _ = sa_set(i, SA_STATE, 1 as u32);
+  let _ = sa_set(i, SA_SC, 1 as u32);
+  let _ = apx_inc(APX_NCOMMIT);
+  let _ = ap_sae_send_confirm(i);
+  let t3: u32 = timer_now_us();
+  let _ = apx_set(APX_T_PWE, wrapping_sub(t1, t0) / (1000 as u32));
+  let _ = apx_set(APX_T_COMMIT, wrapping_sub(t2, t0) / (1000 as u32));
+  let _ = apx_set(APX_T_CONFIRM, wrapping_sub(t3, t0) / (1000 as u32));
+  return 0;
+}
+
 fn ap_sae_rx_auth(f: mut ref i64, n: i64) -> i64 {
   if (ap_sec_mode() == (0 as u32)) || (apx_get(APX_PWLEN) == (0 as u32)) { return ap_send_auth_resp(f, 10, 13 as u32); }
   if n < 30 { return 0; }
   let seq: u32 = buf_read_u16_le(f, 26);
   let status: u32 = buf_read_u16_le(f, 28);
   let si: i64 = ap_sta_find(f, 10);
-  if seq == (1 as u32) {
-    if status != (0 as u32) { return ap_sae_refuse(f, 1 as u32); }    // H2E (126) etc.: not offered
-    if n < 32 { return 0; }
-    if buf_read_u16_le(f, 30) != (19 as u32) { let _ = apx_inc(APX_NFAIL); return ap_sae_refuse(f, 77 as u32); }   // unsupported group
-    if n < 128 { let _ = apx_inc(APX_NFAIL); return 0; }
-    // a resent commit (identical to the one we answered): the same answer again
-    if (si >= 0) && (sa_get(si, SA_STATE) == (1 as u32)) && ap_equal(f, 32, addr_ref(sa(si) + SA_PS), 0, 96) {
-      return ap_sae_send_commit(si, 0 as u32);
-    }
-    // a PMF station already up keeps its association (and keys) until a
-    // new association replaces it (SA Query); a new SAE runs alongside
-    let keep: bool = (si >= 0) && (ap_sta_state(si) == AP_S_UP) && ap_sta_mfp(si);
-    let i: i64 = if keep { si } else { ap_sta_add(f, 10) };
-    if i < 0 { let _ = ap_inc(AP_FAILS); return ap_sae_refuse(f, 17 as u32); }
-    if !keep { let _ = ap_sta_set_state(i, AP_S_SAE); }
-    let _ = sa_clear(i);
-    // the password element for (our address, the station's), then our commit
-    let a1: [u8; 6] = ap_mac_arr(addr_ref(AP_OWN), 0);
-    let a2: [u8; 6] = ap_mac_arr(f, 10);
-    let pw: [u8; 64] = [0 as u8; 64];
-    let k: i64 = 0;
-    while k < 64 { pw[k] = mmio_read_u8(AP_SAEPW + k); k = k + 1; }
-    let px: [u8; 32] = [0 as u8; 32];
-    let py: [u8; 32] = [0 as u8; 32];
-    let found: bool = sae_pwe_hnp(ref a1, ref a2, ref pw, apx_get(APX_PWLEN) as i64, mut ref px, mut ref py);
-    k = 0;
-    while k < 64 { pw[k] = 0 as u8; k = k + 1; }
-    if !found { let _ = apx_inc(APX_NFAIL); return ap_sae_refuse(f, 1 as u32); }
-    let rand: [u8; 32] = apx_rand_scalar();
-    let mask: [u8; 32] = apx_rand_scalar();
-    let os: [u8; 32] = [0 as u8; 32];
-    let ox: [u8; 32] = [0 as u8; 32];
-    let oy: [u8; 32] = [0 as u8; 32];
-    if !sae_commit_make(ref px, ref py, ref rand, ref mask, mut ref os, mut ref ox, mut ref oy) { return ap_sae_refuse(f, 1 as u32); }
-    let ps: [u8; 32] = [0 as u8; 32];
-    let pex: [u8; 32] = [0 as u8; 32];
-    let pey: [u8; 32] = [0 as u8; 32];
-    k = 0;
-    while k < 32 {
-      ps[k] = buf_read_byte(f, (32 + k) as u32) as u8;
-      pex[k] = buf_read_byte(f, (64 + k) as u32) as u8;
-      pey[k] = buf_read_byte(f, (96 + k) as u32) as u8;
-      k = k + 1;
-    }
-    let keys: [u8; 80] = [0 as u8; 80];
-    let dr: i64 = sae_derive(ref px, ref py, ref rand, ref os, ref ox, ref oy, ref ps, ref pex, ref pey, mut ref keys);
-    if dr != 0 {
-      let _ = apx_inc(APX_NFAIL);
-      if !keep { let _ = ap_sta_remove(i); }
-      return ap_sae_refuse(f, 1 as u32);
-    }
-    let b: i64 = sa(i);
-    let _ = apx_put32(b + SA_RAND, ref rand);
-    let _ = apx_put32(b + SA_OS, ref os);
-    let _ = apx_put32(b + SA_OX, ref ox);
-    let _ = apx_put32(b + SA_OY, ref oy);
-    let _ = apx_put32(b + SA_PS, ref ps);
-    let _ = apx_put32(b + SA_PX, ref pex);
-    let _ = apx_put32(b + SA_PY, ref pey);
-    let _ = apx_put32(b + SA_PWX, ref px);
-    let _ = apx_put32(b + SA_PWY, ref py);
-    k = 0;
-    while k < 80 { let _ = mmio_write_u8(b + SA_KEYS + k, keys[k]); keys[k] = 0 as u8; k = k + 1; }
-    let _ = sa_set(i, SA_STATE, 1 as u32);
-    let _ = sa_set(i, SA_SC, 1 as u32);
-    let _ = apx_inc(APX_NCOMMIT);
-    return ap_sae_send_commit(i, 0 as u32);
-  }
+  if seq == (1 as u32) { return ap_sae_rx_commit_boosted(f, n, si, status); }
   if seq == (2 as u32) {
     if (si < 0) || (n < 64) || (status != (0 as u32)) { return 0; }
     let stt: u32 = sa_get(si, SA_STATE);
@@ -667,10 +723,17 @@ fn ap_sec_stop() -> i64 {
   while z < AP_STA_N { let _ = sa_clear(z); z = z + 1; }
   return 0;
 }
+// 2026-12-26: its own buffer. It read the setting into AP_PW, which ap_start
+// had just filled with the passphrase (after the WPA2 key was derived, before
+// ap_sec_start took the SAE password): on the first load after a boot SAE
+// got the passphrase with its first byte replaced by the mode, and an S24
+// reported "incorrect password" while WPA2 worked. The self-test passes its
+// own password, so it never saw it.
+static APX_LB: [u8; 8];
 fn ap_sec_load() -> i64 {
   if apx_get(APX_LOADED) == (1 as u32) { return 0; }
   let _ = apx_set(APX_LOADED, 1 as u32);
-  let b: mut ref i64 = addr_ref(AP_PW);
+  let b: mut ref i64 = addr_ref(APX_LB);
   if critical_config_read("ap_security", b) == 1 {
     let m: u32 = buf_read_byte(b, 0 as u32);
     if m <= (2 as u32) { let _ = apx_set(APX_MODE, m); }
@@ -691,7 +754,7 @@ fn ap_sec_cmd(line_buf: mut ref i64, a: i64, line_len: i64) -> i64 {
     if m < 0 { return uart_puts("usage: wifi ap security [wpa2 | transition | wpa3]\n"); }
     if wifi_ap_active() { return uart_puts("wifi ap security: stop the access point first (`wifi ap stop`)\n"); }
     let _ = apx_set(APX_MODE, m as u32);
-    let b: mut ref i64 = addr_ref(AP_PW);
+    let b: mut ref i64 = addr_ref(APX_LB);
     let _ = buf_write_byte(b, 0 as u32, m as u32);
     let _ = critical_config_write("ap_security", b, 1, 0 as u32);
   }
@@ -709,5 +772,34 @@ fn ap_sec_cmd(line_buf: mut ref i64, a: i64, line_len: i64) -> i64 {
   let _ = uart_put_i64(apx_get(APX_NSAQ) as i64);
   let _ = uart_puts(" (unanswered ");
   let _ = uart_put_i64(apx_get(APX_NSAQTO) as i64);
-  return uart_puts(")\n");
+  let _ = uart_puts(")\n");
+  if apx_get(APX_T_CONFIRM) == (0 as u32) { return 0; }
+  let _ = uart_puts("  last SAE: password element ");
+  let _ = uart_put_i64(apx_get(APX_T_PWE) as i64);
+  let _ = uart_puts(" ms, our commit sent at ");
+  let _ = uart_put_i64(apx_get(APX_T_COMMIT) as i64);
+  let _ = uart_puts(" ms, our confirm at ");
+  let _ = uart_put_i64(apx_get(APX_T_CONFIRM) as i64);
+  return uart_puts(" ms\n");
+}
+
+// 2026-12-26: `wifi ap saepw` (test builds): the length and SHA-256 of the
+// passphrase SAE holds while the access point runs -- compare with
+// `printf %s <passphrase> | sha256sum` without printing the passphrase
+// (the ap_sec_load overwrite was invisible from outside)
+fn ap_sae_pw_cmd() -> i64 {
+  let n: u32 = apx_get(APX_PWLEN);
+  if n == (0 as u32) { return uart_puts("wifi ap saepw: none kept (access point stopped, or WPA2 only)\n"); }
+  let pw: [u8; 64] = [0 as u8; 64];
+  let k: i64 = 0;
+  while k < 64 { pw[k] = mmio_read_u8(AP_SAEPW + k); k = k + 1; }
+  let d: [u8; 32] = sha256_digest(slice(ref pw, 0 as u64, n as u64));
+  k = 0;
+  while k < 64 { pw[k] = 0 as u8; k = k + 1; }
+  let _ = uart_puts("wifi ap saepw: length ");
+  let _ = uart_put_i64(n as i64);
+  let _ = uart_puts(", sha256 ");
+  k = 0;
+  while k < 32 { let _ = uart_put_hex_byte(d[k] as u32); k = k + 1; }
+  return uart_puts("\n");
 }

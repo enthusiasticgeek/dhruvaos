@@ -59,6 +59,7 @@ def main():
     with open(sd, "wb") as f:
         f.truncate(64 * 1024 * 1024)
     g = boot(elf, sd)
+    consoles = []
     try:
         check(g.wait(0, "recovery scan complete", 180), "guest up")
         t0 = time.time()
@@ -76,6 +77,7 @@ def main():
         g.cmd("shutdown", "SAFE TO POWER OFF", 60)
         g.q.kill()
         g.q.wait()
+        consoles.append(g.buf)
         g = boot(elf, sd)
         for _ in range(60):
             if "up " in g.cmd("uptime", "up ", 5):
@@ -89,6 +91,12 @@ def main():
     finally:
         g.q.kill()
         g.q.wait()
+        # the guest console, for post-mortems (run_qemu_suite.py sets GUESTLOG_LIVE;
+        # 2026-12-26: one suite run took 600 s for the self-test with no log to read)
+        consoles.append(g.buf)
+        if os.environ.get("GUESTLOG_LIVE"):
+            with open(os.environ["GUESTLOG_LIVE"], "wb") as lf:
+                lf.write(b"\n==== reboot ====\n".join(consoles))
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

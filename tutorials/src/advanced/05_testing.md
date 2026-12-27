@@ -157,4 +157,12 @@ The suite fails any test whose log shows a fault (`alignment fault`, `FATAL`,
   network faking one) left the board without an address. It now starts
   over: after 10 s for a NAK (RFC 2131 asks for at least that) and after
   1 s for an expired lease. `FUZZ_SEED=<n>` runs another seed.
+- `qemu_sae_interop_test` (by hand, ~5 min per case): the board's WPA3
+  SAE against `test/sae_ref.py`, an independent Python implementation of
+  IEEE 802.11-2020 12.4. Python plays the phone with random addresses,
+  passwords and secrets; the board answers through `wifi ap saevec`, and
+  every value (password element, commit, KCK, PMK, confirm) must match.
+  A self-test whose two sides run the same code cannot catch a mistake
+  both sides share; this one can. An optional file adds real inputs
+  (kept out of the repository).
 

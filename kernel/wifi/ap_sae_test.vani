@@ -429,3 +429,85 @@ fn ap_wpa3_self_test() -> i64 {
   let _ = uart_put_i64((wrapping_sub(timer_now_us(), t0) / (1000 as u32)) as i64);
   return uart_puts(" ms\n");
 }
+
+// 2026-12-26: `wifi ap saevec m|p|r|k|s|x|y <value>` then `wifi ap saevec go`
+// (test builds; hex, MACs 12 digits, numbers 64): the AP side of one SAE exchange with given inputs, printed
+// for an independent implementation to check (test/qemu_sae_interop_test.py
+// against test/sae_ref.py). The S24 refused the board's confirm while WPA2
+// with the same password worked.
+static ASV: [u8; 320];
+fn asv_hex(label: Str, a: i64, n: i64) -> i64 {
+  let _ = uart_puts(label);
+  let i: i64 = 0;
+  while i < n { let _ = uart_put_hex_byte(mmio_read_u8(a + i) as u32); i = i + 1; }
+  return uart_puts("\n");
+}
+fn asv_put(o: i64, v: ref [u8; 32]) -> i64 { let i: i64 = 0; while i < 32 { let _ = mmio_write_u8(ASV + o + i, v[i]); i = i + 1; } return 0; }
+fn asv_get(o: i64) -> [u8; 32] { let v: [u8; 32] = [0 as u8; 32]; let i: i64 = 0; while i < 32 { v[i] = mmio_read_u8(ASV + o + i); i = i + 1; } return v; }
+fn ap_sae_vec_cmd(line_buf: mut ref i64, a: i64, line_len: i64) -> i64 {
+  // ASV: +0 own mac, +8 peer mac, +16 rand, +48 mask, +80 ps, +112 px, +144 py, +176 password (64), +240 plen
+  // one value per line (the shell's line holds 128 bytes):
+  //   m <own mac> <peer mac> | p <password> | r <rand> | k <mask> | s <peer scalar> | x <peer x> | y <peer y> | go
+  let p: i64 = a;
+  while (p < line_len) && (buf_read_byte(line_buf, p as u32) == (32 as u32)) { p = p + 1; }
+  let ke: i64 = shell_find_space(line_buf, p, line_len);
+  let v: i64 = ke;
+  while (v < line_len) && (buf_read_byte(line_buf, v as u32) == (32 as u32)) { v = v + 1; }
+  let ve: i64 = shell_find_space(line_buf, v, line_len);
+  let ok: bool = false;
+  if shell_word_matches(line_buf, p, ke, "m") == 1 {
+    let v2: i64 = ve;
+    let w: i64 = v2;
+    while (w < line_len) && (buf_read_byte(line_buf, w as u32) == (32 as u32)) { w = w + 1; }
+    ok = (shell_parse_hex_bytes(line_buf, v, ve, addr_ref(ASV), 6) == 0) && (shell_parse_hex_bytes(line_buf, w, shell_find_space(line_buf, w, line_len), addr_ref(ASV + 8), 6) == 0);
+  }
+  if shell_word_matches(line_buf, p, ke, "p") == 1 {
+    let n: i64 = ve - v;
+    ok = (n >= 1) && (n <= 64);
+    if ok { let q: i64 = 0; while q < 64 { let _ = mmio_write_u8(ASV + 176 + q, if q < n { buf_read_byte(line_buf, (v + q) as u32) as u8 } else { 0 as u8 }); q = q + 1; } let _ = mmio_write_u32(ASV + 240, n as u32); }
+  }
+  if shell_word_matches(line_buf, p, ke, "r") == 1 { ok = shell_parse_hex_bytes(line_buf, v, ve, addr_ref(ASV + 16), 32) == 0; }
+  if shell_word_matches(line_buf, p, ke, "k") == 1 { ok = shell_parse_hex_bytes(line_buf, v, ve, addr_ref(ASV + 48), 32) == 0; }
+  if shell_word_matches(line_buf, p, ke, "s") == 1 { ok = shell_parse_hex_bytes(line_buf, v, ve, addr_ref(ASV + 80), 32) == 0; }
+  if shell_word_matches(line_buf, p, ke, "x") == 1 { ok = shell_parse_hex_bytes(line_buf, v, ve, addr_ref(ASV + 112), 32) == 0; }
+  if shell_word_matches(line_buf, p, ke, "y") == 1 { ok = shell_parse_hex_bytes(line_buf, v, ve, addr_ref(ASV + 144), 32) == 0; }
+  let go: bool = shell_word_matches(line_buf, p, ke, "go") == 1;
+  if !go {
+    if !ok { return uart_puts("usage: wifi ap saevec m <own mac> <peer mac> | p <password> | r|k|s|x|y <64 hex> | go\n"); }
+    return uart_puts("saevec: set\n");
+  }
+  let a1: [u8; 6] = ap_mac_arr(addr_ref(ASV), 0);
+  let a2: [u8; 6] = ap_mac_arr(addr_ref(ASV + 8), 0);
+  let pw: [u8; 64] = [0 as u8; 64];
+  let k: i64 = 0;
+  while k < 64 { pw[k] = mmio_read_u8(ASV + 176 + k); k = k + 1; }
+  let px: [u8; 32] = [0 as u8; 32];
+  let py: [u8; 32] = [0 as u8; 32];
+  if !sae_pwe_hnp(ref a1, ref a2, ref pw, mmio_read_u32(ASV + 240) as i64, mut ref px, mut ref py) { return uart_puts("saevec: no password element\n"); }
+  let _ = asv_put(256, ref px);
+  let _ = asv_hex("saevec pwe_x ", ASV + 256, 32);
+  let _ = asv_put(256, ref py);
+  let _ = asv_hex("saevec pwe_y ", ASV + 256, 32);
+  let rand: [u8; 32] = asv_get(16);
+  let mask: [u8; 32] = asv_get(48);
+  let os: [u8; 32] = [0 as u8; 32];
+  let ox: [u8; 32] = [0 as u8; 32];
+  let oy: [u8; 32] = [0 as u8; 32];
+  if !sae_commit_make(ref px, ref py, ref rand, ref mask, mut ref os, mut ref ox, mut ref oy) { return uart_puts("saevec: commit refused\n"); }
+  let _ = asv_put(256, ref os); let _ = asv_hex("saevec scalar ", ASV + 256, 32);
+  let _ = asv_put(256, ref ox); let _ = asv_hex("saevec elem_x ", ASV + 256, 32);
+  let _ = asv_put(256, ref oy); let _ = asv_hex("saevec elem_y ", ASV + 256, 32);
+  let ps: [u8; 32] = asv_get(80);
+  let pex: [u8; 32] = asv_get(112);
+  let pey: [u8; 32] = asv_get(144);
+  let keys: [u8; 80] = [0 as u8; 80];
+  let dr: i64 = sae_derive(ref px, ref py, ref rand, ref os, ref ox, ref oy, ref ps, ref pex, ref pey, mut ref keys);
+  if dr != 0 { let _ = uart_puts("saevec: derive refused "); let _ = uart_put_i64(dr); return uart_puts("\n"); }
+  k = 0;
+  while k < 80 { let _ = mmio_write_u8(ASV + 176 + k, keys[k]); k = k + 1; }   // (the password is no longer needed)
+  let _ = asv_hex("saevec kck ", ASV + 176, 32);
+  let _ = asv_hex("saevec pmk ", ASV + 208, 32);
+  let cf: [u8; 32] = sae_confirm(ref keys, 1 as u32, ref os, ref ox, ref oy, ref ps, ref pex, ref pey);
+  let _ = asv_put(256, ref cf);
+  return asv_hex("saevec confirm ", ASV + 256, 32);
+}

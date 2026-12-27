@@ -84,7 +84,99 @@ deauthentication:
 
 ```text
 $ wifi ap selftest
-ap_wpa3_self_test: PASS (SAE: IEEE 802.11-2020 J.10 vectors; a station: SAE, wrong password refused, AKM-8 4-way with GTK + IGTK, forged deauth dropped, SA Query, protected deauth, no-PMF refused) in 11502 ms
+ap_wpa3_self_test: PASS (SAE: IEEE 802.11-2020 J.10 vectors; a station: SAE, wrong password refused, AKM-8 4-way with GTK + IGTK, forged deauth dropped, SA Query, protected deauth, no-PMF refused) in 10832 ms
+```
+
+### How fast the board answers a phone
+
+A phone starts WPA3 with an SAE commit and resends it after about a second
+if nothing comes back. The first over-the-air try with an S24 (2026-12-26)
+failed: the Pi 1 needed ~2.2 s before its own commit went out. `wifi ap
+security` now shows where the time goes for the last exchange, and the
+test-build command `wifi ap saebench` times the pieces. On the real board:
+
+```text
+$ wifi ap saebench
+sae bench (us per operation):
+  p256_mul (Montgomery limbs): 13 us
+  p256_legendre_vartime (Jacobi): 2650 us
+  p256_is_square (Euler, a full exponentiation): 31020 us
+  sae_rand_fe (CSPRNG, 32 bytes): 6723 us
+  one round's hashing (HMAC + KDF-256): 3910 us
+  one scalar multiplication (p256_ecdh): 544348 us
+$ wifi ap security
+  ...
+  last SAE: password element 129 ms, our commit sent at 641 ms, our confirm at 1538 ms
+```
+
+What changed to get there:
+
+- The password element ("hunting and pecking", 40 rounds whatever the
+  password) used a full exponentiation per round to test for a square:
+  ~1 s. Each round now computes the Legendre symbol of the value blinded
+  by a random square and a random known square or non-square (IEEE
+  802.11-2020 12.4.4.2.2, as hostapd does). The symbol of a blinded value
+  says nothing about the value, so it may take variable time. The
+  square root is taken once, at the end. All the blinding randomness comes
+  from one CSPRNG call. 993 ms -> 129 ms.
+- Our commit goes out as soon as it exists; the keys are derived after it.
+  Our confirm follows at once instead of after the station's.
+- What is left is the scalar multiplication behind our commit (~0.5 s).
+
+Over the air the first numbers were much worse (password element 816 ms,
+commit 3 s, confirm 7.5 s): with the access point running, the CPU had
+no idle time at all. Two regressions from 2026-12-25 were behind it: the
+WiFi receive queue had silently stopped defaulting to on, so the radio
+was polled back to back (~150,000 USB interrupts a second), and sshd
+counted frames waiting on the unused wired port as "pending" and never
+slept. With both fixed (the access point now receives through the same
+interrupt-driven queue as the station) and the SAE arithmetic at a raised
+priority, a real phone's exchange took:
+
+```text
+  last SAE: password element 45 ms, our commit sent at 166 ms, our confirm at 413 ms
+```
+
+The phone then said "incorrect password" -- while WPA2 with the same
+password worked. The board's SAE arithmetic matched an independent
+implementation (`test/qemu_sae_interop_test.py`, Python from the standard,
+real addresses included), so the fault was in what the access point fed
+it: on the first start after a boot, reading the stored security setting
+overwrote the first byte of the passphrase SAE uses. `wifi ap saepw`
+(test builds) prints the length and SHA-256 of the passphrase SAE holds,
+to compare with `printf %s <passphrase> | sha256sum`:
+
+```text
+$ wifi ap saepw
+wifi ap saepw: length 12, sha256 <SHA-256 of the passphrase, 64 hex digits>
+```
+
+With that fixed, the S24 joined in transition mode and chose WPA3:
+
+```text
+wifi ap: up -- SSID "dhruva-wpa3", WPA2/WPA3 transition (WPA2-PSK + WPA3-SAE, PMF capable), channel 6, for 600 s, then back to the home network
+wifi ap: station B6:8F:03:B5:DE:8B connected (WPA3-SAE, management frames protected)
+wifi ap: DHCP lease 192.168.4.10 to station slot 0
+$ wifi ap security
+wifi ap security: WPA2/WPA3 transition (WPA2-PSK + WPA3-SAE, PMF capable)
+  SAE commits 1, confirmed 1, failed 0; unprotected management frames dropped 0, SA Queries 0 (unanswered 0)
+  last SAE: password element 44 ms, our commit sent at 166 ms, our confirm at 415 ms
+```
+
+And WPA3 only (WPA2 stations refused, management frame protection
+required). The phone had forgotten the network, so it came back with a new
+random address:
+
+```text
+$ wifi ap security wpa3
+wifi ap security: WPA3-SAE only (PMF required)
+$ wifi ap test 600
+wifi ap: up -- SSID "dhruva-wpa3", WPA3-SAE only (PMF required), channel 6, for 600 s, then back to the home network
+wifi ap: station AA:12:94:C1:4F:5D connected (WPA3-SAE, management frames protected)
+wifi ap: DHCP lease 192.168.4.10 to station slot 0
+$ wifi ap stop
+wifi ap: stopped (stopped by `wifi ap stop`) -- back to station mode, re-joining the home network
+DHCP: BOUND ip=192.168.1.239 server=192.168.1.1
 ```
 
 Not implemented:
