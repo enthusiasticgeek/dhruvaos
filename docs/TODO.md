@@ -445,6 +445,12 @@ network, SSH / TLS / MQTT / NTP.
   receives through the queue too. Same commit's usb_rxq_pending counted
   the undrained wired ring: sshd never slept (~70% CPU idle). Fixed
   (netif_rx_pending: the active interface's ring only).
+- [ ] qemu_dharafs_gc_test "after the reboot, deletes on a full log start a
+  pass by themselves" failed once in the full suite (2026-12-27, 3 QEMUs in
+  parallel): used had dropped 7599 -> 7569 and the dead count was consumed,
+  so a pass had started but not finished within the test's 120 s; the
+  passes after it made room, and it passed alone. Watch; if it recurs,
+  measure the pass duration under load before widening the window.
 - [ ] Console line lost its tail (QEMU, 2026-12-26 evening, 2 of ~9
   qemu_wpa3_test runs): the shell started `wifi ap selftest` only ~90 s
   after it was typed (boot messages -- config load, kernel trial confirm --
@@ -455,10 +461,20 @@ network, SSH / TLS / MQTT / NTP.
   accounting (CON_LINE_ST at 0 would stop the aging commit) or the shell
   task not being rescheduled (today's sched_set_base_prio boost around SAE
   commits). The test now keeps its guest log (GUESTLOG_LIVE).
-- [ ] USB interrupts still ~60,000/s with the CPU otherwise idle (2026-12-26,
-  board): likely NAK interrupts on the two armed receive channels (the
-  wired ring keeps running while WiFi is up, and stays full). Trace and
-  stop the wired ring while it is not the active interface.
+- [x] USB interrupts ~40,000/s with the CPU otherwise idle (2026-12-26/27,
+  board): the wired NIC's receive ring stayed armed while the WiFi station
+  carried the traffic, full, and the controller completed, dropped and
+  re-armed transfers nonstop (`ethrx off`: 1k/s). Fixed: task_erx_drain
+  parks it (usbnet_rxq_park) while the WiFi station link is up, and re-arms
+  it when the wired port is the receive path again (verified: `wifi drop`
+  -> running, re-join -> parked). Board: ~900 interrupts/s.
+- [x] sshd pre-authentication waits (2026-12-27): 10 s for the client's
+  version line failed ~1 in 3 lossy downloads in qemu_tcp_cc_test once the
+  injected drop hit the client's first segment and its retransmission
+  backed off (QEMU slirp). Now one 30 s deadline for the whole version
+  exchange (it was per byte: a dribbling client could hold the slot) and
+  30 s per key-exchange packet. Timing from vanic af02772a made the drop
+  land there more often; the compiler was not at fault (IR diff: checks only).
 - [x] WPA3 on the access point with a real phone (S24), 2026-12-26: JOINED
   (WPA3-SAE, management frames protected, DHCP 192.168.4.10). SAE was
   too slow (~2.2 s to our commit; now 166 ms, confirm at 413 ms: blinded

@@ -190,6 +190,11 @@ def main():
         state["run"] = False
         q.kill()
         q.wait()
+        # the guest console, for post-mortems (run_qemu_suite.py sets GUESTLOG_LIVE;
+        # 2026-12-27: a lossy download failed ~1 run in 3 with no log to read)
+        if os.environ.get("GUESTLOG_LIVE"):
+            with open(os.environ["GUESTLOG_LIVE"], "wb") as lf:
+                lf.write(state["buf"] if isinstance(state["buf"], bytes) else state["buf"].encode())
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

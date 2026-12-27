@@ -159,6 +159,8 @@ the running kernel can always be replaced over UART or the network.
 | Command | What it does |
 |---|---|
 | `ifconfig` | Interfaces: MAC, IP address, DHCP state. |
+| `wifi rxq [on\|off]` | The WiFi interrupt-driven receive queue (on by default): state, transfers, drops, interrupts. |
+| `ethrx [on\|off]` | The wired NIC's interrupt-driven receive queue (on by default; parked automatically while the WiFi station carries the traffic). |
 | `net` | Host name, preference, which network carries the traffic and the address, whether the internet answered (or only the local network), DNS servers, the cable's link, WiFi. |
 | `net prefer wifi\|wired` | Prefer WiFi (default; the cable is the fallback) or the Ethernet port whenever it has a link (WiFi is left and joins again when the cable goes). Kept across reboots. |
 | `net dns auto\|<ip> [<ip>]` | DNS servers: from DHCP (`auto`, default) or the ones given (the second is tried when the first does not answer). Kept across reboots. |
