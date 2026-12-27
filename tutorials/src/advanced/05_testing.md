@@ -92,6 +92,51 @@ pc$ python3 test/qemu_boot_soak.py build/dhruva.elf 200 3   # 200 boots, 3 at a 
 `test/power_yank.py` kills QEMU in the middle of filesystem writes, over and
 over, and checks nothing is lost or half-written.
 
+## The overrun supervisor
+
+The scheduler watches ten tasks (the shell's bound is 10 s of CPU without a
+sleep). A task that runs past its bound is forced off the CPU for one bound,
+then runs again. `test/qemu_overrun_test.py` checks it both ways:
+
+```text
+[PASS] an evicted task runs again after its cooldown: task_custom got 12.5 s of CPU after it (the old re-stamp: a few ticks)
+[PASS] task_custom evicted exactly once for one 45 s spin (counters [0, 0, 0, 0, 0, 0, 1, 0, 0, 0]; the old code: 3)
+[PASS] a 25 s shell sleep lasts its length (25276 ms; the old code woke it at ~20 s)
+[PASS] the sleeping shell was not evicted (shell evictions 0 -> 0)
+```
+
+The spin comes from `fault stuck 45000`. The sleep comes from `fault nap`,
+which sleeps once, holding no lock, and reports how long it really slept:
+
+```text
+dhruva> fault nap 25000
+fault nap: asked 25000 ms, slept 25276 ms
+```
+
+Before 2026-12-27 the same run showed 0.0 s of CPU after the cooldown and
+3 evictions: the forced sleep used up the task's next window. That is why
+`wifi ap selftest` sometimes took 600 s in QEMU. A test that should catch
+a bug is only proven when it fails on a build that has the bug. Run it
+against the old ELF, or against a build with just that fix switched off.
+
+## Catching a stall in the act
+
+When a QEMU run hangs only sometimes, boot it with a gdb stub
+(`-gdb tcp::12345`). When it stalls, read the scheduler's tables:
+
+```sh
+pc$ gdb-multiarch -q -batch -ex "target remote :12345" \
+      -ex "maint packet Qqemu.PhyMemMode:1" \
+      -ex "x/16wx 0x<sleep_until_table>" -ex "x/32wx <a task's saved SP>" \
+      build/dhruva.elf
+```
+
+Use `arm-none-eabi-nm build/dhruva.elf` for the addresses.
+`PhyMemMode` reads physical memory: a task's stack is not mapped while
+another task runs. The last word of a task's saved frame is its PC;
+`arm-none-eabi-addr2line -f` names the function. The shell's `tasks`
+command maps slot numbers to names.
+
 ## On the real board
 
 The board's UART is read by one logger process (`~/dhruva_uart.log`);

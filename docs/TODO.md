@@ -7,6 +7,38 @@ self-test + `phase4_milestone.py` battery, `heap_stress.py`/
 `power_yank.py`, commit). S/M/L/XL below is sized against that unit,
 not calendar time.
 
+## Real keyboard, mouse and HDMI on the board -- NEEDS THE USER (added 2026-12-27)
+
+Built and QEMU-tested long ago (USB HID boot protocol, round 71; HDMI
+framebuffer console tty1; `-device usb-kbd`/`usb-mouse`), never run with
+real devices. The user will connect them; until then nothing here can be
+verified. In order:
+
+- [ ] **Wired USB keyboard** first. Port budget: the Pi 1B has two USB
+  ports (behind the LAN9512 hub) and both hold dongles today (WiFi
+  RTL8188CUS, Bluetooth). Either swap out the Bluetooth dongle for the test
+  or use a powered hub (also tests the hub-behind-hub path, untested on
+  hardware). Check: enumeration + SET_PROTOCOL(boot) on a real keyboard,
+  interrupt-IN timing (real bInterval), key repeat, modifier keys, Caps/Num
+  LED output report (not implemented), hot-plug and unplug, and that the
+  WiFi link and the dongle-up-every-reboot rule still hold with a third
+  device on the bus.
+- [ ] **HDMI display**: real picture from the framebuffer console (tty1),
+  the EDID mailbox query (never implemented: QEMU has no EDID tag), the
+  mode the firmware chose vs the monitor, typing on tty1 with the USB
+  keyboard (tty0 = UART stays separate), console speed while the display
+  scrolls (CPU cost of the blit on a 700 MHz Pi 1).
+- [ ] **Wired USB mouse**: boot-protocol reports (dx/dy, buttons) on real
+  hardware; the HDMI UI's cursor (12x19 arrow with save-under, ui.vani)
+  tracking a real mouse, and its redraw cost.
+- [ ] **Wireless keyboard/mouse** -- may not work. A 2.4 GHz USB receiver
+  that exposes a standard boot-protocol HID interface (many do, e.g.
+  Logitech Unifying in boot mode) should work like a wired one; a receiver
+  that needs its vendor protocol, or a Bluetooth keyboard/mouse, will not:
+  the BLE stack is a keyboard PERIPHERAL toward a phone, not an HID HOST
+  (see "Future hardware backlog: wireless keyboard" below). Record the
+  receiver's descriptors (`usb` logs) to decide.
+
 ## WCET follow-ups found 2026-12-23 (docs/HARD_REALTIME_PLAN.md, "WCET of the assembly primitives")
 
 - [x] Console prints inside interrupt paths (2026-12-23): echo through
@@ -465,8 +497,10 @@ network, SSH / TLS / MQTT / NTP.
   with its wake tick (signed compare). Same test after: 0/10 failed, the
   slow run 27 s (runs bound, sleeps bound). Siblings fixed in the same
   audit: (1) a task in a timed sleep of its own was evicted and counted
-  stuck, its deadline overwritten (`crypto mlkem stress 30` in the shell
-  would wake after ~20 s); (2) dhruva_wake_task read the target's sleep
+  stuck, its deadline overwritten with now + bound (latent: every
+  supervised task sleeps less than its bound, and a shell command holding
+  the DharaFS lock is never evicted -- `fault nap 25000` shows it, checked
+  by qemu_overrun_test); (2) dhruva_wake_task read the target's sleep
   state before its critical section: a task-context waker preempted there
   could overwrite a mutex wait (SLEEP_BLOCKED) with READY -- the lock call
   returns without the mutex (the 2026-12-11 bug by another path);
