@@ -395,6 +395,52 @@ network, SSH / TLS / MQTT / NTP.
       DHCP bulk frames through the LAN9512 at link-down) not reproduced.
       `usbhubreset` (LAN_RUN, GPIO 6) exists; recovery of a wedged dongle
       untested (no wedge to test it on).
+- [ ] **WiFi dongle wedged again after a field update, 2026-12-27 10:50**
+      (deploy of 5a78e0c over WiFi: upload under heavy traffic -- hundreds
+      of "replay drop UNICAST" lines -- then sshd's system_reboot: orderly
+      radio power-off, "USB: quiet for the reset", reset). Port 2 (the
+      RTL8188CUS, high-speed) answers port reset but every GET_DESCRIPTOR
+      fails; the Bluetooth dongle on port 3 is fine. It stays wedged
+      through the trial revert reboot into slot A (a28ffae, which booted
+      with the dongle at 09:01) and through `usbhubreset` (tested on a real
+      wedge for the first time: does NOT recover it). So the 12-22 quiesce
+      narrowed it but did not remove it, and only a power cut clears it
+      (the ports are not power-switched). Next: find what leaves the chip
+      unable to answer control transfers -- suspects: the orderly power-off
+      flow itself while frames are still arriving (card disable with RX
+      active), or the USB suspend state it leaves; compare with Linux
+      rtl8192cu's disable/`usb_reset_device` handling. A reboot that cannot
+      bring WiFi back breaks "the kernel can always be updated over WiFi".
+      Captured on the wedge (`write /dev/loglevel 16` + `usbhubreset`;
+      the USB DIAG stage lines need log bit 16, not just `bootlog
+      verbose`): every GET_DESCRIPTOR has its SETUP ACKed, then the DATA
+      stage gets NO handshake at all (raw HCINT=0x00000000, port enabled,
+      HPRT0 0x1005) -- the chip's USB block is alive, but nothing serves EP0
+      data. Hypothesis (unproven): rtl8188cu_power_off ends with the card-
+      disable flow (APS_FSMCO = APDM_HOST|AFSM_HSUS|PFM_ALDN: hardware
+      suspend, MCU stopped -- Linux rtlwifi's _DisableAnalog) right before a
+      reset that does not cut the dongle's power; a USB reset does not
+      always bring the chip out of it. Plan: (1) print the failing stage and
+      HCINT in the default log, not only under bit 16 (this wedge's first
+      boots logged just "failed"); (2) A/B on the board with a reboot loop:
+      for a reboot, stop the radio (TX pause, RF off) without the card
+      disable, and let init's warm-chip path (rtl8188cu_is_warm) take it
+      over -- count wedges per N reboots each way. Side effect seen: the
+      bit-16 tick dots slowed enumeration enough that the Bluetooth dongle
+      failed too; use bit 16 only briefly.
+      Log of the incident: ~/dhruva_logs/wifi_wedge_2026_12_27.log.
+      Done 2026-12-27: (1) the default log now says "GET_DESCRIPTOR(Device)
+      failed (stage N of 3, HCINT=0x...)"; (2) system_reboot calls
+      wifi_radio_quiet_for_reboot (TX pause + RF standby, no card disable;
+      shutdown keeps the full power-off) and the next boot's probe powers
+      the warm chip off and on with the dongle on the bus. Board: 12/12
+      field updates clean with the old flow (the wedge is rare: ~1 in 13+
+      today), and 12/12 with the new flow (11 reboots by the new kernel,
+      each next boot taking the warm-chip path: "found still running from
+      a previous boot"). Neither loop
+      wedged, so this removes the suspect; it does not prove it was the
+      cause. Keep counting: any wedge after this goes here with its stage
+      and HCINT.
 - [x] MQTT to a real broker (2026-12-22): `mqtt pub|sub|ca` (net/mqttc.vani)
       over a new TLS 1.3 client (net/tlsc.vani: X25519MLKEM768 post-quantum
       hybrid with x25519 fallback -- ML-KEM-768 keygen + decaps added,
