@@ -436,6 +436,18 @@ doesn't yet attempt.
   `diagnose`, live-verified: all-zero under normal operation, matching
   the stuck-count row 1:1 in this demo set (no ceiling-holding task has
   ever overrun its bound).
+  **Correction, 2026-12-27:** the "one cooldown window" never held. The
+  eviction re-stamped the heartbeat at `now`, so the forced sleep used
+  up the task's whole next window: it was evicted again the tick it woke
+  and got ONE tick of CPU per bound (the shell, 10 s: a `wifi ap
+  selftest` slowed past 10 s of CPU by boot work took 602 s in QEMU, 2 of
+  10 runs, until a keystroke woke it). Now an evicted task is stamped
+  with its wake tick (`now + bound`, compared signed), so a runaway runs
+  `bound`, sleeps `bound` -- 50% -- as designed (same test: 27 s). A task
+  in a timed sleep of its own is no longer evicted or counted stuck
+  either (its deadline was overwritten: a 30 s shell sleep woke at ~20 s).
+  Found with a gdb stub on QEMU (`-gdb`, physical-memory reads of the
+  task tables and saved frames).
 
 ## 3. Memory / fault isolation gaps (the largest one)
 

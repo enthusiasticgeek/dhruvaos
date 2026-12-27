@@ -33,6 +33,7 @@ const TXQ_READY: i64 = 0x009F1008;
 const TXQ_DROPS: i64 = 0x009F100C;
 const TXQ_HIGH: i64 = 0x009F1010;
 const TXQ_KICKS: i64 = 0x009F1014;
+const TXQ_LAST_TAIL: i64 = 0x009F1018;    // uart_txq_tick: tail + ticks without progress
 const TXQ_FR_MAGIC: i64 = 0x009F1020;      // TXQ_FR_MAGIC_V: the ring holds a boot's output
 const TXQ_PREV_HEAD: i64 = 0x009F1024;     // previous boot's head at the copy
 const TXQ_PREV_VALID: i64 = 0x009F1028;
@@ -298,25 +299,42 @@ fn uart_txq_isr() -> i64 {
   if (mmio_read_u32(TXQ_UART_MIS) & TXQ_TXIM) == (0 as u32) {
     return 0;
   }
+  // 2026-12-27: clear BEFORE the refill. Cleared after it, the clear could
+  // erase the interrupt the refilled bytes had already raised (QEMU sends a
+  // written byte at once): TXIM stayed set with no interrupt to come, the
+  // tick's safety net skipped an armed queue, and output stalled until an
+  // unrelated print kicked it (a QEMU console line lost its tail for 600 s)
+  let _ = mmio_write_u32(TXQ_UART_ICR, TXQ_TXIM);
   if txq_fill() == (0 as u32) {
     let _ = mmio_write_u32(TXQ_UART_IMSC, mmio_read_u32(TXQ_UART_IMSC) & (0xFFFFFFDF as u32));
   }
-  let _ = mmio_write_u32(TXQ_UART_ICR, TXQ_TXIM);
   return 0;
 }
 
-// 1 kHz safety net: queued bytes but no TX interrupt armed -> re-kick.
+// 1 kHz safety net: queued bytes that stopped moving -> re-kick.
 // Only runs with READY set, so the kick is always the interrupt-mode one.
 fn uart_txq_tick() -> i64 {
   if mmio_read_u32(TXQ_READY) == (0 as u32) {
     return 0;
   }
-  if mmio_read_u32(TXQ_HEAD) == mmio_read_u32(TXQ_TAIL) {
+  let tail: u32 = mmio_read_u32(TXQ_TAIL);
+  if mmio_read_u32(TXQ_HEAD) == tail {
     return 0;
   }
-  if (mmio_read_u32(TXQ_UART_IMSC) & TXQ_TXIM) != (0 as u32) {
-    return 0;
+  // Queued bytes must move: a refill comes every ~1.4 ms at 115200 (16
+  // bytes), so no progress for 4 ticks means the TX interrupt is not armed
+  // or was lost (2026-12-27: armed queues used to be skipped here) -- kick
+  // (txq_fill writes only while the FIFO has room, so a kick is harmless).
+  // TXQ_LAST_TAIL: low 16 bits the tail at the last tick, high 16 the
+  // ticks since it moved (one word: this runs inside the tick's budget)
+  let w: u32 = mmio_read_u32(TXQ_LAST_TAIL);
+  if (w & (0xFFFF as u32)) != tail {
+    return mmio_write_u32(TXQ_LAST_TAIL, tail);
   }
+  if (w >> (16 as u32)) < (3 as u32) {
+    return mmio_write_u32(TXQ_LAST_TAIL, wrapping_add(w, 0x10000 as u32));
+  }
+  // still stuck: kick again every tick until the tail moves
   let _ = mmio_write_u32(TXQ_KICKS, wrapping_add(mmio_read_u32(TXQ_KICKS), 1 as u32));
   return txq_kick_irq();
 }

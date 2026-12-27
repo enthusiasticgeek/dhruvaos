@@ -668,10 +668,10 @@ fn scheduling_decision_prelude() -> i64 {
       // any realistic risk), but this project's own standing policy is
       // wrapping_sub for any such delta rather than relying on the
       // wrap period alone to argue safety.
-      let hb_elapsed: u32 = wrapping_sub(hb_now, hb_last);
-      if hb_elapsed >= hb_bound {
-        let _ = task_heartbeat_stuck_count_table_increment_at(hb_i as u32);
-        let _ = task_heartbeat_last_tick_table_set_at(hb_i as u32, hb_now);
+      // 2026-12-27: signed: an evicted task's stamp is its wake tick (in
+      // the future while the forced sleep runs -- see below)
+      let hb_elapsed: i32 = wrapping_sub(hb_now, hb_last) as i32;
+      if hb_elapsed >= (hb_bound as i32) {
 
         // ROUND 2026-09-20 (task #271): real enforcement, not just
         // detection -- see task_wcet_enforce_evicted_count_table's own
@@ -708,8 +708,23 @@ fn scheduling_decision_prelude() -> i64 {
         // it had succeeded, and its unlock then took the mutex from the real
         // holder -- the upload's SD writes ran unlocked (lock assertion, `tasks`;
         // qemu_kernel_upload_net_test --rxdrop).
-        let hb_blocked: bool = sleep_until_table_get_at(hb_i as u32) == SLEEP_BLOCKED;
-        if (hb_ceiling == (0 as u32)) && (hb_holds_mutex == (0 as u32)) && (!hb_blocked) {
+        // 2026-12-27: likewise a task in a timed sleep of its own: not
+        // running, so not overrunning. The deadline written below replaced
+        // its own: a shell `crypto mlkem stress 30` (one 30.3 s sleep) woke
+        // after ~20 s and stopped the stress tasks early.
+        let hb_su: u32 = sleep_until_table_get_at(hb_i as u32);
+        let hb_napping: bool = (hb_su != SLEEP_BLOCKED) && (!sched_until_ready(hb_su, hb_now));
+        let hb_blocked: bool = (hb_su == SLEEP_BLOCKED) || hb_napping;
+        if !hb_napping { let _ = task_heartbeat_stuck_count_table_increment_at(hb_i as u32); }
+        let hb_evicts: bool = (hb_ceiling == (0 as u32)) && (hb_holds_mutex == (0 as u32)) && (!hb_blocked);
+        // re-stamped (edge-triggered, above). 2026-12-27: an evicted task's
+        // next window starts when the forced sleep ENDS. Stamped `now`, the
+        // sleep used the whole next window: the task was evicted again the
+        // tick it woke and got one tick per bound (the shell, 10 s bound: a
+        // `wifi ap selftest` slowed by boot work past 10 s of CPU took 602 s
+        // in QEMU, until a keystroke woke it)
+        let _ = task_heartbeat_last_tick_table_set_at(hb_i as u32, if hb_evicts { wrapping_add(hb_now, hb_bound) } else { hb_now });
+        if hb_evicts {
           let _ = sleep_until_table_set_at(hb_i as u32, sched_until_from(hb_now, hb_bound));
           let _ = task_wcet_enforce_evicted_count_table_increment_at(hb_i as u32);
           if hb_evict == (0xFFFFFFFF as u32) { hb_evict = hb_i as u32; }

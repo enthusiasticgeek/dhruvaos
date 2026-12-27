@@ -187,14 +187,20 @@ def main() -> int:
         # count unknown, many files deleted -- a pass must start BY ITSELF
         # (the gate used to wait for "enough written since boot" and the
         # board sat at 0 free with 890+ dead blocks until a manual catchup)
-        p0 = passes()
+        # 2026-12-27: count passes STARTED (fsstat), not completed: under
+        # load (3 QEMUs) a pass started but had not finished within 120 s;
+        # the phase below waits for the room it makes
+        def started_count():
+            m = re.search(r"passes started (\d+)", fsstat()[0])
+            return int(m.group(1)) if m else -1
+        p0, d0 = started_count(), passes()
         ok1 = 0
         for i in range(N_DELETE + 3, N_DELETE + 303):
             out, _ = timed(f"rm /g{i}", None, 60)
             ok1 += "ok" in out
         started = False
         for _ in range(30):
-            if passes() > p0:
+            if started_count() > p0 >= 0 or passes() > d0:
                 started = True
                 break
             time.sleep(4)

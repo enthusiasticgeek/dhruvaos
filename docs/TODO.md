@@ -445,22 +445,47 @@ network, SSH / TLS / MQTT / NTP.
   receives through the queue too. Same commit's usb_rxq_pending counted
   the undrained wired ring: sshd never slept (~70% CPU idle). Fixed
   (netif_rx_pending: the active interface's ring only).
-- [ ] qemu_dharafs_gc_test "after the reboot, deletes on a full log start a
+- [x] qemu_dharafs_gc_test "after the reboot, deletes on a full log start a
   pass by themselves" failed once in the full suite (2026-12-27, 3 QEMUs in
-  parallel): used had dropped 7599 -> 7569 and the dead count was consumed,
-  so a pass had started but not finished within the test's 120 s; the
-  passes after it made room, and it passed alone. Watch; if it recurs,
-  measure the pass duration under load before widening the window.
-- [ ] Console line lost its tail (QEMU, 2026-12-26 evening, 2 of ~9
-  qemu_wpa3_test runs): the shell started `wifi ap selftest` only ~90 s
-  after it was typed (boot messages -- config load, kernel trial confirm --
-  came first), and its last line stopped at "... refused) in "; the rest
-  ("NNN ms") never appeared, and the partial line came out only with the
-  next command's output (so the test's wait ran its full 600 s). 24 runs
-  since were clean (20 in one boot). Suspects: the console line buffer's
-  accounting (CON_LINE_ST at 0 would stop the aging commit) or the shell
-  task not being rescheduled (today's sched_set_base_prio boost around SAE
-  commits). The test now keeps its guest log (GUESTLOG_LIVE).
+  parallel): a pass had started but not finished within 120 s. The check
+  waited for a COMPLETED pass while its label (and the phase after it, which
+  waits 240 s for the room a pass makes) is about a pass STARTING: it now
+  reads `fsstat`'s "passes started". Likely slowed by the eviction bug below
+  too (fsqueue and task_e are supervised, bounds 12.5 s / 50 s).
+- [x] `wifi ap selftest` took 602 s in QEMU (2 of 10 qemu_wpa3_test runs;
+  first logged as "console line lost its tail", 2026-12-26) -- ROOT-CAUSED
+  2026-12-27 with a gdb stub (`-gdb`, physical reads of the task tables and
+  saved frames): the shell was preempted inside p256_mul, yet sat in a timed
+  sleep. The per-task overrun supervisor (scheduling_decision_prelude, task
+  #271) evicts a task with no heartbeat for its bound (shell: 10 s of CPU
+  without sleeping; boot work slowed the self-test past it) for one bound,
+  but re-stamped the heartbeat at `now`: the forced sleep used up the next
+  window and the task was evicted again the tick it woke -- one tick of CPU
+  per bound, until a keystroke woke it. Fixed: an evicted task is stamped
+  with its wake tick (signed compare). Same test after: 0/10 failed, the
+  slow run 27 s (runs bound, sleeps bound). Siblings fixed in the same
+  audit: (1) a task in a timed sleep of its own was evicted and counted
+  stuck, its deadline overwritten (`crypto mlkem stress 30` in the shell
+  would wake after ~20 s); (2) dhruva_wake_task read the target's sleep
+  state before its critical section: a task-context waker preempted there
+  could overwrite a mutex wait (SLEEP_BLOCKED) with READY -- the lock call
+  returns without the mutex (the 2026-12-11 bug by another path);
+  dhruva_ipc_wake already read inside. Also fixed on the way (real, but not
+  this hang): the UART TX interrupt was cleared after the refill (could
+  erase the refill's own interrupt; the tick's safety net skipped an armed
+  queue -- now kicks a queue whose tail has not moved for 4 ticks), and the
+  quiet-console DIAG filter's line state was one global shared by every
+  task (one task's unfinished DIAG line silenced the others' output; now
+  per task). WCET budgets raised for the real cost (irq_dispatch 343713 ->
+  344720, timer_tick_dispatch 72408 -> 73200, five callees).
+- [ ] Deadline-miss counter (scheduling_decision_prelude) counts a miss only
+  when the ready wait EQUALS the deadline on a prelude pass; a skipped tick
+  would miss it (statistic only). Count on crossing instead.
+- [ ] Scheduler stress tests (2026-12-27 plan): QEMU `-icount shift=N` sweeps
+  of the suite (deterministic, replayable interleavings); an overrun
+  workload test per supervised task (wall time vs CPU time, long sleeps
+  last their length); commands fired during boot; tick counter started
+  near 2^31 / 2^32; a lock + wake storm refereed by the health gate.
 - [x] USB interrupts ~40,000/s with the CPU otherwise idle (2026-12-26/27,
   board): the wired NIC's receive ring stayed armed while the WiFi station
   carried the traffic, full, and the controller completed, dropped and
