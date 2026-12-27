@@ -558,6 +558,40 @@ network, SSH / TLS / MQTT / NTP.
   task (one task's unfinished DIAG line silenced the others' output; now
   per task). WCET budgets raised for the real cost (irq_dispatch 343713 ->
   344720, timer_tick_dispatch 72408 -> 73200, five callees).
+- [x] Typing a line ended any sleep of a running shell command early
+  (2026-12-27, found by the -icount sweep: a 25 s `fault nap` slept 10 s
+  because the slowed test typed its next command meanwhile; plain QEMU:
+  `uptime` typed 5 s in -> slept 4991 ms). shell_task_wake used
+  dhruva_wake_task, which ends ANY timed sleep. Now the shell is woken only
+  in its input wait (SHELL_INPUT_WAIT, dhruva_ipc_wake token, unused token
+  dropped after the wait).
+- [x] WireGuard: a responder session's WANT flag never cleared (2026-12-27,
+  found by the -icount sweep: qemu_wg_multi_test failed at shift 3, 5 and
+  in the plain rerun). WANT was cleared only by a handshake the board
+  completed, so a packet that once found no session left it set; every
+  handshake the peer then made raced the next wg_service pass, which
+  started one of its own before the peer's first data message arrived.
+  Now WANT clears when the peer confirms, and an answered session gets
+  WG_RETRY_MS to be confirmed before waiting traffic starts a handshake.
+  qemu_wg_multi_test 5/5.
+- [x] -icount sweep (test/qemu_icount_sweep.py, shifts 3 and 5), 2026-12-27:
+  besides the two bugs above, every failure passed when rerun without
+  icount and its log showed a window the slower guest missed -- DharaFS
+  stream/scp cleanup still draining, `bulk verify` not answering in 120 s,
+  RTO not yet decayed, login lockout 7 s of ~10, shared stress 56 audits
+  of 60 (0 wrong totals), bank worker 3 (priority 3) starved by priority
+  1-2 workers on a 31-MIPS guest (fixed priority, as designed), audio
+  paced against the host clock. Shifts 0-1 are faster than this PC can
+  emulate (guest time falls behind; tests fail on their own timeouts).
+- [ ] Audit the other 13 dhruva_wake_task callers for the same class: it
+  ends ANY timed sleep of its target, not the one wait the event is for
+  (hidq x2, dwc2 rxq wk/fg, hrtimer, irq_note -> task_e, net endpoint
+  owners, mcast, ap_data, hid_input, rtprobe, ui x2). Most targets are
+  dedicated loops whose other sleeps are polls (an early wake is harmless
+  there), but a timing sleep inside one (task_e's join/backoff paths) is
+  cut short. Fix shape: a wakeable wait (flag + token, as the shell now),
+  dhruva_wake_task waking only tasks in one; convert each target's event
+  wait in the same change (else their wakes become timeouts: latency).
 - [ ] Deadline-miss counter (scheduling_decision_prelude) counts a miss only
   when the ready wait EQUALS the deadline on a prelude pass; a skipped tick
   would miss it (statistic only). Count on crossing instead.

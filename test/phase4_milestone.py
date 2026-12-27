@@ -26,12 +26,16 @@ this project's history produced a real false positive from exactly
 that message) -- anchoring each check to start searching only after
 the previous one matched is what actually rules that out.
 """
+import os
 import select
 import subprocess
 import sys
 import time
 
-QEMU_BIN = "qemu-system-arm"
+# 2026-12-27: DHRUVA_QEMU_BIN swaps the binary for every test that boots
+# through here (most do) -- e.g. test/qemu_icount.sh for deterministic,
+# shiftable instruction timing (test/qemu_icount_sweep.py)
+QEMU_BIN = os.environ.get("DHRUVA_QEMU_BIN", "qemu-system-arm")
 MACHINE = "raspi1ap"
 SETTLE_S = 14  # inter-command delay; a 6s value missed the final "eval"
                # command once in testing (task_f and task_e/GC share one

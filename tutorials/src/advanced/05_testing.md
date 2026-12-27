@@ -92,6 +92,53 @@ pc$ python3 test/qemu_boot_soak.py build/dhruva.elf 200 3   # 200 boots, 3 at a 
 `test/power_yank.py` kills QEMU in the middle of filesystem writes, over and
 over, and checks nothing is lost or half-written.
 
+### Other timings: the -icount sweep
+
+QEMU normally runs the guest as fast as the host allows, so a test meets
+the same few interleavings every time. With instruction counting, guest
+time advances 2^N ns per instruction, and timer interrupts land at other
+points in the code for each N:
+
+```sh
+pc$ python3 test/qemu_icount_sweep.py build/dhruva.elf --shifts 3,5
+```
+
+Pick shifts the host can keep up with. Shift 0 means 1 ns per instruction,
+a 1 GHz guest, which this PC cannot emulate: guest time falls behind the
+wall clock and tests fail on their own timeouts, which says nothing about
+the kernel. Shift 2 still misses sshd's slowest window. Shifts 3 and 5
+keep up.
+
+The sweep runs the suite once per shift (`DHRUVA_QEMU_BIN=test/qemu_icount.sh`,
+`ICOUNT_SHIFT=N`), then reruns each failure without icount. A test that
+fails in both runs is an ordinary failure. A test that fails only under one
+shift needs its log read: either a race that only that timing reaches, or a
+test window that the slower timing missed. It is not an exact replay: test
+input still arrives at host times.
+
+One test under one shift:
+
+```sh
+pc$ DHRUVA_QEMU_BIN=$PWD/test/qemu_icount.sh ICOUNT_SHIFT=0 \
+      python3 test/qemu_console_line_test.py build/dhruva.elf
+```
+
+### Typing during boot
+
+Most tests wait for the DharaFS recovery scan before they type.
+`test/qemu_boot_cmds_test.py` types from the shell's first answer, through
+the busy first minutes:
+
+```text
+[PASS] the shell answers during boot (1.2 s after power-on)
+    recovery scan already complete when typing started: False
+[PASS] 3 rounds x 11 commands from the first prompt on all answered (slowest: `wifi ap selftest` 3.9 s)
+[PASS] a write after the recovery scan succeeds and reads back
+```
+
+A write during the scan is refused (`error: recovery scan still in
+progress, try again shortly`). That is the designed answer, not a failure.
+
 ## The overrun supervisor
 
 The scheduler watches ten tasks (the shell's bound is 10 s of CPU without a

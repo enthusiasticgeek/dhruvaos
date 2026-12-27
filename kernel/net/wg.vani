@@ -612,7 +612,11 @@ fn wg_service() -> i64 {
       let age: u32 = wrapping_sub(now, wgc(WGC_EST_T));
       if est && (age >= WG_REJECT_S) { let _ = wgc_set(WGC_EST, 0 as u32); }
       // a new session: none (a peer we can reach), traffic waiting, or ours aging out
-      let need: bool = (!est) || ((wgc(WGC_ROLE) == (1 as u32)) && (age >= WG_REKEY_S)) || ((wgc(WGC_WANT) == (1 as u32)) && !wg_can_send());
+      // 2026-12-27: an answered session awaiting the initiator's first data
+      // message (sent at once, WireGuard 5.4.7) gets one retry interval
+      // before traffic waiting for it starts a handshake of our own
+      let awaiting: bool = est && (wgc(WGC_ROLE) == (2 as u32)) && (wgc(WGC_CONF) == (0 as u32)) && (age < (WG_RETRY_MS / (1000 as u32)));
+      let need: bool = (!est) || ((wgc(WGC_ROLE) == (1 as u32)) && (age >= WG_REKEY_S)) || ((wgc(WGC_WANT) == (1 as u32)) && !wg_can_send() && !awaiting);
       if need && (wgc(WGC_EIP) != (0 as u32)) && (wrapping_sub(wg_now_ms(), wgc(WGC_INIT_T)) >= WG_RETRY_MS) { let _ = wg_send_initiation(); }
       let ka: u32 = wgc(WGC_KA);
       if wg_can_send() && (ka > (0 as u32)) && (wrapping_sub(now, wgc(WGC_TX_T)) >= ka) {
@@ -1065,7 +1069,15 @@ fn wg_input(f: mut ref i64, n: i64) -> i64 {
     }
   }
   let _ = wg_roam(f);
-  if wgc(WGC_CONF) == (0 as u32) { let _ = wgc_set(WGC_CONF, 1 as u32); }   // the initiator confirmed our answer
+  if wgc(WGC_CONF) == (0 as u32) {
+    let _ = wgc_set(WGC_CONF, 1 as u32);   // the initiator confirmed our answer
+    // 2026-12-27: and traffic can flow -- WANT was only ever cleared by a
+    // handshake WE completed, so a packet that once found no session left
+    // it set: every handshake the peer then made raced our next service
+    // pass, which started one of its own before the confirmation arrived
+    // (qemu_wg_multi_test, flaky)
+    let _ = wgc_set(WGC_WANT, 0 as u32);
+  }
   let _ = wgc_set(WGC_RX_T, wg_now_s());
   let _ = wgc_set(WGC_NRX, wrapping_add(wgc(WGC_NRX), 1 as u32));
   if clen == 0 { return 0 - 1; }   // keepalive

@@ -41,6 +41,26 @@ def boot(elf, sd):
     return g
 
 
+def guest_s(g):
+    """the guest's own uptime in seconds (`uptime`: up HH:MM:SS.mmm)"""
+    out = g.cmd("uptime", "up ", 30)
+    m = re.search(r"up (\d+):(\d+):(\d+)\.(\d+)", out)
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) + int(m.group(4)) / 1000.0 if m else None
+
+
+def wait_guest(g, t_end, wall_cap=900):
+    """sleep until the guest's uptime reaches t_end (2026-12-27: wall-clock
+    waits broke under -icount, where the guest runs slower than the host
+    clock: 60 s of wall time were ~10 s for the guest)"""
+    t0 = time.time()
+    while time.time() - t0 < wall_cap:
+        now = guest_s(g)
+        if now is not None and now >= t_end:
+            return now
+        time.sleep(2)
+    return guest_s(g)
+
+
 def run_ticks(g, slot):
     out = g.cmd("tasks", "storage:", 20)
     m = re.search(rf"^\s*{slot}\s+\S+\s+\d+\s+\d+\s+.*?\s(\d+)\s+\d+\s*$", out, re.M)
@@ -70,10 +90,10 @@ def main():
         # then it must run again until the spin ends (~46 s). The old
         # re-stamp evicted it again the tick it woke: a few ticks after.
         g.cmd("fault stuck 45000", "armed", 10)
-        t_arm = time.time()
-        time.sleep(28)
+        t_arm = guest_s(g)
+        wait_guest(g, t_arm + 28)
         r_mid, out = run_ticks(g, 6)
-        time.sleep(max(0.0, 60 - (time.time() - t_arm)))
+        wait_guest(g, t_arm + 60)
         r1, out2 = run_ticks(g, 6)
         after = (r1 - r_mid) / 1000.0 if (r_mid is not None and r1 is not None) else -1
         check(after > 3.0, f"an evicted task runs again after its cooldown: task_custom got {after:.1f} s of CPU "
@@ -83,7 +103,7 @@ def main():
         ev = [int(x) for x in m.group(1).split("/")] if m else []
         check(len(ev) >= 7 and ev[6] == 1, f"task_custom evicted exactly once for one 45 s spin (counters {ev}; the old code: 3)", diag)
         # 2: one 25 s sleep in the shell, outside every lock (bound 10 s)
-        out = g.cmd("fault nap 25000", "fault nap: asked", 60)
+        out = g.cmd("fault nap 25000", "fault nap: asked", 600)
         m = re.search(r"slept (\d+) ms", out)
         slept = int(m.group(1)) if m else -1
         check(slept >= 25000, f"a 25 s shell sleep lasts its length ({slept} ms; the old code woke it at ~20 s)", out)
