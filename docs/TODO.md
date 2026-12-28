@@ -600,7 +600,7 @@ network, SSH / TLS / MQTT / NTP.
   only when the ready wait EQUALLED the deadline on a pass (a skipped tick
   lost the episode). Now it counts the crossing once per episode (DL_LAST
   per task), 2026-12-27.
-- [x] Scheduler stress tests (2026-12-27 plan; done: overrun workload test, boot-time commands, -icount sweep; open below: tick counter near 2^31/2^32, lock + wake storm): QEMU `-icount shift=N` sweeps
+- [x] Scheduler stress tests (2026-12-27 plan; done: overrun workload test, boot-time commands, -icount sweep; all done 2026-12-27: tick wrap -- test/qemu_tick_wrap.py, the suite 70/70 with the counter started 30 s below 2^31 and 2^32 (crossed: 2147532626; wrapped to 48074), four checked `+` on tick values made wrapping (irqburst fault, DHCP renewal self-test: not run by the suite); lock + wake storm -- `fault wakestorm`, qemu_wakestorm_test): QEMU `-icount shift=N` sweeps
   of the suite (deterministic, replayable interleavings); an overrun
   workload test per supervised task (wall time vs CPU time, long sleeps
   last their length); commands fired during boot; tick counter started
