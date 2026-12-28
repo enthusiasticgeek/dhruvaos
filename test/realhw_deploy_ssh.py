@@ -94,10 +94,17 @@ def main():
     end = time.time() + 60
     while time.time() < end and port_open(a.host):
         time.sleep(1)
+    # 2026-12-28: decide on the loop's own result. A second probe right
+    # after the first found sshd still busy with that probe's connection
+    # (one session at a time, 30 s for the client's version line) and
+    # reported "did not come back" ~70 s after the upload, the board fine
     end = time.time() + 300
-    while time.time() < end and not port_open(a.host):
-        time.sleep(3)
-    if not port_open(a.host):
+    back = False
+    while time.time() < end and not back:
+        back = port_open(a.host)
+        if not back:
+            time.sleep(3)
+    if not back:
         sys.exit("step 4: SSH did not come back within 5 min -- if the trial kernel cannot reach the network the board "
                  "goes back to the old kernel by itself after the trial window; try again later")
     print(f"step 4: SSH back after {time.time() - t0:.0f} s")

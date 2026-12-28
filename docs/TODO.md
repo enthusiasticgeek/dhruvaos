@@ -23,7 +23,17 @@ verified. In order:
   LED output report (not implemented), hot-plug and unplug, and that the
   WiFi link and the dongle-up-every-reboot rule still hold with a third
   device on the bus.
-- [ ] **HDMI display**: real picture from the framebuffer console (tty1),
+- [x] **HDMI display, first real monitor (Acer, 2026-12-28):** `ui display
+  console` -> the kernel log on tty1, sharp, wrapping correctly. Found:
+  `ui res auto` asked the firmware for the physical size AFTER the boot
+  framebuffer self-test had set 640x480, so the console came up at 640x480
+  (stretched; edge columns lost to the monitor). Now the firmware's
+  power-on mode is recorded before the self-test (fb_native_record) and
+  shown in `ui status` ("monitor mode at power-on 1824x984" = 1920x1080 minus
+  the firmware's 48 px overscan); auto: that, at most 1280x720. The EDID
+  read is the firmware's (at power-on, only with the monitor attached
+  then); `disable_overscan=1` in config.txt would remove the border.
+- [ ] **HDMI display** (rest): real picture from the framebuffer console (tty1),
   the EDID mailbox query (never implemented: QEMU has no EDID tag), the
   mode the firmware chose vs the monitor, typing on tty1 with the USB
   keyboard (tty0 = UART stays separate), console speed while the display
