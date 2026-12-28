@@ -583,19 +583,24 @@ network, SSH / TLS / MQTT / NTP.
   1-2 workers on a 31-MIPS guest (fixed priority, as designed), audio
   paced against the host clock. Shifts 0-1 are faster than this PC can
   emulate (guest time falls behind; tests fail on their own timeouts).
-- [ ] Audit the other 13 dhruva_wake_task callers for the same class: it
-  ends ANY timed sleep of its target, not the one wait the event is for
-  (hidq x2, dwc2 rxq wk/fg, hrtimer, irq_note -> task_e, net endpoint
-  owners, mcast, ap_data, hid_input, rtprobe, ui x2). Most targets are
-  dedicated loops whose other sleeps are polls (an early wake is harmless
-  there), but a timing sleep inside one (task_e's join/backoff paths) is
-  cut short. Fix shape: a wakeable wait (flag + token, as the shell now),
-  dhruva_wake_task waking only tasks in one; convert each target's event
-  wait in the same change (else their wakes become timeouts: latency).
-- [ ] Deadline-miss counter (scheduling_decision_prelude) counts a miss only
-  when the ready wait EQUALS the deadline on a prelude pass; a skipped tick
-  would miss it (statistic only). Count on crossing instead.
-- [ ] Scheduler stress tests (2026-12-27 plan): QEMU `-icount shift=N` sweeps
+- [x] The other 13 dhruva_wake_task callers (2026-12-27): it ended ANY
+  timed sleep of its target. Now EVENT WAITS (core/runtime.vani):
+  dhruva_wake_task wakes a task only out of task_event_wait_*; otherwise
+  it leaves an event token that only the next event wait consumes (returns
+  at once; callers re-check), or, if the task is entering its event wait,
+  an IPC token for that wait's sleep. Ordinary task_sleep_* always lasts
+  its length. Event waits: the shell's input wait (replaces the 12-27
+  SHELL_INPUT_WAIT flag), task_e's main sleep (irq_note, net_mc_wake),
+  task_wrx's main and AP sleeps (receive rings), netep_wait_ms (endpoint
+  owners, the receive foreground), tlsd's accept wait, hrtimer's
+  task_sleep_until_us (C3 match), the UI task, rtprobe, task_bles. WCET:
+  hrtimer_irq +990 cycles (16 owners may wake per pass), irq_dispatch,
+  usb_rxq_irq, usb_hq_service, irq_note, con_putc raised with notes.
+- [x] Deadline-miss counter (scheduling_decision_prelude) counted a miss
+  only when the ready wait EQUALLED the deadline on a pass (a skipped tick
+  lost the episode). Now it counts the crossing once per episode (DL_LAST
+  per task), 2026-12-27.
+- [x] Scheduler stress tests (2026-12-27 plan; done: overrun workload test, boot-time commands, -icount sweep; open below: tick counter near 2^31/2^32, lock + wake storm): QEMU `-icount shift=N` sweeps
   of the suite (deterministic, replayable interleavings); an overrun
   workload test per supervised task (wall time vs CPU time, long sleeps
   last their length); commands fired during boot; tick counter started

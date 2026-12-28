@@ -49,6 +49,7 @@ KNOWN = {
     'CONFIG_MEM_PROTECT': 'y',
     'CONFIG_MAX_TASKS': '16',             # task slots (power of two, 8..128; scheduler/credential/profile tables)
     'CONFIG_HEAP_MB': '1',                # kernel heap, MB (1..256); placed at the board's MEM_HEAP_BASE
+    'CONFIG_TICK_START': '0',             # TEST builds only: the scheduler tick counter's value at boot (e.g. 2^31-30000, 2^32-30000: wrap tests)
     'CONFIG_TASK_PAGETABLES': 'y',        # per-task page tables + ASIDs (arch/armv6/pagetables.vani); `pagetables off` at run time
     'CONFIG_ARENA_NET_KB': '128',         # subsystem arenas (core/arena.vani): budgets reserved from the heap at boot
     'CONFIG_ARENA_USB_KB': '32',

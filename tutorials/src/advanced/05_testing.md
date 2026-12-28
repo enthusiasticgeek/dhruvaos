@@ -166,6 +166,37 @@ Before 2026-12-27 the same run showed 0.0 s of CPU after the cooldown and
 a bug is only proven when it fails on a build that has the bug. Run it
 against the old ELF, or against a build with just that fix switched off.
 
+## Event waits and the wake storm
+
+An event source (a receive ring, a completed input line, a timer match)
+wakes a task with `dhruva_wake_task`. That ends only an event wait
+(`task_event_wait_ms`, `task_event_wait_ticks`). If the task is anywhere
+else, the wake leaves a token, and the task's next event wait returns at
+once. An ordinary `task_sleep_ms` always sleeps its full length. Before
+2026-12-27 a wake ended *any* timed sleep. For example, typing a line cut
+short a shell command's sleep.
+
+`fault wakestorm 20` checks this under load:
+
+```text
+dhruva> fault wakestorm 20
+fault wakestorm: 3 event waiters, 1 plain sleeper, 2 wakers for 20 s...
+fault wakestorm: wakes sent 10043, waits ended by a wake 7380 (timeouts 3), worst wake-to-run 28748 us; plain sleeps 400, shortest 52577 us (asked 50000); health verdict 0
+```
+
+With the old semantics, the same storm's plain 50 ms sleeps came back
+after as little as 29 us (2438 sleeps instead of 400). That is the failure
+`test/qemu_wakestorm_test.py` is there to catch.
+
+## Wrapping the tick counter
+
+The scheduler's tick counter wraps after 2^32 ms (49.7 days), and signed
+comparisons flip at 2^31 ms (24.8 days). `test/qemu_tick_wrap.py` builds
+the kernel with `CONFIG_TICK_START` set just below each point and runs
+the suite against it. Every deadline and stamp crosses the wrap in the
+first 30 s. The builds go to a temporary directory, and `build/` is not
+touched.
+
 ## Catching a stall in the act
 
 When a QEMU run hangs only sometimes, boot it with a gdb stub

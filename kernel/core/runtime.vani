@@ -424,32 +424,80 @@ fn dhruva_crit_exit(token: u32) -> i64 {
   return cpu_restore_if(token);
 }
 
-// Wake task `id` out of a TIMED sleep (sleep_until 0x7FFFFFFF = parked on
-// a mutex / blocking wait, never touched). Callable from IRQ or task
-// context; signed comparison as the scheduler's.
+// 2026-12-27: EVENT WAITS. An event source (a receive queue, an IRQ note,
+// a completed input line, a timer match) wakes a task out of the one wait
+// that waits for it -- task_event_wait_* -- never out of an ordinary sleep.
+// dhruva_wake_task used to end ANY timed sleep of its target: typing a line
+// ended a running shell command's sleep, a packet to an endpoint's owner
+// ended that task's own timing sleeps. Now:
+//   - target in an event wait and asleep: woken (as before);
+//   - in an event wait, not asleep yet: an IPC token makes that wait's
+//     sleep return at once (sched_sleep_prepare);
+//   - anywhere else: an event token; only the next event wait consumes it
+//     (returns at once, and the caller re-checks what it waits for).
+// No wake-up is lost and an ordinary task_sleep_* always lasts its length.
+static EVT_WAIT: [u8; TASK_TABLE_BYTES];    // per task: 1 = in an event wait
+static EVT_TOKEN: [u8; TASK_TABLE_BYTES];   // per task: an event came outside one
+static EVT_IPC: [u8; TASK_TABLE_BYTES];     // per task: this wait's sleep got an IPC token
+
+// Wake task `id` out of its event wait (or leave it a token). Callable
+// from IRQ or task context; signed comparison as the scheduler's.
 fn dhruva_wake_task(id: u32) -> i64 {
   if id >= TASK_SLOTS_U {
     return 0;
   }
-  // 2026-12-27: read AND write inside one critical section. The read used
-  // to come first, unmasked: a task-context caller preempted there could
-  // find, on return, the target blocked on a mutex (SLEEP_BLOCKED) and
-  // overwrite that with READY -- its lock call returns without the mutex
-  // (the 2026-12-11 heartbeat bug, by another path). dhruva_ipc_wake below
-  // already did this.
+  // 2026-12-27: read AND write inside one critical section (a task-context
+  // caller preempted between them could overwrite a mutex wait,
+  // SLEEP_BLOCKED, with READY: the 2026-12-11 heartbeat bug by another path)
   let tok: u32 = dhruva_crit_enter();   // 2026-12-06: the table and the ready queue together
-  let su: u32 = sleep_until_table_get_at(id);
-  let tick: u32 = scheduler_get_tick_count();
-  // parked (BLOCKED) or already runnable (READY): nothing to do; otherwise
-  // wake only a deadline still in the future (wrap-safe difference)
-  let woke: bool = (su != SLEEP_BLOCKED) && (su != SLEEP_READY) && ((wrapping_sub(su, tick) as i32) > (0 as i32));
-  if woke {
-    let _ = sleep_until_table_set_at(id, SLEEP_READY);
-    let _ = rq_wake(id);
+  let slot: i64 = (id as i64) << 2;
+  let woke: bool = false;
+  if mmio_read_u32(EVT_WAIT + slot) == (0 as u32) {
+    let _ = mmio_write_u32(EVT_TOKEN + slot, 1 as u32);
+  } else {
+    let su: u32 = sleep_until_table_get_at(id);
+    let tick: u32 = scheduler_get_tick_count();
+    woke = (su != SLEEP_BLOCKED) && (su != SLEEP_READY) && ((wrapping_sub(su, tick) as i32) > (0 as i32));
+    if woke {
+      let _ = sleep_until_table_set_at(id, SLEEP_READY);
+      let _ = rq_wake(id);
+    } else if su != SLEEP_BLOCKED {
+      let _ = mmio_write_u32(IPC_WAKE + slot, 1 as u32);   // about to sleep: that sleep returns at once
+      let _ = mmio_write_u32(EVT_IPC + slot, 1 as u32);
+    }
   }
   let _ = dhruva_crit_exit(tok);
   return if woke { 1 } else { 0 };
 }
+
+// Wait up to `ticks` for an event aimed at this task (dhruva_wake_task).
+// Returns 1 at once if one came since the last event wait, else after the
+// event or the timeout (0). Callers re-check what they wait for either way.
+fn task_event_wait_ticks(ticks: i64) -> i64 {
+  if cs_inside() { let _ = cs_violation(); return 0 - 2; }
+  let me: u32 = current_task_get();
+  if me >= TASK_SLOTS_U { return task_sleep_ticks(ticks); }
+  let slot: i64 = (me as i64) << 2;
+  let c: u32 = dhruva_crit_enter();
+  if mmio_read_u32(EVT_TOKEN + slot) != (0 as u32) {
+    let _ = mmio_write_u32(EVT_TOKEN + slot, 0 as u32);
+    let _ = dhruva_crit_exit(c);
+    return 1;
+  }
+  let _ = mmio_write_u32(EVT_WAIT + slot, 1 as u32);
+  let _ = dhruva_crit_exit(c);
+  let _ = task_sleep_ticks(ticks);
+  let c2: u32 = dhruva_crit_enter();
+  let _ = mmio_write_u32(EVT_WAIT + slot, 0 as u32);
+  if mmio_read_u32(EVT_IPC + slot) != (0 as u32) {
+    // the token the wake left for this sleep, if the sleep never took it
+    let _ = mmio_write_u32(EVT_IPC + slot, 0 as u32);
+    let _ = mmio_write_u32(IPC_WAKE + slot, 0 as u32);
+  }
+  let _ = dhruva_crit_exit(c2);
+  return 0;
+}
+fn task_event_wait_ms(ms: i64) -> i64 { return task_event_wait_ticks(sched_ms_to_ticks(ms) as i64); }
 
 // 2026-12-22 (core/msgq.vani, docs/IPC.md): wake for message queues and
 // event flags, without a lost wake-up. A task in a timed sleep is woken as
@@ -1001,27 +1049,9 @@ fn fs_held_set(t: u32, v: u32) -> i64 {
   return 0;
 }
 fn shell_task_id_set(id: u32) -> i64 { return rt_w(V_SHELL_TASK, id); }
-// 2026-12-27: a completed input line wakes the shell ONLY while it waits for
-// input (task_f's idle wait). It used to wake any timed sleep of the shell:
-// typing a line while a command slept ended that sleep early (`fault nap
-// 25000` with `uptime` typed 5 s in: slept 4991 ms; ping intervals, `crypto
-// mlkem` timing, scripts typing ahead). Busy in a command, the shell finds
-// the line on its next pass. dhruva_ipc_wake leaves a token if the shell
-// has set the flag but not reached its sleep yet: no wake-up is lost.
-static SHELL_INPUT_WAIT: [u8; 4];
-fn shell_input_wait_set(on: bool) -> i64 { return mmio_write_u32(SHELL_INPUT_WAIT, if on { 1 as u32 } else { 0 as u32 }); }
-// drop a token the input wait did not use (the line was seen before the
-// sleep): left set, it would end the next command's first sleep at once
-fn shell_input_wait_end() -> i64 {
-  let _ = mmio_write_u32(SHELL_INPUT_WAIT, 0 as u32);
-  let me: u32 = current_task_get();
-  if me < TASK_SLOTS_U { let _ = mmio_write_u32(IPC_WAKE + ((me as i64) << 2), 0 as u32); }
-  return 0;
-}
-fn shell_task_wake() -> i64 {
-  if mmio_read_u32(SHELL_INPUT_WAIT) == (0 as u32) { return 0; }
-  return dhruva_ipc_wake(rt_r(V_SHELL_TASK));
-}
+// a completed input line wakes the shell out of its input wait only (an
+// event wait, task_f) -- never out of a command's own sleep (2026-12-27)
+fn shell_task_wake() -> i64 { return dhruva_wake_task(rt_r(V_SHELL_TASK)); }
 
 fn wifi_aj_want_get() -> u32 { return rt_r(V_AJ_WANT); }
 fn wifi_aj_want_set(v: u32) -> i64 { return rt_w(V_AJ_WANT, v); }

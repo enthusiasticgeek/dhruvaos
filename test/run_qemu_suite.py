@@ -99,6 +99,7 @@ TESTS = [
     ("qemu_dhcpdns_fuzz_test", [], 9.0),   # 2026-12-26: hostile DHCP OFFER/ACK and DNS (IPv4+IPv6) replies from a raw peer; DHCP restarts after a NAK
     ("qemu_overrun_test", [], 2.5),        # 2026-12-27: overrun supervisor: an evicted task runs again after one cooldown; voluntary sleeps left alone (`fault nap`)
     ("qemu_boot_cmds_test", [], 3.0),      # 2026-12-27: commands from the shell's first answer through the busy first minutes (scan, config, trial confirm)
+    ("qemu_wakestorm_test", [], 1.5),      # 2026-12-27: event waits: 10k wakes in 20 s, none lost, no plain sleep cut short, health gate silent
     ("qemu_tcp_cc_test", [], 3.0),         # 2026-12-24: TCP congestion control (NewReno, RFC 6298 timer): selftest vectors, scp under tx/rx loss
     ("qemu_mdns_test", [], 1.5),    # 2026-12-24: mDNS/DNS-SD + IGMP/MLD on a raw segment (dgram netdev hubbed with slirp)
 

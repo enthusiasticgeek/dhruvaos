@@ -1,0 +1,155 @@
+// kernel/app/wakestorm.vani -- `fault wakestorm <seconds>` (2026-12-27): an
+// event-wake storm, refereed. Checks the event-wait semantics of
+// dhruva_wake_task (core/runtime.vani) under load:
+//   - 3 waiter tasks loop in task_event_wait_ms(500); 2 waker tasks wake a
+//     random target every 1-7 ms, stamping the time first -- a waiter's
+//     wake-to-run latency stays far below its 500 ms timeout (a lost wake-up
+//     would show as a ~500 ms gap)
+//   - 1 sleeper loops in a plain task_sleep_ms(50) and is a wake target too:
+//     no sleep may come back short (wakes end event waits only)
+//   - the watchdog health gate must have no verdict afterwards
+// The tasks are made once and park between storms (tasks do not exit).
+
+static WS: [u8; 96];
+const WS_MADE: i64 = 0;
+const WS_RUN: i64 = 4;
+const WS_TID: i64 = 8;          // 4 words: waiters 0-2, the sleeper
+const WS_WOKEN: i64 = 24;       // waits that ended on a wake (or a token)
+const WS_TIMEOUT: i64 = 28;     // waits that ran their whole timeout
+const WS_SENT: i64 = 32;        // wakes sent
+const WS_SLEEPS: i64 = 36;
+const WS_MINSLEEP: i64 = 40;    // shortest plain sleep (us)
+const WS_WORST: i64 = 44;       // worst wake-to-run (us)
+const WS_STAMP: i64 = 48;       // 3 words: when a waiter was woken (us), 0 = not pending
+const WS_SEED: i64 = 60;        // 2 words: the wakers' generators
+const WS_SLEEP_MS: i64 = 50;
+const WS_WAIT_MS: i64 = 500;
+
+fn ws_r(o: i64) -> u32 { return mmio_read_u32(WS + o); }
+fn ws_w(o: i64, v: u32) -> i64 { return mmio_write_u32(WS + o, v); }
+fn ws_add(o: i64) -> i64 {
+  let c: u32 = dhruva_crit_enter();
+  let _ = ws_w(o, wrapping_add(ws_r(o), 1 as u32));
+  return dhruva_crit_exit(c);
+}
+
+fn ws_waiter(k: i64) -> i64 {
+  while true {
+    if ws_r(WS_RUN) == (0 as u32) {
+      let _ = task_sleep_ms(200);
+    } else {
+      let _ = task_event_wait_ms(WS_WAIT_MS);
+      let now: u32 = timer_now_us();
+      let c: u32 = dhruva_crit_enter();
+      let st: u32 = ws_r(WS_STAMP + k * 4);
+      let _ = ws_w(WS_STAMP + k * 4, 0 as u32);
+      if st != (0 as u32) {
+        let lat: u32 = wrapping_sub(now, st);
+        if lat > ws_r(WS_WORST) { let _ = ws_w(WS_WORST, lat); }
+        let _ = ws_w(WS_WOKEN, wrapping_add(ws_r(WS_WOKEN), 1 as u32));
+      } else {
+        let _ = ws_w(WS_TIMEOUT, wrapping_add(ws_r(WS_TIMEOUT), 1 as u32));
+      }
+      let _ = dhruva_crit_exit(c);
+    }
+  }
+  return 0;
+}
+fn ws_waiter0() -> i64 { return ws_waiter(0); }
+fn ws_waiter1() -> i64 { return ws_waiter(1); }
+fn ws_waiter2() -> i64 { return ws_waiter(2); }
+
+fn ws_sleeper() -> i64 {
+  while true {
+    if ws_r(WS_RUN) == (0 as u32) {
+      let _ = task_sleep_ms(200);
+    } else {
+      let t0: u32 = timer_now_us();
+      let _ = task_sleep_ms(WS_SLEEP_MS);
+      let d: u32 = wrapping_sub(timer_now_us(), t0);
+      let c: u32 = dhruva_crit_enter();
+      if d < ws_r(WS_MINSLEEP) { let _ = ws_w(WS_MINSLEEP, d); }
+      let _ = ws_w(WS_SLEEPS, wrapping_add(ws_r(WS_SLEEPS), 1 as u32));
+      let _ = dhruva_crit_exit(c);
+    }
+  }
+  return 0;
+}
+
+fn ws_waker(j: i64) -> i64 {
+  while true {
+    if ws_r(WS_RUN) == (0 as u32) {
+      let _ = task_sleep_ms(200);
+    } else {
+      // xorshift32, one generator per waker
+      let x0: u32 = ws_r(WS_SEED + j * 4);
+      let x1: u32 = x0 ^ (x0 << (13 as u32));
+      let x2: u32 = x1 ^ (x1 >> (17 as u32));
+      let x: u32 = x2 ^ (x2 << (5 as u32));
+      let _ = ws_w(WS_SEED + j * 4, x);
+      let pick: i64 = (x % (4 as u32)) as i64;
+      let t: u32 = ws_r(WS_TID + pick * 4);
+      if pick < 3 {
+        let c: u32 = dhruva_crit_enter();
+        if ws_r(WS_STAMP + pick * 4) == (0 as u32) { let _ = ws_w(WS_STAMP + pick * 4, timer_now_us() | (1 as u32)); }
+        let _ = dhruva_crit_exit(c);
+      }
+      let _ = dhruva_wake_task(t);
+      let _ = ws_add(WS_SENT);
+      let _ = task_sleep_ms((1 + ((x >> (8 as u32)) % (7 as u32))) as i64);
+    }
+  }
+  return 0;
+}
+fn ws_waker0() -> i64 { return ws_waker(0); }
+fn ws_waker1() -> i64 { return ws_waker(1); }
+
+// runs in the shell (fs-free): starts the storm, sleeps, reports
+fn wakestorm_cmd(seconds: i64) -> i64 {
+  let secs: i64 = if (seconds < 1) || (seconds > 120) { 10 } else { seconds };
+  if ws_r(WS_MADE) == (0 as u32) {
+    let a: u32 = task_spawn_usr(ws_waiter0, 2048 as u32, 4096 as u32, 3 as u32);
+    let b: u32 = task_spawn_usr(ws_waiter1, 2048 as u32, 4096 as u32, 3 as u32);
+    let c: u32 = task_spawn_usr(ws_waiter2, 2048 as u32, 4096 as u32, 3 as u32);
+    let d: u32 = task_spawn_usr(ws_sleeper, 2048 as u32, 4096 as u32, 3 as u32);
+    let e: u32 = task_spawn_usr(ws_waker0, 2048 as u32, 4096 as u32, 3 as u32);
+    let f: u32 = task_spawn_usr(ws_waker1, 2048 as u32, 4096 as u32, 3 as u32);
+    if (a >= TASK_SLOTS_U) || (b >= TASK_SLOTS_U) || (c >= TASK_SLOTS_U) || (d >= TASK_SLOTS_U) || (e >= TASK_SLOTS_U) || (f >= TASK_SLOTS_U) {
+      return uart_puts("fault wakestorm: no task slot free\n");
+    }
+    let _ = ws_w(WS_TID, a);
+    let _ = ws_w(WS_TID + 4, b);
+    let _ = ws_w(WS_TID + 8, c);
+    let _ = ws_w(WS_TID + 12, d);
+    let _ = ws_w(WS_MADE, 1 as u32);
+  }
+  let o: i64 = WS_WOKEN;
+  while o < 60 { let _ = ws_w(o, 0 as u32); o = o + 4; }
+  let _ = ws_w(WS_MINSLEEP, 0xFFFFFFFF as u32);
+  let _ = ws_w(WS_SEED, timer_now_us() | (1 as u32));
+  let _ = ws_w(WS_SEED + 4, wrapping_mul(timer_now_us(), 2654435761 as u32) | (1 as u32));
+  let _ = uart_puts("fault wakestorm: 3 event waiters, 1 plain sleeper, 2 wakers for ");
+  let _ = uart_put_i64(secs);
+  let _ = uart_puts(" s...\n");
+  let _ = ws_w(WS_RUN, 1 as u32);
+  let _ = task_sleep_ms(secs * 1000);
+  let _ = ws_w(WS_RUN, 0 as u32);
+  let _ = task_sleep_ms(WS_WAIT_MS + 100);   // the last waits end
+  let _ = uart_puts("fault wakestorm: wakes sent ");
+  let _ = uart_put_i64(ws_r(WS_SENT) as i64);
+  let _ = uart_puts(", waits ended by a wake ");
+  let _ = uart_put_i64(ws_r(WS_WOKEN) as i64);
+  let _ = uart_puts(" (timeouts ");
+  let _ = uart_put_i64(ws_r(WS_TIMEOUT) as i64);
+  let _ = uart_puts("), worst wake-to-run ");
+  let _ = uart_put_i64(ws_r(WS_WORST) as i64);
+  let _ = uart_puts(" us; plain sleeps ");
+  let _ = uart_put_i64(ws_r(WS_SLEEPS) as i64);
+  let _ = uart_puts(", shortest ");
+  let _ = uart_put_i64(ws_r(WS_MINSLEEP) as i64);
+  let _ = uart_puts(" us (asked ");
+  let _ = uart_put_i64(WS_SLEEP_MS * 1000);
+  let _ = uart_puts("); health verdict ");
+  let _ = uart_put_i64(health_verdict() as i64);
+  return uart_puts("\n");
+}

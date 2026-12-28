@@ -211,7 +211,7 @@ fn task_ui() -> i64 {
   let _ = ui_stat_set(4 as u32, (1000000 as u32) / SCHED_TICK_US);
   while true {
     if ui_wanted() == (0 as u32) {
-      let _ = task_sleep_ms(3600000);   // woken by `ui` (ui_resume)
+      let _ = task_event_wait_ms(3600000);   // woken by `ui` (ui_resume)
     } else {
       let _ = ui_stat_set(0 as u32, gov_util_busy_pct_get());
       let _ = ui_stat_set(1 as u32, (scheduler_get_tick_count() / ((1000000 as u32) / SCHED_TICK_US)));
@@ -219,7 +219,7 @@ fn task_ui() -> i64 {
       let _ = ui_stat_set(3 as u32, dhruva_heap_used_bytes() as u32);
       if CONFIG_CONSOLE_LOGIN == 1 { let _ = ui_tty1_feed(); }   // tty1 typeahead once its line is free
       let ms: u32 = ui_step();
-      let _ = task_sleep_ms(if ms == (0 as u32) { 1 } else { ms as i64 });
+      let _ = task_event_wait_ms(if ms == (0 as u32) { 1 } else { ms as i64 });   // 2026-12-27: woken by input (HID, tty)
     }
   }
   return 0;
@@ -267,7 +267,7 @@ fn task_wrx() -> i64 {
   if CONFIG_WIFI == 0 {
     while true {                                      // WiFi not in this build: the wired ring only
       let _ = task_erx_drain(my_mac);
-      let _ = task_sleep_ms(1000);
+      let _ = task_event_wait_ms(1000);   // 2026-12-27: woken by the wired receive ring
     }
   }
   let _ = usb_rxq_wake_task_set(current_task_get());
@@ -278,7 +278,7 @@ fn task_wrx() -> i64 {
     // polls the radio itself, every few ms, and nothing else below applies
     // (no station link); its deadline always returns to station mode.
     let ams: i64 = wifi_ap_service();
-    if wifi_ap_active() { let _ = task_sleep_ms(ams); }
+    if wifi_ap_active() { let _ = task_event_wait_ms(ams); }   // 2026-12-27: event wait (receive rings)
     else {
     if (usb_rxq_want_get() == (1 as u32)) && (wifi_link_is_up() == 1) && (netif_fg_session_get() == (0 as u32)) {
       let _ = task_wrx_drain(my_mac);
@@ -293,7 +293,7 @@ fn task_wrx() -> i64 {
     }
     // 2026-12-19: a network set over Bluetooth (wifi/provision.vani)
     let _ = wifi_provision_service();
-    let _ = task_sleep_ms(1000);
+    let _ = task_event_wait_ms(1000);   // 2026-12-27: woken by the receive rings, not its join's own sleeps
     }
   }
   return 0;
@@ -608,6 +608,7 @@ const TICK_COST_SUM: i64 = 0x006E1F48;       // us, timer_tick_dispatch (wraps; 
 
 const TICK_COST_COUNT: i64 = 0x006E1F4C;
 
+static DL_LAST: [u8; 32];   // 2026-12-27: each deadline-checked task's ready wait at the last pass
 fn scheduling_decision_prelude() -> i64 {
   let _ = irq_count_increment();
 
@@ -632,7 +633,12 @@ fn scheduling_decision_prelude() -> i64 {
       if dl_wait > dl_worst {
         let _ = task_deadline_worst_wait_table_set_at(dl_i as u32, dl_wait);
       }
-      if dl_wait == dl_deadline {
+      // 2026-12-27: count the CROSSING, once per episode -- `==` missed an
+      // episode whenever a pass skipped the exact value (the prelude runs
+      // once per tick, but a deferred or coalesced tick jumps it)
+      let dl_prev: u32 = mmio_read_u32(DL_LAST + (dl_i as i64) * 4);
+      let _ = mmio_write_u32(DL_LAST + (dl_i as i64) * 4, dl_wait);
+      if (dl_wait >= dl_deadline) && (dl_prev < dl_deadline) {
         let _ = task_deadline_miss_count_table_increment_at(dl_i as u32);
       }
     }
@@ -1369,7 +1375,7 @@ fn task_e() -> i64 {
     let wg_ms: u32 = wg_next_ms();   // 2026-12-25: WireGuard timers (net/wg.vani)
     let mc_ms: u32 = if wg_ms < mc_ms2 { wg_ms } else { mc_ms2 };
     let mc_ticks: i64 = if mc_ms < (10000 as u32) { (sched_ms_to_ticks(mc_ms as i64) as i64) + 1 } else { task_e_sleep_ticks };
-    let _ = task_sleep_ticks(if mc_ticks < task_e_sleep_ticks { mc_ticks } else { task_e_sleep_ticks });
+    let _ = task_event_wait_ticks(if mc_ticks < task_e_sleep_ticks { mc_ticks } else { task_e_sleep_ticks });   // 2026-12-27: woken by irq_note / net_mc_wake
     // 2026-10-23 (real-HW kernelupload-stream stall ROOT CAUSE, user
     // request: "scheduler should be smart enough to know precedence
     // processes... maintenance mode during OTA or UART update"):
@@ -2310,14 +2316,10 @@ fn task_f() -> i64 {
       } else if ntp_due() {
         let _ = ntp_background_run();     // 2026-12-05: hourly SNTP (network phases lock themselves)
       } else {
-        // 2026-12-27: the input wait -- the only sleep a completed line may
-        // cut short (shell_task_wake). The flag goes up BEFORE the last
-        // look at the line, so a line finished in between leaves a token.
-        let _ = shell_input_wait_set(true);
-        if (shell_line_ready_get() == (0 as u32)) && (tty1_line_ready() == (0 as u32)) {
-          let _ = task_sleep_ms(1000);
-        }
-        let _ = shell_input_wait_end();   // flag down, unused token dropped
+        // 2026-12-27: the input wait -- an event wait, the only sleep a
+        // completed line ends early (shell_task_wake); a line finished just
+        // before it leaves a token and the wait returns at once
+        let _ = task_event_wait_ms(1000);
       }
     } else {
       // Round 76: shell_dispatch handles every command, most of which
