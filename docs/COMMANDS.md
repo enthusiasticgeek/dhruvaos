@@ -144,6 +144,7 @@ the running kernel can always be replaced over UART or the network.
 | `kernelupload resumebegin\|resumechunk\|resumeverify\|resumestatus\|resumeabort ...` | Chunked, resumable upload over the UART. |
 | `kernelsig status` / `setkey <hex64>` / `setslh <hex64>` / `authorize <len> <sha256>` | Kernel-signing public keys (Ed25519, plus SLH-DSA as a post-quantum second signature). |
 | `stage0 status` / `stage0 net` | The first-stage boot loader: show it, or replace it with a signed one over TLS (port 4434). |
+| `stage0 cfg show` / `stage0 cfg set <key>=<number>` | The firmware's config.txt on the card (one prepared 512-byte sector): show its settings, or add a display setting into its padding (`disable_overscan`, `hdmi_force_hotplug`, `hdmi_group`, `hdmi_mode`, `overscan_left/right/top/bottom`). A key already set is refused (change it on the card). Read back and checked; the firmware reads it at the next reboot. |
 
 ## Keys and configuration
 

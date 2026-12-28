@@ -146,6 +146,18 @@ def main():
         check(rc == 0 and "uid=0" in so and "CAP_UPDATE" in so, f"ssh root@ id with key + password (rc={rc}): {so.strip()[:80]}")
         if rc != 0:
             print("---- 2FA client stderr ----\n" + "\n".join(se.splitlines()[-14:]))
+        # 2026-12-28: a connection that never speaks must not hold the one SSH
+        # slot for sshd's whole 30 s version wait (a port probe made the
+        # deploy tool report "SSH did not come back"; a scanner could lock
+        # logins out). sshd gives up such a client once another one knocks.
+        import socket as _socket
+        probe = _socket.create_connection(("127.0.0.1", PORT), timeout=10)
+        time.sleep(2)   # the probe is the board's connection now
+        t_probe = time.time()
+        rc, so, se = ssh("root", keys["root"][0], "id", password="Rootpw12345")
+        dt_probe = time.time() - t_probe
+        probe.close()
+        check(rc == 0 and dt_probe < 20, f"a silent connection does not hold SSH: a login behind it took {dt_probe:.1f} s (rc={rc}; the old code: ~30 s)")
         # 2026-12-05: per-task output capture -- a command run over SSH
         # that itself captures (the profiler's log line) must not cut off
         # the session's output; the buffer-check probe run from sshd (task

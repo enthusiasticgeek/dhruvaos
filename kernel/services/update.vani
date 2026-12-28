@@ -332,6 +332,120 @@ fn stage0ota_status() -> i64 {
   return 0;
 }
 
+// 2026-12-28: `stage0 cfg show` / `stage0 cfg set <key>=<value>` -- a
+// firmware setting in config.txt without taking the card out. The prepared
+// config.txt is exactly one sector: its lines, then "#DHRUVA-PAD###...\n"
+// padding to 512 bytes (test/stage0_ota_prep.py). A setting replaces the
+// start of that padding and the rest is re-padded, so the file keeps its
+// size and FAT entry, and the `kernel=STAGE0x.IMG` line is never touched --
+// the same one-sector write a stage0 update already makes. Only display
+// keys (they cannot stop the firmware from booting the ARM), a key not
+// already set (edit the card to change one), the sector read back and
+// re-checked. Takes effect at the next power-on/reboot (the firmware reads
+// config.txt; HDMI settings also need the monitor attached then).
+fn stage0cfg_key_ok(b: mut ref i64, ks: i64, ke: i64) -> bool {
+  let keys: [Str; 8] = ["disable_overscan", "hdmi_force_hotplug", "hdmi_group", "hdmi_mode", "overscan_left", "overscan_right", "overscan_top", "overscan_bottom"];
+  for i from 0 to 8 {
+    let k: Str = keys[i];
+    let n: i64 = str_len_bytes(k);
+    if n == ke - ks {
+      let j: i64 = 0;
+      while (j < n) && (buf_read_byte(b, (ks + j) as u32) == (str_byte_at(k, j) as u32)) { j = j + 1; }
+      if j == n { return true; }
+    }
+  }
+  return false;
+}
+fn stage0cfg_pad_start(cfg: mut ref i64) -> i64 {
+  let tag: Str = "#DHRUVA-PAD";
+  let m: i64 = str_len_bytes(tag);
+  let i: i64 = 0;
+  while i + m <= 512 {
+    let at_line: bool = (i == 0) || (buf_read_byte(cfg, (i - 1) as u32) == (10 as u32));
+    if at_line {
+      let j: i64 = 0;
+      while (j < m) && (buf_read_byte(cfg, (i + j) as u32) == (str_byte_at(tag, j) as u32)) { j = j + 1; }
+      if j == m { return i; }
+    }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+fn stage0ota_cfg_cmd(line_buf: mut ref i64, a0: i64, line_len: i64) -> i64 {
+  let usage: Str = "usage: stage0 cfg show | stage0 cfg set <key>=<value>  (keys: disable_overscan hdmi_force_hotplug hdmi_group hdmi_mode overscan_left|right|top|bottom)\n";
+  let t: mut ref i64 = dhruva_scratch_slot(71, 512);
+  if stage0ota_table_load(t) != 0 { return uart_puts("stage0 cfg: card not prepared (no stage0 table) -- edit config.txt on the card\n"); }
+  let cfg: mut ref i64 = dhruva_scratch_slot(72, 512);
+  let act: i64 = stage0ota_active_from_config(t, cfg);
+  if act < 0 { return uart_puts("stage0 cfg: config.txt sector is not as prepared -- refusing\n"); }
+  let pad: i64 = stage0cfg_pad_start(cfg);
+  if pad < 0 { return uart_puts("stage0 cfg: no padding in config.txt -- refusing\n"); }
+  let a0e: i64 = shell_find_space(line_buf, a0, line_len);
+  if (a0 < line_len) && (shell_word_matches(line_buf, a0, a0e, "show") == 1) {
+    let _ = uart_puts("stage0 cfg: config.txt (");
+    let _ = uart_put_i64(pad);
+    let _ = uart_puts(" bytes of settings, ");
+    let _ = uart_put_i64(512 - pad);
+    let _ = uart_puts(" free):\n");
+    let k: i64 = 0;
+    while k < pad { let _ = uart_putc(buf_read_byte(cfg, k as u32) as i64); k = k + 1; }
+    return 0;
+  }
+  if !((a0 < line_len) && (shell_word_matches(line_buf, a0, a0e, "set") == 1)) { return uart_puts(usage); }
+  let ks: i64 = a0e + 1;
+  let se: i64 = if ks < line_len { shell_find_space(line_buf, ks, line_len) } else { ks };
+  let eq: i64 = ks;
+  while (eq < se) && (buf_read_byte(line_buf, eq as u32) != (0x3D as u32)) { eq = eq + 1; }
+  if (eq >= se) || (eq == ks) || (eq + 1 >= se) { return uart_puts(usage); }
+  if !stage0cfg_key_ok(line_buf, ks, eq) { return uart_puts(usage); }
+  let v: i64 = eq + 1;
+  while v < se {
+    let c: u32 = buf_read_byte(line_buf, v as u32);
+    if (c < (0x30 as u32)) || (c > (0x39 as u32)) { return uart_puts("stage0 cfg: the value must be a number\n"); }
+    v = v + 1;
+  }
+  let n: i64 = se - ks;   // "key=value"
+  if (n > 40) || (pad + n + 1 + 12 > 512) { return uart_puts("stage0 cfg: no room left in the config.txt sector\n"); }
+  // already set? ("key=" at a line start before the padding)
+  let i: i64 = 0;
+  while i + (eq - ks) + 1 <= pad {
+    if (i == 0) || (buf_read_byte(cfg, (i - 1) as u32) == (10 as u32)) {
+      let j: i64 = 0;
+      while (j <= eq - ks) && (buf_read_byte(cfg, (i + j) as u32) == buf_read_byte(line_buf, (ks + j) as u32)) { j = j + 1; }
+      if j > eq - ks { return uart_puts("stage0 cfg: that key is already set in config.txt -- change it on the card\n"); }
+    }
+    i = i + 1;
+  }
+  // the setting, then padding again to exactly 512 bytes (64-byte lines, as the prep tool)
+  let k2: i64 = 0;
+  while k2 < n { let _ = buf_write_byte(cfg, (pad + k2) as u32, buf_read_byte(line_buf, (ks + k2) as u32)); k2 = k2 + 1; }
+  let _ = buf_write_byte(cfg, (pad + n) as u32, 10 as u32);
+  let p: i64 = pad + n + 1;
+  let tag: Str = "#DHRUVA-PAD";
+  while p < 512 {
+    let left: i64 = 512 - p;
+    let len: i64 = if left < 64 { left } else { 64 };
+    let q: i64 = 0;
+    while q < len - 1 {
+      let _ = buf_write_byte(cfg, (p + q) as u32, if q < str_len_bytes(tag) { str_byte_at(tag, q) as u32 } else { 0x23 as u32 });
+      q = q + 1;
+    }
+    let _ = buf_write_byte(cfg, (p + len - 1) as u32, 10 as u32);
+    p = p + len;
+  }
+  let lba: i64 = buf_read_u32_le(t, 24) as i64;
+  if blockdev_write(lba, cfg) != 0 { return uart_puts("stage0 cfg: FAIL writing the config.txt sector -- check `stage0 cfg show` before rebooting\n"); }
+  let back: mut ref i64 = dhruva_scratch_slot(73, 512);
+  if stage0ota_active_from_config(t, back) != act { return uart_puts("stage0 cfg: FAIL readback (kernel= line) -- check `stage0 cfg show` before rebooting\n"); }
+  let z: i64 = 0;
+  while z < 512 {
+    if buf_read_byte(back, z as u32) != buf_read_byte(cfg, z as u32) { return uart_puts("stage0 cfg: FAIL readback differs -- check `stage0 cfg show` before rebooting\n"); }
+    z = z + 1;
+  }
+  let _ = uart_puts("stage0 cfg: set in config.txt (read back OK); the firmware reads it at the next reboot\n");
+  return 0;
+}
+
 fn stage0ota_contains(buf: mut ref i64, n: i64, needle: Str) -> i64 {
   let m: i64 = str_len_bytes(needle);
   let i: i64 = 0;

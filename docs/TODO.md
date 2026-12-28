@@ -33,6 +33,21 @@ verified. In order:
   the firmware's 48 px overscan); auto: that, at most 1280x720. The EDID
   read is the firmware's (at power-on, only with the monitor attached
   then); `disable_overscan=1` in config.txt would remove the border.
+- [x] **sshd: a silent connection held the one SSH slot for 30 s**
+  (2026-12-28; a deploy-tool port probe made it report "SSH did not come
+  back"; a port scanner could lock logins out). The default-deny firewall
+  drops another client's SYN while the one connection is in use, so sshd
+  never knew anyone was waiting. Now the firewall records that knock
+  (FW_KNOCK, net/filter.vani) and sshd gives up a client that has not sent
+  a byte once another one knocks (500 ms slices of the 30 s version wait).
+  qemu_sshd_test: a login behind a silent connection 7.6 s (was 30.7 s).
+  Not covered: with `firewall default allow` the SYN is not seen (the old
+  30 s then).
+- [x] **`stage0 cfg show|set`** (2026-12-28): firmware settings in the
+  prepared one-sector config.txt without taking the card out (display keys
+  only, into the padding, read back). Board: `disable_overscan=1` set,
+  duplicate and unlisted keys refused. Open: after the reboot the firmware
+  still reports 1824x984 -- whether the border went is for the user's eyes.
 - [ ] **HDMI display** (rest): real picture from the framebuffer console (tty1),
   the EDID mailbox query (never implemented: QEMU has no EDID tag), the
   mode the firmware chose vs the monitor, typing on tty1 with the USB
