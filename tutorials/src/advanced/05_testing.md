@@ -123,6 +123,60 @@ pc$ DHRUVA_QEMU_BIN=$PWD/test/qemu_icount.sh ICOUNT_SHIFT=0 \
       python3 test/qemu_console_line_test.py build/dhruva.elf
 ```
 
+What the second sweep (2026-12-31) found, and how each failure was sorted:
+
+```text
+shift 3: 61/70 passed in 72.1 min: FAILED qemu_mqtt_test qemu_dstream_test qemu_sshd_test
+  qemu_wg_multi_test qemu_console_login_test qemu_shared_stress_test qemu_many_tasks_test
+  qemu_tcp_cc_test qemu_acd_test
+  rerun without icount: 9/9 passed in 6.9 min; still failing: -
+shift 5: 65/70 passed in 62.3 min: FAILED qemu_bulk_test qemu_audio_test qemu_wg_multi_test
+  qemu_shared_stress_test qemu_console_login_test
+  rerun without icount: 5/5 passed in 3.0 min; still failing: -
+```
+
+Passing the rerun does not settle it. Read the failing check:
+
+- `qemu_wg_multi_test`, both shifts: the board's `wg` showed the peer that
+  had just dialled in with `handshakes 2 (initiations 1, answered 1)`. The
+  board had started a handshake of its own before the peer's first data
+  message arrived. That is a real race: the grace that should have stopped
+  it tested the wrong session slot.
+- `qemu_console_login_test`, shift 3, every run: `locked for 7 s` where 10
+  was expected. Also real: the lockout deadline was computed from a time
+  read before the password hash, so each lockout was short by the hash
+  time. At shift 5, the test itself was at fault: it waited for its own
+  echoed line, not for the board's verdict.
+- The rest were windows set in host seconds that a slower guest missed:
+  an MQTT subscription of 25 guest seconds, ACD probes 2.14 s apart, an RTO
+  still high after a 488 ms guest round trip, background cleanup still
+  running, starvation counts on a 31-MIPS guest.
+
+After the fixes, the WireGuard test passed 7/7 across plain, shift 3 and
+shift 5, and the lockout read 10 s and 20 s at all three.
+
+### Storming sshd with silent connections
+
+sshd serves one session at a time. A client that connects and never sends
+anything used to hold that slot for its 30 s pre-auth wait. Since the
+firewall records the SYNs it turns away, sshd gives up a client that has
+sent nothing as soon as another one knocks. `test/qemu_ssh_storm_test.py`
+attacks that logic: rounds of three silent probes, each followed by a real
+login, then a live session typing `uptime` while probes keep knocking:
+
+```text
+pc$ python3 test/qemu_ssh_storm_test.py build/dhruva.elf
+[PASS] key added for uid 1000
+[PASS] a plain login works (uid=1000 gid=1000 caps=0x00000000 task=13)
+[PASS] 4 rounds of 3 silent probes + a login: all logged in, slowest 17.8 s (one probe used to cost 30 s)
+[PASS] a live session answered 8 of 8 commands while 14 silent clients knocked (never dropped)
+[PASS] no panic, fault or watchdog verdict (none)
+PASS
+```
+
+Only a client that has sent nothing is given up. A session that has
+started talking keeps the slot, however many clients knock.
+
 ### Typing during boot
 
 Most tests wait for the DharaFS recovery scan before they type.

@@ -44,7 +44,9 @@ def main():
         check("login required" in out, "commands need a login")
         out = cmd("ls", b"login", 20) + cmd("", b"zz", 2)
         check("login required" in out, "even unprivileged ones")
-        out = cmd("login root wrongpass9", b"\n", 120) + cmd("", b"zz", 3)
+        # 2026-12-31: wait for the verdict, not the echo -- at icount shift 5
+        # the hash took longer than the old 3 s pause (sweep #2)
+        out = cmd("login root wrongpass9", b"login incorrect", 120) + cmd("", b"zz", 3)
         check("login incorrect" in out, "wrong password refused")
         out = cmd("login root Rootpass1x", b"login ok", 120)
         check("login ok" in out, "right password accepted")
@@ -63,7 +65,7 @@ def main():
 
         import select
 
-        def login(user, pw):
+        def login(user, pw, locks=False):
             # wait for the verdict itself, not the echo: under load (the
             # suite runs 3 QEMUs at once) it can take longer than a fixed
             # pause. "login incorrect" may be followed by the lockout line.
@@ -81,12 +83,15 @@ def main():
                         st["buf"] += q.stdout.read1(4096)
                 return False
             wait_any([b"login ok\r\n", b" s\r\n", b"login incorrect\r\n"], 120)
+            # a failure that locks prints "locked for N s" after the
+            # lockout is saved: wait for it (a slow guest took > 3 s, and the
+            # line then landed in the next attempt's output)
             if b"login incorrect" in st["buf"][mark:]:
-                wait_any([b" s\r\n"], 3)
+                wait_any([b" s\r\n"], 60 if locks else 3)
             return st["buf"][mark:].decode(errors="replace")
         login("bob", "nope1111")
         login("bob", "nope2222")
-        out = login("bob", "nope3333")
+        out = login("bob", "nope3333", True)
         m = re.search(r"locked for (\d+) s", out)
         check(m is not None and 8 <= int(m.group(1)) <= 10, f"3rd failure locks ~10 s ({m.group(0) if m else out[-120:]})")
         out = login("bob", "Bobpass123")
@@ -94,7 +99,7 @@ def main():
         out = login("root", "Rootpass1x")
         check("login ok" in out, "the lockout is per account (root unaffected)")
         time.sleep(12)                      # past the 10 s lockout
-        out = login("bob", "nope4444")
+        out = login("bob", "nope4444", True)
         m = re.search(r"locked for (\d+) s", out)
         check(m is not None and 17 <= int(m.group(1)) <= 20, f"next failure doubles it to ~20 s ({m.group(0) if m else out[-120:]})")
         time.sleep(22)

@@ -7,6 +7,56 @@ self-test + `phase4_milestone.py` battery, `heap_stress.py`/
 `power_yank.py`, commit). S/M/L/XL below is sized against that unit,
 not calendar time.
 
+## Microphone input (INMP441 I2S) for a voice assistant (added 2026-12-31)
+
+The user bought an INMP441 I2S MEMS microphone. Goal: the board captures
+speech and sends it over WiFi to the PC (speech recognition, language
+model, TTS), and plays the answer through Bluetooth A2DP or the jack.
+The audio OUTPUT side already exists (hal/audio.vani audio_out_*,
+drivers/audio/bcm2835_pwm.vani, services/audio.vani); this adds the INPUT
+side to the same subsystem, the way the display subsystem is split.
+
+Facts checked (INMP441 datasheet; Linux sound/soc/bcm/bcm2835-i2s.c):
+SCK 0.5-3.2 MHz, WS 7.8-50 kHz, 64 SCK per frame (16 kHz = 1.024 MHz
+SCK; 8 kHz = 512 kHz, just inside), 24-bit two's complement MSB first one SCK
+after the WS edge, L/R low = left half, SD tri-stated in the other half
+(100 k pull-down advised), output zero for the first 2^18 SCK (256 ms at
+16 kHz), -26 dBFS at 94 dB SPL (speech ~ -60 dBFS: needs gain before
+16-bit). BCM2835 PCM at 0x20203000 as clock + frame master: MODE_A =
+FLEN 63 | FSLEN 32 | CLKI | FSI, RXC_A = CH1 only (CHWEX|CHEN|POS 1|WID 0),
+RX DMA DREQ 3 from bus 0x7E203004, clock CM_PCMCTL/DIV (0x20101098/9C)
+from PLLD 500 MHz with MASH 1 (16 kHz: DIVI 488, DIVF 1152).
+Wiring (Pi 1 B rev 2, P5 header, needs a soldered header):
+SCK -> P5-3 (GPIO 28, PCM_CLK, ALT2), WS -> P5-4 (GPIO 29, PCM_FS),
+SD -> P5-5 (GPIO 30, PCM_DIN), L/R -> GND, VDD -> 3.3 V, GND -> GND
+(3.3 V and GND can come from P1 pins 1 and 6).
+
+- [ ] HAL contract audio_in_* in hal/audio.vani (open/read/service/close/
+  overruns/rate), portable; QEMU path gives a known synthetic signal paced
+  by the clock (QEMU models no PCM), like the output driver does.
+- [ ] drivers/audio/bcm2835_pcm.vani: clock, pins (claimed while open: the
+  `gpio` command refuses them), PCM block, a cyclic DMA ring of static
+  buffers in the never-cached pool, position from CONBLK_AD, overrun count,
+  start-up zeros dropped. A DMA channel distinct from the UART's and the
+  output's.
+- [ ] services: `audio mic [s]` level meter (peak/RMS dBFS), `audio rec
+  <path> <s> [rate]` 16-bit mono WAV (bulk store or DharaFS; scp it off),
+  `audio gain`, DC-blocking filter.
+- [ ] Streaming to the PC: a capture task (static ping-pong buffers) and
+  `audio stream <host>:<port>` / `audio stream stop`, UDP, IPv4 and IPv6,
+  sequence numbers + sample clock in each datagram; tools/mic_recv.py on
+  the PC writes WAV / pipes to the recognizer. Privacy: needs a capability,
+  `audio` shows "microphone ON -> host", seclog event on start/stop.
+- [ ] Optional: energy-based voice activity detection, so only speech is
+  sent.
+- [ ] QEMU tests (synthetic tone recorded and streamed, frequency and level
+  checked; v4 and v6), tutorial with real transcripts.
+- [ ] NEEDS THE USER: solder the P5 header and wire the mic, then a real
+  recording check.
+- Camera (MIPI CSI-2, a still every few seconds): stays out of scope on
+  the Pi 1 B (2026-12-18 decision: closed VideoCore ISP, firmware-owned
+  sensor bring-up, no QEMU model); for a later hardware revision.
+
 ## Real keyboard, mouse and HDMI on the board -- NEEDS THE USER (added 2026-12-27)
 
 Built and QEMU-tested long ago (USB HID boot protocol, round 71; HDMI
@@ -599,6 +649,22 @@ network, SSH / TLS / MQTT / NTP.
   Now WANT clears when the peer confirms, and an answered session gets
   WG_RETRY_MS to be confirmed before waiting traffic starts a handshake.
   qemu_wg_multi_test 5/5.
+- [x] WireGuard: the grace above never applied (2026-12-31, icount sweep #2:
+  qemu_wg_multi_test at shift 3 showed B "handshakes 2 (initiations 1,
+  answered 1)" 1.5 s after the board answered B). The grace tested the
+  CURRENT session for "answered, unconfirmed", but an answer's keys go to
+  the NEXT slot (current EST stays 0 for a peer that just dialled in), so a
+  pass before the initiator's first data message saw no session, the
+  endpoint the initiation taught it and an INIT_T long past, and dialled
+  back -- replacing the session the peer had just made. Now no handshake of
+  ours starts while an answered next keypair is younger than WG_RETRY_MS.
+  qemu_wg_multi_test 7/7 (3 plain, 3 at shift 3, 1 at shift 5).
+- [x] Login lockout was short by the password-hash time (2026-12-31, icount
+  sweep #2: "locked for 7 s" of 10 at shift 3, in every run). The deadline
+  was computed from a tick read BEFORE PBKDF2; now from the failure's own
+  time (services/authstore.vani). 10 s / 20 s at plain, shift 3 and 5.
+  The test also waited for its own echo instead of the verdict (and 3 s for
+  the lockout line, which a slow guest missed); it waits for both now.
 - [x] -icount sweep (test/qemu_icount_sweep.py, shifts 3 and 5), 2026-12-27:
   besides the two bugs above, every failure passed when rerun without
   icount and its log showed a window the slower guest missed -- DharaFS
