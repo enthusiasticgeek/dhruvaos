@@ -111,9 +111,12 @@ SD -> P5-5 (GPIO 30, PCM_DIN), L/R -> GND, VDD -> 3.3 V, GND -> GND
   write with I2CEN (the driver writes I2CEN only with ST); and the console
   ran a line over 127 characters cut short (SSH: over 200) -- both now
   refuse it ("line longer than ... -- not run").
-- [ ] I2C/SPI on the real board: `i2c scan` (nothing attached: none, no
-  timeouts), then SPI with a MOSI-MISO loopback jumper (needs the user),
-  and the repeated START on a real device.
+- [x] I2C/SPI on the real board (2027-01-01, slot B, ff60c3d + 17fb49c):
+  SPI loopback jumper P1-19 to P1-21 returned every byte at 1 MHz mode 0,
+  on CE1, and at 7.8 MHz mode 3; `i2c scan` with nothing attached: 112
+  probes, all no-ACK, 0 timeouts (controller + pull-ups good). `wg pq
+  selftest` PASS on the real Pi.
+- [ ] I2C repeated START on a real device (a 3.3 V sensor, e.g. a GY-521).
 - [x] Post-quantum WireGuard, `wg pq` (2027-01-01): a fresh PSK every 120 s
   (30-3600) from an ML-KEM-768 exchange with Rosenpass's structure (static-
   static + ephemeral KEMs, responder confirms first, 4 messages in 1200-byte
@@ -131,7 +134,7 @@ SD -> P5-5 (GPIO 30, PCM_DIN), L/R -> GND, VDD -> 3.3 V, GND -> GND
   Found on the way: WireGuard with an [IPv6]:port endpoint never received a
   response (net/core.vani returned the translated frame before the
   WireGuard check) -- fixed; no test had covered WireGuard over IPv6.
-- [ ] `wg pq` on the real board: `wg pq selftest` (ML-KEM time on the Pi 1),
+- [ ] `wg pq` on the real board (selftest PASS 2027-01-01): the exchange's ML-KEM time on the Pi 1,
   then against the .214 with Linux WireGuard (needs the user: sudo on the
   .214, and never a new peer on this PC's wg0 without the user). Not
   formally verified; not the Rosenpass wire format.
@@ -143,12 +146,42 @@ SD -> P5-5 (GPIO 30, PCM_DIN), L/R -> GND, VDD -> 3.3 V, GND -> GND
   check the card (`sdcheck`), and whether this card is failing: earlier
   read wedges in this UART log recovered by a controller reset; this time
   the card itself stopped answering initialisation.
+  Power-cycled by the user (virgo-c2, 2027-01-01 afternoon); the card came
+  back. Analysis of the log (this session + virgo-c2):
+  - The fatal wedge: a read stuck on NEW_FLAG, then every re-init failed
+    (ACMD41 never ready) for 10 minutes until the watchdog; a Pi 1 cannot
+    cut the card's power, so the reset could not help.
+  - The CMD24 "of block 10238" after "32 stale FIFO words" is the driver's
+    own diagnostic (sd_wedge_checkpoint PRE, SDL_SD_WEDGE_CKPT_BASE),
+    written to a card still stuck mid-read, BEFORE the controller reset.
+    Not proven causal: the same write happened in earlier wedges that
+    recovered (log line ~73610 onwards). Still wrong: no command to a card
+    in an unknown transfer state.
+  - Every failing access repeats 3 attempts, each a full re-init, then
+    dharafs_badblock_report_failure: a block's second failure marks it bad
+    PERMANENTLY and silently. With a card that answers nothing, healthy
+    blocks get marked bad.
+  - 1773 read wedges in this UART log (most recovered on reset): the wedge
+    rate itself needs a look (card age? clock? the 11-28 SCR fix?).
+- [ ] SD "card offline" state (plan, after virgo-c2's real-board build):
+  (1) a re-init that fails (ACMD41 never ready) sets OFFLINE: every block
+  I/O then fails at once (no re-init, no bad-block report, no suspect
+  entry), one log line, then a re-probe every 30 s; back online on a good
+  init, with the suspect entries from the storm forgiven. (2) the PRE
+  wedge checkpoint written only after a successful reset (or dropped).
+  (3) health gate: OFFLINE is reported (the watchdog cannot fix it; a
+  power cycle can: say so on the console and in `diagnose`). (4) after the
+  power cycle, check `fsstat` / the bad-block table for blocks marked bad
+  during the 11:39-11:49 storm (un-mark if they read back clean). QEMU
+  test: a fault-injection hook making ACMD41 never ready.
 - [ ] For the robot project balasakha (github.com/enthusiasticgeek/balasakha,
   2027-01-01), general features only, no robot code here:
   - Peripheral bridge: frame v1 (32 bytes, magic, seq, len, CRC-16/CCITT-
     FALSE, reply one transaction later, spec in balasakha docs/PROTOCOL.md),
-    CoAP `POST /periph/0`, `/periph/0/events` with Observe (RFC 7641),
-    50 ms event polling.
+    one spare leading byte per transaction (slaves sharing MISO switch it on
+    in their SS interrupt), two devices: `/periph/0` on CE0 and
+    `/periph/1` on CE1 (balasakha: face Nano, body Nano), each with
+    `/events` and Observe (RFC 7641), 50 ms event polling.
   - CoAP writes accepted only from a WireGuard peer (4.01 otherwise); the
     server stays read-only for everyone else.
   - Start `audio stream` / `audio listen` from saved settings at boot.
