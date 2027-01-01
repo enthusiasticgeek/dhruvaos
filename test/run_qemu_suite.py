@@ -101,6 +101,7 @@ TESTS = [
     ("qemu_boot_cmds_test", [], 3.0),      # 2026-12-27: commands from the shell's first answer through the busy first minutes (scan, config, trial confirm)
     ("qemu_wakestorm_test", [], 1.5),      # 2026-12-27: event waits: 10k wakes in 20 s, none lost, no plain sleep cut short, health gate silent
     ("qemu_ssh_storm_test", [], 2.0),      # 2026-12-31: silent TCP probes storm sshd: every login gets in; a live session is never dropped
+    ("qemu_mic_test", [], 1.5),            # 2026-12-31: microphone (audio_in_*): level meter, WAV recording, UDP stream v4/v6, CAP_MIC, DMA claims
     ("qemu_tcp_cc_test", [], 3.0),         # 2026-12-24: TCP congestion control (NewReno, RFC 6298 timer): selftest vectors, scp under tx/rx loss
     ("qemu_mdns_test", [], 1.5),    # 2026-12-24: mDNS/DNS-SD + IGMP/MLD on a raw segment (dgram netdev hubbed with slirp)
 

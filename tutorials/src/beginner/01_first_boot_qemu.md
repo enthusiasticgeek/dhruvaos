@@ -28,7 +28,7 @@ Who am I?
 ```text
 $ id
 console: WARNING no root password set -- the console is open as root; `passwd root <password>` enables login
-uid=0 gid=0 caps=0x0000007F CAP_UPDATE CAP_KEYS CAP_NET_ADMIN CAP_SYS CAP_FS_ADMIN CAP_AUDIT CAP_GPIO task=5
+uid=0 gid=0 caps=0x000000FF CAP_UPDATE CAP_KEYS CAP_NET_ADMIN CAP_SYS CAP_FS_ADMIN CAP_AUDIT CAP_GPIO CAP_MIC task=5
 ```
 
 On a fresh system the console is open as root, and it warns you. Setting a

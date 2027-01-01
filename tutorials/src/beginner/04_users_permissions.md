@@ -75,6 +75,7 @@ Owners may set these attributes; only root clears them.
 | `CAP_FS_ADMIN` | `chown`, filesystem repair |
 | `CAP_AUDIT` | read the security log, crash log, black box |
 | `CAP_GPIO` | drive GPIO pins |
+| `CAP_MIC` | listen through the microphone: level meter, recording, streaming (`1000 128`) |
 
 Grant capabilities to a non-root user in `/config/capabilities`
 (`<uid> <mask>` per line, e.g. `1000 64` for `CAP_GPIO`). The file is

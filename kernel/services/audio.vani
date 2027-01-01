@@ -262,6 +262,483 @@ fn au_play(line_buf: mut ref i64, ps: i64, pe: i64) -> i64 {
   return au_finish(played);
 }
 
+// ---- microphone (2026-12-31; hal/audio.vani audio_in_*) --------------------
+//   audio mic [s]                     level meter, once a second (default 5 s)
+//   audio rec <path> <s> [rate]       16-bit mono WAV (/bulk/<name> or a
+//                                     DharaFS stream), default 16000 Hz
+//   audio gain [0..48]                capture gain in dB (default 24)
+// Needs CAP_MIC; every start and stop is in the security log (MIC). The
+// samples are DC-blocked (one-pole high-pass, ~13 Hz at 16 kHz), then gain,
+// then 24 -> 16 bits with saturation (clipped samples counted).
+// AU_IN holds captured 32-bit frames (1024), AU_PCM the 16-bit result.
+
+// +0 gain dB + 1 (0 = default 24), +4 DC filter x[n-1], +8 y[n-1] (24-bit,
+// two's complement in u32), +12 clipped, +16 peak (24-bit), +20 sum of
+// squares (low), +24 (high), +28 samples in the sums, +32 last overruns,
+// +36 frames written, +40 mic in use, +44 uid it was opened for
+static AU_MIC: [u8; 48];
+static AU_HDR: [u8; 44];
+
+fn au_gain_db() -> i64 { let v: u32 = mmio_read_u32(AU_MIC); return if v == (0 as u32) { 24 } else { (v as i64) - 1 }; }
+fn au_s32(u: u32) -> i64 { let v: i64 = u as i64; return if v >= 2147483648 { v - 4294967296 } else { v }; }
+fn au_u32(v: i64) -> u32 { return (if v < 0 { v + 4294967296 } else { v }) as u32; }
+
+// gain as a Q16 multiplier: 10^(dB/20), 1.12202 (73533 / 65536) per dB
+fn au_gain_q16() -> i64 {
+  let g: i64 = 65536;
+  let d: i64 = au_gain_db();
+  let i: i64 = 0;
+  while i < d { g = (g * 73533) >> 16; i = i + 1; }
+  return g;
+}
+
+fn au_mic_stats_reset() -> i64 {
+  let o: i64 = 12;
+  while o < 32 { let _ = mmio_write_u32(AU_MIC + o, 0 as u32); o = o + 4; }
+  return 0;
+}
+
+// n captured frames in src[0..] -> 16-bit samples at dst[doff..]; updates
+// the level sums (one microphone user at a time: AU_MIC + 40)
+fn au_mic_process(src: mut ref i64, dst: mut ref i64, doff: i64, n: i64, gq: i64) -> i64 {
+  let xp: i64 = au_s32(mmio_read_u32(AU_MIC + 4));
+  let yp: i64 = au_s32(mmio_read_u32(AU_MIC + 8));
+  let peak: i64 = mmio_read_u32(AU_MIC + 16) as i64;
+  let clip: u32 = mmio_read_u32(AU_MIC + 12);
+  let sq: i64 = ((mmio_read_u32(AU_MIC + 24) as i64) << 32) | (mmio_read_u32(AU_MIC + 20) as i64);
+  let k: i64 = 0;
+  while k < n {
+    let x: i64 = au_s32(buf_read_u32_le(src, k * 4)) >> 8;               // 24-bit
+    let y: i64 = x - xp + ((yp * 32604) >> 15);                          // DC block, R = 0.995
+    xp = x;
+    yp = y;
+    let a: i64 = if y < 0 { 0 - y } else { y };
+    if a > peak { peak = a; }
+    sq = sq + ((y * y) >> 8);                                            // keeps 64 bits for minutes
+    let o: i64 = (y * gq) >> 24;                                         // Q16 gain, 24 -> 16 bits
+    let c: i64 = if o > 32767 { 32767 } else { if o < (0 - 32768) { 0 - 32768 } else { o } };
+    if c != o { clip = wrapping_add(clip, 1 as u32); }
+    let u: i64 = if c < 0 { c + 65536 } else { c };
+    let _ = buf_write_byte(dst, (doff + k * 2) as u32, (u & 255) as u32);
+    let _ = buf_write_byte(dst, (doff + k * 2 + 1) as u32, ((u >> 8) & 255) as u32);
+    k = k + 1;
+  }
+  let _ = mmio_write_u32(AU_MIC + 4, au_u32(xp));
+  let _ = mmio_write_u32(AU_MIC + 8, au_u32(yp));
+  let _ = mmio_write_u32(AU_MIC + 12, clip);
+  let _ = mmio_write_u32(AU_MIC + 16, peak as u32);
+  let _ = mmio_write_u32(AU_MIC + 20, (sq & 0xFFFFFFFF) as u32);
+  let _ = mmio_write_u32(AU_MIC + 24, ((sq >> 32) & 0xFFFFFFFF) as u32);
+  let _ = mmio_write_u32(AU_MIC + 28, wrapping_add(mmio_read_u32(AU_MIC + 28), n as u32));
+  return n;
+}
+
+fn au_isqrt(v: i64) -> i64 {
+  if v <= 0 { return 0; }
+  let x: i64 = v;
+  let y: i64 = (x + 1) / 2;
+  while y < x { x = y; y = (x + v / x) / 2; }
+  return x;
+}
+// 20 log10(a / 2^23) in tenths of a dB (a 24-bit amplitude); -1440 for 0
+fn au_db10(a: i64) -> i64 {
+  if a <= 0 { return 0 - 1440; }
+  let l: i64 = 0;
+  while (l < 40) && ((a >> (l + 1)) > 0) { l = l + 1; }
+  let i: i64 = ((a << 4) >> l) & 15;
+  let t: [i64; 16] = [0, 5, 10, 15, 19, 24, 28, 31, 35, 39, 42, 46, 49, 52, 55, 58];
+  return ((l - 23) * 602) / 10 + t[i];
+}
+fn au_put_db10(d: i64) -> i64 {
+  if d <= (0 - 1440) { return uart_puts("-inf"); }
+  let m: i64 = if d < 0 { 0 - d } else { d };
+  if d < 0 { let _ = uart_puts("-"); }
+  let _ = uart_put_i64(m / 10);
+  let _ = uart_puts(".");
+  return uart_put_i64(m % 10);
+}
+// "peak -xx.x dBFS, rms -xx.x dBFS" of the samples since the last reset
+fn au_mic_put_level() -> i64 {
+  let n: i64 = mmio_read_u32(AU_MIC + 28) as i64;
+  let sq: i64 = ((mmio_read_u32(AU_MIC + 24) as i64) << 32) | (mmio_read_u32(AU_MIC + 20) as i64);
+  let rms: i64 = if n > 0 { au_isqrt((sq / n) << 8) } else { 0 };
+  let _ = uart_puts("peak ");
+  let _ = au_put_db10(au_db10(mmio_read_u32(AU_MIC + 16) as i64));
+  let _ = uart_puts(" dBFS, rms ");
+  let _ = au_put_db10(au_db10(rms));
+  return uart_puts(" dBFS");
+}
+
+fn au_mic_open_err(r: i64) -> i64 {
+  if r == (0 - 1) { return uart_puts("audio: sample rate out of range (8000..48000 Hz)\n"); }
+  if r == (0 - 2) { return uart_puts("audio: no DMA channel free\n"); }
+  if r == (0 - 3) { return uart_puts("audio: the microphone pins (GPIO 28-30) are driven as GPIO -- release them first\n"); }
+  return uart_puts("audio: the microphone failed to start\n");
+}
+
+// claim the microphone: CAP_MIC, one user at a time, logged
+fn au_mic_start(rate: u32) -> i64 {
+  if !cred_has_cap(CAP_MIC) {
+    let _ = seclog_event(SEC_CAP_DENIED, CAP_MIC, 0 as u32);
+    let _ = uart_puts("audio: needs CAP_MIC\n");
+    return 0 - 9;
+  }
+  if mmio_read_u32(AU_MIC + 40) == (1 as u32) { let _ = uart_puts("audio: the microphone is in use\n"); return 0 - 8; }
+  let r: i64 = au_mic_claim(rate, cred_current_uid());
+  if r != 0 { let _ = au_mic_open_err(r); }
+  return r;
+}
+// open it for uid (the caller checked CAP_MIC); logged
+fn au_mic_claim(rate: u32, uid: u32) -> i64 {
+  let crit: u32 = dhruva_crit_enter();
+  let busy: bool = mmio_read_u32(AU_MIC + 40) == (1 as u32);
+  if !busy { let _ = mmio_write_u32(AU_MIC + 40, 1 as u32); }
+  let _ = dhruva_crit_exit(crit);
+  if busy { return 0 - 8; }
+  let r: i64 = audio_in_open(rate);
+  if r != 0 { let _ = mmio_write_u32(AU_MIC + 40, 0 as u32); return r; }
+  let _ = mmio_write_u32(AU_MIC + 44, uid);
+  let _ = mmio_write_u32(AU_MIC + 4, 0 as u32);
+  let _ = mmio_write_u32(AU_MIC + 8, 0 as u32);
+  let _ = mmio_write_u32(AU_MIC + 36, 0 as u32);
+  let _ = au_mic_stats_reset();
+  let _ = seclog_event(SEC_MIC, 1 as u32, uid);
+  return 0;
+}
+fn au_mic_stop() -> i64 {
+  let _ = mmio_write_u32(AU_MIC + 32, audio_in_overruns());
+  let _ = audio_in_close();
+  let _ = mmio_write_u32(AU_MIC + 40, 0 as u32);
+  return seclog_event(SEC_MIC, 0 as u32, mmio_read_u32(AU_MIC + 44));
+}
+
+fn au_mic_meter(secs: i64) -> i64 {
+  if (secs < 1) || (secs > 3600) { return uart_puts("usage: audio mic [1..3600 s]\n"); }
+  if au_mic_start(16000 as u32) != 0 { return 0; }
+  let gq: i64 = au_gain_q16();
+  let t0: u32 = timer_now_us();
+  let shown: i64 = 0;
+  let going: bool = true;
+  while going && (shown < secs) {
+    let _ = task_sleep_ms(50);
+    let n: i64 = audio_in_read(addr_ref(AU_IN), 0, 1024);
+    while n > 0 {
+      let _ = au_mic_process(addr_ref(AU_IN), addr_ref(AU_PCM), 0, n, gq);
+      n = audio_in_read(addr_ref(AU_IN), 0, 1024);
+    }
+    if (wrapping_sub(timer_now_us(), t0) as i64) >= (shown + 1) * 1000000 {
+      shown = shown + 1;
+      let _ = uart_puts("mic: ");
+      let _ = au_mic_put_level();
+      let _ = uart_puts(", overruns ");
+      let _ = uart_put_i64(audio_in_overruns() as i64);
+      let _ = uart_puts("\n");
+      let _ = au_mic_stats_reset();
+    }
+    if au_stop_key() { going = false; }
+  }
+  let _ = au_mic_stop();
+  return uart_puts("audio: microphone off\n");
+}
+
+fn au_hdr_u32(o: i64, v: u32) -> i64 { return buf_write_u32_le(addr_ref(AU_HDR), o, v); }
+fn au_hdr_u16(o: i64, v: u32) -> i64 {
+  let _ = buf_write_byte(addr_ref(AU_HDR), o as u32, v & (255 as u32));
+  return buf_write_byte(addr_ref(AU_HDR), (o + 1) as u32, (v >> (8 as u32)) & (255 as u32));
+}
+// RIFF/WAVE, PCM 16-bit mono
+fn au_wav_header(rate: u32, frames: u32) -> i64 {
+  let data: u32 = frames * (2 as u32);
+  let _ = au_hdr_u32(0, 0x46464952 as u32);       // "RIFF"
+  let _ = au_hdr_u32(4, data + (36 as u32));
+  let _ = au_hdr_u32(8, 0x45564157 as u32);       // "WAVE"
+  let _ = au_hdr_u32(12, ((0x746D66 as u32) | ((32 as u32) << (24 as u32))));   // "fmt " (built: a literal 0x20...... reads as a peripheral address to layer_deps)
+  let _ = au_hdr_u32(16, 16 as u32);
+  let _ = au_hdr_u16(20, 1 as u32);               // PCM
+  let _ = au_hdr_u16(22, 1 as u32);               // mono
+  let _ = au_hdr_u32(24, rate);
+  let _ = au_hdr_u32(28, rate * (2 as u32));      // bytes per second
+  let _ = au_hdr_u16(32, 2 as u32);               // block align
+  let _ = au_hdr_u16(34, 16 as u32);              // bits
+  let _ = au_hdr_u32(36, 0x61746164 as u32);      // "data"
+  return au_hdr_u32(40, data);
+}
+
+// write all n bytes of buf[off..] (both stores take one batch / segment a
+// call). 0 ok, < 0 the store's error.
+fn au_dst_write(kind: i64, h: i64, buf: mut ref i64, off: i64, n: i64) -> i64 {
+  let done: i64 = 0;
+  while done < n {
+    let _ = au_lock();
+    let t: i64 = if kind == 1 { bulk_write(h, buf, off + done, n - done) } else { dstream_write(h, buf, off + done, n - done) };
+    let _ = au_unlock();
+    if t < 0 { return t; }
+    if t == 0 { return 0 - 5; }
+    done = done + t;
+  }
+  return 0;
+}
+
+fn au_rec(line_buf: mut ref i64, ps: i64, pe: i64, secs: i64, rate: i64) -> i64 {
+  let pl: i64 = pe - ps;
+  if (pl <= 0) || (pl > 40) || (secs < 1) || (secs > 3600) || (rate < 8000) || (rate > 48000) {
+    return uart_puts("usage: audio rec </bulk/name | stream path> <1..3600 s> [8000..48000 Hz]\n");
+  }
+  let _ = shell_copy_range(line_buf, ps, pe, addr_ref(AU_NAME));
+  let nm: mut ref i64 = addr_ref(AU_NAME);
+  let is_bulk: bool = (pl > 6) && (buf_read_byte(nm, 0 as u32) == (47 as u32)) && (buf_read_byte(nm, 1 as u32) == (98 as u32))
+                      && (buf_read_byte(nm, 2 as u32) == (117 as u32)) && (buf_read_byte(nm, 3 as u32) == (108 as u32))
+                      && (buf_read_byte(nm, 4 as u32) == (107 as u32)) && (buf_read_byte(nm, 5 as u32) == (47 as u32));
+  let kind: i64 = if is_bulk { 1 } else { 2 };
+  let frames: i64 = secs * rate;
+  let _ = au_wav_header(rate as u32, frames as u32);
+  if au_mic_start(rate as u32) != 0 { return 0; }
+  let _ = au_lock();
+  let h: i64 = if is_bulk { bulk_open_write(u32_to_ptr(ptr_to_u32(nm) + (6 as u32)), pl - 6, 44 + frames * 2) } else { dstream_open_write(nm, pl) };
+  let _ = au_unlock();
+  if h < 0 {
+    let _ = au_mic_stop();
+    let _ = uart_puts("audio: cannot create the file (");
+    let _ = uart_put_i64(h);
+    return uart_puts(")\n");
+  }
+  let err: i64 = au_dst_write(kind, h, addr_ref(AU_HDR), 0, 44);
+  let gq: i64 = au_gain_q16();
+  let done: i64 = 0;
+  let stopped: bool = false;
+  while (err == 0) && (done < frames) && !stopped {
+    let want: i64 = if (frames - done) < 1024 { frames - done } else { 1024 };
+    let n: i64 = audio_in_read(addr_ref(AU_IN), 0, want);
+    if n > 0 {
+      let _ = au_mic_process(addr_ref(AU_IN), addr_ref(AU_PCM), 0, n, gq);
+      err = au_dst_write(kind, h, addr_ref(AU_PCM), 0, n * 2);
+      done = done + n;
+    } else {
+      let _ = task_sleep_ms(20);
+      if au_stop_key() { stopped = true; }
+    }
+  }
+  let _ = au_mic_stop();
+  if stopped || (err != 0) {
+    let _ = au_lock();
+    let _ = if kind == 1 { bulk_abort(h) } else { dstream_abort(h) };
+    let _ = au_unlock();
+    if stopped { return uart_puts("audio: recording stopped by a key -- nothing saved\n"); }
+    let _ = uart_puts("audio: write failed (");
+    let _ = uart_put_i64(err);
+    return uart_puts(") -- nothing saved\n");
+  }
+  let c: i64 = 1;
+  while c == 1 {
+    let _ = au_lock();
+    c = if kind == 1 { bulk_close(h) } else { dstream_close(h) };
+    let _ = au_unlock();
+  }
+  if c < 0 {
+    let _ = uart_puts("audio: saving failed (");
+    let _ = uart_put_i64(c);
+    return uart_puts(")\n");
+  }
+  let _ = uart_puts("audio: recorded ");
+  let _ = uart_put_i64(done);
+  let _ = uart_puts(" frames (");
+  let _ = uart_put_i64(secs);
+  let _ = uart_puts(" s) at ");
+  let _ = uart_put_i64(rate);
+  let _ = uart_puts(" Hz, 16-bit mono, gain ");
+  let _ = uart_put_i64(au_gain_db());
+  let _ = uart_puts(" dB; ");
+  let _ = au_mic_put_level();
+  let _ = uart_puts(", clipped ");
+  let _ = uart_put_i64(mmio_read_u32(AU_MIC + 12) as i64);
+  let _ = uart_puts(", overruns ");
+  let _ = uart_put_i64(mmio_read_u32(AU_MIC + 32) as i64);
+  return uart_puts("\nok\n");
+}
+
+// ---- streaming to the PC (2026-12-31) --------------------------------------
+//   audio stream <a.b.c.d | [v6]>:<port> [rate]   start (default 16000 Hz)
+//   audio stream stop
+//   audio stream                                   status
+// A task of its own (started once, priority 3, best-effort band) reads the
+// microphone and sends one UDP datagram per 20 ms (at most 640 frames, so
+// a datagram stays under the MTU at 48 kHz) from port 50740, IPv4 or IPv6:
+//   0  "DAU1"
+//   4  sequence number (u32, big-endian)
+//   8  index of the first frame (u32 BE): frames since the stream started,
+//      counting the ones lost to an overrun -- a gap the receiver fills
+//      with silence
+//   12 rate (u16 BE)   14 flags (bit 0: frames were lost before this one)
+//   15 format (1 = signed 16-bit little-endian mono)
+//   16 samples
+// test/mic_recv.py on the PC writes them to a WAV file. Needs CAP_MIC to
+// start; the microphone's on/off are in the security log; `audio` shows it.
+const AS_SRC_PORT: u32 = 50740;
+const AS_MAXF: i64 = 640;
+// +0 task slot + 1, +4 wanted (1 stream), +8 running, +12 destination
+// (address or IPv6 stand-in), +16 port, +20 rate, +24 sequence, +28
+// datagrams sent, +32 send failures, +36 uid, +40 frames sent, +44 last
+// error (1 no network, 2 no route, 3 mic, 4 send), +48 frames read, +52
+// destination text length, +56 overruns at the last datagram, +64 text (64)
+static AS_ST: [u8; 128];
+static AS_IN: [u8; 2560];          // AS_MAXF frames, 32-bit
+static AS_PKT: [u8; 1296];         // 16 + AS_MAXF * 2
+static AS_MAC: [u8; 8];
+static AS_DMAC: [u8; 8];
+
+fn mst_get(o: i64) -> u32 { return mmio_read_u32(AS_ST + o); }
+fn mst_set(o: i64, v: u32) -> i64 { return mmio_write_u32(AS_ST + o, v); }
+fn mst_inc(o: i64) -> i64 { return mst_set(o, wrapping_add(mst_get(o), 1 as u32)); }
+
+fn mst_fpp() -> i64 {
+  let f: i64 = (mst_get(20) as i64) / 50;
+  return if f > AS_MAXF { AS_MAXF } else { f };
+}
+
+// the destination's MAC (blocking resolve: this task's own stack). 1 ok
+fn mst_route(my_ip: u32) -> i64 {
+  let ip: u32 = mst_get(12);
+  let dmac: mut ref i64 = addr_ref(AS_DMAC);
+  if arp_cache_lookup(ip, dmac) == 1 { return 1; }
+  if arp_cache_lookup(net_next_hop(ip), dmac) == 1 { return 1; }
+  return net_resolve_mac(addr_ref(AS_MAC), my_ip, ip, dmac);
+}
+
+fn mst_send(n: i64, flags: u32) -> i64 {
+  let pk: mut ref i64 = addr_ref(AS_PKT);
+  let _ = buf_write_u32_be(pk, 0, 0x44415531 as u32);   // "DAU1"
+  let _ = buf_write_u32_be(pk, 4, mst_get(24));
+  let _ = buf_write_u32_be(pk, 8, wrapping_add(mst_get(48), audio_in_overruns()));
+  let _ = buf_write_byte(pk, 12 as u32, (mst_get(20) >> (8 as u32)) & (255 as u32));
+  let _ = buf_write_byte(pk, 13 as u32, mst_get(20) & (255 as u32));
+  let _ = buf_write_byte(pk, 14 as u32, flags);
+  let _ = buf_write_byte(pk, 15 as u32, 1 as u32);
+  let my_ip: u32 = dhcp_state_get_leased_ip();
+  if my_ip == (0 as u32) { let _ = mst_set(44, 1 as u32); return 0 - 1; }
+  let _ = netif_get_mac(addr_ref(AS_MAC));
+  if mst_route(my_ip) != 1 { let _ = mst_set(44, 2 as u32); return 0 - 2; }
+  let tk: bool = usb_hc_hold();
+  let r: i64 = udp_send(addr_ref(AS_MAC), addr_ref(AS_DMAC), my_ip, mst_get(12), AS_SRC_PORT, mst_get(16), pk, 16 + n * 2);
+  let _ = usb_hc_release(tk);
+  if r != 0 { let _ = mst_set(44, 4 as u32); return 0 - 4; }
+  let _ = mst_set(44, 0 as u32);
+  return 0;
+}
+
+fn task_audio_stream() -> i64 {
+  let _ = cred_drop_caps(CAP_ALL);          // the command checked CAP_MIC
+  let _ = netep_bind(NETEP_PROTO_UDP, AS_SRC_PORT);
+  while true {
+    if mst_get(4) != (1 as u32) {
+      if mst_get(8) == (1 as u32) { let _ = au_mic_stop(); let _ = mst_set(8, 0 as u32); }
+      let _ = task_sleep_ms(200);
+      continue;
+    }
+    if mst_get(8) != (1 as u32) {
+      let r: i64 = au_mic_claim(mst_get(20), mst_get(36));
+      if r != 0 { let _ = mst_set(44, 3 as u32); let _ = mst_set(4, 0 as u32); continue; }
+      let _ = mst_set(8, 1 as u32);
+      let _ = mst_set(24, 0 as u32);
+      let _ = mst_set(48, 0 as u32);
+      let _ = mst_set(56, 0 as u32);
+    }
+    let fpp: i64 = mst_fpp();
+    let av: i64 = audio_in_avail();
+    if av < fpp {
+      let _ = task_sleep_ms((((fpp - av) * 1000) / (mst_get(20) as i64)) + 1);
+      continue;
+    }
+    let n: i64 = audio_in_read(addr_ref(AS_IN), 0, fpp);
+    if n <= 0 { continue; }
+    let _ = au_mic_process(addr_ref(AS_IN), addr_ref(AS_PKT), 16, n, au_gain_q16());
+    let ov: u32 = audio_in_overruns();
+    let flags: u32 = if ov != mst_get(56) { 1 as u32 } else { 0 as u32 };
+    let _ = mst_set(56, ov);
+    // index of this datagram's first frame: read before it plus lost
+    if mst_send(n, flags) == 0 { let _ = mst_inc(28); let _ = mst_set(40, wrapping_add(mst_get(40), n as u32)); }
+    else { let _ = mst_inc(32); }
+    let _ = mst_set(48, wrapping_add(mst_get(48), n as u32));
+    let _ = mst_inc(24);
+  }
+  return 0;
+}
+
+fn mst_start_task() -> i64 {
+  if mst_get(0) != (0 as u32) { return 0; }
+  // user stack 16 KB: the route lookup can reach the receive path (ARP poll -> mDNS reply -> WiFi CCMP), 7607 bytes at worst (stack gate)
+  let slot: u32 = task_spawn_usr(task_audio_stream, 8192 as u32, 16384 as u32, 3 as u32);
+  if slot == (0xFFFFFFFF as u32) { return 0 - 1; }
+  return mst_set(0, slot + (1 as u32));
+}
+
+fn mst_status() -> i64 {
+  let _ = uart_puts("audio stream: ");
+  if mst_get(4) != (1 as u32) {
+    let _ = uart_puts("off");
+  } else {
+    let _ = uart_puts("microphone ON -> ");
+    let k: i64 = 0;
+    while k < (mst_get(52) as i64) { let _ = uart_putc(mmio_read_u8(AS_ST + 64 + k) as u32); k = k + 1; }
+    let _ = uart_puts(" at ");
+    let _ = uart_put_i64(mst_get(20) as i64);
+    let _ = uart_puts(" Hz");
+  }
+  let _ = uart_puts("; sent ");
+  let _ = uart_put_i64(mst_get(28) as i64);
+  let _ = uart_puts(" datagrams (");
+  let _ = uart_put_i64(mst_get(40) as i64);
+  let _ = uart_puts(" frames), failed ");
+  let _ = uart_put_i64(mst_get(32) as i64);
+  let _ = uart_puts(", overruns ");
+  let _ = uart_put_i64(if mst_get(8) == (1 as u32) { audio_in_overruns() as i64 } else { mmio_read_u32(AU_MIC + 32) as i64 });
+  let e: u32 = mst_get(44);
+  if e != (0 as u32) {
+    let _ = uart_puts(", last error: ");
+    let _ = uart_puts(if e == (1 as u32) { "no network address" } else { if e == (2 as u32) { "no route to the receiver" } else { if e == (3 as u32) { "the microphone did not start" } else { "send failed" } } });
+  }
+  return uart_puts("\n");
+}
+
+fn au_stream_cmd(line_buf: mut ref i64, a2: i64, a2e: i64, a3: i64, a3e: i64, line_len: i64) -> i64 {
+  if a2 > line_len { return mst_status(); }
+  if shell_word_matches(line_buf, a2, a2e, "stop") == 1 {
+    let _ = mst_set(4, 0 as u32);
+    let t0: u32 = timer_now_us();
+    while (mst_get(8) == (1 as u32)) && (wrapping_sub(timer_now_us(), t0) < (2000000 as u32)) { let _ = task_sleep_ms(50); }
+    let _ = mst_status();
+    return uart_puts("ok\n");
+  }
+  if !cred_has_cap(CAP_MIC) {
+    let _ = seclog_event(SEC_CAP_DENIED, CAP_MIC, 0 as u32);
+    return uart_puts("audio: needs CAP_MIC\n");
+  }
+  let hp: HostPort = net_host_port_parse(line_buf, a2, a2e);
+  let rate: i64 = if a2e < line_len { shell_parse_decimal(line_buf, a3, a3e) } else { 16000 };
+  if (hp.ip <= 0) || (hp.port <= 0) || (hp.port > 65535) || (rate < 8000) || (rate > 48000) || ((a2e - a2) > 64) {
+    return uart_puts("usage: audio stream <a.b.c.d:port | [ipv6]:port> [8000..48000 Hz] | stop\n");
+  }
+  if mst_get(4) == (1 as u32) { return uart_puts("audio: already streaming -- `audio stream stop` first\n"); }
+  if mmio_read_u32(AU_MIC + 40) == (1 as u32) { return uart_puts("audio: the microphone is in use\n"); }
+  let _ = mst_set(12, hp.ip as u32);
+  let _ = mst_set(16, hp.port as u32);
+  let _ = mst_set(20, rate as u32);
+  let _ = mst_set(36, cred_current_uid());
+  let _ = mst_set(28, 0 as u32);
+  let _ = mst_set(32, 0 as u32);
+  let _ = mst_set(40, 0 as u32);
+  let _ = mst_set(44, 0 as u32);
+  let k: i64 = 0;
+  while k < (a2e - a2) { let _ = mmio_write_u8(AS_ST + 64 + k, buf_read_byte(line_buf, (a2 + k) as u32) as u8); k = k + 1; }
+  let _ = mst_set(52, (a2e - a2) as u32);
+  if mst_start_task() != 0 { return uart_puts("audio: no task slot free -- not started\n"); }
+  let _ = mst_set(4, 1 as u32);
+  // the task opens the microphone: wait for it (or its error)
+  let t0: u32 = timer_now_us();
+  while (mst_get(8) != (1 as u32)) && (mst_get(4) == (1 as u32)) && (wrapping_sub(timer_now_us(), t0) < (2000000 as u32)) { let _ = task_sleep_ms(20); }
+  let _ = mst_status();
+  return uart_puts(if mst_get(8) == (1 as u32) { "ok\n" } else { "audio: the stream did not start\n" });
+}
+
 fn audio_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   if cmd_end >= line_len {
     let r: u32 = mmio_read_u32(AU_ST + 12);
@@ -273,7 +750,13 @@ fn audio_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
     let _ = uart_put_i64(r as i64);
     let _ = uart_puts(" Hz, underruns ");
     let _ = uart_put_i64(mmio_read_u32(AU_ST + 8) as i64);
-    let _ = uart_puts("\nusage: audio tone <hz> [ms] | audio play </bulk/name | stream> | audio vol <0..100>\n");
+    let _ = uart_puts("\naudio: microphone ");
+    let _ = uart_puts(if mmio_read_u32(AU_MIC + 40) == (1 as u32) { "ON" } else { "off" });
+    let _ = uart_puts(", capture gain ");
+    let _ = uart_put_i64(au_gain_db());
+    let _ = uart_puts(" dB, last overruns ");
+    let _ = uart_put_i64(mmio_read_u32(AU_MIC + 32) as i64);
+    let _ = uart_puts("\nusage: audio tone <hz> [ms] | play </bulk/name | stream> | vol <0..100> | mic [s] | rec <path> <s> [rate] | gain [dB] | stream <host:port> [rate] | stream stop\n");
     return 0;
   }
   let a1: i64 = cmd_end + 1;
@@ -291,6 +774,29 @@ fn audio_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
     if a1e >= line_len { return uart_puts("usage: audio play </bulk/name | stream path>\n"); }
     return au_play(line_buf, a2, a2e);
   }
+  if shell_word_matches(line_buf, a1, a1e, "stream") == 1 {
+    return au_stream_cmd(line_buf, a2, a2e, a3, a3e, line_len);
+  }
+  if shell_word_matches(line_buf, a1, a1e, "mic") == 1 {
+    return au_mic_meter(if a1e < line_len { shell_parse_decimal(line_buf, a2, a2e) } else { 5 });
+  }
+  if shell_word_matches(line_buf, a1, a1e, "rec") == 1 {
+    if a2e >= line_len { return uart_puts("usage: audio rec </bulk/name | stream path> <1..3600 s> [8000..48000 Hz]\n"); }
+    let a4: i64 = a3e + 1;
+    let a4e: i64 = shell_find_space(line_buf, a4, line_len);
+    let rate: i64 = if a3e < line_len { shell_parse_decimal(line_buf, a4, a4e) } else { 16000 };
+    return au_rec(line_buf, a2, a2e, shell_parse_decimal(line_buf, a3, a3e), rate);
+  }
+  if shell_word_matches(line_buf, a1, a1e, "gain") == 1 {
+    if a1e < line_len {
+      let g: i64 = shell_parse_decimal(line_buf, a2, a2e);
+      if (g < 0) || (g > 48) { return uart_puts("usage: audio gain <0..48 dB>\n"); }
+      let _ = mmio_write_u32(AU_MIC, (g + 1) as u32);
+    }
+    let _ = uart_puts("audio: capture gain ");
+    let _ = uart_put_i64(au_gain_db());
+    return uart_puts(" dB\nok\n");
+  }
   if shell_word_matches(line_buf, a1, a1e, "vol") == 1 {
     let v: i64 = if a1e < line_len { shell_parse_decimal(line_buf, a2, a2e) } else { 0 - 1 };
     if (v < 0) || (v > 100) { return uart_puts("usage: audio vol <0..100>\n"); }
@@ -299,7 +805,7 @@ fn audio_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
     let _ = uart_put_i64(v);
     return uart_puts("%\nok\n");
   }
-  return uart_puts("usage: audio tone <hz> [ms] | audio play </bulk/name | stream> | audio vol <0..100>\n");
+  return uart_puts("usage: audio tone <hz> [ms] | play </bulk/name | stream> | vol <0..100> | mic [s] | rec <path> <s> [rate] | gain [dB] | stream <host:port> [rate] | stream stop\n");
 }
 
 // 2026-12-22: DHDL (services/dhdl.vani): `dhdl query audio`, `dhdl set audio <0..100>`

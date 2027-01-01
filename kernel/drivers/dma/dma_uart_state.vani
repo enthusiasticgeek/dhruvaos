@@ -8,8 +8,7 @@
 // The DMA channel comes from the firmware (GET_DMA_CHANNELS mailbox tag);
 // the control block must be 32-byte aligned (BCM2835 ARM Peripherals 4.2.1.1).
 
-// storage: +0 uart_dma_ready, +16 channel_valid, +20 channel number,
-// +32 mailbox buffer (16-aligned)
+// storage: +0 uart_dma_ready, +16 channel_valid, +20 channel number
 static S_DMA_UART_STATE: [u8; 64];
 // The control block is read by the DMA engine, so it lives in the
 // never-cached DMA pool (hal/memory.vani; 64-byte aligned, more than the
@@ -22,39 +21,23 @@ fn dma_uart_cb() -> i64 {
   return mmio_read_u32(DMA_UART_CB_PTR) as i64;
 }
 
-const DMA_BASE: i64 = 0x20007000;          // channel n at + n * 0x100
-const DMA_ENABLE: i64 = 0x20007FF0;
 const DMA_UART_DMACR: i64 = 0x20201048;    // PL011 DMA control (bit1 TXDMAE)
 
 fn dma_chan_regs() -> i64 {
-  return DMA_BASE + ((mmio_read_u32(S_DMA_UART_STATE + 20) as i64) * 256);
+  return dmaeng_regs(mmio_read_u32(S_DMA_UART_STATE + 20) as i64);
 }
 fn dma_chan_valid() -> bool { return mmio_read_u32(S_DMA_UART_STATE + 16) != (0 as u32); }
 
-// pick the lowest firmware-granted channel, reset it, enable PL011 TX DMA.
+// claim the lowest free granted channel (drivers/dma/dmaeng.vani: enabled
+// and reset there), enable PL011 TX DMA.
 // 0 = ready, 1 = no channel (mailbox failure or none granted)
 fn dma_uart_init() -> i64 {
-  let b: i64 = S_DMA_UART_STATE + 32;
-  let _ = vc_mbox_fill(b, 28 as u32, 0x00060001 as u32, 4 as u32, 0 as u32, 0 as u32, 0 as u32, 0 as u32);
-  if mbox_property_call(addr_ref(b)) != 0 {
-    return 1;
-  }
-  let granted: u32 = mmio_read_u32(b + 20);
-  let ch: i64 = 0 - 1;
-  for i from 0 to 16 {
-    if (ch < 0) && ((granted & ((1 as u32) << (i as u32))) != (0 as u32)) {
-      ch = i as i64;
-    }
-  }
+  let ch: i64 = dmaeng_claim(DMAENG_UART, 0, 0);
   if ch < 0 {
     return 1;
   }
   let _ = mmio_write_u32(S_DMA_UART_STATE + 20, ch as u32);
   let _ = mmio_write_u32(S_DMA_UART_STATE + 16, 1 as u32);
-  let _ = mmio_write_u32(DMA_ENABLE, mmio_read_u32(DMA_ENABLE) | ((1 as u32) << (ch as u32)));
-  let _ = mem_barrier();
-  let _ = mmio_write_u32(DMA_BASE + ch * 256, 0x80000000 as u32);   // CS.RESET
-  let _ = mem_barrier();
   let _ = mmio_write_u32(DMA_UART_DMACR, mmio_read_u32(DMA_UART_DMACR) | (2 as u32));
   let _ = mem_barrier();
   return 0;

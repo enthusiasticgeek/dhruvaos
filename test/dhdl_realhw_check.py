@@ -31,7 +31,7 @@ STEPS = [
     ("dhdl query sd", "rca="),
     ("dhdl query gpio", "pin 53"),
     ("dhdl query display", "pitch="),
-    ("dhdl query dma", "channel5_busy="),
+    ("dhdl query dma", "uart tx busy="),
     ("dhdl query ram", "allocations="),
     ("dhdl query usb", "port_enabled="),
     ("dhdl query ethernet", "none enumerated"),

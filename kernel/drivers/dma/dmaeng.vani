@@ -1,0 +1,173 @@
+// kernel/drivers/dma/dmaeng.vani -- BCM2835 DMA engine: channel claims and
+// cyclic rings, shared by the board's drivers (2026-12-31,
+// docs/MEDIA_HAL_DESIGN.md). Board-internal: portable code never sees it;
+// another board brings its own engine layer.
+//
+// Before this, each DMA user picked its own channel from the firmware's
+// grant mask: the UART the lowest, audio out "the highest except the
+// UART's". A third user written the same way (the microphone) would have
+// taken audio out's channel. Now every channel has one named owner, and
+// `dma` lists them.
+//
+// Channels 0-6 are full engines; 7-14 are "lite" (BCM2835 ARM Peripherals
+// 4.2: no 2D mode, half the bandwidth); 15 is not ours. The firmware's
+// GET_DMA_CHANNELS mask (mailbox tag 0x00060001) says which the ARM may
+// use; it is read once.
+
+const DMAENG_BASE: i64 = 0x20007000;      // channel n at + n * 0x100
+const DMAENG_ENABLE: i64 = 0x20007FF0;
+
+// owners (0 = free)
+const DMAENG_UART: u32 = 1;
+const DMAENG_AUDIO_OUT: u32 = 2;
+const DMAENG_AUDIO_IN: u32 = 3;
+const DMAENG_DISPLAY: u32 = 4;
+
+// +0 mask read (1), +4 grant mask, +8..+71 owner of channel 0..15 (u32),
+// +80 claims refused (no channel), +96 mailbox (16-aligned)
+static DMAENG_ST: [u8; 128];
+
+fn dmaeng_owner_name(o: u32) -> Str {
+  if o == DMAENG_UART { return "uart tx"; }
+  if o == DMAENG_AUDIO_OUT { return "audio out"; }
+  if o == DMAENG_AUDIO_IN { return "audio in"; }
+  if o == DMAENG_DISPLAY { return "display"; }
+  return "?";
+}
+
+fn dmaeng_owner(ch: i64) -> u32 { return mmio_read_u32(DMAENG_ST + 8 + ch * 4); }
+fn dmaeng_regs(ch: i64) -> i64 { return DMAENG_BASE + ch * 256; }
+
+// the firmware's grant mask (0 = mailbox failed; asked again next time)
+fn dmaeng_granted() -> u32 {
+  if mmio_read_u32(DMAENG_ST) == (1 as u32) { return mmio_read_u32(DMAENG_ST + 4); }
+  let b: i64 = DMAENG_ST + 96;
+  let _ = vc_mbox_fill(b, 28 as u32, 0x00060001 as u32, 4 as u32, 0 as u32, 0 as u32, 0 as u32, 0 as u32);
+  if mbox_property_call(addr_ref(b)) != 0 { return 0 as u32; }
+  let m: u32 = mmio_read_u32(b + 20) & (0x7FFF as u32);
+  let _ = mmio_write_u32(DMAENG_ST + 4, m);
+  let _ = mmio_write_u32(DMAENG_ST, 1 as u32);
+  return m;
+}
+
+// Reset a channel: pause, then CS.RESET, then wait (bounded, 1 ms) until
+// it is not active.
+fn dmaeng_stop(ch: i64) -> i64 {
+  if (ch < 0) || (ch > 14) { return 0 - 1; }
+  let r: i64 = dmaeng_regs(ch);
+  let _ = mmio_write_u32(r, 0 as u32);
+  let _ = mem_barrier();
+  let _ = mmio_write_u32(r, 0x80000000 as u32);
+  let _ = mem_barrier();
+  let t0: u32 = timer_now_us();
+  while ((mmio_read_u32(r) & (1 as u32)) != (0 as u32)) && (wrapping_sub(timer_now_us(), t0) < (1000 as u32)) {
+  }
+  return 0;
+}
+
+// Claim a channel for `owner`. A channel the owner already holds is
+// returned again (a reopen). full: 1 = a full engine (0-6) is needed.
+// high: 1 = search from the top (bulk users), 0 = from the bottom.
+// Returns the channel, -1 none free.
+fn dmaeng_claim(owner: u32, full: i64, high: i64) -> i64 {
+  let m: u32 = dmaeng_granted();
+  let i: i64 = 0;
+  while i < 15 {
+    if dmaeng_owner(i) == owner { return i; }
+    i = i + 1;
+  }
+  let lim: i64 = if full == 1 { 7 } else { 15 };
+  let ch: i64 = 0 - 1;
+  let k: i64 = 0;
+  while (k < lim) && (ch < 0) {
+    let c: i64 = if high == 1 { lim - 1 - k } else { k };
+    if ((m & ((1 as u32) << (c as u32))) != (0 as u32)) && (dmaeng_owner(c) == (0 as u32)) { ch = c; }
+    k = k + 1;
+  }
+  if ch < 0 {
+    let _ = mmio_write_u32(DMAENG_ST + 80, wrapping_add(mmio_read_u32(DMAENG_ST + 80), 1 as u32));
+    return 0 - 1;
+  }
+  let _ = mmio_write_u32(DMAENG_ST + 8 + ch * 4, owner);
+  let _ = mmio_write_u32(DMAENG_ENABLE, mmio_read_u32(DMAENG_ENABLE) | ((1 as u32) << (ch as u32)));
+  let _ = mem_barrier();
+  let _ = dmaeng_stop(ch);
+  return ch;
+}
+
+// Give a channel back (stopped first). Only its owner may.
+fn dmaeng_release(ch: i64, owner: u32) -> i64 {
+  if (ch < 0) || (ch > 14) || (dmaeng_owner(ch) != owner) { return 0 - 1; }
+  let _ = dmaeng_stop(ch);
+  return mmio_write_u32(DMAENG_ST + 8 + ch * 4, 0 as u32);
+}
+
+// Build a ring of nbuf control blocks (32 bytes each, at cbs, in the
+// never-cached pool), block i moving buf_bytes between bufs + i * buf_bytes
+// and the device register dev_bus, each pointing at the next, the last at
+// the first: the engine runs it forever on its own. ti: the transfer
+// information word (PERMAP, DREQ side, increments). to_dev: 1 = memory to
+// device (source = buffer), 0 = device to memory (destination = buffer).
+fn dmaeng_ring_build(cbs: i64, ti: u32, bufs: i64, nbuf: i64, buf_bytes: i64, dev_bus: u32, to_dev: i64) -> i64 {
+  let i: i64 = 0;
+  while i < nbuf {
+    let cb: i64 = cbs + i * 32;
+    let b: u32 = (bufs + i * buf_bytes) as u32;
+    let _ = mmio_write_u32(cb, ti);
+    let _ = mmio_write_u32(cb + 4, if to_dev == 1 { b } else { dev_bus });
+    let _ = mmio_write_u32(cb + 8, if to_dev == 1 { dev_bus } else { b });
+    let _ = mmio_write_u32(cb + 12, buf_bytes as u32);
+    let _ = mmio_write_u32(cb + 16, 0 as u32);
+    let _ = mmio_write_u32(cb + 20, (cbs + ((i + 1) % nbuf) * 32) as u32);
+    let _ = mmio_write_u32(cb + 24, 0 as u32);
+    let _ = mmio_write_u32(cb + 28, 0 as u32);
+    i = i + 1;
+  }
+  let _ = mem_barrier();
+  return 0;
+}
+
+// Start channel ch at control block cb. cs_extra: priority / panic
+// priority / WAIT_FOR_OUTSTANDING_WRITES bits to OR into CS with ACTIVE.
+fn dmaeng_start(ch: i64, cb: i64, cs_extra: u32) -> i64 {
+  let r: i64 = dmaeng_regs(ch);
+  let _ = mmio_write_u32(r + 4, cb as u32);     // CONBLK_AD
+  let _ = mem_barrier();
+  let _ = mmio_write_u32(r, cs_extra | (1 as u32));
+  let _ = mem_barrier();
+  return 0;
+}
+
+// Which block of a ring at cbs (nbuf blocks) the engine is in now: from
+// CONBLK_AD. -1 when the address is not one of the ring's blocks.
+fn dmaeng_ring_pos(ch: i64, cbs: i64, nbuf: i64) -> i64 {
+  let a: i64 = mmio_read_u32(dmaeng_regs(ch) + 4) as i64;
+  let _ = mem_barrier();
+  let d: i64 = a - cbs;
+  if (d < 0) || (d >= nbuf * 32) || ((d % 32) != 0) { return 0 - 1; }
+  return d / 32;
+}
+
+// `dma`: who holds which channel
+fn dmaeng_describe() -> i64 {
+  let m: u32 = dmaeng_granted();
+  let _ = uart_puts("dma channels the firmware grants: 0x");
+  let _ = uart_put_hex32(m);
+  let _ = uart_puts("\n");
+  let i: i64 = 0;
+  while i < 15 {
+    let o: u32 = dmaeng_owner(i);
+    if o != (0 as u32) {
+      let _ = uart_puts("  channel ");
+      let _ = uart_put_i64(i);
+      let _ = uart_puts(if i < 7 { " (full): " } else { " (lite): " });
+      let _ = uart_puts(dmaeng_owner_name(o));
+      let _ = uart_puts("\n");
+    }
+    i = i + 1;
+  }
+  let _ = uart_puts("  claims refused (no free channel): ");
+  let _ = uart_put_i64(mmio_read_u32(DMAENG_ST + 80) as i64);
+  let _ = uart_puts("\n");
+  return 0;
+}

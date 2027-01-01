@@ -40,7 +40,7 @@ def main():
         mp = re.search(r"kernel memory protection: (\d+) pages", boot)
         check(mp is not None and 12 <= int(mp.group(1)) <= 32, f"memory protection applied at boot ({mp.group(1) if mp else '?'} pages)")
         out = cmd("id", b"task=", 20)
-        check("uid=0" in out and "caps=0x0000007F" in out, "console: root with all capabilities")
+        check("uid=0" in out and "caps=0x000000FF" in out, "console: root with all capabilities")
         out = cmd("fw status", b"allowed by state", 20)
         check("default DENY" in out, "firewall: default deny (stateful)")
         out = cmd("kernelslot version", b"board minimum", 20)
@@ -73,7 +73,7 @@ def main():
         out = cmd("exit", b"ok, uid", 20) + cmd("", b"zz", 3)
         check("ok, uid" in out and "not in an su session" not in out, "exit returns to the previous user")
         out = cmd("id", b"task=", 20)
-        check("uid=0" in out and "caps=0x0000007F" in out, "back to root with all capabilities")
+        check("uid=0" in out and "caps=0x000000FF" in out, "back to root with all capabilities")
         out = cmd("seclog", b"lost to ring overflow", 20) + cmd("", b"zz", 3)
         check("CAP_DENIED" in out and "AUTH_FAIL" in out and "CRED_CHANGE" in out and "PASSWD_CHANGE" in out,
               "audit log has the denials, failures, credential and password changes")

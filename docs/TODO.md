@@ -31,26 +31,40 @@ SCK -> P5-3 (GPIO 28, PCM_CLK, ALT2), WS -> P5-4 (GPIO 29, PCM_FS),
 SD -> P5-5 (GPIO 30, PCM_DIN), L/R -> GND, VDD -> 3.3 V, GND -> GND
 (3.3 V and GND can come from P1 pins 1 and 6).
 
-- [ ] HAL contract audio_in_* in hal/audio.vani (open/read/service/close/
-  overruns/rate), portable; QEMU path gives a known synthetic signal paced
-  by the clock (QEMU models no PCM), like the output driver does.
-- [ ] drivers/audio/bcm2835_pcm.vani: clock, pins (claimed while open: the
-  `gpio` command refuses them), PCM block, a cyclic DMA ring of static
-  buffers in the never-cached pool, position from CONBLK_AD, overrun count,
-  start-up zeros dropped. A DMA channel distinct from the UART's and the
-  output's.
-- [ ] services: `audio mic [s]` level meter (peak/RMS dBFS), `audio rec
-  <path> <s> [rate]` 16-bit mono WAV (bulk store or DharaFS; scp it off),
-  `audio gain`, DC-blocking filter.
-- [ ] Streaming to the PC: a capture task (static ping-pong buffers) and
-  `audio stream <host>:<port>` / `audio stream stop`, UDP, IPv4 and IPv6,
-  sequence numbers + sample clock in each datagram; tools/mic_recv.py on
-  the PC writes WAV / pipes to the recognizer. Privacy: needs a capability,
-  `audio` shows "microphone ON -> host", seclog event on start/stop.
+- [x] DMA engine layer (drivers/dma/dmaeng.vani, 2026-12-31): every DMA
+  user claims a named channel (UART TX, audio out, audio in); the latent
+  collision (a second audio driver picking audio out's channel) is gone;
+  `dhdl query dma` lists the owners. Design: docs/MEDIA_HAL_DESIGN.md.
+- [x] audio_in_* contract (hal/audio.vani) and drivers/audio/bcm2835_pcm.vani
+  (2026-12-31): PCM clock + frame master, 24-bit left channel, cyclic DMA
+  ring of 32 x 512 frames (~1 s at 16 kHz), start-up zeros skipped, GPIO
+  28-30 held while capturing (gpio_driver_hold), overruns and FIFO errors
+  counted; QEMU path: a 440 Hz tone at -40 dBFS.
+- [x] `audio mic`, `audio rec`, `audio gain`, `audio stream` (UDP, IPv4 and
+  IPv6, its own task, 20 ms datagrams with sequence and sample index),
+  test/mic_recv.py on the PC; CAP_MIC (0x80, root mask now 0xFF); MIC
+  events in the security log; qemu_mic_test; tutorial "A microphone".
+- [ ] Block-completion interrupt from the DMA engine and audio_in_wait
+  (today the readers poll: the stream task sleeps until a datagram's worth
+  is ready).
+- [ ] The first datagram of an IPv6 stream fails while the neighbour is
+  resolved (counted, the gap is marked): resolve before the first send.
+- [ ] Stream through the WireGuard tunnel: test it (tunnel address as the
+  destination) and document it.
 - [ ] Optional: energy-based voice activity detection, so only speech is
   sent.
-- [ ] QEMU tests (synthetic tone recorded and streamed, frequency and level
-  checked; v4 and v6), tutorial with real transcripts.
+- [ ] The answer's way back (2026-12-31, found while choosing a speaker):
+  nothing plays audio streamed FROM the PC. `audio play` needs the file on
+  the board first (scp, then play: too slow for a conversation). Add the
+  reverse of `audio stream`: `audio listen <port>` receives the same DAU1
+  datagrams (sequence + sample index, jitter buffer, gaps filled with
+  silence) and plays them through the 3.5 mm jack (audio_out_*) or a
+  Bluetooth speaker (A2DP source); test/mic_recv.py grows a sender
+  (WAV/TTS -> board). IPv4 and IPv6, QEMU test, tutorial. Recommended
+  speaker for the assistant: a small powered speaker on the jack (no
+  pairing, no sleep, no extra USB/2.4 GHz load, lower latency than A2DP's
+  ~150-250 ms); the jack has no amplifier, so a passive speaker will not
+  work directly.
 - [ ] NEEDS THE USER: solder the P5 header and wire the mic, then a real
   recording check.
 - Camera (MIPI CSI-2, a still every few seconds): stays out of scope on

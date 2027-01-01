@@ -1,0 +1,268 @@
+// kernel/drivers/audio/bcm2835_pcm.vani -- audio in: an I2S microphone on
+// the BCM2835 PCM block (2026-12-31; contract hal/audio.vani audio_in_*,
+// design docs/MEDIA_HAL_DESIGN.md).
+//
+// Wiring (Pi 1 B rev 2, P5 header): SCK -> GPIO 28 (PCM_CLK), WS -> GPIO 29
+// (PCM_FS), SD -> GPIO 30 (PCM_DIN), all ALT2; the microphone's L/R pin to
+// ground (left half of the frame).
+//
+// The Pi is clock and frame master. Values follow Linux
+// sound/soc/bcm/bcm2835-i2s.c for I2S, normal bit clock and frame (checked
+// 2026-12-31) and the INMP441 datasheet (64 SCK per frame, 24-bit two's
+// complement MSB first, one SCK after the WS edge, SD tri-stated in the
+// other half):
+//   MODE_A = FLEN 63 | FSLEN 32 | CLKI | FSI           (0x0050FC20)
+//   RXC_A  = channel 1 only: CHWEX | CHEN | CHPOS 1 | CHWID 0 = 24 bits
+//            (0xC0100000); FIFO words hold the sample right-justified, not
+//            sign-extended
+//   CS_A   = EN, STBY, RXTHR 1, DMAEN; RXCLR + the SYNC round trip
+//   DREQ_A = TX_PANIC 0x10 | RX_PANIC 0x30 | TX 0x30 | RX 0x20
+//   clock  = PLLD 500 MHz / (64 * rate), MASH 1 (16 kHz: 488 + 1152/4096)
+//   DMA    = PERMAP 3 (PCM RX) | SRC_DREQ | DEST_INC | WAIT_RESP from the
+//            FIFO (bus 0x7E203004) into a cyclic ring (drivers/dma/dmaeng.vani)
+// The ring: 32 blocks of 512 frames (2 KB each, 64 KB, ~1 s at 16 kHz: a
+// file write or a busy network moment does not lose audio; never-cached
+// pool: the CPU reads each word once, uncached reads cost less than cache
+// maintenance here). Position from CONBLK_AD. The INMP441 outputs zeros
+// for its first 2^18 SCK = 4096 frames = 8 blocks, which are skipped:
+// frame n of the stream is in block (8 + n / 512) % 32.
+//
+// QEMU models no PCM block: there the hardware is not touched and frames
+// come from the clock, a 440 Hz tone at -40 dBFS (24-bit; with the default
+// 24 dB capture gain about what speech gives), so everything
+// above the contract runs the same.
+
+const PCM_CS_A: i64 = 0x20203000;
+const PCM_MODE_A: i64 = 0x20203008;
+const PCM_RXC_A: i64 = 0x2020300C;
+const PCM_TXC_A: i64 = 0x20203010;
+const PCM_DREQ_A: i64 = 0x20203014;
+const PCM_INTEN_A: i64 = 0x20203018;
+const PCM_FIFO_BUS: u32 = 0x7E203004;
+const CM_PCMCTL: i64 = 0x20101098;
+const CM_PCMDIV: i64 = 0x2010109C;
+const AI_CM_PASSWD: u32 = 0x5A000000;
+const AI_NBUF: i64 = 32;
+const AI_FRAMES: i64 = 512;
+const AI_BUF_BYTES: i64 = 2048;           // AI_FRAMES * 4
+const AI_SKIP_BLOCKS: u32 = 8;            // 2^18 SCK / 64 / AI_FRAMES
+const AI_PINS: u32 = 0x70000000;          // GPIO 28, 29, 30
+
+// +0 open, +4 DMA channel, +8 rate, +12 control blocks (ptr), +16 buffers
+// (ptr), +20 produced frames (after the start-up skip), +24 consumed
+// frames, +28 overrun frames, +32 last ring position, +36 blocks done
+// (total, including skipped), +40 open time (us), +44 last service time
+// (us), +48 FIFO overflows (RXERR), QEMU only: +52 remainder (us * rate),
+// +56 raw frames, +60 past the start-up skip
+static S_AI: [u8; 64];
+
+fn ai_r(o: i64) -> u32 { return mmio_read_u32(S_AI + o); }
+fn ai_w(o: i64, v: u32) -> i64 { return mmio_write_u32(S_AI + o, v); }
+fn ai_real() -> bool { return hardware_is_real_hw_get() == (1 as u32); }
+fn ai_cb(i: i64) -> i64 { return (ai_r(12) as i64) + i * 32; }
+fn ai_buf(i: i64) -> i64 { return (ai_r(16) as i64) + i * AI_BUF_BYTES; }
+
+fn audio_in_rate() -> u32 { return if ai_r(0) == (1 as u32) { ai_r(8) } else { 0 as u32 }; }
+fn audio_in_overruns() -> u32 { return ai_r(28); }
+fn audio_in_caps(field: i64) -> i64 {
+  if field == 0 { return 8000; }
+  if field == 1 { return 48000; }
+  if field == 2 { return 1; }
+  if field == 3 { return 24; }
+  if field == 4 { return AI_FRAMES; }
+  if field == 5 { return ((AI_NBUF - 1) * AI_FRAMES * 1000) / 8000; }
+  if field == 6 { return ai_r(48) as i64; }
+  return 0 - 1;
+}
+
+fn ai_clock_stop() -> i64 {
+  let _ = mmio_write_u32(CM_PCMCTL, AI_CM_PASSWD | ((1 as u32) << (5 as u32)));   // KILL
+  let t0: u32 = timer_now_us();
+  while ((mmio_read_u32(CM_PCMCTL) & ((1 as u32) << (7 as u32))) != (0 as u32)) && (wrapping_sub(timer_now_us(), t0) < (10000 as u32)) {
+  }
+  return 0;
+}
+
+fn ai_pins_free() -> bool {
+  let p: i64 = 28;
+  while p <= 30 {
+    if gpio_get_function(p) == (1 as u32) { return false; }   // driven as an output by someone
+    p = p + 1;
+  }
+  return true;
+}
+
+fn audio_in_close() -> i64 {
+  if ai_r(0) == (0 as u32) { return 0; }
+  if ai_real() {
+    let _ = mmio_write_u32(PCM_CS_A, 0 as u32);
+    let _ = dmaeng_release(ai_r(4) as i64, DMAENG_AUDIO_IN);
+    let _ = ai_clock_stop();
+    let p: i64 = 28;
+    while p <= 30 { let _ = gpio_set_function(p, 0 as u32); p = p + 1; }   // inputs again
+    let _ = gpio_set_pull(30, 0 as u32);
+  }
+  let _ = gpio_driver_release(AI_PINS);
+  let _ = ai_w(0, 0 as u32);
+  return 0;
+}
+
+fn audio_in_open(rate: u32) -> i64 {
+  if (rate < (8000 as u32)) || (rate > (48000 as u32)) { return 0 - 1; }
+  let _ = audio_in_close();
+  if !ai_pins_free() { return 0 - 3; }
+  if ai_r(12) == (0 as u32) {
+    let _ = ai_w(12, ptr_to_u32(dma_alloc_coherent(AI_NBUF * 32)));
+    let _ = ai_w(16, ptr_to_u32(dma_alloc_coherent(AI_NBUF * AI_BUF_BYTES)));
+  }
+  let i: i64 = 20;
+  while i < 64 { let _ = ai_w(i, 0 as u32); i = i + 4; }
+  let _ = ai_w(8, rate);
+  if ai_real() {
+    let ch: i64 = dmaeng_claim(DMAENG_AUDIO_IN, 0, 1);
+    if ch < 0 { return 0 - 2; }
+    let _ = ai_w(4, ch as u32);
+    let _ = gpio_driver_hold(AI_PINS);
+    let _ = gpio_set_function(28, 6 as u32);     // ALT2: PCM_CLK
+    let _ = gpio_set_function(29, 6 as u32);     // ALT2: PCM_FS
+    let _ = gpio_set_function(30, 6 as u32);     // ALT2: PCM_DIN
+    let _ = gpio_set_pull(30, 1 as u32);         // pull-down: SD floats in the other half (datasheet: 100 k)
+    // bit clock 64 * rate from PLLD (source 6) 500 MHz, 12.12 fixed point, MASH 1
+    let div: i64 = (500000000 * 4096) / (64 * (rate as i64));
+    let _ = ai_clock_stop();
+    let _ = mmio_write_u32(CM_PCMDIV, AI_CM_PASSWD | ((div & 0xFFFFFF) as u32));
+    let _ = delay_us_wallclock(10 as u32);
+    let _ = mmio_write_u32(CM_PCMCTL, AI_CM_PASSWD | (6 as u32) | ((1 as u32) << (9 as u32)));
+    let _ = delay_us_wallclock(10 as u32);
+    let _ = mmio_write_u32(CM_PCMCTL, AI_CM_PASSWD | (6 as u32) | ((1 as u32) << (9 as u32)) | ((1 as u32) << (4 as u32)));   // ENAB
+    let _ = delay_us_wallclock(100 as u32);
+    // the PCM block: enable, out of standby (4 PCM clocks), frame + channel format
+    let _ = mmio_write_u32(PCM_CS_A, 1 as u32);
+    let _ = mmio_write_u32(PCM_CS_A, (1 as u32) | ((1 as u32) << (25 as u32)));
+    let _ = delay_us_wallclock(100 as u32);
+    let _ = mmio_write_u32(PCM_INTEN_A, 0 as u32);
+    let _ = mmio_write_u32(PCM_TXC_A, 0 as u32);
+    let _ = mmio_write_u32(PCM_RXC_A, 0xC0100000 as u32);
+    let _ = mmio_write_u32(PCM_MODE_A, 0x0050FC20 as u32);
+    let _ = mmio_write_u32(PCM_DREQ_A, 0x10303020 as u32);
+    // RXTHR 1 | DMAEN, then clear the RX FIFO: RXCLR takes 2 PCM clocks; a
+    // SYNC round trip (the bit reads back once the PCM clock domain saw
+    // it) proves they passed. Bounded: 2 ms.
+    let cs: u32 = (1 as u32) | ((1 as u32) << (25 as u32)) | (0x80 as u32) | (0x200 as u32);
+    let _ = mmio_write_u32(PCM_CS_A, cs | (0x10 as u32));
+    let sync0: u32 = mmio_read_u32(PCM_CS_A) & ((1 as u32) << (24 as u32));
+    let _ = mmio_write_u32(PCM_CS_A, cs | (sync0 ^ ((1 as u32) << (24 as u32))));
+    let t0: u32 = timer_now_us();
+    while ((mmio_read_u32(PCM_CS_A) & ((1 as u32) << (24 as u32))) == sync0) && (wrapping_sub(timer_now_us(), t0) < (2000 as u32)) {
+    }
+    // the ring (PERMAP 3 | SRC_DREQ | DEST_INC | WAIT_RESP), then RXON
+    let _ = dmaeng_ring_build(ai_cb(0), ((3 as u32) << (16 as u32)) | (0x400 as u32) | (0x10 as u32) | (0x8 as u32),
+                              ai_buf(0), AI_NBUF, AI_BUF_BYTES, PCM_FIFO_BUS, 0);
+    let _ = dmaeng_start(ai_r(4) as i64, ai_cb(0), 0 as u32);
+    let _ = mmio_write_u32(PCM_CS_A, cs | (2 as u32));
+  }
+  let now: u32 = timer_now_us();
+  let _ = ai_w(40, now);
+  let _ = ai_w(44, now);
+  let _ = ai_w(0, 1 as u32);
+  return 0;
+}
+
+// Bring the produced count up to date (real: the blocks the DMA finished;
+// QEMU: the clock), then drop what the ring wrapped over unread.
+fn ai_service() -> i64 {
+  let now: u32 = timer_now_us();
+  let rate: i64 = ai_r(8) as i64;
+  if ai_real() {
+    let cs: u32 = mmio_read_u32(PCM_CS_A);
+    if (cs & ((1 as u32) << (16 as u32))) != (0 as u32) {      // RXERR: the FIFO overflowed
+      let _ = mmio_write_u32(PCM_CS_A, cs);                       // write 1 to clear
+      let _ = ai_w(48, wrapping_add(ai_r(48), 1 as u32));
+    }
+    let p: i64 = dmaeng_ring_pos(ai_r(4) as i64, ai_cb(0), AI_NBUF);
+    if p >= 0 {
+      let last: i64 = ai_r(32) as i64;
+      let done: i64 = (p - last + AI_NBUF) % AI_NBUF;
+      // more than a whole ring since the last look: the position alone
+      // cannot tell, the clock can -- add the whole rings it missed
+      let el: i64 = wrapping_sub(now, ai_r(44)) as i64;
+      let by_time: i64 = (el * rate) / (1000000 * AI_FRAMES);
+      let extra: i64 = if by_time > (done + AI_NBUF / 2) { ((by_time - done + AI_NBUF / 2) / AI_NBUF) * AI_NBUF } else { 0 };
+      let total: u32 = wrapping_add(ai_r(36), (done + extra) as u32);
+      let _ = ai_w(36, total);
+      let _ = ai_w(32, p as u32);
+      let _ = ai_w(44, now);
+      if total > AI_SKIP_BLOCKS {
+        let _ = ai_w(20, (total - AI_SKIP_BLOCKS) * (AI_FRAMES as u32));
+      }
+    }
+  } else {
+    // frames since the last look, the remainder carried (a difference from
+    // the open time would wrap with the 32-bit microsecond clock at 71 min)
+    let acc: i64 = (wrapping_sub(now, ai_r(44)) as i64) * rate + (ai_r(52) as i64);
+    let raw: u32 = wrapping_add(ai_r(56), (acc / 1000000) as u32);
+    let _ = ai_w(52, (acc % 1000000) as u32);
+    let _ = ai_w(56, raw);
+    let _ = ai_w(44, now);
+    let skip: u32 = AI_SKIP_BLOCKS * (AI_FRAMES as u32);
+    if (ai_r(60) == (1 as u32)) || (raw >= skip) {
+      let _ = ai_w(60, 1 as u32);                 // past the start-up frames for good
+      let _ = ai_w(20, wrapping_sub(raw, skip));
+    }
+  }
+  let avail: u32 = wrapping_sub(ai_r(20), ai_r(24));
+  let cap: u32 = ((AI_NBUF - 1) * AI_FRAMES) as u32;
+  if avail > cap {
+    let lost: u32 = avail - cap;
+    let _ = ai_w(24, wrapping_add(ai_r(24), lost));
+    let _ = ai_w(28, wrapping_add(ai_r(28), lost));
+  }
+  return 0;
+}
+
+fn audio_in_avail() -> i64 {
+  if ai_r(0) == (0 as u32) { return 0; }
+  let _ = ai_service();
+  return wrapping_sub(ai_r(20), ai_r(24)) as i64;
+}
+
+// sin(2 pi p / 65536) * 32767, Bhaskara I (the QEMU tone)
+fn ai_sine(phase16: i64) -> i64 {
+  let half: i64 = 32768;
+  let p: i64 = phase16 % 65536;
+  let neg: bool = p >= half;
+  let q: i64 = if neg { p - half } else { p };
+  let t: i64 = q * (half - q);
+  let v: i64 = (16 * t * 32767) / (5 * half * half - 4 * t);
+  return if neg { 0 - v } else { v };
+}
+
+// frame n of the stream, signed 32-bit left-justified
+fn ai_frame(n: u32) -> u32 {
+  if ai_real() {
+    // the u32 frame count wraps at 2^32, a multiple of the ring (32 * 512)
+    let blk: i64 = (wrapping_add(AI_SKIP_BLOCKS, n / (AI_FRAMES as u32)) % (AI_NBUF as u32)) as i64;
+    let w: u32 = mmio_read_u32(ai_buf(blk) + ((n % (AI_FRAMES as u32)) as i64) * 4);
+    return w << (8 as u32);                       // 24 bits right-justified -> left
+  }
+  let rate: i64 = ai_r(8) as i64;
+  let k: i64 = (n as i64) % rate;                 // 440 whole cycles a second: exact
+  let s: i64 = ai_sine(((k * 440 * 65536) / rate) % 65536) * 655;    // 0.01 full scale: -40 dBFS
+  let u: i64 = if s < 0 { s + 4294967296 } else { s };
+  return (u as u32) & (0xFFFFFF00 as u32);        // 24-bit resolution
+}
+
+fn audio_in_read(dst: mut ref i64, off: i64, frames: i64) -> i64 {
+  if ai_r(0) == (0 as u32) { return 0 - 1; }
+  let _ = ai_service();
+  let avail: i64 = wrapping_sub(ai_r(20), ai_r(24)) as i64;
+  let n: i64 = if frames < avail { frames } else { avail };
+  let c: u32 = ai_r(24);
+  let k: i64 = 0;
+  while k < n {
+    let _ = buf_write_u32_le(dst, off + k * 4, ai_frame(wrapping_add(c, k as u32)));
+    k = k + 1;
+  }
+  let _ = ai_w(24, wrapping_add(c, n as u32));
+  return n;
+}

@@ -53,7 +53,7 @@ def main():
         log = st["buf"].decode(errors="replace")
         check("Rootpass1x" not in log and "wrongpass9" not in log, "typed passwords never echoed (login, passwd)")
         out = cmd("id", b"task=", 20)
-        check("uid=0" in out and "caps=0x0000007F" in out, "root again, all capabilities")
+        check("uid=0" in out and "caps=0x000000FF" in out, "root again, all capabilities")
         out = cmd("seclog", b"lost to ring overflow", 20) + cmd("", b"zz", 3)
         check("AUTH_OK" in out and "AUTH_FAIL" in out and "LOGOUT" in out, "audit: login, failure, logout")
         # 2026-12-04: escalating lockout (10 s after the 3rd failure in a

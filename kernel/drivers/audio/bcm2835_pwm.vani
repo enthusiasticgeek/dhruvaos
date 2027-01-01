@@ -28,8 +28,6 @@ const PWM_RNG2: i64 = 0x2020C020;
 const CM_PWMCTL: i64 = 0x201010A0;
 const CM_PWMDIV: i64 = 0x201010A4;
 const CM_PASSWD: u32 = 0x5A000000;
-const AO_DMA_BASE: i64 = 0x20007000;      // channel n at + n * 0x100
-const AO_DMA_ENABLE: i64 = 0x20007FF0;
 const AO_FIF1_BUS: u32 = 0x7E20C018;
 const AO_NBUF: i64 = 4;
 const AO_FRAMES: i64 = 1024;              // frames per buffer
@@ -39,7 +37,7 @@ const AO_BUF_BYTES: i64 = 8192;           // AO_FRAMES * 2 words * 4 bytes
 // +16 buffers (ptr), +20 fill buffer, +24 fill offset (frames), +28
 // underruns, +32 rate, +36 playing buffer (last seen), +40 open time (us,
 // QEMU clock), +44 fresh mask (bit i: buffer i refilled since it last
-// played), +48 started (data has been queued), +64 mailbox (16-aligned)
+// played), +48 started (data has been queued)
 static S_AO: [u8; 112];
 
 fn ao_r(o: i64) -> u32 { return mmio_read_u32(S_AO + o); }
@@ -47,7 +45,6 @@ fn ao_w(o: i64, v: u32) -> i64 { return mmio_write_u32(S_AO + o, v); }
 fn ao_real() -> bool { return hardware_is_real_hw_get() == (1 as u32); }
 fn ao_cb(i: i64) -> i64 { return (ao_r(12) as i64) + i * 32; }
 fn ao_buf(i: i64) -> i64 { return (ao_r(16) as i64) + i * AO_BUF_BYTES; }
-fn ao_dma_regs() -> i64 { return AO_DMA_BASE + (ao_r(4) as i64) * 256; }
 
 fn audio_out_rate() -> u32 { return if ao_r(0) == (1 as u32) { ao_r(32) } else { 0 as u32 }; }
 fn audio_out_underruns() -> u32 { return ao_r(28); }
@@ -56,23 +53,6 @@ fn audio_out_bits() -> i64 {
   let b: i64 = 0;
   while (b < 31) && ((((1 as u32) << ((b + 1) as u32)) <= r)) { b = b + 1; }
   return b;
-}
-
-// A free DMA channel: the firmware's grant mask, minus the UART's channel.
-// The highest granted one (the UART takes the lowest). -1 = none.
-fn ao_pick_channel() -> i64 {
-  let b: i64 = S_AO + 64;
-  let _ = vc_mbox_fill(b, 28 as u32, 0x00060001 as u32, 4 as u32, 0 as u32, 0 as u32, 0 as u32, 0 as u32);
-  if mbox_property_call(addr_ref(b)) != 0 { return 0 - 1; }
-  let granted: u32 = mmio_read_u32(b + 20);
-  let uart_ch: i64 = if dma_chan_valid() { mmio_read_u32(S_DMA_UART_STATE + 20) as i64 } else { 0 - 1 };
-  let ch: i64 = 0 - 1;
-  let i: i64 = 0;
-  while i < 15 {
-    if ((granted & ((1 as u32) << (i as u32))) != (0 as u32)) && (i != uart_ch) { ch = i; }
-    i = i + 1;
-  }
-  return ch;
 }
 
 fn ao_fill_silence(i: i64) -> i64 {
@@ -94,11 +74,7 @@ fn ao_clock_stop() -> i64 {
 fn audio_out_close() -> i64 {
   if ao_r(0) == (0 as u32) { return 0; }
   if ao_real() {
-    let r: i64 = ao_dma_regs();
-    let _ = mmio_write_u32(r, 0 as u32);                     // pause
-    let _ = mem_barrier();
-    let _ = mmio_write_u32(r, 0x80000000 as u32);            // CS.RESET
-    let _ = mem_barrier();
+    let _ = dmaeng_release(ao_r(4) as i64, DMAENG_AUDIO_OUT);
     let _ = mmio_write_u32(PWM_DMAC, 0 as u32);
     let _ = mmio_write_u32(PWM_CTL, 0 as u32);
     let _ = delay_us_wallclock(2000 as u32);
@@ -126,24 +102,12 @@ fn audio_out_open(rate: u32) -> i64 {
   let _ = ao_w(24, 0 as u32);
   let i: i64 = 0;
   while i < AO_NBUF { let _ = ao_fill_silence(i); i = i + 1; }
-  // control blocks: TI, SOURCE_AD, DEST_AD, TXFR_LEN, STRIDE, NEXTCONBK, 0, 0
-  i = 0;
-  while i < AO_NBUF {
-    let cb: i64 = ao_cb(i);
-    // TI: PERMAP 5 (PWM) | SRC_INC | DEST_DREQ | WAIT_RESP
-    let _ = mmio_write_u32(cb, ((5 as u32) << (16 as u32)) | (0x100 as u32) | (0x40 as u32) | (0x8 as u32));
-    let _ = mmio_write_u32(cb + 4, ao_buf(i) as u32);
-    let _ = mmio_write_u32(cb + 8, AO_FIF1_BUS);
-    let _ = mmio_write_u32(cb + 12, AO_BUF_BYTES as u32);
-    let _ = mmio_write_u32(cb + 16, 0 as u32);
-    let _ = mmio_write_u32(cb + 20, ao_cb((i + 1) % AO_NBUF) as u32);
-    let _ = mmio_write_u32(cb + 24, 0 as u32);
-    let _ = mmio_write_u32(cb + 28, 0 as u32);
-    i = i + 1;
-  }
-  let _ = mem_barrier();
+  // the control-block ring (drivers/dma/dmaeng.vani). TI: PERMAP 5 (PWM) |
+  // SRC_INC | DEST_DREQ | WAIT_RESP
+  let _ = dmaeng_ring_build(ao_cb(0), ((5 as u32) << (16 as u32)) | (0x100 as u32) | (0x40 as u32) | (0x8 as u32),
+                            ao_buf(0), AO_NBUF, AO_BUF_BYTES, AO_FIF1_BUS, 1);
   if ao_real() {
-    let ch: i64 = ao_pick_channel();
+    let ch: i64 = dmaeng_claim(DMAENG_AUDIO_OUT, 0, 1);   // from the top; lite is enough
     if ch < 0 { return 0 - 2; }
     let _ = ao_w(4, ch as u32);
     let _ = gpio_set_function(40, 4 as u32);     // ALT0: PWM0
@@ -162,15 +126,7 @@ fn audio_out_open(rate: u32) -> i64 {
     let _ = mmio_write_u32(PWM_CTL, (0x1 as u32) | (0x20 as u32) | (0x40 as u32) | (0x80 as u32) | (0x100 as u32) | (0x2000 as u32) | (0x8000 as u32));
     let _ = delay_us_wallclock(2000 as u32);
     let _ = mmio_write_u32(PWM_DMAC, (0x80000000 as u32) | ((7 as u32) << (8 as u32)) | (7 as u32));
-    let _ = mmio_write_u32(AO_DMA_ENABLE, mmio_read_u32(AO_DMA_ENABLE) | ((1 as u32) << (ch as u32)));
-    let _ = mem_barrier();
-    let r: i64 = ao_dma_regs();
-    let _ = mmio_write_u32(r, 0x80000000 as u32);            // CS.RESET
-    let _ = mem_barrier();
-    let _ = mmio_write_u32(r + 4, ao_cb(0) as u32);          // CONBLK_AD
-    let _ = mem_barrier();
-    let _ = mmio_write_u32(r, ((1 as u32) << (28 as u32)) | (1 as u32));   // WAIT_FOR_OUTSTANDING_WRITES | ACTIVE
-    let _ = mem_barrier();
+    let _ = dmaeng_start(ch, ao_cb(0), (1 as u32) << (28 as u32));   // WAIT_FOR_OUTSTANDING_WRITES
   }
   let _ = ao_w(40, timer_now_us());
   let _ = ao_w(0, 1 as u32);
@@ -180,12 +136,8 @@ fn audio_out_open(rate: u32) -> i64 {
 // Which buffer the hardware is playing now.
 fn ao_playing() -> i64 {
   if ao_real() {
-    let a: i64 = mmio_read_u32(ao_dma_regs() + 4) as i64;   // CONBLK_AD: the block being run
-    let i: i64 = 0;
-    while i < AO_NBUF {
-      if a == ao_cb(i) { return i; }
-      i = i + 1;
-    }
+    let p: i64 = dmaeng_ring_pos(ao_r(4) as i64, ao_cb(0), AO_NBUF);   // CONBLK_AD: the block being run
+    if p >= 0 { return p; }
     return ao_r(36) as i64;                                  // between blocks: as last seen
   }
   // QEMU: the position the clock says

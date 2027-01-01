@@ -123,6 +123,7 @@ real signatures.
 | netdev | `usbnet_present/tx/rx` for wired adapters | drivers/net/usbnet.vani (CDC-ECM, LAN9512) |
 | wifi_radio | `wifi_radio_bind` (fills the frame tx/rx table) plus key install, BSSID, preamble, power-off, diagnostics | drivers/wifi (RTL8188CU) |
 | display | `display_mode_{open,get,release}`, GPIO | drivers/fb (VideoCore mailbox) |
+| audio | output `audio_out_*` (ring topped up by the caller); input `audio_in_*` (a mono capture ring drained with copy-out reads, overruns counted); see docs/MEDIA_HAL_DESIGN.md | drivers/audio/bcm2835_pwm.vani (3.5 mm jack), drivers/audio/bcm2835_pcm.vani (I2S microphone, P5 header); both on drivers/dma/dmaeng.vani channel claims |
 | power | CPU frequency governor, throttle status | drivers/videocore |
 | memory | data-cache policy and device-shared memory: the board's cacheable RAM, never-cached persistent RAM and DMA pool (`MEM_*`), `mem_cache_policy_apply`, `mem_dcache_{on,set}`, streaming `dma_sync_for_{device,cpu}`; `dma_alloc_coherent` (core) allocates from the pool | board/rpi1/memory_map.vani (ranges), arch/armv6/cache_policy.vani (descriptors, enable) |
 | storage | the raw block layout of the boot medium: `SDL_<REGION>_BASE` / `_BLOCKS` for every DharaFS metadata region, the kernel slots, stage0-OTA table, critical config, WiFi firmware, diagnostics; `SDL_FIRST_PARTITION_BASE` | board/rpi1/storage_layout.vani |
