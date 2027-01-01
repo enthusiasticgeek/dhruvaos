@@ -54,8 +54,11 @@ SD -> P5-5 (GPIO 30, PCM_DIN), L/R -> GND, VDD -> 3.3 V, GND -> GND
 - [ ] Block-completion interrupt from the DMA engine and audio_in_wait
   (today the readers poll: the stream task sleeps until a datagram's worth
   is ready).
-- [ ] The first datagram of an IPv6 stream fails while the neighbour is
-  resolved (counted, the gap is marked): resolve before the first send.
+- [x] The first datagram of an IPv6 stream failed while the neighbour was
+  resolved (2026-12-31): net/ipv6.vani ip6_alias_ready (is the stand-in's
+  next hop in the neighbor cache? else a Neighbor Solicitation), which the
+  stream task waits on (up to 1 s) before its first datagram. qemu_mic_test
+  now requires `failed 0` over IPv4 and IPv6.
 - [ ] Stream through the WireGuard tunnel: test it (tunnel address as the
   destination) and document it.
 - [ ] Optional: energy-based voice activity detection, so only speech is
@@ -74,6 +77,9 @@ SD -> P5-5 (GPIO 30, PCM_DIN), L/R -> GND, VDD -> 3.3 V, GND -> GND
   reorder, `from`, CAP_NET_ADMIN). Recommended speaker: a small powered
   one on the jack (no pairing or sleep, no extra USB/2.4 GHz load, lower
   latency than A2DP's ~150-250 ms); the jack has no amplifier.
+  Board (a354c13, slot B, 2026-12-31): a 2 s tone from the PC over WiFi
+  -> 99 of 100 datagrams (one lost in the air), 32000 frames played, 320
+  of them silence for the lost one, 0 underruns.
 - [ ] `audio listen` to a Bluetooth speaker (A2DP source) instead of the
   jack.
 - [ ] NEEDS THE USER: solder the P5 header and wire the mic, then a real

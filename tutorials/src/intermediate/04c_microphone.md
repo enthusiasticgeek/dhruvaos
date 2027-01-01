@@ -140,7 +140,7 @@ $ audio stream [fec0::2]:15541
 audio stream: microphone ON -> [fec0::2]:15541 at 16000 Hz; sent 0 datagrams (0 frames), failed 0, overruns 0
 ok
 $ audio stream stop
-audio stream: off; sent 285 datagrams (91200 frames), failed 1, overruns 0
+audio stream: off; sent 290 datagrams (92800 frames), failed 0, overruns 0
 ok
 ```
 
@@ -148,10 +148,9 @@ The stream runs in a task of its own, so the console stays free. It sends
 one UDP datagram every 20 ms: 320 samples at 16 kHz, 656 bytes. Each
 datagram carries a sequence number and the index of its first sample. When
 samples or datagrams are lost, the receiver fills the gap with silence, so
-`mic.wav` keeps real time, and it reports how much it filled. `failed 1`
-above is the first datagram, sent before the board had found the PC's IPv6
-neighbour address. It is counted, and the next datagram's sample index
-shows the gap.
+`mic.wav` keeps real time, and it reports how much it filled. `failed` counts
+datagrams that could not be sent; the stream finds the receiver's next hop
+(ARP, or IPv6 neighbour discovery) before its first datagram.
 
 From `mic.wav` (or from `test/mic_recv.py`'s `Stream` class in your own
 program) the audio goes to the recognizer of your choice. The datagram

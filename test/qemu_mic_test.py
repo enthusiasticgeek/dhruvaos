@@ -132,6 +132,7 @@ def main():
                   f"{label}: {s.datagrams} datagrams, in order, no gaps, 16000 Hz, {s.frames()} frames", out)
             check(abs(freq - 440) <= 3 and 4600 <= peak <= 5800 and 3300 <= rms <= 4100,
                   f"{label}: a {freq:.1f} Hz tone, peak {peak} (expect ~5190 = -16 dBFS), rms {rms:.0f}")
+            check(re.search(r"failed 0,", out) is not None, f"{label}: no datagram failed to send (the first one included: the next hop is found before it)", out)
             check("microphone off" in g.cmd("audio", "usage:", 10), f"{label}: off again after `audio stream stop`")
             return s
 
