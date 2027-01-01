@@ -1,0 +1,208 @@
+// kernel/drivers/i2c/bcm2835_bsc.vani -- I2C master on the BCM2835 BSC
+// ("Broadcom Serial Controller") blocks, 2027-01-01 (contract
+// hal/i2c.vani).
+//
+// The Pi 1 B rev 2 exposes one bus to users: BSC1 on P1 pins 3 (GPIO 2,
+// SDA1) and 5 (GPIO 3, SCL1), ALT0, with 1.8 kOhm pull-ups to 3.3 V on the
+// board. BSC0 (GPIO 0/1, the camera connector on rev 2) and BSC2 (HDMI
+// DDC) are board-internal and refused.
+//
+// Registers (BCM2835 ARM Peripherals, section 3.2; Linux
+// drivers/i2c/busses/i2c-bcm2835.c agrees):
+//   C    +0x00  I2CEN 15, INTR 10, INTT 9, INTD 8, ST 7, CLEAR 5:4, READ 0
+//   S    +0x04  CLKT 9, ERR 8 (no ACK), RXF 7, TXE 6, RXD 5, TXD 4,
+//               RXR 3, TXW 2, DONE 1, TA 0 (CLKT/ERR/DONE: write 1 to clear)
+//   DLEN +0x08  bytes to transfer (read back: bytes left)
+//   A    +0x0C  7-bit slave address
+//   FIFO +0x10  16 bytes deep
+//   DIV  +0x14  SCL = core clock / CDIV (rounded down to even by hardware)
+//   DEL  +0x18  falling/rising edge data delay (default 0x30/0x30)
+//   CLKT +0x1C  clock-stretch timeout in SCL cycles (default 0x40)
+//
+// Transfers are at most 16 bytes each way, so the write data fits the
+// FIFO whole (written right after START) and so does the read data: the
+// driver starts the transfer and polls S until DONE (or a timeout from the
+// byte count and the clock), without refilling mid-transfer. C is written
+// with I2CEN only together with ST: QEMU's model (hw/i2c/bcm2835_i2c.c)
+// starts a transfer on any C write with I2CEN set, and takes FIFO bytes
+// only while a transfer is active; the hardware accepts this order too (it
+// is the Linux driver's).
+//
+// Write-then-read with a repeated START: the controller has no combined
+// mode. It issues a repeated START when a new transfer is programmed
+// (DLEN, then C = ST | READ) while the write is still active (S.TA) --
+// the method of the Raspberry Pi kernel's i2c-bcm2708 "combined" option.
+// The window between seeing TA and programming the read is a few
+// register writes, done with interrupts masked so a long IRQ cannot push
+// it past the end of the write (which would give a STOP + START instead:
+// harmless for most devices, which keep their register pointer, but not
+// what was asked).
+
+const I2B_BSC1: i64 = 0x20804000;
+const I2B_C: i64 = 0x00;
+const I2B_S: i64 = 0x04;
+const I2B_DLEN: i64 = 0x08;
+const I2B_A: i64 = 0x0C;
+const I2B_FIFO: i64 = 0x10;
+const I2B_DIV: i64 = 0x14;
+const I2B_CLKT: i64 = 0x1C;
+const I2B_C_I2CEN: u32 = 0x8000;
+const I2B_C_ST: u32 = 0x80;
+const I2B_C_CLEAR: u32 = 0x30;
+const I2B_C_READ: u32 = 0x01;
+const I2B_S_CLKT: u32 = 0x200;
+const I2B_S_ERR: u32 = 0x100;
+const I2B_S_RXD: u32 = 0x20;
+const I2B_S_DONE: u32 = 0x02;
+const I2B_S_TA: u32 = 0x01;
+const I2B_PINS: u32 = 0x0000000C;        // GPIO 2, 3
+const I2B_FIFO_BYTES: i64 = 16;
+
+// +0 open, +4 hz (actual), +8 transfers, +12 NACKs, +16 clock-stretch
+// timeouts, +20 transfer timeouts
+static I2B_ST: [u8; 24];
+
+fn i2b_r(o: i64) -> u32 { return mmio_read_u32(I2B_ST + o); }
+fn i2b_w(o: i64, v: u32) -> i64 { return mmio_write_u32(I2B_ST + o, v); }
+fn i2b_inc(o: i64) -> i64 { return i2b_w(o, wrapping_add(i2b_r(o), 1 as u32)); }
+fn i2b_reg(o: i64) -> u32 { return mmio_read_u32(I2B_BSC1 + o); }
+fn i2b_set(o: i64, v: u32) -> i64 { return mmio_write_u32(I2B_BSC1 + o, v); }
+
+fn i2c_bus_ok(bus: u32) -> bool { return bus == (1 as u32); }
+fn i2c_bus_label(bus: u32) -> Str { return if bus == (1 as u32) { "I2C1 (BSC1): SDA = GPIO 2 (P1-3), SCL = GPIO 3 (P1-5), 1.8 kOhm pull-ups on the board" } else { "not a user bus" }; }
+fn i2c_bus_pins(bus: u32) -> u32 { return if bus == (1 as u32) { I2B_PINS } else { 0 as u32 }; }
+fn i2c_is_open(bus: u32) -> bool { return (bus == (1 as u32)) && (i2b_r(0) == (1 as u32)); }
+fn i2c_hz(bus: u32) -> u32 { return if i2c_is_open(bus) { i2b_r(4) } else { 0 as u32 }; }
+fn i2c_stats(bus: u32, field: i64) -> u32 {
+  if (bus != (1 as u32)) || (field < 0) || (field > 3) { return 0 as u32; }
+  return i2b_r(8 + field * 4);
+}
+
+// the VideoCore core clock feeds the BSC divider (250 MHz on a Pi 1 unless
+// config.txt changes it; asked from the firmware, the default if it
+// does not say)
+fn i2b_core_hz() -> u32 {
+  let c: u32 = clk_live_hz(4 as u32);
+  return if (c < (50000000 as u32)) || (c > (600000000 as u32)) { 250000000 as u32 } else { c };
+}
+
+fn i2c_open(bus: u32, hz: u32) -> i64 {
+  if bus != (1 as u32) { return 0 - 1; }
+  if (hz < (10000 as u32)) || (hz > (400000 as u32)) { return 0 - 2; }
+  if i2b_r(0) == (1 as u32) { return 0 - 3; }
+  let core: u32 = i2b_core_hz();
+  // round the divisor up (never faster than asked), then to even, as the
+  // hardware would round it down
+  let div: u32 = (core + hz - (1 as u32)) / hz;
+  let div2: u32 = if (div & (1 as u32)) == (1 as u32) { div + (1 as u32) } else { div };
+  let _ = i2b_set(I2B_C, 0 as u32);
+  let _ = i2b_set(I2B_S, I2B_S_CLKT | I2B_S_ERR | I2B_S_DONE);
+  let _ = i2b_set(I2B_C, I2B_C_CLEAR);
+  let _ = i2b_set(I2B_DIV, div2);
+  let _ = i2b_set(I2B_CLKT, 0x40 as u32);
+  let _ = gpio_set_function(2, 4 as u32);     // ALT0: SDA1
+  let _ = gpio_set_function(3, 4 as u32);     // ALT0: SCL1
+  let _ = gpio_driver_hold(I2B_PINS);
+  let _ = i2b_w(4, core / div2);
+  return i2b_w(0, 1 as u32);
+}
+
+fn i2c_close(bus: u32) -> i64 {
+  if (bus != (1 as u32)) || (i2b_r(0) != (1 as u32)) { return 0; }
+  let _ = i2b_set(I2B_C, I2B_C_CLEAR);
+  let _ = i2b_set(I2B_S, I2B_S_CLKT | I2B_S_ERR | I2B_S_DONE);
+  let _ = i2b_set(I2B_C, 0 as u32);
+  let _ = gpio_set_function(2, 0 as u32);     // inputs: the pull-ups hold the lines high
+  let _ = gpio_set_function(3, 0 as u32);
+  let _ = gpio_driver_release(I2B_PINS);
+  return i2b_w(0, 0 as u32);
+}
+
+// us to wait for n bytes (+ address and START/STOP) at the bus clock, with
+// room for clock stretching (the CLKT limit) and a scheduling margin
+fn i2b_budget_us(n: i64) -> u32 {
+  let hz: i64 = i2b_r(4) as i64;
+  let bits: i64 = (n + 3) * 9 + 64;
+  return ((bits * 1000000) / (if hz > 0 { hz } else { 10000 }) + 2000) as u32;
+}
+
+// wait until S has any bit of `mask` set; 0, or -3 on timeout
+fn i2b_wait(mask: u32, t0: u32, budget: u32) -> i64 {
+  while (i2b_reg(I2B_S) & mask) == (0 as u32) {
+    if wrapping_sub(timer_now_us(), t0) > budget { return 0 - 3; }
+  }
+  return 0;
+}
+
+fn i2c_xfer(bus: u32, addr: u32, w: mut ref i64, wn: i64, r: mut ref i64, rn: i64) -> i64 {
+  if (bus != (1 as u32)) || (addr > (0x7F as u32)) || (wn < 0) || (rn < 0) || (wn > I2B_FIFO_BYTES) || (rn > I2B_FIFO_BYTES) { return 0 - 4; }
+  if i2b_r(0) != (1 as u32) { return 0 - 5; }
+  let probe: bool = (wn == 0) && (rn == 0);
+  let rlen: i64 = if probe { 1 } else { rn };
+  let _ = i2b_inc(8);
+  // idle, FIFO empty, status clear. C is only ever written with I2CEN
+  // together with ST (QEMU's model starts a transfer on any C write with
+  // I2CEN set; the hardware does not care)
+  let _ = i2b_set(I2B_C, I2B_C_CLEAR);
+  let _ = i2b_set(I2B_S, I2B_S_CLKT | I2B_S_ERR | I2B_S_DONE);
+  let _ = i2b_set(I2B_A, addr);
+  let t0: u32 = timer_now_us();
+  let budget: u32 = i2b_budget_us(wn + rlen);
+  let res: i64 = 0;
+  if wn > 0 {
+    let _ = i2b_set(I2B_DLEN, wn as u32);
+    // the FIFO is filled right after ST, while the controller sends the
+    // address (QEMU takes FIFO bytes only once the transfer is active);
+    // 16 bytes always fit
+    let tok: u32 = cpu_mask_if();
+    let _ = i2b_set(I2B_C, I2B_C_I2CEN | I2B_C_ST);
+    let i: i64 = 0;
+    while i < wn { let _ = i2b_set(I2B_FIFO, buf_read_byte(w, i as u32)); i = i + 1; }
+    if rlen > 0 {
+      // program the read while the write is still active: repeated START
+      let a: i64 = i2b_wait(I2B_S_TA | I2B_S_DONE | I2B_S_ERR, t0, budget);
+      if (i2b_reg(I2B_S) & I2B_S_ERR) != (0 as u32) { res = 0 - 1; }
+      else {
+        let _ = i2b_set(I2B_DLEN, rlen as u32);
+        let _ = i2b_set(I2B_C, I2B_C_I2CEN | I2B_C_ST | I2B_C_READ);
+        res = a;
+      }
+    }
+    let _ = cpu_restore_if(tok);
+  } else {
+    let _ = i2b_set(I2B_DLEN, rlen as u32);
+    let _ = i2b_set(I2B_C, I2B_C_I2CEN | I2B_C_ST | I2B_C_READ);
+  }
+  // collect the read bytes; the end is DONE with every byte in, or an
+  // error (no ACK, clock stretch), or the time budget
+  let got: i64 = 0;
+  let more: bool = res == 0;
+  while more {
+    let s: u32 = i2b_reg(I2B_S);
+    if (s & (I2B_S_ERR | I2B_S_CLKT)) != (0 as u32) { more = false; }
+    else {
+      while ((i2b_reg(I2B_S) & I2B_S_RXD) != (0 as u32)) && (got < rlen) {
+        let v: u32 = i2b_reg(I2B_FIFO) & (255 as u32);
+        if !probe { let _ = buf_write_byte(r, got as u32, v); }
+        got = got + 1;
+      }
+      let s3: u32 = i2b_reg(I2B_S);
+      if ((s3 & I2B_S_DONE) != (0 as u32)) && ((s3 & I2B_S_TA) == (0 as u32)) && ((s3 & I2B_S_RXD) == (0 as u32)) {
+        // in a combined transfer the write half's DONE can show before the
+        // read starts: only finished once the read's bytes are in
+        if got >= rlen { more = false; }
+      }
+      if more && (wrapping_sub(timer_now_us(), t0) > budget) { res = 0 - 3; more = false; }
+    }
+  }
+  let s2: u32 = i2b_reg(I2B_S);
+  if (s2 & I2B_S_ERR) != (0 as u32) { res = 0 - 1; }
+  else { if (s2 & I2B_S_CLKT) != (0 as u32) { res = 0 - 2; } else { if (res == 0) && (got < rlen) { res = 0 - 3; } } }
+  if res == (0 - 1) { let _ = i2b_inc(12); }
+  if res == (0 - 2) { let _ = i2b_inc(16); }
+  if res == (0 - 3) { let _ = i2b_inc(20); }
+  let _ = i2b_set(I2B_S, I2B_S_CLKT | I2B_S_ERR | I2B_S_DONE);
+  let _ = i2b_set(I2B_C, I2B_C_CLEAR);
+  if res != 0 { return res; }
+  return if probe { 0 } else { rn };
+}

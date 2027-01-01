@@ -1,0 +1,128 @@
+// kernel/drivers/spi/bcm2835_spi.vani -- SPI master on the BCM2835 SPI0
+// block, 2027-01-01 (contract hal/spi.vani).
+//
+// Pi 1 B P1 header, ALT0: CE1 = GPIO 7 (P1-26), CE0 = GPIO 8 (P1-24),
+// MISO = GPIO 9 (P1-21), MOSI = GPIO 10 (P1-19), SCLK = GPIO 11 (P1-23).
+// The auxiliary SPI1/SPI2 blocks are not on the Pi 1's header.
+//
+// Registers (BCM2835 ARM Peripherals, section 10.5; Linux
+// drivers/spi/spi-bcm2835.c agrees):
+//   CS   +0x00  CS 1:0, CPHA 2, CPOL 3, CLEAR 5:4 (RX 5, TX 4), CSPOL 6,
+//               TA 7, DMAEN 8, INTD 9, INTR 10, ADCS 11, REN 12, LEN 13,
+//               DONE 16, RXD 17, TXD 18, RXR 19, RXF 20, CSPOL0..2 21..23
+//   FIFO +0x04  64 bytes each way
+//   CLK  +0x08  SCLK = core clock / CDIV (CDIV even; 0 = 65536)
+//   DLEN +0x0C  DMA mode only
+//
+// Polled "standard" mode: TA = 1 asserts the chip select and the
+// controller clocks a byte whenever the TX FIFO has one; every byte sent
+// brings one in. The driver keeps at most 32 bytes in flight (sent, not yet
+// read back) so the 64-byte RX FIFO cannot overflow even if the task is
+// preempted mid-transfer: the clock simply stops when the TX FIFO runs dry,
+// which SPI allows (the master owns the clock). Chip selects stay low
+// between bytes of one transfer and go high when TA is cleared.
+
+const SP0_BASE: i64 = 0x20204000;
+const SP0_CS: i64 = 0x00;
+const SP0_FIFO: i64 = 0x04;
+const SP0_CLK: i64 = 0x08;
+const SP0_CS_CPHA: u32 = 0x04;
+const SP0_CS_CPOL: u32 = 0x08;
+const SP0_CS_CLEAR: u32 = 0x30;
+const SP0_CS_TA: u32 = 0x80;
+const SP0_CS_DONE: u32 = 0x10000;
+const SP0_CS_RXD: u32 = 0x20000;
+const SP0_CS_TXD: u32 = 0x40000;
+const SP0_PINS: u32 = 0x00000F80;        // GPIO 7..11
+const SP0_MAX_HZ: u32 = 32000000;
+const SP0_INFLIGHT: i64 = 32;
+
+// +0 open, +4 hz (actual), +8 mode, +12 transfers, +16 bytes, +20 timeouts
+static SP0_ST: [u8; 24];
+
+fn sp0_r(o: i64) -> u32 { return mmio_read_u32(SP0_ST + o); }
+fn sp0_w(o: i64, v: u32) -> i64 { return mmio_write_u32(SP0_ST + o, v); }
+fn sp0_reg(o: i64) -> u32 { return mmio_read_u32(SP0_BASE + o); }
+fn sp0_set(o: i64, v: u32) -> i64 { return mmio_write_u32(SP0_BASE + o, v); }
+
+fn spi_bus_ok(bus: u32) -> bool { return bus == (0 as u32); }
+fn spi_bus_label(bus: u32) -> Str { return if bus == (0 as u32) { "SPI0: SCLK = GPIO 11 (P1-23), MOSI = GPIO 10 (P1-19), MISO = GPIO 9 (P1-21), CE0 = GPIO 8 (P1-24), CE1 = GPIO 7 (P1-26)" } else { "not a user bus" }; }
+fn spi_bus_pins(bus: u32) -> u32 { return if bus == (0 as u32) { SP0_PINS } else { 0 as u32 }; }
+fn spi_cs_count(bus: u32) -> u32 { return if bus == (0 as u32) { 2 as u32 } else { 0 as u32 }; }
+fn spi_is_open(bus: u32) -> bool { return (bus == (0 as u32)) && (sp0_r(0) == (1 as u32)); }
+fn spi_hz(bus: u32) -> u32 { return if spi_is_open(bus) { sp0_r(4) } else { 0 as u32 }; }
+fn spi_mode(bus: u32) -> u32 { return sp0_r(8); }
+fn spi_stats(bus: u32, field: i64) -> u32 {
+  if (bus != (0 as u32)) || (field < 0) || (field > 2) { return 0 as u32; }
+  return sp0_r(12 + field * 4);
+}
+
+fn sp0_core_hz() -> u32 {
+  let c: u32 = clk_live_hz(4 as u32);
+  return if (c < (50000000 as u32)) || (c > (600000000 as u32)) { 250000000 as u32 } else { c };
+}
+
+fn spi_open(bus: u32, hz: u32, mode: u32) -> i64 {
+  if bus != (0 as u32) { return 0 - 1; }
+  if mode > (3 as u32) { return 0 - 3; }
+  let core: u32 = sp0_core_hz();
+  if (hz < core / (65534 as u32)) || (hz > SP0_MAX_HZ) { return 0 - 2; }
+  if sp0_r(0) == (1 as u32) { return 0 - 4; }
+  let div: u32 = (core + hz - (1 as u32)) / hz;           // never faster than asked
+  let div2: u32 = if div < (2 as u32) { 2 as u32 } else { if (div & (1 as u32)) == (1 as u32) { div + (1 as u32) } else { div } };
+  let _ = sp0_set(SP0_CS, SP0_CS_CLEAR);
+  let _ = sp0_set(SP0_CLK, div2);
+  let p: i64 = 7;
+  while p <= 11 { let _ = gpio_set_function(p, 4 as u32); p = p + 1; }   // ALT0
+  let _ = gpio_driver_hold(SP0_PINS);
+  let _ = sp0_w(4, core / div2);
+  let _ = sp0_w(8, mode);
+  return sp0_w(0, 1 as u32);
+}
+
+fn spi_close(bus: u32) -> i64 {
+  if (bus != (0 as u32)) || (sp0_r(0) != (1 as u32)) { return 0; }
+  let _ = sp0_set(SP0_CS, SP0_CS_CLEAR);
+  let p: i64 = 7;
+  while p <= 11 { let _ = gpio_set_function(p, 0 as u32); p = p + 1; }
+  let _ = gpio_driver_release(SP0_PINS);
+  return sp0_w(0, 0 as u32);
+}
+
+fn spi_xfer(bus: u32, cs: u32, tx: mut ref i64, rx: mut ref i64, n: i64) -> i64 {
+  if bus != (0 as u32) { return 0 - 1; }
+  if sp0_r(0) != (1 as u32) { return 0 - 5; }
+  if cs > (1 as u32) { return 0 - 1; }
+  if (n < 1) || (n > 256) { return 0 - 4; }
+  let mode: u32 = sp0_r(8);
+  let cfg: u32 = cs | (if (mode & (1 as u32)) != (0 as u32) { SP0_CS_CPHA } else { 0 as u32 }) | (if (mode & (2 as u32)) != (0 as u32) { SP0_CS_CPOL } else { 0 as u32 });
+  let hz: i64 = sp0_r(4) as i64;
+  let budget: u32 = (((n * 8) * 1000000) / (if hz > 0 { hz } else { 4000 }) + 2000) as u32;
+  let _ = sp0_w(12, wrapping_add(sp0_r(12), 1 as u32));
+  let _ = sp0_set(SP0_CS, cfg | SP0_CS_CLEAR);
+  let _ = sp0_set(SP0_CS, cfg | SP0_CS_TA);
+  let t0: u32 = timer_now_us();
+  let ti: i64 = 0;
+  let ri: i64 = 0;
+  let res: i64 = n;
+  while ri < n {
+    while (ti < n) && ((ti - ri) < SP0_INFLIGHT) && ((sp0_reg(SP0_CS) & SP0_CS_TXD) != (0 as u32)) {
+      let _ = sp0_set(SP0_FIFO, buf_read_byte(tx, ti as u32));
+      ti = ti + 1;
+    }
+    while (ri < ti) && ((sp0_reg(SP0_CS) & SP0_CS_RXD) != (0 as u32)) {
+      let _ = buf_write_byte(rx, ri as u32, sp0_reg(SP0_FIFO) & (255 as u32));
+      ri = ri + 1;
+    }
+    if (ri < n) && (wrapping_sub(timer_now_us(), t0) > budget) { res = 0 - 3; ri = n; }
+  }
+  if res == n {
+    while (sp0_reg(SP0_CS) & SP0_CS_DONE) == (0 as u32) {
+      if wrapping_sub(timer_now_us(), t0) > budget { res = 0 - 3; break; }
+    }
+  }
+  let _ = sp0_set(SP0_CS, cfg | SP0_CS_CLEAR);             // TA = 0: chip select high
+  if res < 0 { let _ = sp0_w(20, wrapping_add(sp0_r(20), 1 as u32)); return res; }
+  let _ = sp0_w(16, wrapping_add(sp0_r(16), n as u32));
+  return n;
+}

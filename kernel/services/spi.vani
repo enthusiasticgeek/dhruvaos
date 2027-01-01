@@ -1,0 +1,114 @@
+// kernel/services/spi.vani -- the SPI service and the `spi` command
+// (2027-01-01; contract hal/spi.vani, tutorial intermediate/04d_i2c_spi).
+// Policy as services/i2c.vani: CAP_GPIO to open / transfer / close, the
+// bus's pins must all be free user pins, and are held while it is open.
+//
+//   spi                                bus, open/closed, clock, mode, counters
+//   spi [bus] open [hz] [mode]         default bus 0, 1000000 Hz, mode 0
+//   spi [bus] close
+//   spi [bus] xfer [cs0|cs1] <byte>... full duplex, up to 64 bytes (0x00*8
+//                                      repeats a byte); prints what came
+//                                      back on MISO
+
+static SPS_TX: [u8; 64];
+static SPS_RX: [u8; 64];
+
+fn spi_status_print() -> i64 {
+  let b: u32 = 0 as u32;
+  while b < (8 as u32) {
+    if spi_bus_ok(b) {
+      let _ = uart_puts("spi bus ");
+      let _ = uart_put_i64(b as i64);
+      let _ = uart_puts(": ");
+      let _ = uart_puts(spi_bus_label(b));
+      let _ = uart_puts("\n  ");
+      if spi_is_open(b) {
+        let _ = uart_puts("open, ");
+        let _ = uart_put_i64(spi_hz(b) as i64);
+        let _ = uart_puts(" Hz, mode ");
+        let _ = uart_put_i64(spi_mode(b) as i64);
+      } else { let _ = uart_puts("closed"); }
+      let _ = uart_puts(", transfers ");
+      let _ = uart_put_i64(spi_stats(b, 0) as i64);
+      let _ = uart_puts(", bytes ");
+      let _ = uart_put_i64(spi_stats(b, 1) as i64);
+      let _ = uart_puts(", timeouts ");
+      let _ = uart_put_i64(spi_stats(b, 2) as i64);
+      let _ = uart_puts("\n");
+    }
+    b = b + (1 as u32);
+  }
+  return 0;
+}
+
+fn spi_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
+  let usage: Str = "usage: spi | spi [bus] open [hz] [mode 0-3] | close | xfer [cs0|cs1] <byte>...   (bytes: 0x9F or 159, 0x00*8 repeats; up to 64)\n";
+  if cmd_end >= line_len { return spi_status_print(); }
+  let s1: i64 = cmd_end + 1;
+  let e1: i64 = shell_find_space(line_buf, s1, line_len);
+  let bus: u32 = 0 as u32;
+  let bn: i64 = shell_parse_decimal(line_buf, s1, e1);
+  if bn >= 0 {
+    bus = bn as u32;
+    if e1 >= line_len { let _ = uart_puts(usage); return 0; }
+    s1 = e1 + 1;
+    e1 = shell_find_space(line_buf, s1, line_len);
+  }
+  if !spi_bus_ok(bus) { let _ = uart_puts("spi: no user bus "); let _ = uart_put_i64(bus as i64); let _ = uart_puts(" (`spi` lists them)\n"); return 0; }
+  let s2: i64 = e1 + 1;
+  let e2: i64 = shell_find_space(line_buf, s2, line_len);
+  if shell_word_matches(line_buf, s1, e1, "open") == 1 {
+    let hz: i64 = if s2 < line_len { shell_parse_decimal(line_buf, s2, e2) } else { 1000000 };
+    let s3: i64 = e2 + 1;
+    let e3: i64 = shell_find_space(line_buf, s3, line_len);
+    let mode: i64 = if s3 < line_len { shell_parse_decimal(line_buf, s3, e3) } else { 0 };
+    if spi_is_open(bus) { let _ = uart_puts("spi: bus already open\n"); return 0; }
+    let pf: i64 = bus_pins_free(spi_bus_pins(bus));
+    if pf != 0 { let _ = uart_puts("spi: cannot open: "); return bus_pins_msg(pf); }
+    let r: i64 = if (hz < 0) || (mode < 0) { 0 - 2 } else { spi_open(bus, hz as u32, mode as u32) };
+    if r == (0 - 2) { let _ = uart_puts("spi: speed must be 4000..32000000 Hz\n"); return 0; }
+    if r == (0 - 3) { let _ = uart_puts("spi: mode must be 0..3\n"); return 0; }
+    if r != 0 { let _ = uart_puts("spi: open failed\n"); return 0; }
+    let _ = uart_puts("spi: bus ");
+    let _ = uart_put_i64(bus as i64);
+    let _ = uart_puts(" open at ");
+    let _ = uart_put_i64(spi_hz(bus) as i64);
+    let _ = uart_puts(" Hz, mode ");
+    let _ = uart_put_i64(spi_mode(bus) as i64);
+    let _ = uart_puts("\n");
+    return 0;
+  }
+  if shell_word_matches(line_buf, s1, e1, "close") == 1 {
+    let _ = spi_close(bus);
+    let _ = uart_puts("spi: bus closed\n");
+    return 0;
+  }
+  if shell_word_matches(line_buf, s1, e1, "xfer") != 1 { let _ = uart_puts(usage); return 0; }
+  if !spi_is_open(bus) { let _ = uart_puts("spi: bus not open (`spi open`)\n"); return 0; }
+  let cs: u32 = 0 as u32;
+  let s: i64 = s2;
+  if (s2 < line_len) && (shell_word_matches(line_buf, s2, e2, "cs1") == 1) { cs = 1 as u32; s = e2 + 1; }
+  else { if (s2 < line_len) && (shell_word_matches(line_buf, s2, e2, "cs0") == 1) { s = e2 + 1; } }
+  let n: i64 = 0;
+  while s < line_len {
+    let e: i64 = shell_find_space(line_buf, s, line_len);
+    n = bus_parse_bytes_word(line_buf, s, e, addr_ref(SPS_TX), n, 64);
+    if n < 0 { let _ = uart_puts(usage); return 0; }
+    s = e + 1;
+  }
+  if n == 0 { let _ = uart_puts(usage); return 0; }
+  let r: i64 = spi_xfer(bus, cs, addr_ref(SPS_TX), addr_ref(SPS_RX), n);
+  if r < 0 {
+    let _ = uart_puts(if r == (0 - 3) { "spi: timeout\n" } else { "spi: transfer failed\n" });
+    return 0;
+  }
+  let _ = uart_puts("spi: cs");
+  let _ = uart_put_i64(cs as i64);
+  let _ = uart_puts(" sent ");
+  let _ = uart_put_i64(n);
+  let _ = uart_puts(", received:");
+  let i: i64 = 0;
+  while i < n { let _ = uart_puts(" "); let _ = i2s_hex(buf_read_byte(addr_ref(SPS_RX), i as u32) as i64); i = i + 1; }
+  let _ = uart_puts("\n");
+  return 0;
+}

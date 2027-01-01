@@ -99,12 +99,23 @@ SD -> P5-5 (GPIO 30, PCM_DIN), L/R -> GND, VDD -> 3.3 V, GND -> GND
   of them silence for the lost one, 0 underruns.
 - [ ] `audio listen` to a Bluetooth speaker (A2DP source) instead of the
   jack.
+- [x] I2C and SPI subsystems (2027-01-01): hal/i2c.vani + hal/spi.vani
+  contracts, drivers/i2c/bcm2835_bsc.vani (BSC1, GPIO 2/3, 10-400 kHz,
+  16-byte FIFO transfers, write-then-read with a repeated START) and
+  drivers/spi/bcm2835_spi.vani (SPI0, GPIO 7-11, CE0/CE1, 4 kHz-32 MHz,
+  modes 0-3, polled full duplex, at most 32 bytes in flight), services
+  with the GPIO policy (CAP_GPIO, pins must be free, held while open),
+  `i2c` / `spi` commands. QEMU does model BSC and SPI0:
+  qemu_i2c_spi_test with an AT24C EEPROM, a DS1338 RTC and an N25Q128
+  flash. Found on the way: QEMU's BSC model starts a transfer on any C
+  write with I2CEN (the driver writes I2CEN only with ST); and the console
+  ran a line over 127 characters cut short (SSH: over 200) -- both now
+  refuse it ("line longer than ... -- not run").
+- [ ] I2C/SPI on the real board: `i2c scan` (nothing attached: none, no
+  timeouts), then SPI with a MOSI-MISO loopback jumper (needs the user),
+  and the repeated START on a real device.
 - [ ] For the robot project balasakha (github.com/enthusiasticgeek/balasakha,
   2027-01-01), general features only, no robot code here:
-  - SPI master HAL contract + BCM2835 SPI0 driver (the Pi 1B's only UART
-    stays the console/update path; P5 carries the mic). QEMU has no SPI0
-    model: test on the board with a MOSI-MISO loopback jumper (needs the
-    user).
   - Peripheral bridge: frame v1 (32 bytes, magic, seq, len, CRC-16/CCITT-
     FALSE, reply one transaction later, spec in balasakha docs/PROTOCOL.md),
     CoAP `POST /periph/0`, `/periph/0/events` with Observe (RFC 7641),
@@ -112,8 +123,10 @@ SD -> P5-5 (GPIO 30, PCM_DIN), L/R -> GND, VDD -> 3.3 V, GND -> GND
   - CoAP writes accepted only from a WireGuard peer (4.01 otherwise); the
     server stays read-only for everyone else.
   - Start `audio stream` / `audio listen` from saved settings at boot.
-  - Later: vani-mlkem (FIPS 203) to rotate the WireGuard PSK with a hybrid
-    ML-KEM-768 + X25519 exchange.
+  - Post-quantum WireGuard: rotate the PSK with an ML-KEM-768 exchange
+    (the kernel already has ML-KEM-768: crypto/glue.vani, used by SSH
+    mlkem768x25519-sha256 and TLS X25519MLKEM768), so a Wi-Fi-only board
+    needs no PSK over the UART.
 - [ ] NEEDS THE USER: solder the P5 header and wire the mic, then a real
   recording check.
 - Camera (MIPI CSI-2, a still every few seconds): stays out of scope on

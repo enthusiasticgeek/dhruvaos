@@ -194,6 +194,11 @@ def main():
         rc, so, se = ssh("root", keys["root"][0], stdin="id\nwho\nlogout\n", extra=("-tt",), password="Rootpw12345")
         check(rc == 0 and "uid=0" in so and "dhruva#" in so, f"interactive pty session, clean exit (rc={rc})")
         check("ssh0" in so and "root from" in so, "`who` lists the SSH session")
+        # 2027-01-01: a line over 200 characters is refused, not run cut short
+        long_line = "echo " + "x" * 210
+        rc, so, se = ssh("root", keys["root"][0], stdin=long_line + "\nid\nlogout\n", extra=("-tt",), password="Rootpw12345")
+        check("line longer than 200 characters -- not run" in so and "x" * 190 + "\r\n" not in so.split("not run", 1)[-1]
+              and "uid=0" in so, "SSH: a line over 200 characters is refused, the next one runs")
 
         # 2026-12-18: scp -O (net/scp.vani): a 50 KB file up into a DharaFS
         # stream and back, byte-exact; a directory copy is refused
@@ -268,7 +273,7 @@ def main():
         for _ in range(6):
             cmd("uptime", "uptime", 5)
         time.sleep(2)
-        out = cmd("trace save", "trace:", 60)
+        out = cmd("trace save", "bytes of JSON", 60)   # not "trace:": an earlier async "trace: ..." line could match first
         m = re.search(r"trace: (\d+) events -> (\d+) bytes of JSON", out)
         check(m is not None and int(m.group(1)) > 50, "trace save: events written as JSON")
         if m is None:

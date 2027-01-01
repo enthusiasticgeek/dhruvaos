@@ -24,6 +24,7 @@
 - [Very large files: the bulk store](intermediate/03b_bulk.md)
 - [GPIO and bit-banged protocols](intermediate/04_gpio.md)
 - [I2C and SPI on any pins](intermediate/04c_i2c_spi.md)
+- [I2C and SPI with the hardware controllers](intermediate/04d_i2c_spi_controllers.md)
 - [Sound out of the headphone jack](intermediate/04b_audio.md)
 - [A microphone: listen, record, stream to the PC](intermediate/04c_microphone.md)
 - [Bluetooth: keyboard, phone setup, audio](intermediate/05_bluetooth.md)

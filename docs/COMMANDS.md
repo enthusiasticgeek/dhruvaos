@@ -266,6 +266,8 @@ itself at boot, and joins again with backoff if the link drops.
 | `gpio` / `gpio <pin> in\|out\|read\|write <0\|1>\|pull none\|up\|down` | GPIO pins 0-53. |
 | `gpio claim\|release <pin>` | Reserve a pin for a task. |
 | `gpio bb [precise] <program>` / `gpio run [precise] <file>` | Bit-bang a timed pin program, inline or from a file: `set` / `clr` / `low` / `float` (open drain) / `sample` / `delay` / `wait` / `loop ... end`. |
+| `i2c` / `i2c [bus] open [hz]\|close\|scan` / `i2c [bus] read <addr> <n>` / `i2c [bus] get <addr> <reg> [n]` / `i2c [bus] write <addr> <byte>...` | I2C with the hardware controller (bus 1 = BSC1, GPIO 2/3; 10-400 kHz; up to 16 bytes each way; `get` = register read with a repeated START; `0xFF*8` repeats a byte). Status needs nothing; the rest CAP_GPIO. Pins held while open (hal/i2c.vani; tutorial "I2C and SPI with the hardware controllers"). |
+| `spi` / `spi [bus] open [hz] [mode]\|close` / `spi [bus] xfer [cs0\|cs1] <byte>...` | SPI with the hardware controller (bus 0 = SPI0, GPIO 7-11; 4 kHz-32 MHz, mode 0-3; full duplex, up to 64 bytes). Status needs nothing; the rest CAP_GPIO (hal/spi.vani). |
 
 ## Developer and test commands
 
