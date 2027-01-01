@@ -99,6 +99,21 @@ SD -> P5-5 (GPIO 30, PCM_DIN), L/R -> GND, VDD -> 3.3 V, GND -> GND
   of them silence for the lost one, 0 underruns.
 - [ ] `audio listen` to a Bluetooth speaker (A2DP source) instead of the
   jack.
+- [ ] For the robot project balasakha (github.com/enthusiasticgeek/balasakha,
+  2027-01-01), general features only, no robot code here:
+  - SPI master HAL contract + BCM2835 SPI0 driver (the Pi 1B's only UART
+    stays the console/update path; P5 carries the mic). QEMU has no SPI0
+    model: test on the board with a MOSI-MISO loopback jumper (needs the
+    user).
+  - Peripheral bridge: frame v1 (32 bytes, magic, seq, len, CRC-16/CCITT-
+    FALSE, reply one transaction later, spec in balasakha docs/PROTOCOL.md),
+    CoAP `POST /periph/0`, `/periph/0/events` with Observe (RFC 7641),
+    50 ms event polling.
+  - CoAP writes accepted only from a WireGuard peer (4.01 otherwise); the
+    server stays read-only for everyone else.
+  - Start `audio stream` / `audio listen` from saved settings at boot.
+  - Later: vani-mlkem (FIPS 203) to rotate the WireGuard PSK with a hybrid
+    ML-KEM-768 + X25519 exchange.
 - [ ] NEEDS THE USER: solder the P5 header and wire the mic, then a real
   recording check.
 - Camera (MIPI CSI-2, a still every few seconds): stays out of scope on
