@@ -204,6 +204,9 @@ tls_version tlsv1.3
         # real board went deaf after a group rekey: one shared counter)
         check("CCMP data path" in out and re.search(r"CCMP data path[^\n]*\(PASS\)", out) is not None, "wifi selftest: CCMP data path", out[-400:])
         check(re.search(r"group replay per key ID[^\n]*\(PASS\)", out) is not None, "wifi selftest: group replay state per key ID (rekey overlap)", out[-400:])
+        # 2026-12-31: a Message 3/4 the AP resends in the clear (our 4/4 lost)
+        # gets through the parser; other unprotected data does not
+        check("unprotected EAPOL from our AP accepted, other unprotected data refused (PASS)" in out, "wifi selftest: unprotected EAPOL accepted (resent Message 3/4), other unprotected data refused", out[-400:])
         out = cmd(f"mqtt ca {ca_pub}", "mqtt ca:", 30)
         check("trusted CA key set" in out, "`mqtt ca` stores the CA key", out)
 

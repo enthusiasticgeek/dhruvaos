@@ -1339,7 +1339,119 @@ fn wifi_link_build_mpdu(link: mut ref i64, eth: mut ref i64, eth_len: i64, frame
 // for most received frames -- beacons, other BSSes' traffic, ...);
 // 0 - 2 for a deauth/disassoc from our AP addressed to us (the caller
 // takes the link down).
+// 2026-12-31: the last frame wifi_link_parse_mpdu returned was an
+// unprotected EAPOL frame (1) or not (0)
+static WIFI_EAPOL_PLAIN: [u8; 4];
+static WIFI_EAPOL_TX: [u8; 160];          // a plaintext EAPOL data frame being sent
+// +0 Message 3/4 copies answered, +4 refused (MIC / replay), +8 other
+// unprotected EAPOL dropped
+static WIFI_M3_STAT: [u8; 16];
+fn wifi_m3_stat(o: i64) -> u32 { return mmio_read_u32(WIFI_M3_STAT + o); }
+fn wifi_m3_inc(o: i64) -> i64 { return mmio_write_u32(WIFI_M3_STAT + o, wrapping_add(mmio_read_u32(WIFI_M3_STAT + o), 1 as u32)); }
+
+// An unprotected data frame from our AP to us: an Ethernet frame if it is
+// EAPOL (LLC/SNAP 88-8E), marked plain; else dropped (0 - 1).
+fn wifi_link_plain_eapol(frame: mut ref i64, frame_len: i64, fc0: u32, fc1: u32, link: mut ref i64, eth_out: mut ref i64, eth_max: i64) -> i64 {
+  let hdr: i64 = 24;
+  if (fc0 & (0x80 as u32)) != (0 as u32) {
+    hdr = 26;
+    if (fc1 & (0x80 as u32)) != (0 as u32) { hdr = 30; }
+  }
+  let body: i64 = frame_len - hdr - 8;
+  if (body < 4) || ((14 + body) > eth_max) { return 0 - 1; }
+  if (buf_read_byte(frame, hdr as u32) != (0xAA as u32)) || (buf_read_byte(frame, (hdr + 1) as u32) != (0xAA as u32))
+     || (buf_read_byte(frame, (hdr + 2) as u32) != (3 as u32)) || (buf_read_u16_be(frame, hdr + 6) != (0x888E as u32)) { return 0 - 1; }
+  let i: i64 = 0;
+  while i < 6 {
+    let _ = buf_write_byte(eth_out, i as u32, buf_read_byte(link, (WIFI_LINK_OWN_MAC_OFF + i) as u32));
+    let _ = buf_write_byte(eth_out, (6 + i) as u32, buf_read_byte(link, (WIFI_LINK_BSSID_OFF + i) as u32));
+    i = i + 1;
+  }
+  let _ = buf_write_byte(eth_out, 12 as u32, 0x88 as u32);
+  let _ = buf_write_byte(eth_out, 13 as u32, 0x8E as u32);
+  let _ = buf_copy_bytes(eth_out, 14 as u32, frame, (hdr + 8) as u32, body as u32);
+  let _ = mmio_write_u32(WIFI_EAPOL_PLAIN, 1 as u32);
+  return 14 + body;
+}
+
+// Send an EAPOL frame unprotected (ToDS data frame, LLC/SNAP 88-8E), as
+// the join does -- the AP answered by this has no key installed yet.
+fn wifi_link_send_eapol_plain(link: mut ref i64, eapol: mut ref i64, n: i64) -> i64 {
+  if (n <= 0) || ((32 + n) > 160) || wifi_radio_lost() { return 0 - 1; }
+  let f: mut ref i64 = addr_ref(WIFI_EAPOL_TX);
+  let _ = buf_write_byte(f, 0 as u32, 0x08 as u32);             // data
+  let _ = buf_write_byte(f, 1 as u32, 0x01 as u32);             // ToDS
+  let _ = buf_write_byte(f, 2 as u32, 0 as u32);
+  let _ = buf_write_byte(f, 3 as u32, 0 as u32);
+  let i: i64 = 0;
+  while i < 6 {
+    let _ = buf_write_byte(f, (4 + i) as u32, buf_read_byte(link, (WIFI_LINK_BSSID_OFF + i) as u32));
+    let _ = buf_write_byte(f, (10 + i) as u32, buf_read_byte(link, (WIFI_LINK_OWN_MAC_OFF + i) as u32));
+    let _ = buf_write_byte(f, (16 + i) as u32, buf_read_byte(link, (WIFI_LINK_BSSID_OFF + i) as u32));
+    i = i + 1;
+  }
+  let seq: i64 = buf_read_u16_le(link, WIFI_LINK_TX_SEQ_OFF) as i64;
+  let sc: i64 = (seq & 0xfff) << 4;
+  let _ = buf_write_byte(f, 22 as u32, (sc & 255) as u32);
+  let _ = buf_write_byte(f, 23 as u32, ((sc >> 8) & 255) as u32);
+  let _ = buf_write_u16_le(link, WIFI_LINK_TX_SEQ_OFF, ((seq + 1) & 0xfff) as u32);
+  let _ = buf_write_byte(f, 24 as u32, 0xAA as u32);
+  let _ = buf_write_byte(f, 25 as u32, 0xAA as u32);
+  let _ = buf_write_byte(f, 26 as u32, 3 as u32);
+  let _ = buf_write_byte(f, 27 as u32, 0 as u32);
+  let _ = buf_write_byte(f, 28 as u32, 0 as u32);
+  let _ = buf_write_byte(f, 29 as u32, 0 as u32);
+  let _ = buf_write_byte(f, 30 as u32, 0x88 as u32);
+  let _ = buf_write_byte(f, 31 as u32, 0x8E as u32);
+  let _ = buf_copy_bytes(f, 32 as u32, eapol, 0 as u32, n as u32);
+  let _ = wifi_tx_sectype_next_set(0 as u32);
+  return wifi_radio_tx_frame(wifi_radio_get_devaddr(), wifi_radio_get_mps_out(), f, 32 + n, 0, seq);
+}
+
+// A pairwise Message 3/4 after we consider the link up: the AP did not get
+// our 4/4 and asks again (802.11-2016 12.7.6.4: the supplicant answers a
+// retransmitted Message 3 with a new Message 4). MIC (the current KCK) and
+// a strictly higher replay counter are checked by wpa_hs_process_msg3,
+// then 4/4 goes back -- in the clear if the 3/4 came in the clear, as the
+// AP expects. Nothing is reinstalled: reinstalling the pairwise key would
+// reset its packet numbers (KRACK, CVE-2017-13077). A forged or replayed
+// 3/4 fails the MIC or the replay check and is ignored.
+fn wifi_pairwise_msg3_again(link: mut ref i64, eth: mut ref i64, eth_len: i64, plain: bool) -> i64 {
+  let eap: mut ref i64 = dhruva_scratch_slot(35, 512);
+  let n: i64 = if (eth_len - 14) > 512 { 512 } else { eth_len - 14 };
+  let _ = buf_copy_bytes(eap, 0 as u32, eth, 14 as u32, n as u32);
+  let reply: mut ref i64 = dhruva_scratch_slot(36, 128);
+  let gtk: mut ref i64 = dhruva_scratch_slot(37, 32);
+  let r: i64 = wpa_hs_process_msg3(eap, n, reply, gtk);
+  if r < 0 {
+    let _ = wifi_m3_inc(4);
+    let _ = uart_puts("wifi: a Message 3/4 after the handshake was refused (code ");
+    let _ = uart_put_i64(r);
+    return uart_puts(") -- not answered\n");
+  }
+  let st: i64 = 0;
+  if plain {
+    st = wifi_link_send_eapol_plain(link, reply, 99);
+  } else {
+    let fr: mut ref i64 = dhruva_scratch_slot(39, 128);
+    let i: i64 = 0;
+    while i < 6 {
+      let _ = buf_write_byte(fr, i as u32, buf_read_byte(link, (WIFI_LINK_BSSID_OFF + i) as u32));
+      let _ = buf_write_byte(fr, (6 + i) as u32, buf_read_byte(link, (WIFI_LINK_OWN_MAC_OFF + i) as u32));
+      i = i + 1;
+    }
+    let _ = buf_write_byte(fr, 12 as u32, 0x88 as u32);
+    let _ = buf_write_byte(fr, 13 as u32, 0x8E as u32);
+    let _ = buf_copy_bytes(fr, 14 as u32, reply, 0 as u32, 99 as u32);
+    st = wifi_link_send_eth(fr, 14 + 99);
+  }
+  let _ = wifi_m3_inc(0);
+  let _ = uart_puts(if plain { "wifi: the AP resent Message 3/4 (our 4/4 was lost) -- answered in the clear, keys kept" } else { "wifi: the AP resent Message 3/4 (protected) -- answered, keys kept" });
+  return uart_puts(if st == 0 { "\n" } else { " (TX FAILED)\n" });
+}
+
 fn wifi_link_parse_mpdu(link: mut ref i64, frame: mut ref i64, frame_len: i64, eth_out: mut ref i64, eth_max: i64) -> i64 {
+  let _ = mmio_write_u32(WIFI_EAPOL_PLAIN, 0 as u32);
   if frame_len < 24 { return 0 - 1; }
   let fc0: u32 = buf_read_byte(frame, 0 as u32);
   let fc1: u32 = buf_read_byte(frame, 1 as u32);
@@ -1381,7 +1493,18 @@ fn wifi_link_parse_mpdu(link: mut ref i64, frame: mut ref i64, frame_len: i64, e
   if (a1_is_us == 0) && (a1_group == 0) { return 0 - 1; }
   if a2_is_bssid == 0 { return 0 - 1; }
   if a3_is_us == 1 { return 0 - 1; }                                 // our own broadcast, relayed back
-  if (fc1 & (0x40 as u32)) == (0 as u32) { return 0 - 1; }          // unprotected data: never accepted
+  if (fc1 & (0x40 as u32)) == (0 as u32) {
+    // unprotected data: never accepted -- except an EAPOL-Key frame from
+    // our AP to us. After our Message 4/4 is lost the AP resends Message
+    // 3/4 in the clear (it has not installed the key yet, having never
+    // seen our 4/4), and until 2026-12-31 this dropped every copy: no new
+    // 4/4 went out and the AP gave up with DEAUTH reason 15 (4-way
+    // handshake timeout). mac80211 lets EAPOL through unprotected for the
+    // same reason. Marked plain: only a pairwise Message 3 whose MIC and
+    // replay counter check out is acted on (wifi_link_recv_eth).
+    if a1_is_us == 1 { return wifi_link_plain_eapol(frame, frame_len, fc0, fc1, link, eth_out, eth_max); }
+    return 0 - 1;
+  }
 
   let is_qos: i64 = if (fc0 & (0x80 as u32)) != (0 as u32) { 1 } else { 0 };
   let hdr_len: i64 = 24;
@@ -1590,6 +1713,14 @@ fn wifi_rxdiag_rates(title: Str, base: u32) -> i64 {
   return 0;
 }
 fn wifi_rxdiag_print() -> i64 {
+  // 2026-12-31: Message 3/4 copies after the handshake (our 4/4 lost)
+  let _ = uart_puts("wifi rxdiag: msg3_again_answered=");
+  let _ = uart_put_i64(wifi_m3_stat(0) as i64);
+  let _ = uart_puts(" msg3_again_refused=");
+  let _ = uart_put_i64(wifi_m3_stat(4) as i64);
+  let _ = uart_puts(" plain_eapol_dropped=");
+  let _ = uart_put_i64(wifi_m3_stat(8) as i64);
+  let _ = uart_puts("\n");
   let _ = wifi_rxdiag_kv("wifi rxdiag: usb_xfers=", 20 as u32);
   let _ = wifi_rxdiag_kv(" multi_frame_xfers=", 21 as u32);
   let _ = wifi_rxdiag_kv(" pkt_cnt_sum=", 26 as u32);
@@ -1842,11 +1973,22 @@ fn wifi_link_recv_eth(out_buf: mut ref i64, max_len: i64) -> i64 {
     let _ = wifi_link_down(2);
     return 0 - 1;
   }
-  // EAPOL-Key after association = Group Key Handshake (GTK rekey).
+  // EAPOL-Key after association: a pairwise Message 3/4 again (our 4/4
+  // was lost), else the Group Key Handshake (GTK rekey) -- which is always
+  // protected: an unprotected group message is dropped.
   if (eth_len >= 14 + 95) && (buf_read_u16_be(out_buf, 12) == (0x888E as u32)) {
-    let _ = wifi_group_rekey_handle(link, out_buf, eth_len);
+    let plain: bool = mmio_read_u32(WIFI_EAPOL_PLAIN) == (1 as u32);
+    let key_info: u32 = buf_read_u16_be(out_buf, 14 + 5);
+    if (key_info & (0x0008 as u32)) != (0 as u32) {
+      let _ = wifi_pairwise_msg3_again(link, out_buf, eth_len, plain);
+    } else if plain {
+      let _ = wifi_m3_inc(8);
+    } else {
+      let _ = wifi_group_rekey_handle(link, out_buf, eth_len);
+    }
     return 0 - 1;   // consumed
   }
+  if mmio_read_u32(WIFI_EAPOL_PLAIN) == (1 as u32) { let _ = wifi_m3_inc(8); return 0 - 1; }   // too short to be EAPOL-Key
   return eth_len;
 }
 
@@ -1947,6 +2089,7 @@ fn wifi_ccmp_self_test() -> i64 {
   for k from 0 to 32 { saved[k] = mmio_read_u8(WIFI_GRP_RP + k); }
   let ok: i64 = wifi_ccmp_self_test_body();
   if wifi_group_replay_self_test() != 1 { ok = 0; }
+  if wifi_plain_eapol_self_test() != 1 { ok = 0; }
   for k from 0 to 32 { let _ = mmio_write_u8(WIFI_GRP_RP + k, saved[k]); }
   return ok;
 }
@@ -2098,6 +2241,56 @@ static WST_KEYS: [u8; 32];    // TK 16, GTK 16
 static WST_FRAME: [u8; 128];
 static WST_ETH: [u8; 64];
 static WST_RSC: [u8; 8];
+// 2026-12-31: the parser lets an unprotected EAPOL frame from our AP to us
+// through (marked plain, for a retransmitted Message 3/4), and still
+// refuses every other unprotected data frame.
+fn wifi_plain_eapol_self_test() -> i64 {
+  let ok: i64 = 1;
+  let link: mut ref i64 = dhruva_alloc_bytes(WIFI_LINK_STATE_SIZE);
+  let bssid: [u8; 6] = [0x02 as u8, 0x11 as u8, 0x22 as u8, 0x33 as u8, 0x44 as u8, 0x55 as u8];
+  let own: [u8; 6] = [0x02 as u8, 0xaa as u8, 0xbb as u8, 0xcc as u8, 0xdd as u8, 0xee as u8];
+  let tk: mut ref i64 = dhruva_alloc_bytes(16);
+  let gtk: mut ref i64 = dhruva_alloc_bytes(16);
+  let _ = wifi_link_install(link, ref bssid, ref own, tk, gtk, 16, 5);
+  // FromDS data, A1 = us, A2 = A3 = the AP, LLC/SNAP 88-8E, a 99-byte EAPOL-Key body
+  let f: mut ref i64 = dhruva_alloc_bytes(160);
+  let _ = buf_write_byte(f, 0 as u32, 0x08 as u32);
+  let _ = buf_write_byte(f, 1 as u32, 0x02 as u32);
+  let i: i64 = 0;
+  while i < 6 {
+    let _ = buf_write_byte(f, (4 + i) as u32, own[i] as u32);
+    let _ = buf_write_byte(f, (10 + i) as u32, bssid[i] as u32);
+    let _ = buf_write_byte(f, (16 + i) as u32, bssid[i] as u32);
+    i = i + 1;
+  }
+  let snap: [u8; 8] = [0xAA as u8, 0xAA as u8, 0x03 as u8, 0 as u8, 0 as u8, 0 as u8, 0x88 as u8, 0x8E as u8];
+  i = 0;
+  while i < 8 { let _ = buf_write_byte(f, (24 + i) as u32, snap[i] as u32); i = i + 1; }
+  i = 0;
+  while i < 99 { let _ = buf_write_byte(f, (32 + i) as u32, (i * 7 + 3) as u32); i = i + 1; }
+  let eth: mut ref i64 = dhruva_alloc_bytes(160);
+  let n: i64 = wifi_link_parse_mpdu(link, f, 131, eth, 160);
+  if (n != 113) || (mmio_read_u32(WIFI_EAPOL_PLAIN) != (1 as u32)) { ok = 0; }
+  if (buf_read_u16_be(eth, 12) != (0x888E as u32)) || (buf_read_byte(eth, 0 as u32) != (own[0] as u32)) || (buf_read_byte(eth, 11 as u32) != (bssid[5] as u32)) { ok = 0; }
+  if buf_read_byte(eth, 14 as u32) != (3 as u32) { ok = 0; }
+  // the same frame carrying IPv4: refused, not plain
+  let _ = buf_write_byte(f, 31 as u32, 0x00 as u32);
+  let _ = buf_write_byte(f, 30 as u32, 0x08 as u32);
+  if (wifi_link_parse_mpdu(link, f, 131, eth, 160) != (0 - 1)) || (mmio_read_u32(WIFI_EAPOL_PLAIN) != (0 as u32)) { ok = 0; }
+  // EAPOL again, but addressed to another station: refused
+  let _ = buf_write_byte(f, 30 as u32, 0x88 as u32);
+  let _ = buf_write_byte(f, 31 as u32, 0x8E as u32);
+  let _ = buf_write_byte(f, 9 as u32, 0x01 as u32);
+  if wifi_link_parse_mpdu(link, f, 131, eth, 160) != (0 - 1) { ok = 0; }
+  // from another transmitter (not our AP): refused
+  let _ = buf_write_byte(f, 9 as u32, own[5] as u32);
+  let _ = buf_write_byte(f, 15 as u32, 0x56 as u32);
+  if wifi_link_parse_mpdu(link, f, 131, eth, 160) != (0 - 1) { ok = 0; }
+  let _ = mmio_write_u32(WIFI_EAPOL_PLAIN, 0 as u32);
+  let _ = uart_puts(if ok == 1 { "wifi: unprotected EAPOL from our AP accepted, other unprotected data refused (PASS)\n" } else { "wifi: unprotected EAPOL from our AP accepted, other unprotected data refused (FAIL)\n" });
+  return ok;
+}
+
 fn wifi_group_replay_self_test() -> i64 {
   let ok: i64 = 1;
   let link: mut ref i64 = addr_ref(WST_LINK);

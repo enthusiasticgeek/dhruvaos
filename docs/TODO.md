@@ -88,6 +88,33 @@ SD -> P5-5 (GPIO 30, PCM_DIN), L/R -> GND, VDD -> 3.3 V, GND -> GND
   the Pi 1 B (2026-12-18 decision: closed VideoCore ISP, firmware-owned
   sensor bring-up, no QEMU model); for a later hardware revision.
 
+## WiFi: 4-way handshake timeouts (DEAUTH reason 15) -- found 2027-01-01
+
+Deploying 1688d78 the trial kernel joined, reported "4-way handshake
+complete", and 7 s later the AP sent DEAUTH reason 15 (4-way handshake
+timeout) -- 18 of 18 joins in the 600 s trial window; the board went back to
+slot B by itself, and the old kernel joined at once. Not the new compiler:
+every function but the one edited disassembles identically (normalized
+objdump), only code and statics moved (328 / 32 bytes). And not new: on
+2026-12-30 the kernel of the day hit reason 15 on some rejoins too.
+
+- [x] Root gap: after the handshake the link layer dropped every unprotected
+  data frame, so the AP's retransmitted Message 3/4 (sent in the clear: it
+  never saw our 4/4, so it has no key installed) was never answered, and
+  one lost 4/4 always ended in reason 15. Now an unprotected EAPOL frame
+  from our AP to us passes the parser (marked plain; mac80211 does the
+  same); a pairwise Message 3 with a valid MIC and a higher replay counter
+  is answered with a new 4/4 -- in the clear if it came in the clear --
+  and nothing is reinstalled (KRACK, CVE-2017-13077). Unprotected group
+  messages and all other unprotected data are still dropped. `wifi rxdiag`
+  counts msg3_again_answered / _refused / plain_eapol_dropped; parser
+  self-test in `wifi selftest` (qemu_mqtt_test).
+- [ ] Why the first 4/4 is lost so often (18/18 on that build, rare on
+  others): check `wifi rxdiag` msg3_again_answered on the board; if 4/4s
+  keep being lost, look at TX timing around the key install (the 4/4 is
+  still in the chip's queue when the CAM is written) and TX power/rate for
+  EAPOL frames.
+
 ## Real keyboard, mouse and HDMI on the board -- NEEDS THE USER (added 2026-12-27)
 
 Built and QEMU-tested long ago (USB HID boot protocol, round 71; HDMI
