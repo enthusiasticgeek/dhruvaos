@@ -96,6 +96,15 @@ def main():
         p = played(out)
         check(p == (22050, 44100, 0), f"tone: 22050 frames at 44100 Hz, no underruns ({p})", out)
         check(0.45 <= dt <= 5.0, f"tone: paced like real playback ({dt:.2f} s for 0.5 s of sound)")
+        # 2027-01-01: the audio endpoint layer: output named, rate converter
+        out = cmd("audio", b"usage:", 10)
+        check("output 3.5 mm jack (PWM), volume 80%" in out, "`audio` names the output (the jack) and the volume", out)
+        out = cmd("audio selftest", b"ok", 30)
+        check(re.search(r"rate converter 16 kHz -> 44\.1 kHz, volume 50: 44\d\d frames from 1600, ~\d+ Hz, peak \d+, pieces = one go \(PASS\)", out) is not None,
+              "`audio selftest`: 16 -> 44.1 kHz rate converter (Bluetooth output): frame count, 1 kHz, half level, pieces = one go", out)
+        out = cmd("audio out bt 00:11:22:33:44:55", b"\n", 10) + cmd("", b"zz", 2)
+        check("classic Bluetooth is not up" in out and "output 3.5 mm jack" in cmd("audio out", b"ok", 10),
+              "`audio out bt` with Bluetooth down is refused at once; the output stays on the jack", out)
 
         # 2. WAVs through scp into the bulk store
         cmd("bulk format", b"ok", 60)

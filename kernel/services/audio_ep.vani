@@ -1,0 +1,262 @@
+// kernel/services/audio_ep.vani -- the audio endpoint layer (2027-01-01,
+// docs/SUBSYSTEMS.md step 1). Portable.
+//
+// Every sound the board plays (`audio tone`, `audio play`, `audio listen`)
+// goes through here, whatever it plays on. Here, and only here:
+//   * volume (`audio vol`): applied once, to every output alike -- before
+//     this, each player scaled its own samples and Bluetooth had none;
+//   * routing (`audio out jack | bt <addr>`): the 3.5 mm jack (hal/audio.vani
+//     audio_out_*) or a Bluetooth speaker (the A2DP source in bt/, fed with
+//     PCM: bth_a2dp.vani a2dp_pcm_*);
+//   * rate conversion for Bluetooth: players keep their own rate, the
+//     speaker agreed to 44.1 or 48 kHz (linear interpolation).
+// The API mirrors audio_out_*: signed 16-bit stereo frames, never blocking.
+// A Bluetooth stream stays up between sounds (silence), so a voice
+// answer does not wait seconds for a reconnect.
+
+// +0 output (0 jack, 1 Bluetooth), +4 speaker address (6 bytes), +12 open,
+// +16 the player's rate, +20 resampler position (Q16, between prev and the
+// next input frame), +24 resampler has a previous frame, +28 previous left,
+// +32 previous right (signed, as u32), +36 Bluetooth underruns at open,
+// +40 output frames of the last aep_resample
+static AEP: [u8; 64];
+static AEP_TMP: [u8; 4096];        // 1024 stereo frames: scaled / resampled
+
+fn aep_get(o: i64) -> u32 { return mmio_read_u32(AEP + o); }
+fn aep_set(o: i64, v: u32) -> i64 { return mmio_write_u32(AEP + o, v); }
+fn aep_is_bt() -> bool { return aep_get(0) == (1 as u32); }
+fn aep_s16(u: u32) -> i64 { let v: i64 = (u & (0xFFFF as u32)) as i64; return if v >= 32768 { v - 65536 } else { v }; }
+fn aep_u16(v: i64) -> u32 {
+  let c: i64 = if v > 32767 { 32767 } else { if v < (0 - 32768) { 0 - 32768 } else { v } };
+  return (if c < 0 { c + 65536 } else { c }) as u32;
+}
+
+// the output the next aep_open uses
+fn aep_select_jack() -> i64 {
+  if aep_is_bt() { let _ = a2dp_pcm_stop(); }
+  return aep_set(0, 0 as u32);
+}
+// select a Bluetooth speaker and bring its stream up (up to 20 s: paging,
+// pairing, SDP, AVDTP). 0 streaming; -1 the stream could not start; -2
+// classic Bluetooth is not up
+fn aep_select_bt(addr6: mut ref i64) -> i64 {
+  let i: i64 = 0;
+  while i < 6 { let _ = mmio_write_u8(AEP + 4 + i, buf_read_byte(addr6, i as u32) as u8); i = i + 1; }
+  let _ = aep_set(0, 1 as u32);
+  return aep_bt_up();
+}
+fn aep_bt_up() -> i64 {
+  if a2dp_pcm_state() == 2 { return 0; }
+  if a2dp_pcm_state() == 0 {
+    let st: i64 = a2dp_pcm_start(addr_ref(AEP + 4));
+    if st == (0 - 2) { return 0 - 2; }            // classic Bluetooth is not up
+    if st != 0 { return 0 - 1; }
+  }
+  let t0: u32 = timer_now_us();
+  // state 1 (connecting) until the source session streams (2) or gives up (0)
+  while (a2dp_pcm_state() == 1) && (wrapping_sub(timer_now_us(), t0) < (20000000 as u32)) { let _ = task_sleep_ms(100); }
+  return if a2dp_pcm_state() == 2 { 0 } else { 0 - 1 };
+}
+
+// something owns the output now: an open player here, or the Bluetooth
+// sink playing a phone out of the jack (bt/ uses audio_out_* directly)
+fn aep_busy() -> bool { return (aep_get(12) == (1 as u32)) || ((!aep_is_bt()) && (audio_out_rate() != (0 as u32))); }
+
+// 0 ok, -1 bad rate, -2 no DMA channel (jack), -3 the speaker is not
+// streaming, -4 busy
+fn aep_open(rate: u32) -> i64 {
+  if (rate < (8000 as u32)) || (rate > (48000 as u32)) { return 0 - 1; }
+  if aep_busy() { return 0 - 4; }
+  if aep_is_bt() {
+    if aep_bt_up() != 0 { return 0 - 3; }
+    let _ = aep_set(36, a2dp_pcm_underruns());
+    let _ = a2dp_pcm_set_active(true);
+  } else {
+    let r: i64 = audio_out_open(rate);
+    if r != 0 { return r; }
+  }
+  let _ = aep_set(16, rate);
+  let _ = aep_set(20, 0 as u32);
+  let _ = aep_set(24, 0 as u32);
+  return aep_set(12, 1 as u32);
+}
+
+fn aep_close() -> i64 {
+  if aep_get(12) == (0 as u32) { return 0; }
+  if aep_is_bt() { let _ = a2dp_pcm_set_active(false); }   // the stream stays up, sending silence
+  else { let _ = audio_out_close(); }
+  return aep_set(12, 0 as u32);
+}
+
+fn aep_rate() -> u32 { return if aep_get(12) == (1 as u32) { aep_get(16) } else { 0 as u32 }; }
+fn aep_bits() -> i64 { return if aep_is_bt() { 16 } else { audio_out_bits() }; }
+fn aep_underruns() -> u32 {
+  if aep_is_bt() { return wrapping_sub(a2dp_pcm_underruns(), aep_get(36)); }
+  return audio_out_underruns();
+}
+
+// the speaker's frames -> the player's frames (rounded down)
+fn aep_bt_to_src(n: i64) -> i64 {
+  let ro: i64 = a2dp_pcm_rate();
+  return if ro > 0 { (n * (aep_get(16) as i64)) / ro } else { 0 };
+}
+// frames that can be written now
+fn aep_service() -> i64 {
+  if aep_is_bt() { return aep_bt_to_src(a2dp_pcm_room()); }
+  return audio_out_service();
+}
+// frames still to be heard (the jack also pads its partly filled buffer)
+fn aep_flush() -> i64 {
+  if aep_is_bt() { return aep_bt_to_src(a2dp_pcm_buffered()); }
+  return audio_out_flush();
+}
+
+// Take up to `frames` stereo s16 frames from pcm[off..] (bytes), at the
+// volume; returns the frames taken.
+fn aep_write(pcm: mut ref i64, off: i64, frames: i64) -> i64 {
+  if aep_get(12) != (1 as u32) { return 0; }
+  let vol: i64 = au_vol();
+  if !aep_is_bt() {
+    let n: i64 = if frames > 1024 { 1024 } else { frames };
+    let k: i64 = 0;
+    while k < n {
+      let w: u32 = buf_read_u32_le(pcm, off + k * 4);
+      let l: i64 = (aep_s16(w) * vol) / 100;
+      let r: i64 = (aep_s16(w >> (16 as u32)) * vol) / 100;
+      let _ = buf_write_u32_le(addr_ref(AEP_TMP), k * 4, aep_u16(l) | (aep_u16(r) << (16 as u32)));
+      k = k + 1;
+    }
+    return audio_out_write(addr_ref(AEP_TMP), 0, n);
+  }
+  // Bluetooth: resample to the stream's rate while the ring has room
+  let ro: i64 = a2dp_pcm_rate();
+  if ro <= 0 { return 0; }
+  let room0: i64 = a2dp_pcm_room();
+  let k: i64 = aep_resample(pcm, off, frames, aep_get(16) as i64, ro, vol, addr_ref(AEP_TMP), if room0 > 1024 { 1024 } else { room0 });
+  let _ = a2dp_pcm_write(addr_ref(AEP_TMP), 0, aep_get(40) as i64);
+  return k;
+}
+
+// Linear-interpolation rate conversion rin -> rout with volume, state kept
+// across calls (AEP +20..+32): a stream cut into any pieces comes out as
+// if converted in one go. Writes at most `room` output frames to out[0..];
+// returns the input frames consumed, the output count in AEP +40.
+fn aep_resample(pcm: mut ref i64, off: i64, frames: i64, rin: i64, rout: i64, vol: i64, out: mut ref i64, room: i64) -> i64 {
+  let step: i64 = (rin * 65536) / rout;   // input frames per output frame, Q16
+  let ph: i64 = aep_get(20) as i64;
+  let pl: i64 = aep_s16(aep_get(28));
+  let pr: i64 = aep_s16(aep_get(32));
+  let k: i64 = 0;
+  if (aep_get(24) == (0 as u32)) && (frames > 0) {
+    let w0: u32 = buf_read_u32_le(pcm, off);
+    pl = (aep_s16(w0) * vol) / 100;
+    pr = (aep_s16(w0 >> (16 as u32)) * vol) / 100;
+    let _ = aep_set(24, 1 as u32);
+    k = 1;
+  }
+  let o: i64 = 0;
+  let stop: bool = false;
+  while (k < frames) && !stop {
+    let w: u32 = buf_read_u32_le(pcm, off + k * 4);
+    let nl: i64 = (aep_s16(w) * vol) / 100;
+    let nr: i64 = (aep_s16(w >> (16 as u32)) * vol) / 100;
+    // the output frames that lie between the previous input frame and this one
+    while (ph < 65536) && (o < room) {
+      let l: i64 = pl + (((nl - pl) * ph) >> 16);
+      let r: i64 = pr + (((nr - pr) * ph) >> 16);
+      let _ = buf_write_u32_le(out, o * 4, aep_u16(l) | (aep_u16(r) << (16 as u32)));
+      o = o + 1;
+      ph = ph + step;
+    }
+    if ph < 65536 {
+      stop = true;                 // out of room: this input frame waits
+    } else {
+      ph = ph - 65536;
+      pl = nl;
+      pr = nr;
+      k = k + 1;
+    }
+  }
+  let _ = aep_set(20, ph as u32);
+  let _ = aep_set(28, aep_u16(pl));
+  let _ = aep_set(32, aep_u16(pr));
+  let _ = aep_set(40, o as u32);
+  return k;
+}
+
+// `audio selftest`: the rate converter. A 1 kHz sine at 16 kHz, volume 50,
+// converted to 44.1 kHz in uneven pieces: ~2.76x the frames, 1 kHz, half
+// the level, and the same result as one conversion in one go.
+static AEP_T_IN: [u8; 6400];       // 1600 stereo frames
+static AEP_T_OUT: [u8; 18432];     // 4608 stereo frames
+fn aep_self_test() -> i64 {
+  let saved: [u32; 8] = [0 as u32; 8];
+  for i from 0 to 8 { saved[i] = aep_get((16 + i * 4) as i64); }
+  let k: i64 = 0;
+  while k < 1600 {
+    let v: i64 = au_sine(((k * 1000 * 65536) / 16000) % 65536);
+    let _ = buf_write_u32_le(addr_ref(AEP_T_IN), k * 4, aep_u16(v) | (aep_u16(v) << (16 as u32)));
+    k = k + 1;
+  }
+  // in pieces of 333 input frames, output room 700 at a time
+  let _ = aep_set(20, 0 as u32);
+  let _ = aep_set(24, 0 as u32);
+  let done: i64 = 0;
+  let outn: i64 = 0;
+  let guard: i64 = 0;
+  while (done < 1600) && (guard < 100) {
+    let take: i64 = if (1600 - done) < 333 { 1600 - done } else { 333 };
+    let c: i64 = aep_resample(addr_ref(AEP_T_IN), done * 4, take, 16000, 44100, 50, addr_ref(ref_addr(addr_ref(AEP_T_OUT)) + outn * 4), 700);
+    outn = outn + (aep_get(40) as i64);
+    done = done + c;
+    guard = guard + 1;
+  }
+  let pieces_n: i64 = outn;
+  let sum_a: i64 = 0;
+  let peak: i64 = 0;
+  let ups: i64 = 0;
+  let prev: i64 = 0;
+  let j: i64 = 0;
+  while j < outn {
+    let v: i64 = aep_s16(buf_read_u32_le(addr_ref(AEP_T_OUT), j * 4));
+    sum_a = sum_a + v;
+    let a: i64 = if v < 0 { 0 - v } else { v };
+    if a > peak { peak = a; }
+    if (j > 0) && (prev < 0) && (v >= 0) { ups = ups + 1; }
+    prev = v;
+    j = j + 1;
+  }
+  // the same in one go
+  let _ = aep_set(20, 0 as u32);
+  let _ = aep_set(24, 0 as u32);
+  let sum_b: i64 = 0;
+  let c2: i64 = aep_resample(addr_ref(AEP_T_IN), 0, 1600, 16000, 44100, 50, addr_ref(AEP_T_OUT), 4608);
+  let n2: i64 = aep_get(40) as i64;
+  j = 0;
+  while j < n2 { sum_b = sum_b + aep_s16(buf_read_u32_le(addr_ref(AEP_T_OUT), j * 4)); j = j + 1; }
+  for i from 0 to 8 { let _ = aep_set((16 + i * 4) as i64, saved[i]); }
+  let fq: i64 = (ups * 44100) / (if pieces_n > 0 { pieces_n } else { 1 });
+  let ok: bool = (pieces_n >= 4400) && (pieces_n <= 4412) && (n2 == pieces_n) && (c2 == 1600) && (sum_a == sum_b)
+                 && (fq >= 980) && (fq <= 1020) && (peak >= 16000) && (peak <= 16500);
+  let _ = uart_puts("audio: rate converter 16 kHz -> 44.1 kHz, volume 50: ");
+  let _ = uart_put_i64(pieces_n);
+  let _ = uart_puts(" frames from 1600, ~");
+  let _ = uart_put_i64(fq);
+  let _ = uart_puts(" Hz, peak ");
+  let _ = uart_put_i64(peak);
+  let _ = uart_puts(if ok { ", pieces = one go (PASS)\n" } else { " (FAIL)\n" });
+  return if ok { 1 } else { 0 };
+}
+
+fn aep_describe() -> i64 {
+  if !aep_is_bt() { return uart_puts("output 3.5 mm jack (PWM)"); }
+  let _ = uart_puts("output Bluetooth speaker ");
+  let _ = bth_put_addr_at(addr_ref(AEP + 4), 0);
+  let st: i64 = a2dp_pcm_state();
+  let _ = uart_puts(if st == 2 { " (streaming, " } else { if st == 1 { " (connecting)" } else { " (not connected)" } });
+  if st == 2 {
+    let _ = uart_put_i64(a2dp_pcm_rate());
+    let _ = uart_puts(" Hz)");
+  }
+  return 0;
+}

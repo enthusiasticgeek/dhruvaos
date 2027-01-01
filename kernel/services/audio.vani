@@ -51,7 +51,7 @@ fn au_feed(frames: i64) -> bool {
   let off: i64 = 0;
   let t_prog: u32 = timer_now_us();
   while off < frames {
-    let t: i64 = audio_out_write(addr_ref(AU_PCM), off * 4, frames - off);
+    let t: i64 = aep_write(addr_ref(AU_PCM), off * 4, frames - off);
     off = off + t;
     if t > 0 { t_prog = timer_now_us(); }
     if off < frames {
@@ -63,7 +63,7 @@ fn au_feed(frames: i64) -> bool {
         return false;
       }
       let _ = task_sleep_ms(4);
-      let _ = audio_out_service();
+      let _ = aep_service();
     }
   }
   return true;
@@ -72,15 +72,15 @@ fn au_feed(frames: i64) -> bool {
 // everything queued is heard, then the output stops
 fn au_finish(played: i64) -> i64 {
   let t0: u32 = timer_now_us();
-  while (audio_out_flush() > 0) && (wrapping_sub(timer_now_us(), t0) < (2000000 as u32)) {
+  while (aep_flush() > 0) && (wrapping_sub(timer_now_us(), t0) < (2000000 as u32)) {
     let _ = task_sleep_ms(4);
-    let _ = audio_out_service();
+    let _ = aep_service();
   }
-  let rate: u32 = audio_out_rate();
+  let rate: u32 = aep_rate();
   if rate > (0 as u32) { let _ = task_sleep_ms((1024000 / (rate as i64)) + 5); }   // the last buffer
-  let _ = audio_out_service();
+  let _ = aep_service();
   let _ = mmio_write_u32(AU_ST + 4, played as u32);
-  let _ = mmio_write_u32(AU_ST + 8, audio_out_underruns());
+  let _ = mmio_write_u32(AU_ST + 8, aep_underruns());
   let _ = mmio_write_u32(AU_ST + 12, rate);
   let _ = uart_puts("audio: played ");
   let _ = uart_put_i64(played);
@@ -92,11 +92,11 @@ fn au_finish(played: i64) -> i64 {
   let _ = uart_puts(" s) at ");
   let _ = uart_put_i64(rate as i64);
   let _ = uart_puts(" Hz, ");
-  let _ = uart_put_i64(audio_out_bits());
+  let _ = uart_put_i64(aep_bits());
   let _ = uart_puts(" bits, underruns ");
-  let _ = uart_put_i64(audio_out_underruns() as i64);
+  let _ = uart_put_i64(aep_underruns() as i64);
   let _ = uart_puts("\n");
-  return audio_out_close();
+  return aep_close();
 }
 
 fn au_tone(hz: i64, ms: i64) -> i64 {
@@ -104,20 +104,19 @@ fn au_tone(hz: i64, ms: i64) -> i64 {
     return uart_puts("usage: audio tone <20..20000 Hz> [1..600000 ms]\n");
   }
   let rate: i64 = 44100;
-  if audio_out_rate() != (0 as u32) { return uart_puts("audio: output busy (a Bluetooth stream is playing)\n"); }
-  let o: i64 = audio_out_open(rate as u32);
+  if aep_busy() { return uart_puts("audio: output busy (another player, or a phone playing through the Bluetooth sink)\n"); }
+  let o: i64 = aep_open(rate as u32);
   if o != 0 { return au_open_err(o); }
   let total: i64 = (rate * ms) / 1000;
   let dphase: i64 = (hz * 65536 * 65536) / rate;     // phase per frame, 32-bit fraction
   let phase: i64 = 0;
-  let vol: i64 = au_vol();
   let done: i64 = 0;
   let going: bool = true;
   while going && (done < total) {
     let n: i64 = if (total - done) < 1024 { total - done } else { 1024 };
     let k: i64 = 0;
     while k < n {
-      let s: i64 = (au_sine((phase >> 16) & 65535) * vol) / 100;
+      let s: i64 = au_sine((phase >> 16) & 65535);          // full scale: the volume is applied in aep_write
       let _ = au_put_s16(k * 4, s);
       let _ = au_put_s16(k * 4 + 2, s);
       phase = (phase + dphase) & 0xFFFFFFFF;
@@ -133,6 +132,8 @@ fn au_tone(hz: i64, ms: i64) -> i64 {
 fn au_open_err(r: i64) -> i64 {
   if r == (0 - 1) { return uart_puts("audio: sample rate out of range (8000..48000 Hz)\n"); }
   if r == (0 - 2) { return uart_puts("audio: no DMA channel free\n"); }
+  if r == (0 - 3) { return uart_puts("audio: the Bluetooth speaker is not streaming (switched off, out of range, or not paired?) -- `audio out` shows it\n"); }
+  if r == (0 - 4) { return uart_puts("audio: output busy\n"); }
   return uart_puts("audio: output failed to start\n");
 }
 
@@ -205,8 +206,8 @@ fn au_play(line_buf: mut ref i64, ps: i64, pe: i64) -> i64 {
     let _ = au_src_close(kind, h);
     return uart_puts("audio: unsupported WAV (needs PCM, 1-2 channels, 8/16-bit, 8000..48000 Hz, data in the first 4 KB)\n");
   }
-  if audio_out_rate() != (0 as u32) { let _ = au_src_close(kind, h); return uart_puts("audio: output busy (a Bluetooth stream is playing)\n"); }
-  let o: i64 = audio_out_open(rate as u32);
+  if aep_busy() { let _ = au_src_close(kind, h); return uart_puts("audio: output busy (another player, or a phone playing through the Bluetooth sink)\n"); }
+  let o: i64 = aep_open(rate as u32);
   if o != 0 { let _ = au_src_close(kind, h); return au_open_err(o); }
   let _ = uart_puts("audio: playing ");
   let _ = uart_put_i64(rate);
@@ -217,7 +218,6 @@ fn au_play(line_buf: mut ref i64, ps: i64, pe: i64) -> i64 {
   let _ = uart_put_i64(data_len);
   let _ = uart_puts(" bytes -- press a key to stop\n");
   let bpf: i64 = chans * (bits / 8);               // bytes per frame
-  let vol: i64 = au_vol();
   let cur: i64 = data_off;                         // next unread byte in AU_IN
   let left: i64 = data_len;                        // data bytes not yet consumed
   let played: i64 = 0;
@@ -247,8 +247,8 @@ fn au_play(line_buf: mut ref i64, ps: i64, pe: i64) -> i64 {
         let ls: i64 = if (bits == 16) && (l >= 32768) { l - 65536 } else { l };
         let rr2: i64 = if chans == 1 { ls } else { if bits == 16 { au_le16(b + 2) } else { ((buf_read_byte(addr_ref(AU_IN), (b + 1) as u32) as i64) - 128) << 8 } };
         let rs: i64 = if (chans == 2) && (bits == 16) && (rr2 >= 32768) { rr2 - 65536 } else { rr2 };
-        let _ = au_put_s16(k * 4, (ls * vol) / 100);
-        let _ = au_put_s16(k * 4 + 2, (rs * vol) / 100);
+        let _ = au_put_s16(k * 4, ls);                   // the volume is applied in aep_write
+        let _ = au_put_s16(k * 4 + 2, rs);
         k = k + 1;
       }
       cur = cur + n * bpf;
@@ -798,12 +798,12 @@ fn ls_reset() -> i64 {
 fn ls_stop_output() -> i64 {
   if ls_get(16) == (1 as u32) {
     let t0: u32 = timer_now_us();
-    while (audio_out_flush() > 0) && (wrapping_sub(timer_now_us(), t0) < (2000000 as u32)) {
+    while (aep_flush() > 0) && (wrapping_sub(timer_now_us(), t0) < (2000000 as u32)) {
       let _ = task_sleep_ms(4);
-      let _ = audio_out_service();
+      let _ = aep_service();
     }
-    let _ = ls_set(60, audio_out_underruns());
-    let _ = audio_out_close();
+    let _ = ls_set(60, aep_underruns());
+    let _ = aep_close();
     let _ = ls_set(16, 0 as u32);
   }
   return ls_reset();
@@ -827,7 +827,7 @@ fn ls_datagram(f: mut ref i64, n: i64) -> i64 {
   let rate: u32 = buf_read_u16_be(f, d + 12);
   let cnt: i64 = (dl - 16) / 2;
   if (rate < (8000 as u32)) || (rate > (48000 as u32)) || (cnt > (LS_RING / 4)) { return ls_add(64, 1 as u32); }
-  if (ls_get(16) == (0 as u32)) && (audio_out_rate() != (0 as u32)) { return ls_add(76, 1 as u32); }   // `audio play` has the output
+  if (ls_get(16) == (0 as u32)) && aep_busy() { return ls_add(76, 1 as u32); }   // another player has the output
   let idx: u32 = buf_read_u32_be(f, d + 8);
   let idle_us: u32 = wrapping_sub(timer_now_us(), ls_get(52));
   let _ = ls_add(36, 1 as u32);
@@ -880,27 +880,26 @@ fn ls_feed() -> i64 {
   let buffered: u32 = wrapping_sub(ls_get(32), ls_get(28));
   if ls_get(16) == (0 as u32) {
     if buffered < ((rate * (200 as u32)) / (1000 as u32)) { return 0; }
-    if audio_out_open(rate) != 0 { let _ = ls_add(76, 1 as u32); return ls_reset(); }
+    if aep_open(rate) != 0 { let _ = ls_add(76, 1 as u32); return ls_reset(); }
     let _ = ls_set(16, 1 as u32);
   }
-  let room: i64 = audio_out_service();
+  let room: i64 = aep_service();
   let n: i64 = buffered as i64;
   if n > room { n = room; }
   if n > 1024 { n = 1024; }
-  let vol: i64 = au_vol();
   let p: u32 = ls_get(28);
   let k: i64 = 0;
   while k < n {
     let a: i64 = LS_JB + ls_slot(wrapping_add(p, k as u32));
     let v: i64 = ((mmio_read_u8(a) as i64) | ((mmio_read_u8(a + 1) as i64) << 8));
-    let sv: i64 = ((if v >= 32768 { v - 65536 } else { v }) * vol) / 100;
+    let sv: i64 = if v >= 32768 { v - 65536 } else { v };     // the volume is applied in aep_write
     let uv: i64 = if sv < 0 { sv + 65536 } else { sv };
     let w: u32 = ((uv & 0xFFFF) as u32) | (((uv & 0xFFFF) as u32) << (16 as u32));
     let _ = buf_write_u32_le(addr_ref(LS_OUT), k * 4, w);
     k = k + 1;
   }
   if n > 0 {
-    let t: i64 = audio_out_write(addr_ref(LS_OUT), 0, n);
+    let t: i64 = aep_write(addr_ref(LS_OUT), 0, n);
     // what the output took is played: clear it, so a gap there on the
     // next time round the ring is silence, not old sound
     let z: i64 = 0;
@@ -965,7 +964,7 @@ fn task_audio_listen() -> i64 {
       // underrun). The 200 ms prebuffer keeps at least ~136 ms queued, so
       // this lands before the hardware gets there.
       if (ls_get(16) == (1 as u32)) && (ls_get(92) == (0 as u32)) && (idle > (100000 as u32)) {
-        let _ = audio_out_flush();
+        let _ = aep_flush();
         let _ = ls_set(92, 1 as u32);
       }
       if idle > (200000 as u32) { let _ = ls_stop_output(); }
@@ -1000,7 +999,7 @@ fn ls_status() -> i64 {
   let _ = uart_puts(", restarts ");
   let _ = uart_put_i64(ls_get(48) as i64);
   let _ = uart_puts(", underruns ");
-  let _ = uart_put_i64((if ls_get(16) == (1 as u32) { audio_out_underruns() } else { ls_get(60) }) as i64);
+  let _ = uart_put_i64((if ls_get(16) == (1 as u32) { aep_underruns() } else { ls_get(60) }) as i64);
   let _ = uart_puts(", malformed ");
   let _ = uart_put_i64(ls_get(64) as i64);
   let _ = uart_puts(", other senders ");
@@ -1068,7 +1067,9 @@ fn au_listen_cmd(line_buf: mut ref i64, a2: i64, a2e: i64, a3: i64, a3e: i64, li
 fn audio_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   if cmd_end >= line_len {
     let r: u32 = mmio_read_u32(AU_ST + 12);
-    let _ = uart_puts("audio: output PWM 3.5 mm jack, volume ");
+    let _ = uart_puts("audio: ");
+    let _ = aep_describe();
+    let _ = uart_puts(", volume ");
     let _ = uart_put_i64(au_vol());
     let _ = uart_puts("%; last playback ");
     let _ = uart_put_i64(mmio_read_u32(AU_ST + 4) as i64);
@@ -1082,7 +1083,7 @@ fn audio_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
     let _ = uart_put_i64(au_gain_db());
     let _ = uart_puts(" dB, last overruns ");
     let _ = uart_put_i64(mmio_read_u32(AU_MIC + 32) as i64);
-    let _ = uart_puts("\nusage: audio tone <hz> [ms] | play </bulk/name | stream> | vol <0..100> | mic [s] | rec <path> <s> [rate] | gain [dB] | stream <host:port> [rate] | stream stop | listen <port> [from <host>] | listen stop\n");
+    let _ = uart_puts("\nusage: audio tone <hz> [ms] | play </bulk/name | stream> | vol <0..100> | mic [s] | rec <path> <s> [rate] | gain [dB] | stream <host:port> [rate] | stream stop | listen <port> [from <host>] | listen stop | out [jack | bt <addr>]\n");
     return 0;
   }
   let a1: i64 = cmd_end + 1;
@@ -1099,6 +1100,36 @@ fn audio_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   if shell_word_matches(line_buf, a1, a1e, "play") == 1 {
     if a1e >= line_len { return uart_puts("usage: audio play </bulk/name | stream path>\n"); }
     return au_play(line_buf, a2, a2e);
+  }
+  if shell_word_matches(line_buf, a1, a1e, "selftest") == 1 {
+    let _ = aep_self_test();
+    return uart_puts("ok\n");
+  }
+  // 2027-01-01: `audio out [jack | bt <addr>]` -- where every sound plays
+  if shell_word_matches(line_buf, a1, a1e, "out") == 1 {
+    if a1e < line_len {
+      if aep_busy() { return uart_puts("audio: a player has the output -- try again when it ends\n"); }
+      if shell_word_matches(line_buf, a2, a2e, "jack") == 1 {
+        let _ = aep_select_jack();
+      } else if shell_word_matches(line_buf, a2, a2e, "bt") == 1 {
+        let ab: mut ref i64 = addr_ref(AU_NAME);
+        if (a2e >= line_len) || (ble_parse_addr(line_buf, a3, a3e, ab) != 0) { return uart_puts("usage: audio out [jack | bt <AA:BB:CC:DD:EE:FF>]\n"); }
+        let _ = uart_puts("audio: connecting to the speaker (up to 20 s)...\n");
+        let sr: i64 = aep_select_bt(ab);
+        if sr == (0 - 2) {
+          let _ = aep_select_jack();
+          return uart_puts("audio: classic Bluetooth is not up -- `bt on` first; the output stays on the jack\n");
+        }
+        if sr != 0 {
+          let _ = uart_puts("audio: the speaker did not start streaming (on? in range? `bt pair` it first) -- the output stays Bluetooth and retries on the next sound\n");
+        }
+      } else {
+        return uart_puts("usage: audio out [jack | bt <AA:BB:CC:DD:EE:FF>]\n");
+      }
+    }
+    let _ = uart_puts("audio: ");
+    let _ = aep_describe();
+    return uart_puts("\nok\n");
   }
   if shell_word_matches(line_buf, a1, a1e, "listen") == 1 {
     return au_listen_cmd(line_buf, a2, a2e, a3, a3e, line_len);
@@ -1134,7 +1165,7 @@ fn audio_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
     let _ = uart_put_i64(v);
     return uart_puts("%\nok\n");
   }
-  return uart_puts("usage: audio tone <hz> [ms] | play </bulk/name | stream> | vol <0..100> | mic [s] | rec <path> <s> [rate] | gain [dB] | stream <host:port> [rate] | stream stop | listen <port> [from <host>] | listen stop\n");
+  return uart_puts("usage: audio tone <hz> [ms] | play </bulk/name | stream> | vol <0..100> | mic [s] | rec <path> <s> [rate] | gain [dB] | stream <host:port> [rate] | stream stop | listen <port> [from <host>] | listen stop | out [jack | bt <addr>]\n");
 }
 
 // 2026-12-22: DHDL (services/dhdl.vani): `dhdl query audio`, `dhdl set audio <0..100>`

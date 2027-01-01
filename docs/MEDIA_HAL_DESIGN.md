@@ -167,20 +167,74 @@ camera_close() -> i64
 camera_drops() -> u32
 ```
 
-Hardware options for "a still every few seconds":
-- **Pi 1 B with an SPI camera module that has an on-board JPEG encoder**
-  (an OV2640-based SPI camera board, for example). It needs no CSI-2 and
-  no VideoCore ISP: the module compresses, and the board reads a JPEG of a
-  few tens of KB over SPI with DMA. This fits the Pi 1 B and the low-cost
-  rule, and the driver stays open and testable.
-- A later board with an open camera path (CSI-2 with a documented
-  receiver), behind the same contract.
-- A USB UVC webcam is possible in principle, but its isochronous bandwidth
-  on the Pi 1 B's single USB controller competes with WiFi. Not
-  recommended.
+### MIPI CSI-2 on the Pi 1 B (assessed 2027-01-01, DEFERRED)
 
-The CSI-2 on the Pi 1 B stays out of scope (2026-12-18: closed ISP,
-firmware-owned sensor bring-up, no QEMU model).
+**Decision (user, 2027-01-01): no camera implementation on the Pi 1 B. It
+comes later, on more capable hardware; this hardware is for voice and
+audio.** Kept below is the assessment, so the work can restart from here:
+CSI-2 on this board is feasible but hard. The Unicam registers are
+undocumented (the Linux driver is the only reference), the receiver needs
+firmware mailbox power and clocks, there is no QEMU model, sensor bring-up
+takes hundreds of I2C writes, the ISP and JPEG encoding are software (an
+estimated 1-3 s per 640x480 still on the ARM1176), and full-resolution raw
+frames exceed the 1 MB DMA pool. An SPI camera with an on-board JPEG
+encoder would be the low-risk option here if a camera is ever wanted on
+this board.
+
+
+The 2026-12-18 cut assumed a camera needs the closed VideoCore ISP. It does
+not. The BCM2835's CSI-2 receiver (Unicam, CAM1) can be driven from the
+ARM, as Linux's upstream `bcm2835-unicam` driver does. A raw-output sensor
+streams Bayer frames through it into memory by DMA; everything after that
+is our own software.
+
+Wiring (official rev 2.0 schematic RPI00022, sheet 4, connector S5, 15-pin
+FFC): two data lanes plus the clock lane (CAM1), pin 11 CAM_GPIO = GPIO 21
+(the module's power enable), pin 12 CAM_CLK = GPIO 5 (the module LED on
+the v1 camera), pin 13 SCL0 = GPIO 1, pin 14 SDA0 = GPIO 0 (I2C0, 1.6 k
+pull-ups on the board), pin 15 +3.3 V. The camera modules carry their own
+clock oscillator.
+
+Layers. Each piece is portable except the two board drivers:
+
+```text
+services/camera      `camera` command; stills to a file or the network
+  camera ISP         debayer, black level, white balance, gamma, scaling (portable)
+  JPEG encoder       baseline JPEG (portable; a kosh package if none exists)
+hal/camera.vani      camera_caps / camera_open / camera_capture / camera_dequeue /
+                     camera_queue / camera_close / camera_drops (raw Bayer or YUV frames)
+  sensor driver      OV5647 (Pi Camera v1), IMX219 (v2): register tables over hal/i2c
+  CSI-2 receiver     drivers/camera/bcm2835_unicam.vani: lanes, data type (RAW10),
+                     image buffer, line/frame interrupts, firmware power domain + clock
+hal/i2c.vani         the sensor's control bus (BSC0 on GPIO 0/1)
+```
+
+- **Frames:** buffer queue, zero-copy. The receiver writes into buffers from
+  the device-shared pool, and the ISP reads them. One 2592x1944 RAW10 frame
+  is 6.3 MB, so stills use binned or cropped modes (640x480 or 1296x972)
+  unless the memory map grants more.
+- **Cost on a 700 MHz ARM1176** (to be measured): a software debayer plus
+  a JPEG encode of a 640x480 still is expected to take well under a second.
+  That's enough for "a still every few seconds". A continuous video stream
+  stays out, since the 2026-12-18 reasons still hold (WiFi and USB load).
+- **RTOS bounds:** capture runs in the best-effort band. The receiver's
+  interrupts are a few stores and a wake, with WCET budgets. ISP and JPEG
+  work is chunked by rows so a still never holds the CPU in one long burst.
+- **QEMU** models no Unicam, so the QEMU backend produces synthetic Bayer
+  frames (colour bars and a gradient). The ISP, the JPEG encoder and the
+  whole path above the contract are then checked exactly: colours,
+  dimensions, and a JPEG that a standard decoder on the PC reads back.
+- **Facts still to verify before the driver is written:** the Unicam
+  register map and programming sequence (Linux `bcm2835-unicam.c`), the
+  firmware mailbox power domain and clocks it needs, and the OV5647 / IMX219
+  register tables (Linux `ov5647.c`, `imx219.c`).
+
+Other options, behind the same contract:
+- An SPI camera module with an on-board JPEG encoder (OV2640-based): no
+  ISP work at all.
+- A later board with its own CSI-2 receiver.
+- A USB UVC webcam: possible, but its isochronous bandwidth competes with
+  WiFi on the Pi 1 B's one USB controller. Not recommended.
 
 ## Order of work
 
@@ -195,5 +249,5 @@ firmware-owned sensor bring-up, no QEMU model).
    `layer_deps` forbids the raw address in portable code.
 4. Audio out moved onto the buffer queue (completion interrupt, no 4 ms
    polling).
-5. Camera contract file and QEMU backend (a synthetic JPEG); the real
-   driver when a camera is chosen.
+5. Camera: deferred to more capable hardware (decision 2027-01-01); the
+   contract shape above stands for when it returns.

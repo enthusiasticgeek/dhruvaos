@@ -88,6 +88,48 @@ SD -> P5-5 (GPIO 30, PCM_DIN), L/R -> GND, VDD -> 3.3 V, GND -> GND
   the Pi 1 B (2026-12-18 decision: closed VideoCore ISP, firmware-owned
   sensor bring-up, no QEMU model); for a later hardware revision.
 
+## Subsystem plan (2027-01-01, docs/SUBSYSTEMS.md)
+
+Taxonomy adopted as a map, not a directory move; transports are backends
+of Audio/Display/Input/Networking; no dynamic driver framework (static
+composition + resource claims); the portability blockers first.
+
+- [ ] Bluetooth speaker volume: NOT implemented or tested. `bt play` sends a
+  fixed-level tone (amplitude 12000, ~ -8.7 dBFS); `audio vol` only reaches
+  the jack; no AVRCP (Absolute Volume). The speaker's own buttons are the
+  only control today. Software volume: DONE in the audio endpoint layer
+  (`audio vol` now scales what goes to the speaker). Still open: AVRCP
+  Absolute Volume (AVRCP 1.4+ SetAbsoluteVolume / volume-changed
+  notification) so the speaker's own level follows.
+- [x] Audio endpoint layer (2027-01-01, services/audio_ep.vani): every
+  player (tone, WAV, `audio listen`) writes through aep_*; volume applied
+  there once, for every output; `audio out jack | bt <addr>` routes to the
+  jack or a Bluetooth speaker (bth_a2dp.vani PCM mode: a 16384-frame ring
+  the A2DP source reads, silence + counted underruns when empty; the
+  stream stays up between sounds); linear rate conversion to the
+  speaker's 44.1/48 kHz (`audio selftest`: 1600 -> 4408 frames, pieces =
+  one go). Tests: bt loop PCM input (499 Hz / peak 6002 from a 500 Hz /
+  6000 ring; 1024 underrun frames when empty), qemu_audio_test.
+- [ ] NEEDS THE USER (a speaker on, in pairing mode once): `audio out bt
+  <addr>` then `audio tone` / `audio listen` on a real Bluetooth speaker;
+  check volume scaling by ear.
+- [ ] Portable scheduler state: move the tables behind hal/sched_prims out
+  of ARMv6 assembly (65 extern asm functions today).
+- [ ] Address type + pointer-width audit (89 ptr<->u32 conversions; 4-byte
+  address fields in state blocks) -- prerequisite for AArch64 / RV64.
+- [ ] SPI and I2C HAL contracts + BCM2835 SPI0/BSC drivers (busdemo
+  bit-bangs today), for sensors and small displays.
+- [-] Camera (MIPI CSI-2 or other): DEFERRED to more capable hardware
+  (user, 2027-01-01) -- the Pi 1 B is for voice and audio. Assessment kept
+  in docs/MEDIA_HAL_DESIGN.md (CSI-2 feasible but hard: undocumented Unicam,
+  firmware power/clock, no QEMU model, software ISP, 1 MB DMA pool).
+- [ ] Voice path on this hardware: voice activity detection on the
+  microphone; the assistant loop end to end on the board (mic -> PC ->
+  answer -> speaker).
+- [ ] Input contract (HID, GPIO buttons, touch -> one event queue).
+- [ ] Resource claims for IRQ lines and clocks; a `devices` listing.
+- [ ] Socket-style network API for applications.
+
 ## WiFi: 4-way handshake timeouts (DEAUTH reason 15) -- found 2027-01-01
 
 Deploying 1688d78 the trial kernel joined, reported "4-way handshake
@@ -108,7 +150,10 @@ objdump), only code and statics moved (328 / 32 bytes). And not new: on
   and nothing is reinstalled (KRACK, CVE-2017-13077). Unprotected group
   messages and all other unprotected data are still dropped. `wifi rxdiag`
   counts msg3_again_answered / _refused / plain_eapol_dropped; parser
-  self-test in `wifi selftest` (qemu_mqtt_test).
+  self-test in `wifi selftest` (qemu_mqtt_test). Board (67f842b, slot A,
+  2027-01-01): on the very first join the 4/4 was lost again; the AP
+  resent 3/4, the board answered in the clear ("keys kept"), DHCP bound,
+  the trial confirmed -- `wifi rxdiag` msg3_again_answered=1 refused=0.
 - [ ] Why the first 4/4 is lost so often (18/18 on that build, rare on
   others): check `wifi rxdiag` msg3_again_answered on the board; if 4/4s
   keep being lost, look at TX timing around the key install (the 4/4 is

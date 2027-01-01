@@ -90,6 +90,13 @@ const A2_SK_PUMP: i64 = 120;      // sink: us in the receive pump (USB rings -> 
 const A2_SK_DEC: i64 = 124;       // sink: us decoding (SBC + statistics)
 const A2_SK_PASS: i64 = 128;      // sink: loop passes
 const A2_SK_SLEEP: i64 = 132;     // sink: passes that slept
+// 2027-01-01: the source fed with PCM by the audio endpoint layer
+// (services/audio_ep.vani) instead of the built-in tone
+const A2_PCM_MODE: i64 = 136;     // 1 = the source reads A2D_PCM
+const A2_PCM_HEAD: i64 = 140;     // frames written (wrapping)
+const A2_PCM_TAIL: i64 = 144;     // frames sent (wrapping)
+const A2_PCM_UNDER: i64 = 148;    // frames of silence sent while active because the ring was empty
+const A2_PCM_ACTIVE: i64 = 152;   // 1 = something is playing (underruns count)
 static A2D_ADDR: [u8; 8];
 
 // ---- 2026-12-19: gap log -- where do RTP sequence gaps come from? ----
@@ -175,6 +182,8 @@ const A2_SLOT: i64 = 680;         // +0 length u32, +4 packet (<= 672, our L2CAP
 static A2D_RING: [u8; 21760];
 static A2D_TX: [u8; 272];
 static A2D_CFG: [u8; 8];
+const A2_PCM_N: i64 = 16384;      // frames (stereo s16): ~370 ms at 44.1 kHz
+static A2D_PCM: [u8; 65536];
 
 fn a2_get(o: i64) -> u32 { return mmio_read_u32(A2D_ST + o); }
 fn a2_set(o: i64, v: u32) -> i64 { return mmio_write_u32(A2D_ST + o, v); }
@@ -357,14 +366,40 @@ fn a2_send_packet(enc: mut ref [i32; 2048], pcm: mut ref [u8; 512], frame: mut r
   let dg: u32 = a2_get(A2_SDIG);
   let fi: i64 = 0;
   while fi < nf {
-    // a triangle tone on every channel, amplitude 12000
+    // a triangle tone on every channel, amplitude 12000 (`bt play`), or
+    // the PCM ring the audio endpoint layer fills (silence when it is empty)
+    let pcm_mode: bool = a2_get(A2_PCM_MODE) == (1 as u32);
     let i: i64 = 0;
     while i < spf {
-      let n: i64 = n0 + fi * spf + i;
-      let ph: i64 = ((n * hz) % fs) * 65536 / fs;
-      let v: i64 = sbc_tri(ph, 12000) & 65535;
+      let vl: i64 = 0;
+      let vr: i64 = 0;
+      if pcm_mode {
+        let tl: u32 = a2_get(A2_PCM_TAIL);
+        if tl != a2_get(A2_PCM_HEAD) {
+          let so: i64 = ((tl % (A2_PCM_N as u32)) as i64) * 4;
+          let w: u32 = mmio_read_u32(A2D_PCM + so);
+          vl = (w & (0xFFFF as u32)) as i64;
+          vr = (w >> (16 as u32)) as i64;
+          let _ = a2_set(A2_PCM_TAIL, wrapping_add(tl, 1 as u32));
+        } else if a2_get(A2_PCM_ACTIVE) == (1 as u32) {
+          let _ = a2_inc(A2_PCM_UNDER, 1 as u32);
+        }
+      } else {
+        let n: i64 = n0 + fi * spf + i;
+        let ph: i64 = ((n * hz) % fs) * 65536 / fs;
+        vl = sbc_tri(ph, 12000) & 65535;
+        vr = vl;
+      }
+      if nch == 1 {
+        // mono: the mean of left and right (as signed values)
+        let sl: i64 = if vl >= 32768 { vl - 65536 } else { vl };
+        let sr: i64 = if vr >= 32768 { vr - 65536 } else { vr };
+        let m: i64 = (sl + sr) / 2;
+        vl = if m < 0 { m + 65536 } else { m };
+      }
       let c: i64 = 0;
       while c < nch {
+        let v: i64 = if c == 0 { vl } else { vr };
         let po: i64 = (i * nch + c) * 2;
         pcm[po] = (v & 255) as u8;
         pcm[po + 1] = (v >> 8) as u8;
@@ -669,6 +704,8 @@ fn a2dp_play_job() -> i64 {
   let _ = bth_br_disconnect(ci);
   let _ = btc_unlock();
   let _ = a2_set(A2_SRC_ST, 0 as u32);
+  let _ = a2_set(A2_PCM_MODE, 0 as u32);
+  let _ = a2_set(A2_PCM_ACTIVE, 0 as u32);
   let _ = uart_puts("bt play: done -- packets ");
   let _ = uart_put_i64(a2_get(A2_SENT_P) as i64);
   let _ = uart_puts(", frames ");
@@ -683,6 +720,61 @@ fn a2dp_play_job() -> i64 {
   let _ = uart_puts(" us, behind real time ");
   let _ = uart_put_i64(a2_get(A2_LATE) as i64);
   return uart_puts(" time(s)\n");
+}
+
+// ---- PCM input for the audio endpoint layer (2027-01-01) ---------------
+// services/audio_ep.vani routes `audio` output to a Bluetooth speaker: it
+// starts a source stream here in PCM mode, then writes stereo s16 frames at
+// the stream's rate (a2dp_pcm_rate, 44.1 or 48 kHz: what the speaker
+// agreed to). The stream stays up, sending silence between sounds, until
+// a2dp_pcm_stop -- reconnecting for every sound would take seconds. Volume
+// and resampling are the endpoint layer's; this layer only carries frames.
+// One writer (the endpoint layer), one reader (the source session).
+// 0 queued for the service task; -1 a source stream is already running;
+// -2 classic Bluetooth is not up (no service task would ever take it)
+fn a2dp_pcm_start(addr6: mut ref i64) -> i64 {
+  if (a2_get(A2_SRC_ST) != (0 as u32)) || (a2_get(A2_REQ) == (1 as u32)) { return 0 - 1; }
+  if !((bles_get(BLES_UP) == (1 as u32)) && bth_br_enabled()) { return 0 - 2; }
+  let i: i64 = 0;
+  while i < 6 { let _ = buf_write_byte(addr_ref(A2D_ADDR), i as u32, buf_read_byte(addr6, i as u32)); i = i + 1; }
+  let _ = a2_set(A2_PCM_HEAD, 0 as u32);
+  let _ = a2_set(A2_PCM_TAIL, 0 as u32);
+  let _ = a2_set(A2_PCM_UNDER, 0 as u32);
+  let _ = a2_set(A2_PCM_ACTIVE, 0 as u32);
+  let _ = a2_set(A2_PCM_MODE, 1 as u32);
+  let _ = a2_set(A2_SECS, 86400 as u32);                  // until stopped
+  let _ = a2_set(A2_REQ, 1 as u32);
+  return 0;
+}
+fn a2dp_pcm_stop() -> i64 {
+  if a2_get(A2_PCM_MODE) != (1 as u32) { return 0; }
+  let _ = a2_set(A2_PCM_ACTIVE, 0 as u32);
+  return a2_set(A2_STOP, 1 as u32);
+}
+// 0 idle, 1 connecting, 2 streaming (a PCM stream: A2_PCM_MODE set)
+fn a2dp_pcm_state() -> i64 {
+  if a2_get(A2_PCM_MODE) != (1 as u32) { return 0; }
+  if a2_get(A2_REQ) == (1 as u32) { return 1; }
+  return a2_get(A2_SRC_ST) as i64;
+}
+fn a2dp_pcm_rate() -> i64 { return if a2dp_pcm_state() == 2 { a2_get(A2_FS) as i64 } else { 0 }; }
+fn a2dp_pcm_buffered() -> i64 { return wrapping_sub(a2_get(A2_PCM_HEAD), a2_get(A2_PCM_TAIL)) as i64; }
+fn a2dp_pcm_room() -> i64 { return (A2_PCM_N - 1) - a2dp_pcm_buffered(); }
+fn a2dp_pcm_underruns() -> u32 { return a2_get(A2_PCM_UNDER); }
+fn a2dp_pcm_set_active(on: bool) -> i64 { return a2_set(A2_PCM_ACTIVE, if on { 1 as u32 } else { 0 as u32 }); }
+// take up to `frames` stereo s16 frames from pcm[off..] (bytes); returns taken
+fn a2dp_pcm_write(pcm: mut ref i64, off: i64, frames: i64) -> i64 {
+  let room: i64 = a2dp_pcm_room();
+  let n: i64 = if frames < room { frames } else { room };
+  let h: u32 = a2_get(A2_PCM_HEAD);
+  let k: i64 = 0;
+  while k < n {
+    let so: i64 = ((wrapping_add(h, k as u32) % (A2_PCM_N as u32)) as i64) * 4;
+    let _ = mmio_write_u32(A2D_PCM + so, buf_read_u32_le(pcm, off + k * 4));
+    k = k + 1;
+  }
+  let _ = a2_set(A2_PCM_HEAD, wrapping_add(h, n as u32));
+  return n;
 }
 
 // ---- persistence ------------------------------------------------------
@@ -771,6 +863,50 @@ fn a2dp_loop_test() -> i64 {
   let _ = uart_put_i64(pk);
   let _ = uart_puts("\n");
   let _ = a2l_check("decoded audio: 1000 Hz tone (+-1%), level 10000..14000", (fq >= 990) && (fq <= 1010) && (pk >= 10000) && (pk <= 14000));
+  // 2027-01-01: PCM mode (the audio endpoint layer's Bluetooth backend): a
+  // 500 Hz sine at 6000 written into the ring comes out of the sink; then,
+  // the ring empty while active, silence goes out and is counted.
+  let _ = a2_set(A2_PCM_HEAD, 0 as u32);
+  let _ = a2_set(A2_PCM_TAIL, 0 as u32);
+  let _ = a2_set(A2_PCM_UNDER, 0 as u32);
+  let pb: mut ref i64 = addr_ref(A2D_TX);
+  let wrote: i64 = 0;
+  let idx: i64 = 0;
+  while idx < 15360 {
+    let m: i64 = 0;
+    while m < 64 {
+      let ph2: i64 = (((idx + m) * 500) % 44100) * 65536 / 44100;
+      let v2: i64 = sbc_tri(ph2, 6000) & 65535;
+      let _ = buf_write_u32_le(pb, m * 4, (v2 as u32) | ((v2 as u32) << (16 as u32)));
+      m = m + 1;
+    }
+    wrote = wrote + a2dp_pcm_write(pb, 0, 64);
+    idx = idx + 64;
+  }
+  let _ = a2_set(A2_PCM_ACTIVE, 1 as u32);
+  let _ = a2_set(A2_PCM_MODE, 1 as u32);
+  let _ = a2dp_stats_reset();
+  let _ = a2dp_session(3, 0, 60, 1000);           // 60 packets x 2 frames x 128 samples = 15360
+  let fq2: i64 = a2dp_freq_est();
+  let pk2: i64 = a2_get(A2_PEAK) as i64;
+  let left: i64 = a2dp_pcm_buffered();
+  let _ = a2dp_stats_reset();
+  let _ = a2dp_session(3, 0, 4, 1000);            // the ring is empty now
+  let under: u32 = a2_get(A2_PCM_UNDER);
+  let pk3: i64 = a2_get(A2_PEAK) as i64;
+  let _ = a2_set(A2_PCM_MODE, 0 as u32);
+  let _ = a2_set(A2_PCM_ACTIVE, 0 as u32);
+  let _ = uart_puts("bt loop: PCM input ~");
+  let _ = uart_put_i64(fq2);
+  let _ = uart_puts(" Hz, peak ");
+  let _ = uart_put_i64(pk2);
+  let _ = uart_puts(", then empty: silence peak ");
+  let _ = uart_put_i64(pk3);
+  let _ = uart_puts(", underrun frames ");
+  let _ = uart_put_i64(under as i64);
+  let _ = uart_puts("\n");
+  let _ = a2l_check("PCM input (audio endpoint backend): the ring's 500 Hz at 6000 decoded, all of it sent", (wrote == 15360) && (left == 0) && (fq2 >= 490) && (fq2 <= 510) && (pk2 >= 5000) && (pk2 <= 7000));
+  let _ = a2l_check("PCM input: an empty ring while active sends silence, counted as underruns", (under == (4 * 2 * 128) as u32) && (pk3 < 300));
   let su: i64 = avdtp_source_signal(0x09 as u32);
   let _ = a2l_check("AVDTP SUSPEND", (su == 0) && (avdtp_state(0) == AV_OPEN) && (avdtp_state(1) == AV_OPEN));
   let cl: i64 = avdtp_source_signal(0x08 as u32);
