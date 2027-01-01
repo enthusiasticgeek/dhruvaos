@@ -104,6 +104,7 @@ TESTS = [
     ("qemu_mic_test", [], 1.5),            # 2026-12-31: microphone (audio_in_*): level meter, WAV recording, UDP stream v4/v6, CAP_MIC, DMA claims
     ("qemu_listen_test", [], 1.5),         # 2026-12-31: `audio listen`: a stream from the PC played on the jack; loss, reorder, v4/v6, `from`
     ("qemu_i2c_spi_test", [], 1.0),        # 2027-01-01: I2C (BSC1) + SPI0 controllers: EEPROM, RTC, SPI flash; pins held; CAP_GPIO; long lines refused
+    ("qemu_wgpq_test", [], 3.0),           # 2027-01-01: post-quantum WireGuard PSKs (`wg pq`, ML-KEM-768) vs test/wgpq_peer.py; scp key exchange, rotation, reboot, IPv6
     ("qemu_vad_test", [], 1.5),            # 2027-01-01: voice activity detection: `audio vad`, speech-only stream v4/v6 (pre-roll, start/end flags)
     ("qemu_voice_loop_test", [], 1.5),     # 2027-01-01: the assistant loop end to end: mic -> VAD -> PC (echo) -> `audio listen`, half duplex
     ("qemu_tcp_cc_test", [], 3.0),         # 2026-12-24: TCP congestion control (NewReno, RFC 6298 timer): selftest vectors, scp under tx/rx loss

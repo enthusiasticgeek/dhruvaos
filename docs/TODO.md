@@ -114,6 +114,35 @@ SD -> P5-5 (GPIO 30, PCM_DIN), L/R -> GND, VDD -> 3.3 V, GND -> GND
 - [ ] I2C/SPI on the real board: `i2c scan` (nothing attached: none, no
   timeouts), then SPI with a MOSI-MISO loopback jumper (needs the user),
   and the repeated START on a real device.
+- [x] Post-quantum WireGuard, `wg pq` (2027-01-01): a fresh PSK every 120 s
+  (30-3600) from an ML-KEM-768 exchange with Rosenpass's structure (static-
+  static + ephemeral KEMs, responder confirms first, 4 messages in 1200-byte
+  fragments), installed in the WireGuard peer, then a handshake with it; the
+  peer's WireGuard stays down until the first one (strict). Only public keys
+  cross, once, by scp over the already post-quantum SSH: a Wi-Fi-only board
+  is set up without the UART. Board seed encrypted in critconfig
+  ("wgpq_seed"), the peer key in /config/wgpq_peer.pub with its hash in
+  critconfig (a changed file is refused). PC side: test/wgpq_peer.py
+  (OpenSSL 3.5 ML-KEM via ctypes; `serve --wg-if`: `wg set` with the key
+  through a pipe). `wg pq selftest`: 9 known answers from the PC code.
+  qemu_wgpq_test 25 checks: wrong key refused + WireGuard held down,
+  exchange + handshake + ping, rotation, tampered file, reboot, IPv6.
+  ~0.23 s of ML-KEM per exchange in QEMU.
+  Found on the way: WireGuard with an [IPv6]:port endpoint never received a
+  response (net/core.vani returned the translated frame before the
+  WireGuard check) -- fixed; no test had covered WireGuard over IPv6.
+- [ ] `wg pq` on the real board: `wg pq selftest` (ML-KEM time on the Pi 1),
+  then against the .214 with Linux WireGuard (needs the user: sudo on the
+  .214, and never a new peer on this PC's wg0 without the user). Not
+  formally verified; not the Rosenpass wire format.
+- [ ] NEEDS THE USER (2027-01-01 ~11:39): the board's SD card stopped
+  answering (ACMD41 never ready, every read/write failed) on 321edc0; the
+  watchdog reset it 10 min later, but a Pi 1 cannot cut the card's power, a
+  hung card stays hung and the boot ROM cannot load anything: silent since
+  11:49. Power-cycle the board (reseat the card if it stays silent). Then
+  check the card (`sdcheck`), and whether this card is failing: earlier
+  read wedges in this UART log recovered by a controller reset; this time
+  the card itself stopped answering initialisation.
 - [ ] For the robot project balasakha (github.com/enthusiasticgeek/balasakha,
   2027-01-01), general features only, no robot code here:
   - Peripheral bridge: frame v1 (32 bytes, magic, seq, len, CRC-16/CCITT-
@@ -123,10 +152,8 @@ SD -> P5-5 (GPIO 30, PCM_DIN), L/R -> GND, VDD -> 3.3 V, GND -> GND
   - CoAP writes accepted only from a WireGuard peer (4.01 otherwise); the
     server stays read-only for everyone else.
   - Start `audio stream` / `audio listen` from saved settings at boot.
-  - Post-quantum WireGuard: rotate the PSK with an ML-KEM-768 exchange
-    (the kernel already has ML-KEM-768: crypto/glue.vani, used by SSH
-    mlkem768x25519-sha256 and TLS X25519MLKEM768), so a Wi-Fi-only board
-    needs no PSK over the UART.
+  - [x] Post-quantum WireGuard (2027-01-01): `wg pq` (net/wgpq.vani), PC
+    side test/wgpq_peer.py. See the entry below.
 - [ ] NEEDS THE USER: solder the P5 header and wire the mic, then a real
   recording check.
 - Camera (MIPI CSI-2, a still every few seconds): stays out of scope on

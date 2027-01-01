@@ -1,0 +1,772 @@
+// kernel/net/wgpq.vani -- post-quantum preshared keys for WireGuard
+// (2027-01-01; `wg pq`, tutorial intermediate/13_wireguard "Post-quantum").
+//
+// WireGuard's handshake is X25519; a quantum computer could break it and,
+// from a recording, every session. WireGuard mixes an optional preshared
+// key (PSK) into each session key. This module agrees a fresh 256-bit PSK
+// with the peer every `interval` seconds (120 by default) using ML-KEM-768
+// (FIPS 203, crypto/glue.vani -- the same code SSH's mlkem768x25519-sha256
+// and TLS's X25519MLKEM768 use), installs it, and starts a WireGuard
+// handshake with it: an attacker must break both X25519 and ML-KEM.
+// Nothing secret is typed or sent over the serial console: the board and
+// the PC exchange only their static ML-KEM public keys, once, over SSH
+// (itself post-quantum). A board reachable only over Wi-Fi can therefore
+// be set up completely.
+//
+// The protocol (the PC side, with the full description: test/wgpq_peer.py)
+// follows Rosenpass's structure -- static-static plus ephemeral KEMs, the
+// responder confirming first -- with ML-KEM-768 for all three
+// encapsulations and WireGuard's primitives for the rest (BLAKE2s HASH and
+// keyed MAC, HMAC-BLAKE2s KDF, ChaCha20-Poly1305 tags):
+//   ck0 = HASH(LABEL), h0 = HASH(ck0 || HASH(spk_i) || HASH(spk_r))
+//   1 I->R  epk, ct1 = Encaps(spk_r), mac   h1 = HASH(h0||sid||epk||ct1), ck1 = KDF1(ck0, ss1)
+//   2 R->I  ct2 = Encaps(epk), ct3 = Encaps(spk_i), tag2 = AEAD(k2, 0, "", h2)
+//           h2 = HASH(h1||ct2||ct3), ck3 = KDF1(KDF1(ck1, ss2), ss3), (k2, k3, psk) = KDF3(ck3, h2)
+//   3 I->R  tag3 = AEAD(k3, 0, "", h2)
+//   4 R->I  tag4 = AEAD(k3, 1, "", h2)      -> the board installs psk
+// Datagrams: type, fragment index, count, version 1, sid (LE), then up to
+// 1200 bytes (messages 1 and 2 are two fragments each). The board (the
+// initiator, as for WireGuard itself) repeats message 1 or 3 every second
+// until answered, at most 8 times.
+//
+// Strict: while `wg pq` is on for a peer, no WireGuard handshake with that
+// peer starts or is answered until the first PSK has been agreed -- a
+// tunnel is post-quantum from its first packet, or not up at all.
+//
+// Stored: "wgpq_seed" (64, ENCRYPTED: the board's static key pair is
+// derived from it, FIPS 203 KeyGen(d, z)), "wgpq_on", "wgpq_cfg" (slot,
+// port, interval), "wgpq_peerh" (HASH of the peer's public key); the peer's
+// public key itself (1184 bytes, more than a config entry holds) in
+// /config/wgpq_peer.pub, root-owned, refused if its hash does not match.
+// The board's own public key is written to /wgpq.pub for `scp`.
+
+const WQ_EK: i64 = 1184;
+const WQ_DK: i64 = 2400;
+const WQ_CT: i64 = 1088;
+const WQ_FRAG: i64 = 1200;
+const WQ_MSG1: i64 = 2288;            // epk + ct1 + mac
+const WQ_MSG2: i64 = 2192;            // ct2 + ct3 + tag2
+const WQ_TRIES: u32 = 8;
+
+// state words
+const WQ_ON: i64 = 0;                 // 1 = enabled (stored)
+const WQ_LOADED: i64 = 4;             // 1 = seed + peer key loaded (task_e), 2 = key pairs derived (task)
+const WQ_SLOT: i64 = 8;               // the WireGuard peer slot
+const WQ_PORT: i64 = 12;              // the peer's UDP port (ours is the same number)
+const WQ_IVAL: i64 = 16;              // seconds between exchanges
+const WQ_PHASE: i64 = 20;             // 0 idle, 1 waiting for message 2, 2 waiting for message 4
+const WQ_SID: i64 = 24;
+const WQ_TRY: i64 = 28;
+const WQ_SENT_MS: i64 = 32;
+const WQ_NEXT_S: i64 = 36;            // when the next exchange starts
+const WQ_OK: i64 = 40;                // exchanges completed
+const WQ_FAIL: i64 = 44;              // exchanges given up (no answer)
+const WQ_BAD: i64 = 48;               // datagrams refused (tag, size, sid)
+const WQ_LAST_S: i64 = 52;            // the last new PSK (s), 0 none
+const WQ_HAVE: i64 = 56;              // 1 = a post-quantum PSK is installed (the gate opens)
+const WQ_TASK: i64 = 60;              // task slot + 1
+const WQ_RXGOT: i64 = 64;             // fragments of message 2 received (bits)
+const WQ_INIT: i64 = 68;              // stored settings read
+const WQ_LASTERR: i64 = 72;           // 1 no answer, 2 message 2 refused, 3 message 4 refused, 4 no route/ARP
+const WQ_NKEYGEN_MS: i64 = 76;        // the last exchange's CPU time (ms) on our side
+const WQ_HOLD: i64 = 80;              // 1 = a command (key, peer, selftest) owns the buffers: no exchange starts
+const WQ_RETRY_S: i64 = 84;           // the next try at loading the keys (on, but not loaded yet)
+const WQ_NOTE: i64 = 88;              // 1 = "not ready" already said this boot
+static WQ_S: [u8; 96];
+
+static WQ_SEED: [u8; 64];             // secret
+static WQ_OEK: [u8; 1184];            // our static public key
+static WQ_ODK: [u8; 2400];            // our static private key (secret)
+static WQ_PEK: [u8; 1184];            // the peer's static public key
+static WQ_EEK: [u8; 1184];            // the ephemeral key pair
+static WQ_TEK: [u8; 1184];            // the self-test's responder key pair (static: the heap is never freed)
+static WQ_TDK: [u8; 2400];
+static WQ_EDK: [u8; 2400];
+static WQ_X: [u8; 640];               // small secrets and hashes, see the offsets
+const WQX_H0: i64 = 0;
+const WQX_H1: i64 = 32;
+const WQX_H2: i64 = 64;
+const WQX_CK: i64 = 96;
+const WQX_SS: i64 = 128;
+const WQX_K2: i64 = 160;
+const WQX_K3: i64 = 192;
+const WQX_PSK: i64 = 224;
+const WQX_T: i64 = 256;               // 32 scratch
+const WQX_M: i64 = 288;               // 32: an encapsulation's message
+const WQX_NONCE: i64 = 320;           // 12
+const WQX_TAG: i64 = 336;             // 16
+const WQX_HI: i64 = 352;              // HASH(spk_i)
+const WQX_HR: i64 = 384;              // HASH(spk_r)
+const WQX_BST: i64 = 416;             // 112: BLAKE2s state (416..528: after WQX_HR, 384..416)
+const WQX_MK: i64 = 528;              // 32: the MAC key (never in a slot holding a secret)
+const WQX_MC: i64 = 560;              // 16: a received MAC, kept while it is recomputed
+static WQ_M1: [u8; 2304];             // sid (4) + message 1 (2288): the MAC covers sid..ct1
+static WQ_M2: [u8; 2304];             // message 2 being reassembled / the self-test's
+static WQ_PKT: [u8; 1216];            // a datagram going out
+static WQ_F: [u8; 1520];              // a frame coming in
+static WQ_MACS: [u8; 16];             // our MAC, then the next hop's
+static WQ_LN: [u8; 208];              // command / config scratch
+
+fn wqg(o: i64) -> u32 { return mmio_read_u32(WQ_S + o); }
+fn wqs(o: i64, v: u32) -> i64 { return mmio_write_u32(WQ_S + o, v); }
+fn wqinc(o: i64) -> i64 { return wqs(o, wrapping_add(wqg(o), 1 as u32)); }
+fn wqx(o: i64) -> i64 { return ref_addr(addr_ref(WQ_X)) + o; }
+fn wqa(s: i64) -> i64 { return ref_addr(addr_ref(s)); }
+fn wqsl(a: i64, n: i64) -> mut ref [u8] { return addr_slice(a, n as u64); }
+fn wq_now_s() -> u32 { return (uptime_us64() / 1000000) as u32; }
+fn wq_now_ms() -> u32 { return (uptime_ms() & 0xFFFFFFFF) as u32; }
+fn wq_zero(a: i64, n: i64) -> i64 { let k: i64 = 0; while k < n { let _ = mmio_write_u8(a + k, 0 as u8); k = k + 1; } return 0; }
+fn wq_label(o: i64) -> i64 { return wg_str_to(o, "DhruvaOS WGPQ v1: ML-KEM-768, BLAKE2s, ChaCha20-Poly1305"); }
+
+// HASH over pieces: begin, add..., end(out)
+fn wq_hb() -> i64 { return blake2s_init(wqsl(wqx(WQX_BST), 112), 32, wqsl(wqx(WQX_T), 0)); }
+fn wq_ha(a: i64, n: i64) -> i64 { return blake2s_update(wqsl(wqx(WQX_BST), 112), wqsl(a, n)); }
+fn wq_he(out: i64) -> i64 { return blake2s_final(wqsl(wqx(WQX_BST), 112), wqsl(out, 32)); }
+// out = KDF1(key, in[0..n)); out may be key
+fn wq_kdf1(out: i64, key: i64, inp: i64, n: i64) -> i64 {
+  let _ = wg_kdf(1, wqsl(wqx(WQX_T), 32), wqsl(wqx(WQX_T), 32), wqsl(wqx(WQX_T), 32), wqsl(key, 32), wqsl(inp, n));
+  return wg_copy(out, wqx(WQX_T), 32);
+}
+// tag = AEAD(key, ctr, "", ad[0..32)) -> WQX_TAG
+fn wq_tag(key: i64, ctr: u32, ad: i64) -> i64 {
+  let n: i64 = wqx(WQX_NONCE);
+  let _ = wq_zero(n, 12);
+  let _ = mmio_write_u32(n + 4, ctr);
+  return chacha20_poly1305_encrypt_heap(addr_ref(key), addr_ref(n), addr_ref(ad), 32, addr_ref(wqx(WQX_T)), 0, addr_ref(wqx(WQX_T)), addr_ref(wqx(WQX_TAG)));
+}
+fn wq_rand(a: i64, n: i64) -> i64 { return csprng_generate_heap(csprng_state_ptr(), csprng_counter_ptr(), addr_ref(a), n); }
+fn wq_keygen(seed: i64, ek: i64, dk: i64) -> i64 { return mlkem768_keygen(addr_ref(seed), addr_ref(seed + 32), addr_ref(ek), addr_ref(dk)); }
+fn wq_encaps(ek: i64, m: i64, ss: i64, ct: i64) -> i64 { return mlkem768_encaps(addr_ref(ek), addr_ref(m), addr_ref(ss), addr_ref(ct)); }
+fn wq_decaps(dk: i64, ct: i64, ss: i64) -> i64 { return mlkem768_decaps(addr_ref(dk), addr_ref(ct), addr_ref(ss)); }
+
+// h0 from HASH(spk_i), HASH(spk_r) (WQX_HI/HR); also ck0 into WQX_CK
+fn wq_h0() -> i64 {
+  let a: i64 = wqx(WQX_T);
+  let ln: i64 = wq_label(wqa(WQ_LN));
+  let _ = wq_hb(); let _ = wq_ha(wqa(WQ_LN), ln); let _ = wq_he(wqx(WQX_CK));
+  let _ = wq_hb(); let _ = wq_ha(wqx(WQX_CK), 32); let _ = wq_ha(wqx(WQX_HI), 32); let _ = wq_ha(wqx(WQX_HR), 32);
+  return wq_he(wqx(WQX_H0));
+}
+// mac key = HASH("wgpq mac1" || spk_r) -> WQX_T; the MAC of m1[0..2276) -> m1 + 2276
+fn wq_mac1(spk_r: i64, m1: i64) -> i64 {
+  let ln: i64 = wg_str_to(wqa(WQ_LN), "wgpq mac1");
+  let _ = wq_hb(); let _ = wq_ha(wqa(WQ_LN), ln); let _ = wq_ha(spk_r, WQ_EK); let _ = wq_he(wqx(WQX_MK));
+  let _ = blake2s(wqsl(wqx(WQX_TAG), 16), wqsl(wqx(WQX_MK), 32), wqsl(m1, 4 + WQ_EK + WQ_CT));
+  return wg_copy(m1 + 4 + WQ_EK + WQ_CT, wqx(WQX_TAG), 16);
+}
+
+// ---- the initiator's steps (spk_i = ours, spk_r = the peer's) ------------------
+
+// message 1 into WQ_M1 (sid first), from an ephemeral seed (64 at eseed) and
+// the encapsulation message (32 at m); leaves h1, ck1
+fn wq_build_m1(sid: u32, eseed: i64, m: i64, spk_r: i64) -> i64 {
+  let m1: i64 = wqa(WQ_M1);
+  let _ = mmio_write_u32(m1, sid);
+  if wq_keygen(eseed, wqa(WQ_EEK), wqa(WQ_EDK)) != 0 { return 0 - 1; }
+  let _ = wg_copy(m1 + 4, wqa(WQ_EEK), WQ_EK);
+  if wq_encaps(spk_r, m, wqx(WQX_SS), m1 + 4 + WQ_EK) != 0 { return 0 - 1; }
+  let _ = wq_mac1(spk_r, m1);
+  let _ = wq_hb(); let _ = wq_ha(wqx(WQX_H0), 32); let _ = wq_ha(m1, 4 + WQ_EK + WQ_CT); let _ = wq_he(wqx(WQX_H1));
+  let _ = wq_kdf1(wqx(WQX_CK), wqx(WQX_CK), wqx(WQX_SS), 32);   // ck1 (WQX_CK held ck0)
+  return 0;
+}
+// from message 2 (m2: ct2, ct3, tag2) with our static dk: h2, k2, k3, psk;
+// 0 if tag2 is the responder's, -1 if not
+fn wq_eval_m2(m2: i64, odk: i64) -> i64 {
+  if wq_decaps(wqa(WQ_EDK), m2, wqx(WQX_SS)) != 0 { return 0 - 1; }
+  let _ = wq_kdf1(wqx(WQX_CK), wqx(WQX_CK), wqx(WQX_SS), 32);    // ck2
+  if wq_decaps(odk, m2 + WQ_CT, wqx(WQX_SS)) != 0 { return 0 - 1; }
+  let _ = wq_kdf1(wqx(WQX_CK), wqx(WQX_CK), wqx(WQX_SS), 32);    // ck3
+  let _ = wq_hb(); let _ = wq_ha(wqx(WQX_H1), 32); let _ = wq_ha(m2, 2 * WQ_CT); let _ = wq_he(wqx(WQX_H2));
+  let _ = wg_kdf(3, wqsl(wqx(WQX_K2), 32), wqsl(wqx(WQX_K3), 32), wqsl(wqx(WQX_PSK), 32), wqsl(wqx(WQX_CK), 32), wqsl(wqx(WQX_H2), 32));
+  let _ = wq_tag(wqx(WQX_K2), 0 as u32, wqx(WQX_H2));
+  return if wg_eq(wqx(WQX_TAG), m2 + 2 * WQ_CT, 16) { 0 } else { 0 - 1 };
+}
+
+// ---- the responder's computation (the self-test; a board answering a board
+// later): from message 1 in WQ_M1 (sid first), our dk/ek, the initiator's
+// spk_i and messages m2, m3: message 2 into out (h2, k3, psk left in WQ_X)
+fn wq_resp_m2(rdk: i64, rek: i64, spk_i: i64, m2m: i64, m3m: i64, out: i64) -> i64 {
+  let m1: i64 = wqa(WQ_M1);
+  let mac: i64 = wqx(WQX_MC);
+  let _ = wg_copy(mac, m1 + 4 + WQ_EK + WQ_CT, 16);
+  let _ = wq_mac1(rek, m1);                                       // recompute in place
+  if !wg_eq(mac, m1 + 4 + WQ_EK + WQ_CT, 16) { return 0 - 1; }
+  if wq_decaps(rdk, m1 + 4 + WQ_EK, wqx(WQX_SS)) != 0 { return 0 - 1; }
+  let _ = wq_hb(); let _ = wq_ha(wqx(WQX_H0), 32); let _ = wq_ha(m1, 4 + WQ_EK + WQ_CT); let _ = wq_he(wqx(WQX_H1));
+  let _ = wq_kdf1(wqx(WQX_CK), wqx(WQX_CK), wqx(WQX_SS), 32);    // ck1 (WQX_CK held ck0)
+  if wq_encaps(m1 + 4, m2m, wqx(WQX_SS), out) != 0 { return 0 - 1; }
+  let _ = wq_kdf1(wqx(WQX_CK), wqx(WQX_CK), wqx(WQX_SS), 32);    // ck2
+  if wq_encaps(spk_i, m3m, wqx(WQX_SS), out + WQ_CT) != 0 { return 0 - 1; }
+  let _ = wq_kdf1(wqx(WQX_CK), wqx(WQX_CK), wqx(WQX_SS), 32);    // ck3
+  let _ = wq_hb(); let _ = wq_ha(wqx(WQX_H1), 32); let _ = wq_ha(out, 2 * WQ_CT); let _ = wq_he(wqx(WQX_H2));
+  let _ = wg_kdf(3, wqsl(wqx(WQX_K2), 32), wqsl(wqx(WQX_K3), 32), wqsl(wqx(WQX_PSK), 32), wqsl(wqx(WQX_CK), 32), wqsl(wqx(WQX_H2), 32));
+  let _ = wq_tag(wqx(WQX_K2), 0 as u32, wqx(WQX_H2));
+  return wg_copy(out + 2 * WQ_CT, wqx(WQX_TAG), 16);
+}
+
+fn wq_forget() -> i64 {
+  let _ = wq_zero(wqa(WQ_EDK), WQ_DK);
+  let _ = wq_zero(wqx(0), 336);                                   // hashes, ck, ss, k2, k3, psk, m
+  return wqs(WQ_PHASE, 0 as u32);
+}
+
+// ---- self-test: the PC side's known answers (python3 test/wgpq_peer.py --vectors)
+
+fn wq_fill(a: i64, n: i64, start: u32) -> i64 { let k: i64 = 0; while k < n { let _ = mmio_write_u8(a + k, ((start + (k as u32)) & (255 as u32)) as u8); k = k + 1; } return 0; }
+fn wq_hash_hex_is(a: i64, n: i64, hx: Str) -> bool {
+  let _ = wq_hb(); let _ = wq_ha(a, n); let _ = wq_he(wqx(WQX_T) + 0);
+  let _ = wg_copy(wqa(WQ_LN), wqx(WQX_T), 32);
+  return wg_hex_eq(wqa(WQ_LN), hx);
+}
+fn wq_t(ok: bool, what: Str) -> i64 {
+  let _ = uart_puts(if ok { "  ok    " } else { "  FAIL  " });
+  let _ = uart_puts(what);
+  let _ = uart_puts("\n");
+  return if ok { 0 } else { 1 };
+}
+// uses our key buffers, WQ_EEK/EDK, WQ_M1/M2, WQ_PKT and WQ_F: the caller holds them (wq_claim_cmd)
+fn wgpq_selftest() -> i64 {
+  if !wq_claim_cmd() { return uart_puts("wg pq selftest: an exchange is running, try again\n"); }
+  let r: i64 = wgpq_selftest_body();
+  return wq_release_cmd() + r;
+}
+fn wgpq_selftest_body() -> i64 {
+  let _ = uart_puts("wg pq selftest (known answers from test/wgpq_peer.py, OpenSSL 3.5 ML-KEM):\n");
+  let bad: i64 = 0;
+  // initiator I = seed 0..63, responder R = seed 64..127 (their dk in WQ_F / WQ_M2 space would not fit: use heap)
+  // the initiator in our own key buffers (re-derived from the seed afterwards),
+  // the responder in the self-test's
+  let idk: mut ref i64 = addr_ref(WQ_ODK);
+  let rdk: mut ref i64 = addr_ref(WQ_TDK);
+  let iek: mut ref i64 = addr_ref(WQ_OEK);
+  let rek: mut ref i64 = addr_ref(WQ_TEK);
+  let sd: i64 = wqa(WQ_PKT);
+  let _ = wq_fill(sd, 64, 0 as u32);
+  let _ = wq_keygen(sd, ref_addr(iek), ref_addr(idk));
+  let _ = wq_fill(sd, 64, 64 as u32);
+  let _ = wq_keygen(sd, ref_addr(rek), ref_addr(rdk));
+  bad = bad + wq_t(wq_hash_hex_is(ref_addr(iek), WQ_EK, "d17574d4976b05ccfd85cfbeb1c2071fd3bebeddd32c83432fc29256ebfc3530"), "static key pair from a seed (FIPS 203 KeyGen(d, z) = OpenSSL's)");
+  bad = bad + wq_t(wq_hash_hex_is(ref_addr(rek), WQ_EK, "2c218ca0304d0b1937744f421c6d7ebcef7ccc91fd73b8ec5d74151089ffa57f"), "the responder's static key pair");
+  let _ = wq_hb(); let _ = wq_ha(ref_addr(iek), WQ_EK); let _ = wq_he(wqx(WQX_HI));
+  let _ = wq_hb(); let _ = wq_ha(ref_addr(rek), WQ_EK); let _ = wq_he(wqx(WQX_HR));
+  // message 1
+  let _ = wq_h0();
+  let _ = wq_fill(sd, 64, 128 as u32);
+  let m: i64 = wqa(WQ_PKT) + 64;
+  let k: i64 = 0;
+  while k < 32 { let _ = mmio_write_u8(m + k, 1 as u8); let _ = mmio_write_u8(m + 32 + k, 2 as u8); let _ = mmio_write_u8(m + 64 + k, 3 as u8); k = k + 1; }
+  let r1: i64 = wq_build_m1(0x11223344 as u32, sd, m, ref_addr(rek));
+  bad = bad + wq_t((r1 == 0) && wq_hash_hex_is(wqa(WQ_M1) + 4, WQ_MSG1, "edc68be2037258777508b91b3426d81c6d60e5e0bcc7443a1dbf2d3473c17298"), "message 1 (ephemeral key, encapsulation to the responder, MAC)");
+  // the responder's message 2, computed here from a fresh h0/ck0
+  let _ = wg_copy(wqa(WQ_F), wqx(WQX_H1), 32);                   // keep the initiator's h1, ck1
+  let _ = wg_copy(wqa(WQ_F) + 32, wqx(WQX_CK), 32);
+  let _ = wq_h0();
+  let r2: i64 = wq_resp_m2(ref_addr(rdk), ref_addr(rek), ref_addr(iek), m + 32, m + 64, wqa(WQ_M2));
+  bad = bad + wq_t((r2 >= 0) && wq_hash_hex_is(wqa(WQ_M2), WQ_MSG2, "58af9c24ce265009b365b9479cc65f029beb7ce27b5611a429df6478b5faca6d"), "message 2 (two encapsulations, the responder's tag)");
+  let _ = wg_copy(wqa(WQ_F) + 64, wqx(WQX_PSK), 32);              // the responder's psk
+  // the initiator's view of message 2
+  let _ = wg_copy(wqx(WQX_H1), wqa(WQ_F), 32);
+  let _ = wg_copy(wqx(WQX_CK), wqa(WQ_F) + 32, 32);
+  let r3: i64 = wq_eval_m2(wqa(WQ_M2), ref_addr(idk));
+  bad = bad + wq_t(r3 == 0, "message 2 accepted: the responder held its private key");
+  let _ = wq_tag(wqx(WQX_K3), 0 as u32, wqx(WQX_H2));
+  bad = bad + wq_t(wg_hex_eq(wqx(WQX_TAG), "7227b81b23be96e00da4b0e85dc6b20f"), "message 3 (the initiator's tag)");
+  let _ = wq_tag(wqx(WQX_K3), 1 as u32, wqx(WQX_H2));
+  bad = bad + wq_t(wg_hex_eq(wqx(WQX_TAG), "b2ec898e136f55e1d9bca924c401918e"), "message 4 (the acknowledgement)");
+  bad = bad + wq_t(wg_hex_eq(wqx(WQX_PSK), "c7f34aea4dd42694f1d6be14dab365c1833f0dc77396a38f75135d5cd501e805") && wg_eq(wqx(WQX_PSK), wqa(WQ_F) + 64, 32), "both sides derive the same preshared key");
+  // a changed byte of message 2 is refused
+  let _ = wg_copy(wqx(WQX_H1), wqa(WQ_F), 32);
+  let _ = wg_copy(wqx(WQX_CK), wqa(WQ_F) + 32, 32);
+  let _ = mmio_write_u8(wqa(WQ_M2) + 100, mmio_read_u8(wqa(WQ_M2) + 100) ^ (1 as u8));
+  bad = bad + wq_t(wq_eval_m2(wqa(WQ_M2), ref_addr(idk)) != 0, "message 2 with one bit changed is refused");
+  let _ = wq_zero(ref_addr(idk), WQ_DK);
+  let _ = wq_zero(ref_addr(rdk), WQ_DK);
+  let _ = wq_zero(wqa(WQ_F), 96);
+  let _ = wq_forget();
+  // the real keys' hashes back (the self-test overwrote them)
+  let _ = wqs(WQ_LOADED, if wqg(WQ_LOADED) == (2 as u32) { 1 as u32 } else { wqg(WQ_LOADED) });
+  let _ = uart_puts(if bad == 0 { "wg pq selftest: PASS\n" } else { "wg pq selftest: FAIL\n" });
+  return 0;
+}
+
+// ---- the gate WireGuard asks (net/wg.vani) -----------------------------------
+// true = no handshake with peer `slot` may start or be answered yet
+fn wgpq_blocks(slot: i64) -> bool {
+  return (wqg(WQ_ON) == (1 as u32)) && ((wqg(WQ_SLOT) as i64) == slot) && (wqg(WQ_HAVE) != (1 as u32));
+}
+
+// the new PSK into the WireGuard peer, then a handshake that uses it
+fn wq_install() -> i64 {
+  let tk: bool = usb_hc_hold();
+  let keep: i64 = wg_cur();
+  let _ = wg_sel(wqg(WQ_SLOT) as i64);
+  if wg_used(wqg(WQ_SLOT) as i64) {
+    let _ = wg_copy(wg_pk(WGK_PSK), wqx(WQX_PSK), 32);
+    let _ = wqs(WQ_HAVE, 1 as u32);
+    if wg_up() && (wgc(WGC_EIP) != (0 as u32)) { let _ = wg_send_initiation(); }
+  }
+  let _ = wg_sel(keep);
+  let _ = usb_hc_release(tk);
+  return 0;
+}
+
+// ---- datagrams -----------------------------------------------------------------
+
+// the peer's address: its WireGuard endpoint
+fn wq_peer_ip() -> u32 {
+  let tk: bool = usb_hc_hold();
+  let keep: i64 = wg_cur();
+  let _ = wg_sel(wqg(WQ_SLOT) as i64);
+  let ip: u32 = if wg_used(wqg(WQ_SLOT) as i64) { wgc(WGC_EIP) } else { 0 as u32 };
+  let _ = wg_sel(keep);
+  let _ = usb_hc_release(tk);
+  return ip;
+}
+// one datagram: header + body[0..n); -1 no address / ARP pending
+fn wq_send(typ: u32, idx: u32, cnt: u32, body: i64, n: i64) -> i64 {
+  let ip: u32 = wq_peer_ip();
+  let my_ip: u32 = dhcp_state_get_leased_ip();
+  if (ip == (0 as u32)) || (my_ip == (0 as u32)) { let _ = wqs(WQ_LASTERR, 4 as u32); return 0 - 1; }
+  let mm: mut ref i64 = addr_ref(WQ_MACS);
+  let _ = netif_get_mac(mm);
+  let dm: mut ref i64 = addr_ref(WQ_MACS + 8);
+  let hop: u32 = net_next_hop(ip);
+  if (arp_cache_lookup(ip, dm) != 1) && (arp_cache_lookup(hop, dm) != 1) {
+    let tk: bool = usb_hc_hold();
+    let _ = arp_resolve_start(mm, my_ip, hop);
+    let _ = usb_hc_release(tk);
+    let _ = wqs(WQ_LASTERR, 4 as u32);
+    return 0 - 1;
+  }
+  let p: i64 = wqa(WQ_PKT);
+  let _ = mmio_write_u8(p, typ as u8);
+  let _ = mmio_write_u8(p + 1, idx as u8);
+  let _ = mmio_write_u8(p + 2, cnt as u8);
+  let _ = mmio_write_u8(p + 3, 1 as u8);
+  let _ = mmio_write_u32(p + 4, wqg(WQ_SID));
+  let _ = wg_copy(p + 8, body, n);
+  let tk2: bool = usb_hc_hold();
+  let r: i64 = udp_send(mm, dm, my_ip, ip, wqg(WQ_PORT), wqg(WQ_PORT), addr_ref(p), 8 + n);
+  let _ = usb_hc_release(tk2);
+  return r;
+}
+fn wq_send_m1() -> i64 {
+  let b: i64 = wqa(WQ_M1) + 4;
+  let _ = wq_send(1 as u32, 0 as u32, 2 as u32, b, WQ_FRAG);
+  let _ = wqs(WQ_SENT_MS, wq_now_ms());
+  return wq_send(1 as u32, 1 as u32, 2 as u32, b + WQ_FRAG, WQ_MSG1 - WQ_FRAG);
+}
+fn wq_send_m3() -> i64 {
+  let _ = wq_tag(wqx(WQX_K3), 0 as u32, wqx(WQX_H2));
+  let _ = wqs(WQ_SENT_MS, wq_now_ms());
+  return wq_send(3 as u32, 0 as u32, 1 as u32, wqx(WQX_TAG), 16);
+}
+
+fn wq_start() -> i64 {
+  let t0: u32 = wq_now_ms();
+  let _ = wq_rand(wqx(WQX_M), 4);
+  let s: u32 = mmio_read_u32(wqx(WQX_M)) | (1 as u32);
+  let _ = wqs(WQ_SID, s);
+  let _ = wq_h0();
+  let es: i64 = wqa(WQ_F);                                        // 64 random (the frame buffer: idle now)
+  let _ = wq_rand(es, 64);
+  let _ = wq_rand(wqx(WQX_M), 32);
+  let r: i64 = wq_build_m1(s, es, wqx(WQX_M), wqa(WQ_PEK));
+  let _ = wq_zero(es, 64);
+  if r != 0 { let _ = wq_forget(); return 0 - 1; }
+  let _ = wqs(WQ_RXGOT, 0 as u32);
+  let _ = wqs(WQ_TRY, 1 as u32);
+  let _ = wqs(WQ_PHASE, 1 as u32);
+  let _ = wqs(WQ_NKEYGEN_MS, wrapping_sub(wq_now_ms(), t0));
+  return wq_send_m1();
+}
+
+// the buffers belong to one user at a time: an exchange (the task) or a
+// command. Test-and-set with interrupts off, so neither slips in between.
+fn wq_claim_task() -> bool {
+  let t: u32 = dhruva_crit_enter();
+  let ok: bool = (wqg(WQ_HOLD) == (0 as u32)) && (wqg(WQ_PHASE) == (0 as u32));
+  if ok { let _ = wqs(WQ_PHASE, 3 as u32); }                    // starting
+  let _ = dhruva_crit_exit(t);
+  return ok;
+}
+fn wq_claim_cmd() -> bool {
+  let t: u32 = dhruva_crit_enter();
+  let ok: bool = (wqg(WQ_HOLD) == (0 as u32)) && (wqg(WQ_PHASE) == (0 as u32));
+  if ok { let _ = wqs(WQ_HOLD, 1 as u32); }
+  let _ = dhruva_crit_exit(t);
+  return ok;
+}
+fn wq_release_cmd() -> i64 { return wqs(WQ_HOLD, 0 as u32); }
+
+fn wq_give_up(why: u32) -> i64 {
+  let _ = wqinc(WQ_FAIL);
+  let _ = wqs(WQ_LASTERR, why);
+  let _ = wq_forget();
+  return wqs(WQ_NEXT_S, wrapping_add(wq_now_s(), 10 as u32));     // try again soon
+}
+
+// one datagram for our port (Ethernet frame f[0..n))
+fn wq_input(f: mut ref i64, n: i64) -> i64 {
+  if (n < 42) || (buf_read_u16_be(f, 12) != (0x0800 as u32)) || (buf_read_byte(f, 23 as u32) != (17 as u32)) { return 0; }
+  let ihl: i64 = ((buf_read_byte(f, 14 as u32) & (15 as u32)) as i64) * 4;
+  let u: i64 = 14 + ihl;
+  let ulen: i64 = (buf_read_u16_be(f, u + 4) as i64) - 8;
+  if (ulen < 8) || ((u + 8 + ulen) > n) { let _ = wqinc(WQ_BAD); return 0; }
+  let d: i64 = ref_addr(f) + u + 8;
+  let typ: u32 = mmio_read_u8(d) as u32;
+  let idx: u32 = mmio_read_u8(d + 1) as u32;
+  let cnt: u32 = mmio_read_u8(d + 2) as u32;
+  if ((mmio_read_u8(d + 3) as u32) != (1 as u32)) || (mmio_read_u32(d + 4) != wqg(WQ_SID)) || (buf_read_u32_be(f, 26) != wq_peer_ip()) { let _ = wqinc(WQ_BAD); return 0; }
+  let body: i64 = d + 8;
+  let bl: i64 = ulen - 8;
+  if (typ == (2 as u32)) && (wqg(WQ_PHASE) == (1 as u32)) && (cnt == (2 as u32)) && (idx < (2 as u32)) {
+    let want: i64 = if idx == (0 as u32) { WQ_FRAG } else { WQ_MSG2 - WQ_FRAG };
+    if bl != want { let _ = wqinc(WQ_BAD); return 0; }
+    let _ = wg_copy(wqa(WQ_M2) + (idx as i64) * WQ_FRAG, body, bl);
+    let _ = wqs(WQ_RXGOT, wqg(WQ_RXGOT) | ((1 as u32) << idx));
+    if wqg(WQ_RXGOT) != (3 as u32) { return 0; }
+    let t0: u32 = wq_now_ms();
+    if wq_eval_m2(wqa(WQ_M2), wqa(WQ_ODK)) != 0 { let _ = wqinc(WQ_BAD); return wq_give_up(2 as u32); }
+    let _ = wq_zero(wqa(WQ_EDK), WQ_DK);                          // the ephemeral is done
+    let _ = wqs(WQ_NKEYGEN_MS, wqg(WQ_NKEYGEN_MS) + wrapping_sub(wq_now_ms(), t0));
+    let _ = wqs(WQ_PHASE, 2 as u32);
+    let _ = wqs(WQ_TRY, 1 as u32);
+    return wq_send_m3();
+  }
+  if (typ == (4 as u32)) && (wqg(WQ_PHASE) == (2 as u32)) && (cnt == (1 as u32)) && (bl == 16) {
+    let _ = wq_tag(wqx(WQX_K3), 1 as u32, wqx(WQX_H2));
+    if !wg_eq(wqx(WQX_TAG), body, 16) { let _ = wqinc(WQ_BAD); return 0; }
+    let _ = wq_install();
+    let _ = wqinc(WQ_OK);
+    let _ = wqs(WQ_LAST_S, wrapping_add(wq_now_s(), 1 as u32));
+    let _ = wqs(WQ_LASTERR, 0 as u32);
+    let _ = wq_forget();
+    return wqs(WQ_NEXT_S, wrapping_add(wq_now_s(), wqg(WQ_IVAL)));
+  }
+  let _ = wqinc(WQ_BAD);
+  return 0;
+}
+
+fn task_wgpq() -> i64 {
+  let _ = netep_bind(NETEP_PROTO_UDP, wqg(WQ_PORT));
+  let me: u32 = current_task_get();
+  let f: mut ref i64 = addr_ref(WQ_F);
+  while true {
+    let on: bool = wqg(WQ_ON) == (1 as u32);
+    if on && (wqg(WQ_LOADED) == (1 as u32)) && (wqg(WQ_HOLD) == (0 as u32)) && (wqg(WQ_PHASE) == (0 as u32)) {
+      // the static key pair from the seed (tens of ms on a Pi 1: here, not in task_e)
+      let _ = wq_keygen(wqa(WQ_SEED), wqa(WQ_OEK), wqa(WQ_ODK));
+      let _ = wq_hb(); let _ = wq_ha(wqa(WQ_OEK), WQ_EK); let _ = wq_he(wqx(WQX_HI));
+      let _ = wq_hb(); let _ = wq_ha(wqa(WQ_PEK), WQ_EK); let _ = wq_he(wqx(WQX_HR));
+      let _ = wqs(WQ_LOADED, 2 as u32);
+    }
+    let now_s: u32 = wq_now_s();
+    let ph: u32 = wqg(WQ_PHASE);
+    if on && (wqg(WQ_LOADED) == (2 as u32)) && (ph == (0 as u32)) && wg_up() && (dhcp_state_get_leased_ip() != (0 as u32)) && (wrapping_sub(now_s, wqg(WQ_NEXT_S)) < (0x80000000 as u32)) {
+      if wq_claim_task() { let _ = wq_start(); }
+    }
+    let n: i64 = netep_pop_mine(me, f, 1514);
+    if n > 0 { if on { let _ = wq_input(f, n); } }
+    else {
+      // repeat an unanswered message every second, at most WQ_TRIES times
+      let ph2: u32 = wqg(WQ_PHASE);
+      if ((ph2 == (1 as u32)) || (ph2 == (2 as u32))) && (wrapping_sub(wq_now_ms(), wqg(WQ_SENT_MS)) >= (1000 as u32)) {
+        if wqg(WQ_TRY) >= WQ_TRIES { let _ = wq_give_up(1 as u32); }
+        else {
+          let _ = wqinc(WQ_TRY);
+          if ph2 == (1 as u32) { let _ = wq_send_m1(); } else { let _ = wq_send_m3(); }
+        }
+      }
+      let _ = netep_wait_ms(200);
+    }
+  }
+  return 0;
+}
+
+fn wgpq_start() -> i64 {
+  let _ = fw_udp_open(wqg(WQ_PORT));
+  if wqg(WQ_TASK) != (0 as u32) { return 0; }
+  let t: u32 = task_spawn_usr(task_wgpq, 16384 as u32, 16384 as u32, 3 as u32);
+  if t != (0xFFFFFFFF as u32) { let _ = wqs(WQ_TASK, wrapping_add(t, 1 as u32)); }
+  return 0;
+}
+
+// ---- configuration (task_e's DharaFS section, and the `wg pq` command) ------------
+
+// a file the user put on the board: an ordinary file, or a stream (what
+// scp makes of an upload). At most cap bytes into out; the size, or < 0.
+// The stream first: a stream's path holds its small manifest, which an
+// ordinary read would return instead of the data.
+fn wq_read_any(pb: mut ref i64, pl: i64, out: mut ref i64, cap: i64) -> i64 {
+  let h: i64 = dstream_open_read(pb, pl);
+  if h < 0 { return dharafs_read_raw_checked_cap(pb, pl, out, cap, dharafs_user_get_uid(), dharafs_user_get_gid()); }
+  let sz: i64 = dstream_size(h);
+  let got: i64 = 0;
+  if (sz > 0) && (sz <= cap) {
+    let more: bool = true;
+    while more {
+      let r: i64 = dstream_read(h, out, got, cap - got);
+      if r <= 0 { more = false; } else { got = got + r; }
+    }
+  }
+  let _ = dstream_close_read(h);
+  return if (sz > 0) && (got == sz) { got } else { 0 - 1 };
+}
+
+// the peer's key from /config/wgpq_peer.pub, checked against "wgpq_peerh";
+// 0 ok, -1 missing, -2 not root-owned / writable by others, -3 wrong size,
+// -4 hash mismatch
+fn wq_load_peer() -> i64 {
+  let meta: mut ref i64 = addr_ref(WQ_LN);
+  if !cred_policy_file_trusted("/config/wgpq_peer.pub", meta) { return if dharafs_stat("/config/wgpq_peer.pub", meta) == 0 { 0 - 2 } else { 0 - 1 }; }
+  let pb: mut ref i64 = addr_ref(WQ_LN);
+  let pl: i64 = wg_str_to(ref_addr(pb), "/config/wgpq_peer.pub");
+  let n: i64 = dharafs_read_raw_checked_cap(pb, pl, addr_ref(WQ_M2), 2304, 0 as u32, 0 as u32);
+  if n != WQ_EK { return 0 - 3; }
+  if critical_config_read("wgpq_peerh", addr_ref(WQ_LN)) != 32 { return 0 - 4; }
+  let _ = wq_hb(); let _ = wq_ha(wqa(WQ_M2), WQ_EK); let _ = wq_he(wqx(WQX_T) + 0);
+  if !wg_eq(wqx(WQX_T), wqa(WQ_LN), 32) { return 0 - 4; }
+  let _ = wg_copy(wqa(WQ_PEK), wqa(WQ_M2), WQ_EK);
+  return 0;
+}
+fn wq_load_cfg() -> i64 {
+  let b: mut ref i64 = addr_ref(WQ_LN);
+  let _ = wqs(WQ_SLOT, 0 as u32);
+  let _ = wqs(WQ_PORT, 51821 as u32);
+  let _ = wqs(WQ_IVAL, 120 as u32);
+  if critical_config_read("wgpq_cfg", b) == 5 {
+    let _ = wqs(WQ_SLOT, buf_read_byte(b, 0 as u32) & (3 as u32));
+    let p: u32 = (buf_read_byte(b, 1 as u32) << (8 as u32)) | buf_read_byte(b, 2 as u32);
+    let iv: u32 = (buf_read_byte(b, 3 as u32) << (8 as u32)) | buf_read_byte(b, 4 as u32);
+    if p != (0 as u32) { let _ = wqs(WQ_PORT, p); }
+    if (iv >= (30 as u32)) && (iv <= (3600 as u32)) { let _ = wqs(WQ_IVAL, iv); }
+  }
+  return 0;
+}
+fn wq_save_cfg() -> i64 {
+  let b: mut ref i64 = addr_ref(WQ_LN);
+  let _ = buf_write_byte(b, 0 as u32, wqg(WQ_SLOT));
+  let _ = buf_write_byte(b, 1 as u32, (wqg(WQ_PORT) >> (8 as u32)) & (255 as u32));
+  let _ = buf_write_byte(b, 2 as u32, wqg(WQ_PORT) & (255 as u32));
+  let _ = buf_write_byte(b, 3 as u32, (wqg(WQ_IVAL) >> (8 as u32)) & (255 as u32));
+  let _ = buf_write_byte(b, 4 as u32, wqg(WQ_IVAL) & (255 as u32));
+  return critical_config_write("wgpq_cfg", b, 5, 0 as u32);
+}
+// seed + peer key into RAM; the task derives the key pairs
+fn wq_load_all() -> i64 {
+  if critical_config_read("wgpq_seed", addr_ref(WQ_LN)) != 64 { return 0 - 5; }
+  let _ = wg_copy(wqa(WQ_SEED), wqa(WQ_LN), 64);
+  let _ = wq_zero(wqa(WQ_LN), 64);
+  let r: i64 = wq_load_peer();
+  if r != 0 { return r; }
+  return wqs(WQ_LOADED, 1 as u32);
+}
+
+// task_e's DharaFS section (DharaFS mutex held): the stored settings once;
+// while on but not loaded (the device key not readable yet, a peer key
+// missing), the keys again every 10 s -- as WireGuard retries its own
+fn wgpq_maintain() -> i64 {
+  if dharafs_recovery_active_get() != (0 as u32) { return 0; }
+  if wqg(WQ_INIT) == (0 as u32) {
+    let _ = wqs(WQ_INIT, 1 as u32);
+    let _ = wq_load_cfg();
+    let b: mut ref i64 = addr_ref(WQ_LN);
+    if (critical_config_read("wgpq_on", b) == 1) && (buf_read_byte(b, 0 as u32) == (1 as u32)) { let _ = wqs(WQ_ON, 1 as u32); }
+  }
+  if wqg(WQ_ON) != (1 as u32) { return 0; }
+  if sched_started() && (wqg(WQ_TASK) == (0 as u32)) { let _ = wgpq_start(); }
+  if (wqg(WQ_LOADED) != (0 as u32)) || (wqg(WQ_HOLD) != (0 as u32)) { return 0; }
+  let now: u32 = wq_now_s();
+  if wrapping_sub(now, wqg(WQ_RETRY_S)) >= (0x80000000 as u32) { return 0; }   // not yet
+  let _ = wqs(WQ_RETRY_S, wrapping_add(now, 10 as u32));
+  let r: i64 = wq_load_all();
+  if (r != 0) && (wqg(WQ_NOTE) == (0 as u32)) {
+    let _ = wqs(WQ_NOTE, 1 as u32);
+    let _ = uart_puts("wg pq: on, but not ready (`wg pq` says why; retrying): WireGuard with this peer stays down\n");
+  }
+  return 0;
+}
+
+fn wq_fp(ek: i64) -> i64 {
+  let _ = wq_hb(); let _ = wq_ha(ek, WQ_EK); let _ = wq_he(wqx(WQX_T) + 0);
+  let _ = wg_copy(wqa(WQ_LN) + 100, wqx(WQX_T), 16);
+  let k: i64 = 0;
+  while k < 16 {
+    if (k > 0) && ((k & 1) == 0) { let _ = uart_puts(" "); }
+    let _ = uart_put_hex_byte(mmio_read_u8(wqa(WQ_LN) + 100 + k) as u32);
+    k = k + 1;
+  }
+  return 0;
+}
+fn wq_why(r: i64) -> Str {
+  if r == (0 - 1) { return "no peer key (/config/wgpq_peer.pub: `wg pq peer`)"; }
+  if r == (0 - 2) { return "/config/wgpq_peer.pub is not root-owned or is writable by others: refused"; }
+  if r == (0 - 3) { return "/config/wgpq_peer.pub is not an ML-KEM-768 public key (1184 bytes)"; }
+  if r == (0 - 4) { return "/config/wgpq_peer.pub changed since `wg pq peer` (its hash does not match): refused"; }
+  if r == (0 - 5) { return "no key of our own (`wg pq key`)"; }
+  return "error";
+}
+
+fn wgpq_status() -> i64 {
+  let _ = uart_puts("wg pq: ");
+  let _ = uart_puts(if wqg(WQ_ON) == (1 as u32) { "on" } else { "off" });
+  let _ = uart_puts(", peer slot ");
+  let _ = uart_put_i64(wqg(WQ_SLOT) as i64);
+  let _ = uart_puts(", UDP ");
+  let _ = uart_put_i64(wqg(WQ_PORT) as i64);
+  let _ = uart_puts(", every ");
+  let _ = uart_put_i64(wqg(WQ_IVAL) as i64);
+  let _ = uart_puts(" s\n");
+  if wqg(WQ_LOADED) == (2 as u32) {
+    let _ = uart_puts("  this board "); let _ = wq_fp(wqa(WQ_OEK));
+    let _ = uart_puts("\n  peer       "); let _ = wq_fp(wqa(WQ_PEK)); let _ = uart_puts("\n");
+  } else {
+    if wqg(WQ_LOADED) == (0 as u32) { let _ = uart_puts("  keys not loaded (`wg pq key`, `wg pq peer`, then `wg pq on`)\n"); }
+  }
+  let _ = uart_puts("  exchanges ");
+  let _ = uart_put_i64(wqg(WQ_OK) as i64);
+  let _ = uart_puts(", given up ");
+  let _ = uart_put_i64(wqg(WQ_FAIL) as i64);
+  let _ = uart_puts(", refused datagrams ");
+  let _ = uart_put_i64(wqg(WQ_BAD) as i64);
+  if wqg(WQ_LAST_S) != (0 as u32) {
+    let _ = uart_puts(", last new key ");
+    let _ = uart_put_i64(wrapping_sub(wq_now_s(), wqg(WQ_LAST_S) - (1 as u32)) as i64);
+    let _ = uart_puts(" s ago (");
+    let _ = uart_put_i64(wqg(WQ_NKEYGEN_MS) as i64);
+    let _ = uart_puts(" ms of ML-KEM here)");
+  }
+  let _ = uart_puts("\n  WireGuard with this peer: ");
+  if wqg(WQ_ON) != (1 as u32) { return uart_puts("not gated (post-quantum off)\n"); }
+  if wqg(WQ_HAVE) == (1 as u32) { let _ = uart_puts("post-quantum preshared key installed"); }
+  else { let _ = uart_puts("held down until the first exchange completes"); }
+  let le: u32 = wqg(WQ_LASTERR);
+  if le != (0 as u32) {
+    let _ = uart_puts(" (last problem: ");
+    let _ = uart_puts(if le == (1 as u32) { "no answer from the peer" } else { if le == (2 as u32) { "message 2 refused" } else { if le == (3 as u32) { "message 4 refused" } else { "no route / ARP to the peer" } } });
+    let _ = uart_puts(")");
+  }
+  return uart_puts("\n");
+}
+
+// `wg pq [on | off | now | key | peer <slot> <file> [port] | interval <s> | selftest]`
+// (the caller holds the USB host mutex: wg_cmd; the DharaFS mutex: the shell)
+fn wgpq_cmd(line_buf: mut ref i64, s: i64, line_len: i64) -> i64 {
+  if s >= line_len { return wgpq_status(); }
+  let e: i64 = shell_find_space(line_buf, s, line_len);
+  let b: mut ref i64 = addr_ref(WQ_LN);
+  if wqg(WQ_INIT) == (0 as u32) { let _ = wqs(WQ_INIT, 1 as u32); let _ = wq_load_cfg(); }
+  if shell_word_matches(line_buf, s, e, "selftest") == 1 { return wgpq_selftest(); }
+  if (shell_word_matches(line_buf, s, e, "key") == 1) || (shell_word_matches(line_buf, s, e, "peer") == 1) || (shell_word_matches(line_buf, s, e, "on") == 1) {
+    if !wq_claim_cmd() { return uart_puts("wg pq: an exchange is running, try again in a few seconds\n"); }
+    let r: i64 = wgpq_cmd_keys(line_buf, s, e, line_len);
+    let _ = wq_release_cmd();
+    return r;
+  }
+  return wgpq_cmd_rest(line_buf, s, e, line_len);
+}
+// key / peer / on: the caller holds the buffers (wq_claim_cmd)
+fn wgpq_cmd_keys(line_buf: mut ref i64, s: i64, e: i64, line_len: i64) -> i64 {
+  let b: mut ref i64 = addr_ref(WQ_LN);
+  if shell_word_matches(line_buf, s, e, "key") == 1 {
+    // make the seed once; the public key to /wgpq.pub for scp
+    if critical_config_read("wgpq_seed", b) != 64 {
+      let _ = wq_rand(ref_addr(b), 64);
+      let w: i64 = critical_config_write("wgpq_seed", b, 64, 1 as u32);
+      let _ = wq_zero(ref_addr(b), 64);
+      if w != 0 { return uart_puts("wg pq key: could not store the key (a device key is needed for secrets: `devkey`)\n"); }
+      let _ = critical_config_read("wgpq_seed", b);
+    }
+    let _ = wg_copy(wqa(WQ_SEED), ref_addr(b), 64);
+    let _ = wq_zero(ref_addr(b), 64);
+    let _ = wq_keygen(wqa(WQ_SEED), wqa(WQ_OEK), wqa(WQ_ODK));
+    let pl: i64 = wg_str_to(ref_addr(b), "/wgpq.pub");
+    let wr: i64 = dharafs_write_raw_checked(b, pl, addr_ref(WQ_OEK), WQ_EK, 0 as u32, 0 as u32);
+    if wr < 0 { return uart_puts("wg pq key: could not write /wgpq.pub\n"); }
+    let _ = dharafs_chmod("/wgpq.pub", 0x1A4 as u32);    // 0644: a public key
+    let _ = uart_puts("wg pq key: /wgpq.pub (1184 bytes, fetch it with scp), fingerprint ");
+    let _ = wq_fp(wqa(WQ_OEK));
+    let _ = uart_puts("\n");
+    if wqg(WQ_LOADED) == (2 as u32) { let _ = wqs(WQ_LOADED, 1 as u32); }
+    return 0;
+  }
+  if shell_word_matches(line_buf, s, e, "peer") == 1 {
+    let s2: i64 = e + 1;
+    let e2: i64 = shell_find_space(line_buf, s2, line_len);
+    let slot: i64 = if s2 < line_len { shell_parse_decimal(line_buf, s2, e2) } else { 0 - 1 };
+    let s3: i64 = e2 + 1;
+    let e3: i64 = shell_find_space(line_buf, s3, line_len);
+    if (slot < 0) || (slot >= WG_NPEERS) || (s3 >= line_len) || ((e3 - s3) > 40) { return uart_puts("usage: wg pq peer <slot 0-3> <file> [port]   (the PC's wgpq.pub, copied here with scp)\n"); }
+    let s4: i64 = e3 + 1;
+    let e4: i64 = shell_find_space(line_buf, s4, line_len);
+    let port: i64 = if s4 < line_len { shell_parse_decimal(line_buf, s4, e4) } else { 51821 };
+    if (port < 1) || (port > 65535) { return uart_puts("wg pq peer: port 1..65535\n"); }
+    let pb: mut ref i64 = dharafs_path_scratch_get();
+    let _ = shell_copy_range(line_buf, s3, e3, pb);
+    let n: i64 = wq_read_any(pb, e3 - s3, addr_ref(WQ_M2), 2304);
+    if n != WQ_EK { return uart_puts("wg pq peer: not an ML-KEM-768 public key (want a 1184-byte wgpq.pub)\n"); }
+    let _ = wq_hb(); let _ = wq_ha(wqa(WQ_M2), WQ_EK); let _ = wq_he(wqx(WQX_T) + 0);
+    let _ = wg_copy(ref_addr(b), wqx(WQX_T), 32);
+    if critical_config_write("wgpq_peerh", b, 32, 0 as u32) != 0 { return uart_puts("wg pq peer: could not store\n"); }
+    let pl: i64 = wg_str_to(ref_addr(b), "/config/wgpq_peer.pub");
+    if dharafs_write_raw_checked(b, pl, addr_ref(WQ_M2), WQ_EK, 0 as u32, 0 as u32) < 0 { return uart_puts("wg pq peer: could not write /config/wgpq_peer.pub\n"); }
+    let _ = dharafs_chmod("/config/wgpq_peer.pub", 0x1A4 as u32);
+    let _ = wg_copy(wqa(WQ_PEK), wqa(WQ_M2), WQ_EK);
+    let _ = wqs(WQ_SLOT, slot as u32);
+    let _ = wqs(WQ_PORT, port as u32);
+    let _ = wq_save_cfg();
+    if wqg(WQ_LOADED) == (2 as u32) { let _ = wqs(WQ_LOADED, 1 as u32); }
+    let _ = uart_puts("wg pq peer: slot ");
+    let _ = uart_put_i64(slot);
+    let _ = uart_puts(", UDP ");
+    let _ = uart_put_i64(port);
+    let _ = uart_puts(", fingerprint ");
+    let _ = wq_fp(wqa(WQ_PEK));
+    return uart_puts("\n  (compare it with the PC's: python3 test/wgpq_peer.py fingerprint wgpq.pub)\n");
+  }
+  // on
+  let r: i64 = wq_load_all();
+  if r != 0 { let _ = uart_puts("wg pq on: "); let _ = uart_puts(wq_why(r)); return uart_puts("\n"); }
+  let _ = buf_write_byte(b, 0 as u32, 1 as u32);
+  let _ = critical_config_write("wgpq_on", b, 1, 0 as u32);
+  let _ = wqs(WQ_HAVE, 0 as u32);
+  let _ = wqs(WQ_NEXT_S, wq_now_s());
+  let _ = wqs(WQ_ON, 1 as u32);
+  let _ = wgpq_start();
+  return wgpq_status();
+}
+fn wgpq_cmd_rest(line_buf: mut ref i64, s: i64, e: i64, line_len: i64) -> i64 {
+  let b: mut ref i64 = addr_ref(WQ_LN);
+  if shell_word_matches(line_buf, s, e, "interval") == 1 {
+    let s2: i64 = e + 1;
+    let iv: i64 = if s2 < line_len { shell_parse_decimal(line_buf, s2, shell_find_space(line_buf, s2, line_len)) } else { 0 - 1 };
+    if (iv < 30) || (iv > 3600) { return uart_puts("wg pq interval: 30..3600 seconds\n"); }
+    let _ = wqs(WQ_IVAL, iv as u32);
+    let _ = wq_save_cfg();
+    // the new interval counts from the last exchange (the next one was
+    // scheduled with the old interval)
+    let last: u32 = wqg(WQ_LAST_S);
+    if (last != (0 as u32)) && (wqg(WQ_PHASE) == (0 as u32)) { let _ = wqs(WQ_NEXT_S, wrapping_add(last - (1 as u32), iv as u32)); }
+    return wgpq_status();
+  }
+  if shell_word_matches(line_buf, s, e, "off") == 1 {
+    let _ = wqs(WQ_ON, 0 as u32);
+    let _ = buf_write_byte(b, 0 as u32, 0 as u32);
+    let _ = critical_config_write("wgpq_on", b, 1, 0 as u32);
+    let _ = fw_udp_close(wqg(WQ_PORT));
+    let _ = wq_forget();
+    let _ = wq_zero(wqa(WQ_ODK), WQ_DK);
+    let _ = wq_zero(wqa(WQ_SEED), 64);
+    let _ = wqs(WQ_LOADED, 0 as u32);
+    let _ = wqs(WQ_HAVE, 0 as u32);
+    return uart_puts("wg pq: off (the installed preshared key stays until the next `wg` restart; WireGuard is no longer held for it)\n");
+  }
+  if shell_word_matches(line_buf, s, e, "now") == 1 {
+    if wqg(WQ_ON) != (1 as u32) { return uart_puts("wg pq now: off (`wg pq on`)\n"); }
+    let _ = wqs(WQ_NEXT_S, wq_now_s());
+    return uart_puts("wg pq: a new exchange starts now\n");
+  }
+  return uart_puts("usage: wg pq [on | off | now | key | peer <slot> <file> [port] | interval <s> | selftest]\n");
+}

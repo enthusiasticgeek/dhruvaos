@@ -334,12 +334,21 @@ def main():
     ls.listen(2)
     logs = []
 
+    # 2027-01-01: the server serves the case the board is on now, not the
+    # next one in the list. Pairing by order broke when one connection
+    # never arrived (a lost SYN under a -j 3 suite, seed 3664080): every
+    # later attempt got the previous case's server, and the legal
+    # "framing split" server answered the "framing lie" attempt, which
+    # then read as a hostile case accepted.
+    state = {"cur": cases[0]}
+
     def server():
-        for case in cases:
+        while True:
             try:
                 c, _ = ls.accept()
             except OSError:
                 return
+            case = state["cur"]
             log = []
             try:
                 serve(c, case, ca, rnd, log)
@@ -372,7 +381,9 @@ def main():
         out = g.cmd("mqtt ca " + raw(ca.public_key()).hex(), "mqtt ca:", 20)
         check("trusted CA key set" in out, "the board trusts the test CA", out)
         outs = {}
-        for case in cases:
+        retried = []
+
+        def attempt():
             m = g.mark()
             g.q.stdin.write(f"mqtt pub 10.0.2.2:{PORT} tls q1 fuzz/deep x\r".encode())
             g.q.stdin.flush()
@@ -385,11 +396,24 @@ def main():
                 elif "mqtt:" in g.since(m) and time.time() - last_change > 3:
                     break
                 time.sleep(0.2)
-            outs[case["name"]] = g.since(m)
-            alive = "alive" in g.cmd("echo alive", "alive", 15)
-            if not alive:
+            return m, g.since(m)
+
+        console_dead = False
+        for case in cases:
+            state["cur"] = case
+            m, out = attempt()
+            # a connection that never reached the server tested nothing: one
+            # more try of the same case (counted and printed, not hidden)
+            if "TCP connect" in out and "failed" in out:
+                retried.append(case["name"])
+                m, out = attempt()
+            outs[case["name"]] = out
+            if "alive" not in g.cmd("echo alive", "alive", 15):
                 check(False, f"console answers after case '{case['name']}'", g.since(m)[-1200:])
+                console_dead = True
                 break
+        if retried:
+            print(f"    TCP connect retried once for: {retried}")
         check("acknowledged by the broker (QoS 1)" in outs.get("baseline", ""), "baseline: handshake with the trusted-CA server and an acknowledged publish (the fake server is correct)", outs.get("baseline", "")[-800:])
         check("acknowledged by the broker (QoS 1)" in outs.get("baseline again", ""), "baseline after every hostile case: still works", outs.get("baseline again", "")[-800:])
         for name, out in outs.items():
