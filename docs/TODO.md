@@ -67,9 +67,9 @@ SD -> P5-5 (GPIO 30, PCM_DIN), L/R -> GND, VDD -> 3.3 V, GND -> GND
   checks). `audio stream <dst> [rate] vad` sends speech only (200 ms
   pre-roll, start/end flags), `audio vad [s]` shows it live, `audio
   testsignal bursts` gives QEMU a speech-like signal. qemu_vad_test (v4+v6).
-- [ ] Publish vani-vad to kosh (needs the user: GitHub repo + `vanic
-  publish` approval, ~/source/kosh-index/PUBLISHING.md). Vendored locally
-  until then.
+- [x] Publish vani-vad to kosh (2027-01-01): github.com/enthusiasticgeek/vani-vad
+  (API tutorial on GitHub Pages), kosh-index release vad-v0.1.0; vendor/vad
+  re-synced (doc comments + vad_feed #[wcet(cycles = 325)], same ELF).
 - [ ] Tune the detector on the real INMP441 (Sunday): `audio vad 30` in the
   room, talking at 1 m, with a fan on. Defaults: loud = 4x the floor and
   above -58 dBFS. Continuous speech at a steady level lifts the floor
