@@ -103,6 +103,8 @@ TESTS = [
     ("qemu_ssh_storm_test", [], 2.0),      # 2026-12-31: silent TCP probes storm sshd: every login gets in; a live session is never dropped
     ("qemu_mic_test", [], 1.5),            # 2026-12-31: microphone (audio_in_*): level meter, WAV recording, UDP stream v4/v6, CAP_MIC, DMA claims
     ("qemu_listen_test", [], 1.5),         # 2026-12-31: `audio listen`: a stream from the PC played on the jack; loss, reorder, v4/v6, `from`
+    ("qemu_vad_test", [], 1.5),            # 2027-01-01: voice activity detection: `audio vad`, speech-only stream v4/v6 (pre-roll, start/end flags)
+    ("qemu_voice_loop_test", [], 1.5),     # 2027-01-01: the assistant loop end to end: mic -> VAD -> PC (echo) -> `audio listen`, half duplex
     ("qemu_tcp_cc_test", [], 3.0),         # 2026-12-24: TCP congestion control (NewReno, RFC 6298 timer): selftest vectors, scp under tx/rx loss
     ("qemu_mdns_test", [], 1.5),    # 2026-12-24: mDNS/DNS-SD + IGMP/MLD on a raw segment (dgram netdev hubbed with slirp)
 

@@ -441,6 +441,66 @@ fn au_mic_meter(secs: i64) -> i64 {
   return uart_puts("audio: microphone off\n");
 }
 
+// `audio vad [s]` (2027-01-01): the voice detector on the microphone, live
+// -- for setting the gain and checking the room before `audio stream ... vad`.
+// 20 ms blocks at 16 kHz; prints each utterance's start and end and, once a
+// second, the level, the learned noise floor and the state.
+fn au_vad_meter(secs: i64) -> i64 {
+  if (secs < 1) || (secs > 3600) { return uart_puts("usage: audio vad [1..3600 s]\n"); }
+  if au_mic_start(16000 as u32) != 0 { return 0; }
+  let vst: [i32; 24] = [0 as i32; 24];
+  let _ = vad_init_default(mut ref vst, 20);
+  let gq: i64 = au_gain_q16();
+  let blocks: i64 = 0;
+  let going: bool = true;
+  let start_blk: i64 = 0;
+  while going && (blocks < secs * 50) {
+    if audio_in_avail() < 320 {
+      let _ = task_sleep_ms(10);
+      if au_stop_key() { going = false; }
+      continue;
+    }
+    let n: i64 = audio_in_read(addr_ref(AU_IN), 0, 320);
+    if n != 320 { continue; }
+    let _ = au_mic_process(addr_ref(AU_IN), addr_ref(AU_PCM), 0, n, gq);
+    let e: i64 = au_energy(addr_ref(AU_PCM), 0, n);
+    let v: i64 = vad_feed(mut ref vst, e);
+    blocks = blocks + 1;
+    if v == VAD_START() {
+      start_blk = blocks - vad_onset_blocks(ref vst);
+      let _ = uart_puts("vad: speech START at ");
+      let cs: i64 = ((start_blk * 20) % 1000) / 10;
+      let _ = uart_put_i64((start_blk * 20) / 1000);
+      let _ = uart_puts(if cs < 10 { ".0" } else { "." });
+      let _ = uart_put_i64(cs);
+      let _ = uart_puts(" s\n");
+    }
+    if v == VAD_END() {
+      let _ = uart_puts("vad: speech END, ");
+      let _ = uart_put_i64((blocks - start_blk) * 20);
+      let _ = uart_puts(" ms with the 600 ms hangover\n");
+    }
+    if (blocks % 50) == 0 {
+      let _ = uart_puts("vad: level ");
+      let _ = au_put_db10(au_energy_db10(e));
+      let _ = uart_puts(" dBFS, noise floor ");
+      let _ = au_put_db10(au_energy_db10(vad_noise_floor(ref vst)));
+      let _ = uart_puts(" dBFS, ");
+      let _ = uart_puts(if !vad_calibrated(ref vst) { "learning the room" } else { if vad_in_speech(ref vst) { "speech" } else { "quiet" } });
+      let _ = uart_puts("\n");
+    }
+    if au_stop_key() { going = false; }
+  }
+  let _ = au_mic_stop();
+  let _ = uart_puts("vad: ");
+  let _ = uart_put_i64(vad_utterances(ref vst));
+  let _ = uart_puts(" utterance(s) in ");
+  let _ = uart_put_i64(blocks / 50);
+  let _ = uart_puts(" s, overruns ");
+  let _ = uart_put_i64(mmio_read_u32(AU_MIC + 32) as i64);
+  return uart_puts("\nok\n");
+}
+
 fn au_hdr_u32(o: i64, v: u32) -> i64 { return buf_write_u32_le(addr_ref(AU_HDR), o, v); }
 fn au_hdr_u16(o: i64, v: u32) -> i64 {
   let _ = buf_write_byte(addr_ref(AU_HDR), o as u32, v & (255 as u32));
@@ -568,11 +628,21 @@ fn au_rec(line_buf: mut ref i64, ps: i64, pe: i64, secs: i64, rate: i64) -> i64 
 //   8  index of the first frame (u32 BE): frames since the stream started,
 //      counting the ones lost to an overrun -- a gap the receiver fills
 //      with silence
-//   12 rate (u16 BE)   14 flags (bit 0: frames were lost before this one)
+//   12 rate (u16 BE)   14 flags (bit 0: frames were lost before this one;
+//      bit 1: first datagram of an utterance; bit 2: last one)
 //   15 format (1 = signed 16-bit little-endian mono)
 //   16 samples
 // test/mic_recv.py on the PC writes them to a WAV file. Needs CAP_MIC to
 // start; the microphone's on/off are in the security log; `audio` shows it.
+//
+// `audio stream <dst> [rate] vad` (2027-01-01) sends speech only: voice
+// activity detection (kosh package vad, vendor/vad) on each 20 ms block.
+// While it is quiet nothing is sent; the last 200 ms are kept, so an
+// utterance's datagrams start 200 ms before the detector fired (the first
+// syllable is not clipped), carry flag bit 1 on the first and bit 2 on the
+// last (600 ms after the speech stopped, or at 15 s). The sequence number
+// counts sent datagrams only (a gap is a lost one); the frame index keeps
+// real time, so the receiver sees how long the pause between utterances was.
 const AS_SRC_PORT: u32 = 50740;
 const AS_MAXF: i64 = 640;
 // +0 task slot + 1, +4 wanted (1 stream), +8 running, +12 destination
@@ -585,6 +655,31 @@ static AS_IN: [u8; 2560];          // AS_MAXF frames, 32-bit
 static AS_PKT: [u8; 1296];         // 16 + AS_MAXF * 2
 static AS_MAC: [u8; 8];
 static AS_DMAC: [u8; 8];
+// VAD mode: +0 on, +4 utterances, +8 in speech, +12 last block energy, +16
+// noise floor, +20 blocks not sent (silence), +24 pre-roll blocks held, +28
+// pre-roll next slot, +32 forced ends (15 s)
+static AS_VS: [u8; 36];
+const AS_PRE_N: i64 = 10;                  // 10 x 20 ms = 200 ms of pre-roll
+static AS_PRE: [u8; 12800];                // AS_PRE_N x AS_MAXF samples (s16)
+static AS_PREI: [u8; 80];                  // per slot: frame index, frames
+fn mvs_get(o: i64) -> u32 { return mmio_read_u32(AS_VS + o); }
+fn mvs_set(o: i64, v: u32) -> i64 { return mmio_write_u32(AS_VS + o, v); }
+
+// mean square of n s16le samples at buf[off..]
+fn au_energy(buf: mut ref i64, off: i64, n: i64) -> i64 {
+  if n <= 0 { return 0; }
+  let sq: i64 = 0;
+  let k: i64 = 0;
+  while k < n {
+    let v: i64 = (buf_read_byte(buf, (off + k * 2) as u32) as i64) | ((buf_read_byte(buf, (off + k * 2 + 1) as u32) as i64) << 8);
+    let s: i64 = if v >= 32768 { v - 65536 } else { v };
+    sq = sq + s * s;
+    k = k + 1;
+  }
+  return sq / n;
+}
+// energy (mean square of 16-bit samples) in tenths of a dBFS
+fn au_energy_db10(e: i64) -> i64 { return au_db10(au_isqrt(e) << 8); }
 
 fn mst_get(o: i64) -> u32 { return mmio_read_u32(AS_ST + o); }
 fn mst_set(o: i64, v: u32) -> i64 { return mmio_write_u32(AS_ST + o, v); }
@@ -604,11 +699,12 @@ fn mst_route(my_ip: u32) -> i64 {
   return net_resolve_mac(addr_ref(AS_MAC), my_ip, ip, dmac);
 }
 
-fn mst_send(n: i64, flags: u32) -> i64 {
+// one datagram: n samples at AS_PKT + 16, the first one frame `idx`
+fn mst_send(n: i64, flags: u32, idx: u32) -> i64 {
   let pk: mut ref i64 = addr_ref(AS_PKT);
   let _ = buf_write_u32_be(pk, 0, 0x44415531 as u32);   // "DAU1"
   let _ = buf_write_u32_be(pk, 4, mst_get(24));
-  let _ = buf_write_u32_be(pk, 8, wrapping_add(mst_get(48), audio_in_overruns()));
+  let _ = buf_write_u32_be(pk, 8, idx);
   let _ = buf_write_byte(pk, 12 as u32, (mst_get(20) >> (8 as u32)) & (255 as u32));
   let _ = buf_write_byte(pk, 13 as u32, mst_get(20) & (255 as u32));
   let _ = buf_write_byte(pk, 14 as u32, flags);
@@ -625,9 +721,48 @@ fn mst_send(n: i64, flags: u32) -> i64 {
   return 0;
 }
 
+// send the datagram at AS_PKT (n samples, first frame idx); counts it
+fn mst_emit(n: i64, flags: u32, idx: u32) -> i64 {
+  let r: i64 = mst_send(n, flags, idx);
+  if r == 0 { let _ = mst_inc(28); let _ = mst_set(40, wrapping_add(mst_get(40), n as u32)); }
+  else { let _ = mst_inc(32); }
+  let _ = mst_inc(24);
+  return r;
+}
+
+// keep the block at AS_PKT + 16 in the pre-roll ring
+fn mst_pre_keep(n: i64, idx: u32) -> i64 {
+  let slot: i64 = mvs_get(28) as i64;
+  let _ = buf_copy_bytes(addr_ref(AS_PRE), (slot * AS_MAXF * 2) as u32, addr_ref(AS_PKT), 16 as u32, (n * 2) as u32);
+  let _ = mmio_write_u32(AS_PREI + slot * 8, idx);
+  let _ = mmio_write_u32(AS_PREI + slot * 8 + 4, n as u32);
+  let _ = mvs_set(28, ((slot + 1) % AS_PRE_N) as u32);
+  let c: u32 = mvs_get(24);
+  return mvs_set(24, if c < (AS_PRE_N as u32) { c + (1 as u32) } else { c });
+}
+
+// an utterance began: send the pre-roll (oldest first; the first datagram
+// carries the start flag), the current block is already its newest entry
+fn mst_pre_flush(lost: u32) -> i64 {
+  let c: i64 = mvs_get(24) as i64;
+  let first: i64 = ((mvs_get(28) as i64) + AS_PRE_N - c) % AS_PRE_N;
+  let i: i64 = 0;
+  while i < c {
+    let slot: i64 = (first + i) % AS_PRE_N;
+    let n: i64 = mmio_read_u32(AS_PREI + slot * 8 + 4) as i64;
+    let _ = buf_copy_bytes(addr_ref(AS_PKT), 16 as u32, addr_ref(AS_PRE), (slot * AS_MAXF * 2) as u32, (n * 2) as u32);
+    let f: u32 = (if i == 0 { 2 as u32 } else { 0 as u32 }) | (if i == c - 1 { lost } else { 0 as u32 });
+    let _ = mst_emit(n, f, mmio_read_u32(AS_PREI + slot * 8));
+    i = i + 1;
+  }
+  let _ = mvs_set(24, 0 as u32);
+  return c;
+}
+
 fn task_audio_stream() -> i64 {
   let _ = cred_drop_caps(CAP_ALL);          // the command checked CAP_MIC
   let _ = netep_bind(NETEP_PROTO_UDP, AS_SRC_PORT);
+  let vst: [i32; 24] = [0 as i32; 24];      // this stream's voice detector
   while true {
     if mst_get(4) != (1 as u32) {
       if mst_get(8) == (1 as u32) { let _ = au_mic_stop(); let _ = mst_set(8, 0 as u32); }
@@ -641,6 +776,15 @@ fn task_audio_stream() -> i64 {
       let _ = mst_set(24, 0 as u32);
       let _ = mst_set(48, 0 as u32);
       let _ = mst_set(56, 0 as u32);
+      let _ = vad_init_default(mut ref vst, 20);
+      let _ = mvs_set(4, 0 as u32);
+      let _ = mvs_set(8, 0 as u32);
+      let _ = mvs_set(12, 0 as u32);
+      let _ = mvs_set(16, 0 as u32);
+      let _ = mvs_set(20, 0 as u32);
+      let _ = mvs_set(24, 0 as u32);
+      let _ = mvs_set(28, 0 as u32);
+      let _ = mvs_set(32, 0 as u32);
       // an IPv6 receiver: find its next hop before the first datagram
       // (unknown, the stack drops the frame while it asks: the first
       // datagram of every IPv6 stream failed). Up to 1 s; the microphone
@@ -661,10 +805,26 @@ fn task_audio_stream() -> i64 {
     let flags: u32 = if ov != mst_get(56) { 1 as u32 } else { 0 as u32 };
     let _ = mst_set(56, ov);
     // index of this datagram's first frame: read before it plus lost
-    if mst_send(n, flags) == 0 { let _ = mst_inc(28); let _ = mst_set(40, wrapping_add(mst_get(40), n as u32)); }
-    else { let _ = mst_inc(32); }
+    let idx: u32 = wrapping_add(mst_get(48), ov);
     let _ = mst_set(48, wrapping_add(mst_get(48), n as u32));
-    let _ = mst_inc(24);
+    if mvs_get(0) != (1 as u32) { let _ = mst_emit(n, flags, idx); continue; }
+    // speech only
+    let e: i64 = au_energy(addr_ref(AS_PKT), 16, n);
+    let v: i64 = vad_feed(mut ref vst, e);
+    let _ = mvs_set(12, e as u32);
+    let _ = mvs_set(16, vad_noise_floor(ref vst) as u32);
+    let _ = mvs_set(8, if vad_in_speech(ref vst) { 1 as u32 } else { 0 as u32 });
+    let _ = mvs_set(32, vad_forced_ends(ref vst) as u32);
+    if v == VAD_SILENCE() {
+      let _ = mst_pre_keep(n, idx);
+      let _ = mvs_set(20, wrapping_add(mvs_get(20), 1 as u32));
+    } else { if v == VAD_START() {
+      let _ = mvs_set(4, vad_utterances(ref vst) as u32);
+      let _ = mst_pre_keep(n, idx);
+      let _ = mst_pre_flush(flags);
+    } else {
+      let _ = mst_emit(n, flags | (if v == VAD_END() { 4 as u32 } else { 0 as u32 }), idx);
+    } }
   }
   return 0;
 }
@@ -688,6 +848,18 @@ fn mst_status() -> i64 {
     let _ = uart_puts(" at ");
     let _ = uart_put_i64(mst_get(20) as i64);
     let _ = uart_puts(" Hz");
+    if mvs_get(0) == (1 as u32) {
+      let _ = uart_puts(", speech only (vad): ");
+      let _ = uart_puts(if mvs_get(8) == (1 as u32) { "speaking" } else { "quiet" });
+      let _ = uart_puts(", utterances ");
+      let _ = uart_put_i64(mvs_get(4) as i64);
+      let _ = uart_puts(", level ");
+      let _ = au_put_db10(au_energy_db10(mvs_get(12) as i64));
+      let _ = uart_puts(" dBFS, noise floor ");
+      let _ = au_put_db10(au_energy_db10(mvs_get(16) as i64));
+      let _ = uart_puts(" dBFS, quiet blocks not sent ");
+      let _ = uart_put_i64(mvs_get(20) as i64);
+    }
   }
   let _ = uart_puts("; sent ");
   let _ = uart_put_i64(mst_get(28) as i64);
@@ -719,9 +891,17 @@ fn au_stream_cmd(line_buf: mut ref i64, a2: i64, a2e: i64, a3: i64, a3e: i64, li
     return uart_puts("audio: needs CAP_MIC\n");
   }
   let hp: HostPort = net_host_port_parse(line_buf, a2, a2e);
-  let rate: i64 = if a2e < line_len { shell_parse_decimal(line_buf, a3, a3e) } else { 16000 };
-  if (hp.ip <= 0) || (hp.port <= 0) || (hp.port > 65535) || (rate < 8000) || (rate > 48000) || ((a2e - a2) > 64) {
-    return uart_puts("usage: audio stream <a.b.c.d:port | [ipv6]:port> [8000..48000 Hz] | stop\n");
+  // [rate] [vad], in either order
+  let a4: i64 = a3e + 1;
+  let a4e: i64 = shell_find_space(line_buf, a4, line_len);
+  let w3: bool = a2e < line_len;
+  let w4: bool = w3 && (a3e < line_len);
+  let v3: bool = w3 && (shell_word_matches(line_buf, a3, a3e, "vad") == 1);
+  let v4: bool = w4 && (shell_word_matches(line_buf, a4, a4e, "vad") == 1);
+  let rate: i64 = if w3 && !v3 { shell_parse_decimal(line_buf, a3, a3e) } else { if v3 && w4 { shell_parse_decimal(line_buf, a4, a4e) } else { 16000 } };
+  let extra: bool = w4 && !(v3 || v4);
+  if extra || (hp.ip <= 0) || (hp.port <= 0) || (hp.port > 65535) || (rate < 8000) || (rate > 48000) || ((a2e - a2) > 64) {
+    return uart_puts("usage: audio stream <a.b.c.d:port | [ipv6]:port> [8000..48000 Hz] [vad] | stop\n");
   }
   if mst_get(4) == (1 as u32) { return uart_puts("audio: already streaming -- `audio stream stop` first\n"); }
   if mmio_read_u32(AU_MIC + 40) == (1 as u32) { return uart_puts("audio: the microphone is in use\n"); }
@@ -736,6 +916,7 @@ fn au_stream_cmd(line_buf: mut ref i64, a2: i64, a2e: i64, a3: i64, a3e: i64, li
   let k: i64 = 0;
   while k < (a2e - a2) { let _ = mmio_write_u8(AS_ST + 64 + k, buf_read_byte(line_buf, (a2 + k) as u32) as u8); k = k + 1; }
   let _ = mst_set(52, (a2e - a2) as u32);
+  let _ = mvs_set(0, if v3 || v4 { 1 as u32 } else { 0 as u32 });
   if mst_start_task() != 0 { return uart_puts("audio: no task slot free -- not started\n"); }
   let _ = mst_set(4, 1 as u32);
   // the task opens the microphone: wait for it (or its error)
@@ -768,8 +949,9 @@ const LS_RING: i64 = 32768;          // samples (mono s16): 2 s at 16 kHz
 // stream), +64 malformed, +68 last sender, +72 from text length, +76
 // output busy (another player) drops, +80 other senders dropped, +84 bound
 // endpoint + 1, +88 bound port, +92 output flushed (the stream paused),
-// +96 from text (64)
-static LS_ST: [u8; 160];
+// +96 from text (64), +160 when the play point reached a hole (us, 0 none)
+static LS_ST: [u8; 164];
+const LS_HOLD_US: u32 = 40000;       // how long a hole may wait for a late datagram
 static LS_JB: [u8; 65536];           // LS_RING x s16
 static LS_WR: [u8; 4096];            // LS_RING bits: the slot holds received sound
 static LS_RX: [u8; 1520];
@@ -793,6 +975,7 @@ fn ls_wr_mask(i: u32) -> u32 { return (1 as u32) << (i % (8 as u32)); }
 // forget the stream position: the next datagram starts a new one
 fn ls_reset() -> i64 {
   let _ = ls_set(24, 0 as u32);
+  let _ = ls_set(160, 0 as u32);
   return ls_clear();
 }
 fn ls_stop_output() -> i64 {
@@ -888,6 +1071,25 @@ fn ls_feed() -> i64 {
   if n > room { n = room; }
   if n > 1024 { n = 1024; }
   let p: u32 = ls_get(28);
+  // 2027-01-01: stop at a hole (a datagram not here yet, later ones are)
+  // for up to LS_HOLD_US: a reordered datagram is usually only a moment
+  // behind. Before, everything up to the highest index went to the output
+  // at once, the hole as silence -- a swapped pair lost the first of the
+  // two as "late" whenever the feed ran between them (qemu_listen_test,
+  // 2 runs in 3). The output holds ~180 ms then, so waiting costs nothing
+  // audible; past the wait the hole plays as silence as before.
+  let w: i64 = 0;
+  while (w < n) && ((mmio_read_u8(ls_wr_bit(wrapping_add(p, w as u32))) as u32) & ls_wr_mask(wrapping_add(p, w as u32))) != (0 as u32) { w = w + 1; }
+  if w < n {
+    if w == 0 {
+      let since: u32 = ls_get(160);
+      if since == (0 as u32) { let _ = ls_set(160, timer_now_us() | (1 as u32)); n = 0; }
+      else { if wrapping_sub(timer_now_us(), since) < LS_HOLD_US { n = 0; } }
+    } else {
+      n = w;                                        // what is here, up to the hole
+    }
+  }
+  if n > 0 { let _ = ls_set(160, 0 as u32); }        // moving again (past the hole, or up to it)
   let k: i64 = 0;
   while k < n {
     let a: i64 = LS_JB + ls_slot(wrapping_add(p, k as u32));
@@ -1083,7 +1285,7 @@ fn audio_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
     let _ = uart_put_i64(au_gain_db());
     let _ = uart_puts(" dB, last overruns ");
     let _ = uart_put_i64(mmio_read_u32(AU_MIC + 32) as i64);
-    let _ = uart_puts("\nusage: audio tone <hz> [ms] | play </bulk/name | stream> | vol <0..100> | mic [s] | rec <path> <s> [rate] | gain [dB] | stream <host:port> [rate] | stream stop | listen <port> [from <host>] | listen stop | out [jack | bt <addr>]\n");
+    let _ = uart_puts("\nusage: audio tone <hz> [ms] | play </bulk/name | stream> | vol <0..100> | mic [s] | rec <path> <s> [rate] | gain [dB] | vad [s] | stream <host:port> [rate] [vad] | stream stop | listen <port> [from <host>] | listen stop | out [jack | bt <addr>]\n");
     return 0;
   }
   let a1: i64 = cmd_end + 1;
@@ -1137,6 +1339,17 @@ fn audio_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   if shell_word_matches(line_buf, a1, a1e, "stream") == 1 {
     return au_stream_cmd(line_buf, a2, a2e, a3, a3e, line_len);
   }
+  if shell_word_matches(line_buf, a1, a1e, "vad") == 1 {
+    return au_vad_meter(if a1e < line_len { shell_parse_decimal(line_buf, a2, a2e) } else { 10 });
+  }
+  // QEMU: what the simulated microphone hears (hal/audio.vani)
+  if shell_word_matches(line_buf, a1, a1e, "testsignal") == 1 {
+    let b: bool = (a1e < line_len) && (shell_word_matches(line_buf, a2, a2e, "bursts") == 1);
+    let t: bool = (a1e < line_len) && (shell_word_matches(line_buf, a2, a2e, "tone") == 1);
+    if !(b || t) { return uart_puts("usage: audio testsignal <tone | bursts>   (simulated microphone only)\n"); }
+    if audio_in_test_signal(if b { 1 as u32 } else { 0 as u32 }) != 0 { return uart_puts("audio: a real microphone has no test signal\n"); }
+    return uart_puts(if b { "audio: test signal: bursts (1.2 s at -60 dBFS, 0.8 s at -40 dBFS)\nok\n" } else { "audio: test signal: steady 440 Hz tone at -40 dBFS\nok\n" });
+  }
   if shell_word_matches(line_buf, a1, a1e, "mic") == 1 {
     return au_mic_meter(if a1e < line_len { shell_parse_decimal(line_buf, a2, a2e) } else { 5 });
   }
@@ -1165,7 +1378,7 @@ fn audio_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
     let _ = uart_put_i64(v);
     return uart_puts("%\nok\n");
   }
-  return uart_puts("usage: audio tone <hz> [ms] | play </bulk/name | stream> | vol <0..100> | mic [s] | rec <path> <s> [rate] | gain [dB] | stream <host:port> [rate] | stream stop | listen <port> [from <host>] | listen stop | out [jack | bt <addr>]\n");
+  return uart_puts("usage: audio tone <hz> [ms] | play </bulk/name | stream> | vol <0..100> | mic [s] | rec <path> <s> [rate] | gain [dB] | vad [s] | stream <host:port> [rate] [vad] | stream stop | listen <port> [from <host>] | listen stop | out [jack | bt <addr>]\n");
 }
 
 // 2026-12-22: DHDL (services/dhdl.vani): `dhdl query audio`, `dhdl set audio <0..100>`

@@ -61,8 +61,25 @@ SD -> P5-5 (GPIO 30, PCM_DIN), L/R -> GND, VDD -> 3.3 V, GND -> GND
   now requires `failed 0` over IPv4 and IPv6.
 - [ ] Stream through the WireGuard tunnel: test it (tunnel address as the
   destination) and document it.
-- [ ] Optional: energy-based voice activity detection, so only speech is
-  sent.
+- [x] Voice activity detection (2027-01-01): new kosh package vad
+  (~/source/vani-vad, vendor/vad: fixed point, O(1) per block, adaptive
+  noise floor, onset 40 ms, hangover 600 ms, 15 s cap; host test 7
+  checks). `audio stream <dst> [rate] vad` sends speech only (200 ms
+  pre-roll, start/end flags), `audio vad [s]` shows it live, `audio
+  testsignal bursts` gives QEMU a speech-like signal. qemu_vad_test (v4+v6).
+- [ ] Publish vani-vad to kosh (needs the user: GitHub repo + `vanic
+  publish` approval, ~/source/kosh-index/PUBLISHING.md). Vendored locally
+  until then.
+- [ ] Tune the detector on the real INMP441 (Sunday): `audio vad 30` in the
+  room, talking at 1 m, with a fan on. Defaults: loud = 4x the floor and
+  above -58 dBFS. Continuous speech at a steady level lifts the floor
+  (three steps slower than in silence, ~20 s to learn a steady sound):
+  check a 5-10 s sentence is not cut.
+- [x] `audio listen` lost a reordered datagram 2 runs in 3 (found by the
+  suite, 2027-01-01): after the prebuffer everything up to the highest
+  index went to the output at once, the missing one's slot as silence, so
+  it arrived "late". Now the feed stops at a hole for up to 40 ms (~180 ms
+  still queued). qemu_listen_test 3/3.
 - [x] The answer's way back (2026-12-31, found while choosing a speaker):
   `audio listen <port> [from <host>]` plays DAU1 datagrams from the PC
   through the 3.5 mm jack (test/audio_send.py sends a WAV or a tone). A
@@ -123,9 +140,17 @@ composition + resource claims); the portability blockers first.
   (user, 2027-01-01) -- the Pi 1 B is for voice and audio. Assessment kept
   in docs/MEDIA_HAL_DESIGN.md (CSI-2 feasible but hard: undocumented Unicam,
   firmware power/clock, no QEMU model, software ISP, 1 MB DMA pool).
-- [ ] Voice path on this hardware: voice activity detection on the
-  microphone; the assistant loop end to end on the board (mic -> PC ->
-  answer -> speaker).
+- [x] Voice path on this hardware (2027-01-01): voice activity detection
+  on the microphone, and the assistant loop end to end: test/voice_loop.py
+  (utterance -> answer by `--cmd "PROG {in} {out}"` or `--echo`, half
+  duplex) -> `audio listen`. qemu_voice_loop_test: every answer played in
+  full, answers ready in ~1 ms after the end flag.
+- [ ] The answer step itself: speech recognition + a language model +
+  text-to-speech on the PC (none installed there: no whisper, piper,
+  espeak, ollama). NEEDS THE USER: which ones (local or a cloud service).
+  The loop takes any program through `--cmd`.
+- [ ] Board-side echo suppression (today the PC ignores speech during an
+  answer; a board that knows it is playing could mute the stream itself).
 - [ ] Input contract (HID, GPIO buttons, touch -> one event queue).
 - [ ] Resource claims for IRQ lines and clocks; a `devices` listing.
 - [ ] Socket-style network API for applications.
@@ -155,10 +180,12 @@ objdump), only code and statics moved (328 / 32 bytes). And not new: on
   resent 3/4, the board answered in the clear ("keys kept"), DHCP bound,
   the trial confirmed -- `wifi rxdiag` msg3_again_answered=1 refused=0.
 - [ ] Why the first 4/4 is lost so often (18/18 on that build, rare on
-  others): check `wifi rxdiag` msg3_again_answered on the board; if 4/4s
-  keep being lost, look at TX timing around the key install (the 4/4 is
-  still in the chip's queue when the CAM is written) and TX power/rate for
-  EAPOL frames.
+  others). Board c21592c, 2027-01-01: 4 resent 3/4s answered since
+  67f842b, every join ended connected. The "4/4 still queued when the CAM
+  is written" theory is ruled out: REG_TXPKT_EMPTY read 0xFFF9 at key
+  install and unchanged 20 ms later (nothing in flight; diagnostic removed).
+  Next: ask the chip for a TX status report (CCX, "did the AP ACK it") on
+  the 4/4 to tell "never left / not ACKed" from "ACKed but rejected".
 
 ## Real keyboard, mouse and HDMI on the board -- NEEDS THE USER (added 2026-12-27)
 

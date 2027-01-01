@@ -1,0 +1,229 @@
+// vani-vad v0.1.0 -- energy-based voice activity detection (speech /
+// silence segmentation of an audio stream), pure vani, hardware-agnostic,
+// heap-free, integer only.
+//
+// The caller cuts its audio into fixed blocks (10-30 ms is usual), computes
+// each block's mean square energy (the average of sample^2, any sample
+// scale) and feeds it to vad_feed(). The detector:
+//   - learns the background noise floor: the first `init_blocks` blocks are
+//     averaged, then the floor follows the energy down fast (shift
+//     `down_shift`) and up slowly (`up_shift`; `up_shift + 3` while speech
+//     is going on, so a noise that starts and stays -- a fan -- is learned
+//     within seconds and does not hold the detector in "speech");
+//   - calls a block "loud" when its energy is above the floor by the ratio
+//     `ratio_q8 / 256` AND above the absolute `min_energy`;
+//   - starts an utterance after `onset_blocks` loud blocks in a row
+//     (clicks and single pops are ignored);
+//   - ends it after `hangover_blocks` quiet blocks in a row (pauses between
+//     words stay inside one utterance), or after `max_blocks` blocks in all
+//     (an upper bound on an utterance: a caller sending speech somewhere
+//     never sends forever).
+//
+// One instance = one caller-owned `[i32; 24]` state array. Every call is
+// O(1): no loops over samples, no division by a variable. The energy
+// helper vad_energy_s16le() is the only loop (bounded by its n <= 4096).
+//
+//   vad_init(st, onset, hangover, max_blocks, init_blocks, ratio_q8,
+//            min_energy, up_shift, down_shift) -> 0, or -1 bad parameter
+//   vad_init_default(st, block_ms) -> parameters for speech at any block
+//            length from 5 to 100 ms
+//   vad_feed(st, energy) -> VAD_SILENCE / VAD_START / VAD_SPEECH / VAD_END
+//   vad_noise_floor(st), vad_in_speech(st), vad_utterances(st), ...
+//
+// VAD_START is returned for the block that completed the onset, so the
+// `onset_blocks - 1` blocks before it were speech too: a caller that keeps
+// a short history (a "pre-roll" of a few hundred ms) sends it first, so the
+// first syllable is not clipped. VAD_END is returned for the block that
+// completed the hangover (or hit max_blocks); that block is not speech.
+
+// ---- results ------------------------------------------------------------
+#[bounded_stack(bytes = 40)]
+#[wcet(cycles = 6)]
+fn VAD_SILENCE() -> i64 { return 0; }
+#[bounded_stack(bytes = 40)]
+#[wcet(cycles = 6)]
+fn VAD_START() -> i64 { return 1; }
+#[bounded_stack(bytes = 40)]
+#[wcet(cycles = 6)]
+fn VAD_SPEECH() -> i64 { return 2; }
+#[bounded_stack(bytes = 40)]
+#[wcet(cycles = 6)]
+fn VAD_END() -> i64 { return 3; }
+
+// ---- state layout (indices into the [i32; 24]) ---------------------------
+//  0 magic (initialised)      1 in speech (0/1)      2 noise floor
+//  3 loud blocks in a row     4 quiet blocks in a row 5 blocks in utterance
+//  6 calibration blocks seen  7 calibration sum (low 31 bits)
+//  8 calibration sum (high)   9 utterances started  10 forced ends (max)
+// 11 last energy             12 onset_blocks        13 hangover_blocks
+// 14 max_blocks              15 init_blocks         16 ratio_q8
+// 17 min_energy              18 up_shift            19 down_shift
+#[bounded_stack(bytes = 40)]
+#[wcet(cycles = 7)]
+fn vad_magic() -> i32 { return 1447117892 as i32; }   // "VADD"
+
+#[bounded_stack(bytes = 228)]
+fn vad_init(st: mut ref [i32; 24], onset: i64, hangover: i64, max_blocks: i64, init_blocks: i64,
+            ratio_q8: i64, min_energy: i64, up_shift: i64, down_shift: i64) -> i64 {
+  st[0] = 0 as i32;
+  if (onset < 1) || (onset > 100) { return 0 - 1; }
+  if (hangover < 1) || (hangover > 1000) { return 0 - 1; }
+  if (max_blocks <= onset) || (max_blocks > 100000) { return 0 - 1; }
+  if (init_blocks < 1) || (init_blocks > 1000) { return 0 - 1; }
+  if (ratio_q8 < 257) || (ratio_q8 > 1000000) { return 0 - 1; }
+  if (min_energy < 0) || (min_energy > 1073741824) { return 0 - 1; }
+  if (up_shift < 1) || (up_shift > 20) { return 0 - 1; }
+  if (down_shift < 0) || (down_shift > 20) { return 0 - 1; }
+  let i: i64 = 1;
+  while i < 24 { st[i] = 0 as i32; i = i + 1; }
+  st[12] = onset as i32;
+  st[13] = hangover as i32;
+  st[14] = max_blocks as i32;
+  st[15] = init_blocks as i32;
+  st[16] = ratio_q8 as i32;
+  st[17] = min_energy as i32;
+  st[18] = up_shift as i32;
+  st[19] = down_shift as i32;
+  st[0] = vad_magic();
+  return 0;
+}
+
+// Speech defaults for a block of block_ms milliseconds (5..100): onset 40 ms,
+// hangover 600 ms, at most 15 s an utterance, 200 ms of calibration, loud =
+// 4x the floor (+6 dB) and at least energy 1600 (rms 40 in 16-bit samples,
+// about -58 dBFS), floor up ~2.5 s / down ~4 blocks.
+#[bounded_stack(bytes = 340)]
+fn vad_init_default(st: mut ref [i32; 24], block_ms: i64) -> i64 {
+  if (block_ms < 5) || (block_ms > 100) { st[0] = 0 as i32; return 0 - 1; }
+  let onset: i64 = (40 + block_ms - 1) / block_ms;
+  let hang: i64 = (600 + block_ms - 1) / block_ms;
+  let maxb: i64 = 15000 / block_ms;
+  let initb: i64 = (200 + block_ms - 1) / block_ms;
+  // up time constant 2^shift blocks ~ 2.5 s
+  let up: i64 = 1;
+  while (up < 20) && (((1 as i64) << up) * block_ms < 2500) { up = up + 1; }
+  return vad_init(st, if onset < 1 { 1 } else { onset }, hang, maxb, initb, 1024, 1600, up, 2);
+}
+
+#[bounded_stack(bytes = 77)]
+#[wcet(cycles = 26)]
+fn vad_ready(st: ref [i32; 24]) -> bool { return st[0] == vad_magic(); }
+
+// One block's energy in, the decision out. Energy < 0 is treated as 0; a
+// call on an uninitialised state returns VAD_SILENCE and changes nothing.
+#[bounded_stack(bytes = 266)]
+fn vad_feed(st: mut ref [i32; 24], energy_in: i64) -> i64 {
+  if st[0] != vad_magic() { return VAD_SILENCE(); }
+  let e: i64 = if energy_in < 0 { 0 } else { if energy_in > 1073741824 { 1073741824 } else { energy_in } };
+  st[11] = e as i32;
+  // calibration: the floor is the mean of the first init_blocks blocks
+  let cal: i64 = st[6] as i64;
+  let initb: i64 = st[15] as i64;
+  if cal < initb {
+    let sum: i64 = ((st[8] as i64) << 31) | (st[7] as i64);
+    let s2: i64 = sum + e;
+    st[7] = (s2 & 2147483647) as i32;
+    st[8] = (s2 >> 31) as i32;
+    st[6] = (cal + 1) as i32;
+    if cal + 1 == initb {
+      let f: i64 = s2 / initb;
+      st[2] = (if f < 1 { 1 } else { f }) as i32;
+    }
+    return VAD_SILENCE();
+  }
+  let floor: i64 = st[2] as i64;
+  let speaking: bool = st[1] == (1 as i32);
+  let loud: bool = (e * 256 > floor * (st[16] as i64)) && (e > (st[17] as i64));
+  // floor: down fast, up slowly (slower still during speech)
+  let nf: i64 = floor;
+  if e < floor {
+    nf = floor - ((floor - e) >> (st[19] as i64));
+    if (nf == floor) && (floor > e) { nf = floor - 1; }
+  } else {
+    let sh: i64 = (st[18] as i64) + (if speaking || loud { 3 } else { 0 });
+    let step: i64 = (e - floor) >> sh;
+    nf = floor + (if step < 1 { if e > floor { 1 } else { 0 } } else { step });
+  }
+  st[2] = (if nf < 1 { 1 } else { if nf > 1073741824 { 1073741824 } else { nf } }) as i32;
+  if !speaking {
+    if loud {
+      let run: i64 = (st[3] as i64) + 1;
+      st[3] = run as i32;
+      if run >= (st[12] as i64) {
+        st[1] = 1 as i32;
+        st[3] = 0 as i32;
+        st[4] = 0 as i32;
+        st[5] = run as i32;
+        st[9] = (st[9] + (1 as i32));
+        return VAD_START();
+      }
+    } else {
+      st[3] = 0 as i32;
+    }
+    return VAD_SILENCE();
+  }
+  let blocks: i64 = (st[5] as i64) + 1;
+  st[5] = blocks as i32;
+  if blocks >= (st[14] as i64) {
+    st[1] = 0 as i32;
+    st[4] = 0 as i32;
+    st[10] = (st[10] + (1 as i32));
+    return VAD_END();
+  }
+  if loud {
+    st[4] = 0 as i32;
+    return VAD_SPEECH();
+  }
+  let q: i64 = (st[4] as i64) + 1;
+  st[4] = q as i32;
+  if q >= (st[13] as i64) {
+    st[1] = 0 as i32;
+    st[4] = 0 as i32;
+    return VAD_END();
+  }
+  return VAD_SPEECH();
+}
+
+// ---- read-outs ------------------------------------------------------------
+#[bounded_stack(bytes = 77)]
+#[wcet(cycles = 42)]
+fn vad_in_speech(st: ref [i32; 24]) -> bool { return (st[0] == vad_magic()) && (st[1] == (1 as i32)); }
+#[bounded_stack(bytes = 48)]
+#[wcet(cycles = 12)]
+fn vad_noise_floor(st: ref [i32; 24]) -> i64 { return st[2] as i64; }
+#[bounded_stack(bytes = 77)]
+#[wcet(cycles = 44)]
+fn vad_calibrated(st: ref [i32; 24]) -> bool { return (st[0] == vad_magic()) && (st[6] >= st[15]); }
+#[bounded_stack(bytes = 48)]
+#[wcet(cycles = 12)]
+fn vad_utterances(st: ref [i32; 24]) -> i64 { return st[9] as i64; }
+#[bounded_stack(bytes = 48)]
+#[wcet(cycles = 12)]
+fn vad_forced_ends(st: ref [i32; 24]) -> i64 { return st[10] as i64; }
+#[bounded_stack(bytes = 48)]
+#[wcet(cycles = 12)]
+fn vad_last_energy(st: ref [i32; 24]) -> i64 { return st[11] as i64; }
+// blocks in the current utterance (0 when silent)
+#[bounded_stack(bytes = 48)]
+#[wcet(cycles = 23)]
+fn vad_utterance_blocks(st: ref [i32; 24]) -> i64 { return if st[1] == (1 as i32) { st[5] as i64 } else { 0 }; }
+#[bounded_stack(bytes = 48)]
+#[wcet(cycles = 12)]
+fn vad_onset_blocks(st: ref [i32; 24]) -> i64 { return st[12] as i64; }
+
+// Mean square of n signed 16-bit little-endian samples at buf[off..]
+// (n 1..4096, off + 2n <= 8192); -1 for a bad range.
+#[bounded_stack(bytes = 128)]
+fn vad_energy_s16le(buf: ref [u8; 8192], off: i64, n: i64) -> i64 {
+  if (n < 1) || (n > 4096) || (off < 0) || (off + n * 2 > 8192) { return 0 - 1; }
+  let sq: i64 = 0;
+  let k: i64 = 0;
+  while k < n {
+    let v: i64 = (buf[off + k * 2] as i64) | ((buf[off + k * 2 + 1] as i64) << 8);
+    let s: i64 = if v >= 32768 { v - 65536 } else { v };
+    sq = sq + s * s;
+    k = k + 1;
+  }
+  return sq / n;
+}
+

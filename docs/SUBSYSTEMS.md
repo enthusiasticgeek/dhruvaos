@@ -72,10 +72,15 @@ camera (MIPI CSI-2 or any other) is deferred to more capable hardware.
 1. **Audio endpoint layer.** One volume and routing path for every output:
    the jack, Bluetooth A2DP, and later an I2S codec. This closes the
    Bluetooth volume gap (software volume first, AVRCP Absolute Volume
-   after).
+   after). **Done 2027-01-01** (services/audio_ep.vani, c21592c); AVRCP
+   still open.
 2. **The rest of the voice path** on this hardware: voice activity
    detection on the microphone, and the assistant loop (microphone ->
-   PC -> answer -> speaker) end to end on the board.
+   PC -> answer -> speaker) end to end on the board. **Done in QEMU
+   2027-01-01**: kosh package vad (vendor/vad) in `audio stream ... vad`,
+   test/voice_loop.py on the PC; open: the real microphone (wiring
+   Sunday), the recognizer / language model / speech synthesis behind
+   `voice_loop.py --cmd` (the user's choice).
 3. **I2C and SPI contracts**, with the BCM2835 BSC and SPI0 drivers, for
    sensors and small displays.
 4. **Portable scheduler state.** Move the tables out of assembly so each
