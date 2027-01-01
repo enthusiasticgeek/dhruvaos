@@ -739,6 +739,326 @@ fn au_stream_cmd(line_buf: mut ref i64, a2: i64, a2e: i64, a3: i64, a3e: i64, li
   return uart_puts(if mst_get(8) == (1 as u32) { "ok\n" } else { "audio: the stream did not start\n" });
 }
 
+// ---- the answer's way back: playing a stream from the PC (2026-12-31) ------
+//   audio listen <port> [from <a.b.c.d | [v6]>]   start (CAP_NET_ADMIN)
+//   audio listen stop
+//   audio listen                                   status
+// The reverse of `audio stream`: a task of its own receives the same DAU1
+// datagrams (test/audio_send.py sends a WAV, e.g. the assistant's spoken
+// answer) and plays them through the 3.5 mm jack (audio_out_*). Samples go
+// into a jitter buffer by their index, so a late or reordered datagram
+// still lands in its place and a lost one plays as silence; playback
+// starts once 200 ms are buffered; 100 ms after the last datagram the
+// partly filled output buffer is flushed, and after 200 ms, once the last
+// sample is heard, the output is given back (`audio play` / `tone` work
+// again). Opens the UDP port in the firewall while it runs; `from` accepts
+// one sender only.
+const LS_RING: i64 = 32768;          // samples (mono s16): 2 s at 16 kHz
+// +0 task slot + 1, +4 wanted, +8 port, +12 from address (0 = anyone),
+// +16 playing, +20 rate, +24 stream started, +28 play index, +32 high index
+// (one past the last sample written), +36 datagrams, +40 late / duplicate
+// frames dropped, +44 gap frames (played with nothing received: silence), +48
+// resyncs, +52 last datagram (us), +56 frames played, +60 underruns (last
+// stream), +64 malformed, +68 last sender, +72 from text length, +76
+// output busy (another player) drops, +80 other senders dropped, +84 bound
+// endpoint + 1, +88 bound port, +92 output flushed (the stream paused),
+// +96 from text (64)
+static LS_ST: [u8; 160];
+static LS_JB: [u8; 65536];           // LS_RING x s16
+static LS_WR: [u8; 4096];            // LS_RING bits: the slot holds received sound
+static LS_RX: [u8; 1520];
+static LS_OUT: [u8; 4096];           // 1024 stereo frames
+static LS_HB: [u8; 72];              // `from` host text (the command's)
+
+fn ls_get(o: i64) -> u32 { return mmio_read_u32(LS_ST + o); }
+fn ls_set(o: i64, v: u32) -> i64 { return mmio_write_u32(LS_ST + o, v); }
+fn ls_add(o: i64, v: u32) -> i64 { return ls_set(o, wrapping_add(ls_get(o), v)); }
+
+fn ls_slot(i: u32) -> i64 { return ((i % (LS_RING as u32)) as i64) * 2; }
+fn ls_clear() -> i64 {
+  let k: i64 = 0;
+  while k < LS_RING * 2 { let _ = mmio_write_u32(LS_JB + k, 0 as u32); k = k + 4; }
+  let j: i64 = 0;
+  while j < (LS_RING / 8) { let _ = mmio_write_u32(LS_WR + j, 0 as u32); j = j + 4; }
+  return 0;
+}
+fn ls_wr_bit(i: u32) -> i64 { return LS_WR + (((i % (LS_RING as u32)) / (8 as u32)) as i64); }
+fn ls_wr_mask(i: u32) -> u32 { return (1 as u32) << (i % (8 as u32)); }
+// forget the stream position: the next datagram starts a new one
+fn ls_reset() -> i64 {
+  let _ = ls_set(24, 0 as u32);
+  return ls_clear();
+}
+fn ls_stop_output() -> i64 {
+  if ls_get(16) == (1 as u32) {
+    let t0: u32 = timer_now_us();
+    while (audio_out_flush() > 0) && (wrapping_sub(timer_now_us(), t0) < (2000000 as u32)) {
+      let _ = task_sleep_ms(4);
+      let _ = audio_out_service();
+    }
+    let _ = ls_set(60, audio_out_underruns());
+    let _ = audio_out_close();
+    let _ = ls_set(16, 0 as u32);
+  }
+  return ls_reset();
+}
+
+// one received frame (IPv4 + UDP; an IPv6 sender arrives translated, its
+// address an IPv6 stand-in as everywhere in the stack)
+fn ls_datagram(f: mut ref i64, n: i64) -> i64 {
+  if (n < 42) || (buf_read_u16_be(f, 12) != (0x0800 as u32)) || (buf_read_byte(f, 23 as u32) != (17 as u32)) { return 0; }
+  let ihl: i64 = ((buf_read_byte(f, 14 as u32) & (15 as u32)) as i64) * 4;
+  let u: i64 = 14 + ihl;
+  let ulen: i64 = buf_read_u16_be(f, u + 4) as i64;
+  if (ulen < 8) || ((u + ulen) > n) || (buf_read_u16_be(f, u + 2) != ls_get(8)) { return 0; }
+  let src: u32 = buf_read_u32_be(f, 26);
+  if (ls_get(12) != (0 as u32)) && (src != ls_get(12)) { return ls_add(80, 1 as u32); }
+  let d: i64 = u + 8;
+  let dl: i64 = ulen - 8;
+  if (dl < 16) || (buf_read_u32_be(f, d) != (0x44415531 as u32)) || (buf_read_byte(f, (d + 15) as u32) != (1 as u32)) || (((dl - 16) % 2) != 0) {
+    return ls_add(64, 1 as u32);
+  }
+  let rate: u32 = buf_read_u16_be(f, d + 12);
+  let cnt: i64 = (dl - 16) / 2;
+  if (rate < (8000 as u32)) || (rate > (48000 as u32)) || (cnt > (LS_RING / 4)) { return ls_add(64, 1 as u32); }
+  if (ls_get(16) == (0 as u32)) && (audio_out_rate() != (0 as u32)) { return ls_add(76, 1 as u32); }   // `audio play` has the output
+  let idx: u32 = buf_read_u32_be(f, d + 8);
+  let idle_us: u32 = wrapping_sub(timer_now_us(), ls_get(52));
+  let _ = ls_add(36, 1 as u32);
+  let _ = ls_set(52, timer_now_us());
+  let _ = ls_set(68, src);
+  let _ = ls_set(92, 0 as u32);          // data again: not flushed
+  // a new stream, a new rate, or an index too far from where we play: start over
+  let started: bool = ls_get(24) == (1 as u32);
+  let play: u32 = ls_get(28);
+  let back: bool = wrapping_sub(idx, play) >= (0x80000000 as u32);   // starts before the play point
+  let fwd: u32 = wrapping_sub(wrapping_add(idx, cnt as u32), play);
+  // the sender started a new stream (its index from 0 again): far behind,
+  // or behind after a pause (the next answer right after the last one)
+  let far_back: bool = back && ((wrapping_sub(play, idx) > (LS_RING as u32)) || (idle_us > (250000 as u32)));
+  if (!started) || (rate != ls_get(20)) || ((!back) && (fwd > ((LS_RING - 1) as u32))) || far_back {
+    if started { let _ = ls_stop_output(); let _ = ls_add(48, 1 as u32); }
+    let _ = ls_set(20, rate);
+    let _ = ls_set(28, idx);
+    let _ = ls_set(32, idx);
+    let _ = ls_set(24, 1 as u32);
+  }
+  let p: u32 = ls_get(28);
+  let hi: u32 = ls_get(32);
+  let k: i64 = 0;
+  let late: u32 = 0 as u32;
+  while k < cnt {
+    let i: u32 = wrapping_add(idx, k as u32);
+    if wrapping_sub(i, p) >= (0x80000000 as u32) {
+      late = late + (1 as u32);                     // already played (or passed)
+    } else {
+      let _ = mmio_write_u8(LS_JB + ls_slot(i), buf_read_byte(f, (d + 16 + k * 2) as u32) as u8);
+      let _ = mmio_write_u8(LS_JB + ls_slot(i) + 1, buf_read_byte(f, (d + 17 + k * 2) as u32) as u8);
+      let _ = mmio_write_u8(ls_wr_bit(i), ((mmio_read_u8(ls_wr_bit(i)) as u32) | ls_wr_mask(i)) as u8);
+    }
+    k = k + 1;
+  }
+  if late > (0 as u32) { let _ = ls_add(40, late); }
+  let end: u32 = wrapping_add(idx, cnt as u32);
+  if wrapping_sub(end, hi) < (0x80000000 as u32) {
+    let _ = ls_set(32, end);
+  }
+  return 0;
+}
+
+// move what is buffered to the output (room permitting); open it once
+// 200 ms are buffered
+fn ls_feed() -> i64 {
+  if ls_get(24) != (1 as u32) { return 0; }
+  let rate: u32 = ls_get(20);
+  let buffered: u32 = wrapping_sub(ls_get(32), ls_get(28));
+  if ls_get(16) == (0 as u32) {
+    if buffered < ((rate * (200 as u32)) / (1000 as u32)) { return 0; }
+    if audio_out_open(rate) != 0 { let _ = ls_add(76, 1 as u32); return ls_reset(); }
+    let _ = ls_set(16, 1 as u32);
+  }
+  let room: i64 = audio_out_service();
+  let n: i64 = buffered as i64;
+  if n > room { n = room; }
+  if n > 1024 { n = 1024; }
+  let vol: i64 = au_vol();
+  let p: u32 = ls_get(28);
+  let k: i64 = 0;
+  while k < n {
+    let a: i64 = LS_JB + ls_slot(wrapping_add(p, k as u32));
+    let v: i64 = ((mmio_read_u8(a) as i64) | ((mmio_read_u8(a + 1) as i64) << 8));
+    let sv: i64 = ((if v >= 32768 { v - 65536 } else { v }) * vol) / 100;
+    let uv: i64 = if sv < 0 { sv + 65536 } else { sv };
+    let w: u32 = ((uv & 0xFFFF) as u32) | (((uv & 0xFFFF) as u32) << (16 as u32));
+    let _ = buf_write_u32_le(addr_ref(LS_OUT), k * 4, w);
+    k = k + 1;
+  }
+  if n > 0 {
+    let t: i64 = audio_out_write(addr_ref(LS_OUT), 0, n);
+    // what the output took is played: clear it, so a gap there on the
+    // next time round the ring is silence, not old sound
+    let z: i64 = 0;
+    let gap: u32 = 0 as u32;
+    while z < t {
+      let i: u32 = wrapping_add(p, z as u32);
+      let b: u32 = mmio_read_u8(ls_wr_bit(i)) as u32;
+      if (b & ls_wr_mask(i)) == (0 as u32) { gap = gap + (1 as u32); }   // nothing arrived for it: silence played
+      let _ = mmio_write_u8(ls_wr_bit(i), (b & (ls_wr_mask(i) ^ (255 as u32))) as u8);
+      let _ = mmio_write_u8(LS_JB + ls_slot(i), 0 as u8);
+      let _ = mmio_write_u8(LS_JB + ls_slot(i) + 1, 0 as u8);
+      z = z + 1;
+    }
+    if gap > (0 as u32) { let _ = ls_add(44, gap); }
+    let _ = ls_set(28, wrapping_add(p, t as u32));
+    let _ = ls_add(56, t as u32);
+  }
+  return 0;
+}
+
+fn task_audio_listen() -> i64 {
+  let _ = cred_drop_caps(CAP_ALL);          // the command checked CAP_NET_ADMIN
+  let me: u32 = current_task_get();
+  while true {
+    let want: bool = ls_get(4) == (1 as u32);
+    if (!want) || ((ls_get(84) != (0 as u32)) && (ls_get(88) != ls_get(8))) {
+      if ls_get(84) != (0 as u32) {
+        let _ = fw_udp_close(ls_get(88));
+        let _ = netep_release(wrapping_sub(ls_get(84), 1 as u32) as i64);
+        let _ = ls_set(84, 0 as u32);
+      }
+      let _ = ls_stop_output();
+      if !want { let _ = task_sleep_ms(200); continue; }
+    }
+    if ls_get(84) == (0 as u32) {
+      let ep: i64 = netep_bind(NETEP_PROTO_UDP, ls_get(8));
+      if ep < 0 { let _ = ls_set(4, 0 as u32); continue; }
+      let _ = ls_set(84, (ep + 1) as u32);
+      let _ = ls_set(88, ls_get(8));
+      let _ = fw_udp_open(ls_get(8));
+    }
+    let burst: i64 = 0;
+    let n: i64 = netep_pop_mine(me, addr_ref(LS_RX), 1514);
+    while (n > 0) && (burst < 16) {
+      let _ = ls_datagram(addr_ref(LS_RX), n);
+      burst = burst + 1;
+      n = netep_pop_mine(me, addr_ref(LS_RX), 1514);
+    }
+    let _ = ls_feed();
+    // the stream is over: no datagram for 200 ms and everything placed has
+    // gone to the output -- drain it (ls_stop_output waits until it is
+    // heard) and give it back. The first version waited 1 s, and the output
+    // played silent buffers meanwhile, each counted as an underrun (14 per
+    // stream, qemu_listen_test). "Jitter buffer empty" alone is no sign of
+    // an end: the output ring (256 ms) takes each datagram as it arrives,
+    // so that buffer is empty most of the time.
+    let idle: u32 = wrapping_sub(timer_now_us(), ls_get(52));
+    if (ls_get(24) == (1 as u32)) && (ls_get(32) == ls_get(28)) {
+      // 100 ms without a datagram: pad the partly filled output buffer so
+      // the last samples play (unflushed, the hardware reached it stale:
+      // up to 64 ms of old sound at the end of every answer, counted as an
+      // underrun). The 200 ms prebuffer keeps at least ~136 ms queued, so
+      // this lands before the hardware gets there.
+      if (ls_get(16) == (1 as u32)) && (ls_get(92) == (0 as u32)) && (idle > (100000 as u32)) {
+        let _ = audio_out_flush();
+        let _ = ls_set(92, 1 as u32);
+      }
+      if idle > (200000 as u32) { let _ = ls_stop_output(); }
+    }
+    let _ = netep_wait_ms(if ls_get(24) == (1 as u32) { 8 } else { 200 });
+  }
+  return 0;
+}
+
+fn ls_status() -> i64 {
+  let _ = uart_puts("audio listen: ");
+  if ls_get(4) != (1 as u32) {
+    let _ = uart_puts("off");
+  } else {
+    let _ = uart_puts("on UDP ");
+    let _ = uart_put_i64(ls_get(8) as i64);
+    if ls_get(72) > (0 as u32) {
+      let _ = uart_puts(" from ");
+      let k: i64 = 0;
+      while k < (ls_get(72) as i64) { let _ = uart_putc(mmio_read_u8(LS_ST + 96 + k) as u32); k = k + 1; }
+    }
+    let _ = uart_puts(if ls_get(16) == (1 as u32) { ", playing" } else { ", waiting" });
+  }
+  let _ = uart_puts("; datagrams ");
+  let _ = uart_put_i64(ls_get(36) as i64);
+  let _ = uart_puts(", frames played ");
+  let _ = uart_put_i64(ls_get(56) as i64);
+  let _ = uart_puts(", silence for gaps ");
+  let _ = uart_put_i64(ls_get(44) as i64);
+  let _ = uart_puts(", late dropped ");
+  let _ = uart_put_i64(ls_get(40) as i64);
+  let _ = uart_puts(", restarts ");
+  let _ = uart_put_i64(ls_get(48) as i64);
+  let _ = uart_puts(", underruns ");
+  let _ = uart_put_i64((if ls_get(16) == (1 as u32) { audio_out_underruns() } else { ls_get(60) }) as i64);
+  let _ = uart_puts(", malformed ");
+  let _ = uart_put_i64(ls_get(64) as i64);
+  let _ = uart_puts(", other senders ");
+  let _ = uart_put_i64(ls_get(80) as i64);
+  let _ = uart_puts(", output busy ");
+  let _ = uart_put_i64(ls_get(76) as i64);
+  return uart_puts("\n");
+}
+
+fn au_listen_cmd(line_buf: mut ref i64, a2: i64, a2e: i64, a3: i64, a3e: i64, line_len: i64) -> i64 {
+  if a2 > line_len { return ls_status(); }
+  if shell_word_matches(line_buf, a2, a2e, "stop") == 1 {
+    let _ = ls_set(4, 0 as u32);
+    let t0: u32 = timer_now_us();
+    while (ls_get(84) != (0 as u32)) && (wrapping_sub(timer_now_us(), t0) < (3000000 as u32)) { let _ = task_sleep_ms(50); }
+    let _ = ls_status();
+    return uart_puts("ok\n");
+  }
+  if !cred_has_cap(CAP_NET_ADMIN) {
+    let _ = seclog_event(SEC_CAP_DENIED, CAP_NET_ADMIN, 0 as u32);
+    return uart_puts("audio: needs CAP_NET_ADMIN (it opens a UDP port)\n");
+  }
+  let port: i64 = shell_parse_decimal(line_buf, a2, a2e);
+  let from_ip: u32 = 0 as u32;
+  let fl: i64 = 0;
+  let fs: i64 = 0;
+  if a2e < line_len {
+    let a4: i64 = a3e + 1;
+    let a4e: i64 = shell_find_space(line_buf, a4, line_len);
+    if (shell_word_matches(line_buf, a3, a3e, "from") != 1) || (a3e >= line_len) || ((a4e - a4) > 64) {
+      return uart_puts("usage: audio listen <port> [from <a.b.c.d | [ipv6]>] | stop\n");
+    }
+    // a host without a port: parse "<host>:1" so the shared parser takes it
+    let hb: mut ref i64 = addr_ref(LS_HB);
+    let k: i64 = 0;
+    while k < (a4e - a4) { let _ = buf_write_byte(hb, k as u32, buf_read_byte(line_buf, (a4 + k) as u32)); k = k + 1; }
+    let _ = buf_write_byte(hb, k as u32, 58 as u32);
+    let _ = buf_write_byte(hb, (k + 1) as u32, 49 as u32);
+    let hp: HostPort = net_host_port_parse(hb, 0, k + 2);
+    if hp.ip <= 0 { return uart_puts("audio: cannot read that address\n"); }
+    from_ip = hp.ip as u32;
+    fs = a4;
+    fl = a4e - a4;
+  }
+  if (port < 1) || (port > 65535) { return uart_puts("usage: audio listen <port> [from <a.b.c.d | [ipv6]>] | stop\n"); }
+  let _ = ls_set(8, port as u32);
+  let _ = ls_set(12, from_ip);
+  let k2: i64 = 0;
+  while k2 < fl { let _ = mmio_write_u8(LS_ST + 96 + k2, buf_read_byte(line_buf, (fs + k2) as u32) as u8); k2 = k2 + 1; }
+  let _ = ls_set(72, fl as u32);
+  let o: i64 = 36;
+  while o < 84 { let _ = ls_set(o, 0 as u32); o = o + 4; }
+  if ls_get(0) == (0 as u32) {
+    let slot: u32 = task_spawn_usr(task_audio_listen, 8192 as u32, 16384 as u32, 3 as u32);
+    if slot == (0xFFFFFFFF as u32) { return uart_puts("audio: no task slot free -- not started\n"); }
+    let _ = ls_set(0, slot + (1 as u32));
+  }
+  let _ = ls_set(4, 1 as u32);
+  let t0: u32 = timer_now_us();
+  while (ls_get(84) == (0 as u32)) && (ls_get(4) == (1 as u32)) && (wrapping_sub(timer_now_us(), t0) < (2000000 as u32)) { let _ = task_sleep_ms(20); }
+  let _ = ls_status();
+  return uart_puts(if ls_get(84) != (0 as u32) { "ok\n" } else { "audio: the port could not be bound (in use?)\n" });
+}
+
 fn audio_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   if cmd_end >= line_len {
     let r: u32 = mmio_read_u32(AU_ST + 12);
@@ -756,7 +1076,7 @@ fn audio_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
     let _ = uart_put_i64(au_gain_db());
     let _ = uart_puts(" dB, last overruns ");
     let _ = uart_put_i64(mmio_read_u32(AU_MIC + 32) as i64);
-    let _ = uart_puts("\nusage: audio tone <hz> [ms] | play </bulk/name | stream> | vol <0..100> | mic [s] | rec <path> <s> [rate] | gain [dB] | stream <host:port> [rate] | stream stop\n");
+    let _ = uart_puts("\nusage: audio tone <hz> [ms] | play </bulk/name | stream> | vol <0..100> | mic [s] | rec <path> <s> [rate] | gain [dB] | stream <host:port> [rate] | stream stop | listen <port> [from <host>] | listen stop\n");
     return 0;
   }
   let a1: i64 = cmd_end + 1;
@@ -773,6 +1093,9 @@ fn audio_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
   if shell_word_matches(line_buf, a1, a1e, "play") == 1 {
     if a1e >= line_len { return uart_puts("usage: audio play </bulk/name | stream path>\n"); }
     return au_play(line_buf, a2, a2e);
+  }
+  if shell_word_matches(line_buf, a1, a1e, "listen") == 1 {
+    return au_listen_cmd(line_buf, a2, a2e, a3, a3e, line_len);
   }
   if shell_word_matches(line_buf, a1, a1e, "stream") == 1 {
     return au_stream_cmd(line_buf, a2, a2e, a3, a3e, line_len);
@@ -805,7 +1128,7 @@ fn audio_cmd(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i64 {
     let _ = uart_put_i64(v);
     return uart_puts("%\nok\n");
   }
-  return uart_puts("usage: audio tone <hz> [ms] | play </bulk/name | stream> | vol <0..100> | mic [s] | rec <path> <s> [rate] | gain [dB] | stream <host:port> [rate] | stream stop\n");
+  return uart_puts("usage: audio tone <hz> [ms] | play </bulk/name | stream> | vol <0..100> | mic [s] | rec <path> <s> [rate] | gain [dB] | stream <host:port> [rate] | stream stop | listen <port> [from <host>] | listen stop\n");
 }
 
 // 2026-12-22: DHDL (services/dhdl.vani): `dhdl query audio`, `dhdl set audio <0..100>`

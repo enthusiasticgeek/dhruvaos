@@ -44,6 +44,13 @@ SD -> P5-5 (GPIO 30, PCM_DIN), L/R -> GND, VDD -> 3.3 V, GND -> GND
   IPv6, its own task, 20 ms datagrams with sequence and sample index),
   test/mic_recv.py on the PC; CAP_MIC (0x80, root mask now 0xFF); MIC
   events in the security log; qemu_mic_test; tutorial "A microphone".
+- [x] Board, a9cd105 deployed 2026-12-31 (slot A confirmed), no microphone
+  wired yet: `dhdl query dma` -> UART TX on channel 0 (grant mask 0x7FF5);
+  `audio stream` for ~4 s sent 217 datagrams / 69440 frames (the PCM bit
+  clock and the DMA ring run at the right pace on real hardware; the level
+  is -inf with SD pulled down, as expected); `audio tone` 22050 frames, 0
+  underruns (audio out on its dmaeng claim). Still to check with the
+  microphone: real samples (levels follow a voice, a recording sounds right).
 - [ ] Block-completion interrupt from the DMA engine and audio_in_wait
   (today the readers poll: the stream task sleeps until a datagram's worth
   is ready).
@@ -53,18 +60,22 @@ SD -> P5-5 (GPIO 30, PCM_DIN), L/R -> GND, VDD -> 3.3 V, GND -> GND
   destination) and document it.
 - [ ] Optional: energy-based voice activity detection, so only speech is
   sent.
-- [ ] The answer's way back (2026-12-31, found while choosing a speaker):
-  nothing plays audio streamed FROM the PC. `audio play` needs the file on
-  the board first (scp, then play: too slow for a conversation). Add the
-  reverse of `audio stream`: `audio listen <port>` receives the same DAU1
-  datagrams (sequence + sample index, jitter buffer, gaps filled with
-  silence) and plays them through the 3.5 mm jack (audio_out_*) or a
-  Bluetooth speaker (A2DP source); test/mic_recv.py grows a sender
-  (WAV/TTS -> board). IPv4 and IPv6, QEMU test, tutorial. Recommended
-  speaker for the assistant: a small powered speaker on the jack (no
-  pairing, no sleep, no extra USB/2.4 GHz load, lower latency than A2DP's
-  ~150-250 ms); the jack has no amplifier, so a passive speaker will not
-  work directly.
+- [x] The answer's way back (2026-12-31, found while choosing a speaker):
+  `audio listen <port> [from <host>]` plays DAU1 datagrams from the PC
+  through the 3.5 mm jack (test/audio_send.py sends a WAV or a tone). A
+  jitter buffer places samples by index; a written-bit per slot makes
+  `silence for gaps` count only sound that never arrived (a swapped pair
+  counts 0, every 7th lost counts 4480 of 32000). 200 ms prebuffer; 100 ms
+  after the last datagram the partial output buffer is flushed (unflushed,
+  the hardware reached it stale: 1 underrun and up to 64 ms of old sound
+  at the end of every answer); after 200 ms the jack is given back. The
+  first version held the output 1 s after a stream and counted its silent
+  buffers as 14 underruns. qemu_listen_test (IPv4, IPv6 link-local, loss,
+  reorder, `from`, CAP_NET_ADMIN). Recommended speaker: a small powered
+  one on the jack (no pairing or sleep, no extra USB/2.4 GHz load, lower
+  latency than A2DP's ~150-250 ms); the jack has no amplifier.
+- [ ] `audio listen` to a Bluetooth speaker (A2DP source) instead of the
+  jack.
 - [ ] NEEDS THE USER: solder the P5 header and wire the mic, then a real
   recording check.
 - Camera (MIPI CSI-2, a still every few seconds): stays out of scope on

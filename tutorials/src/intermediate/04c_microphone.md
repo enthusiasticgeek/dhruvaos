@@ -159,3 +159,66 @@ format is documented at the top of `test/mic_recv.py`.
 
 The stream is not encrypted: keep it on a network you trust. Sending it
 through the WireGuard tunnel is not tested yet (docs/TODO.md).
+
+## Playing the answer on the board
+
+A voice assistant also needs the way back: the PC turns its answer into
+speech and the board plays it. `audio listen` receives the same kind of
+datagrams the microphone stream sends, and plays them through the 3.5 mm
+jack. The jack has no amplifier: use headphones or a powered speaker.
+
+On the board (opening a UDP port needs `CAP_NET_ADMIN`):
+
+```text
+$ audio listen 5006
+audio listen: on UDP 5006, waiting; datagrams 0, frames played 0, silence for gaps 0, late dropped 0, restarts 0, underruns 0, malformed 0, other senders 0, output busy 0
+ok
+```
+
+On the PC, send a WAV file (8- or 16-bit, mono or stereo, 8000 to 48000 Hz),
+for example what your speech synthesis wrote:
+
+```text
+pc$ python3 test/audio_send.py answer.wav 192.168.1.239:5006
+```
+
+or a test tone first:
+
+```text
+pc$ python3 test/audio_send.py --tone 440 --seconds 2 192.168.1.239:5006
+sent 32000 samples at 16000 Hz (2.0 s) in 100 datagrams to 192.168.1.239:5006
+```
+
+While it plays, and after:
+
+```text
+$ audio listen
+audio listen: on UDP 5006, playing; datagrams 100, frames played 31744, silence for gaps 0, late dropped 0, restarts 0, underruns 0, malformed 0, other senders 0, output busy 0
+$ audio listen
+audio listen: on UDP 5006, waiting; datagrams 100, frames played 32000, silence for gaps 0, late dropped 0, restarts 0, underruns 0, malformed 0, other senders 0, output busy 0
+```
+
+(From QEMU: `test/qemu_listen_test.py`.) Playback starts once 200 ms of
+sound have arrived, which absorbs network jitter. Each datagram carries the
+index of its first sample:
+
+- A late datagram still lands in its place.
+- A lost datagram plays as silence and is counted: `silence for gaps`. A
+  run with every 7th datagram dropped played all 32000 frames, 4480 of
+  them silence, so the answer keeps its timing.
+- `late dropped` counts datagrams that arrived after their moment had
+  already played.
+
+When 200 ms pass without a datagram, the board plays the last samples and
+gives the jack back, so `audio tone` and `audio play` work again between
+answers. A new answer starts a new stream.
+
+Anyone on the network can send to an open port. `from` limits it to one
+sender; datagrams from anyone else are dropped and counted as
+`other senders`:
+
+```text
+$ audio listen 5006 from 192.168.1.73
+```
+
+`audio listen stop` closes the port.
