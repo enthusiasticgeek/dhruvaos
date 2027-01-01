@@ -37,6 +37,13 @@ MAX_CMD_S = 5.0
 PAD = "x" * 150
 
 
+# 2027-01-01: the console refuses a line over 127 characters (it used to run
+# it cut short -- which is what this test's padded lines always got). Cut
+# them here instead, to exactly the bytes the test has always written.
+def fit(line):
+    return line[:127]
+
+
 def main() -> int:
     elf = sys.argv[1]
     sd = os.path.join(tempfile.mkdtemp(prefix="dfsgc_"), "sd.img")
@@ -87,7 +94,7 @@ def main() -> int:
     try:
         # log rotation is a ring of 5 names (no new name, no tombstone, per rollover)
         for i in range(170):
-            out, _ = timed(f"log gt L{i:04d}{PAD}", None, 60)
+            out, _ = timed(fit(f"log gt L{i:04d}{PAD}"), None, 60)
             if "ok" not in out:
                 print(f"  log line {i}: {out.strip()[-60:]!r}")
                 break
@@ -104,7 +111,7 @@ def main() -> int:
         check(len(hits) == 1, f"newest line is in exactly one generation: {hits}")
         t0 = time.time()
         for i in range(N_FILL):
-            out = cmd(f"write /g{i} {i}{PAD}", b"ok", 120)
+            out = cmd(fit(f"write /g{i} {i}{PAD}"), b"ok", 120)
             if "ok" not in out:
                 print(f"  fill write {i} failed: {out.strip()[-80:]!r}")
                 break
@@ -115,7 +122,7 @@ def main() -> int:
         p0 = passes()
         worst = 0.0
         for i in range(N_OVERWRITE):
-            out, dt = timed(f"write /tick {i}{PAD}", b"ok")
+            out, dt = timed(fit(f"write /tick {i}{PAD}"), b"ok")
             worst = max(worst, dt)
         started = passes() - p0
         out, s = fsstat()
@@ -151,7 +158,7 @@ def main() -> int:
         # fill to the limit
         refused_dt = None
         for i in range(N_FILL, N_FILL + 8000):
-            out, dt = timed(f"write /h{i} {i}{PAD}", None, 120)
+            out, dt = timed(fit(f"write /h{i} {i}{PAD}"), None, 120)
             if "ok" not in out:
                 refused_dt = dt
                 print(f"write refused at /h{i}: {out.strip()[-60:]!r}")
