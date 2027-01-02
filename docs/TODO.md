@@ -134,10 +134,20 @@ SD -> P5-5 (GPIO 30, PCM_DIN), L/R -> GND, VDD -> 3.3 V, GND -> GND
   Found on the way: WireGuard with an [IPv6]:port endpoint never received a
   response (net/core.vani returned the translated frame before the
   WireGuard check) -- fixed; no test had covered WireGuard over IPv6.
-- [ ] `wg pq` on the real board (selftest PASS 2027-01-01): the exchange's ML-KEM time on the Pi 1,
-  then against the .214 with Linux WireGuard (needs the user: sudo on the
-  .214, and never a new peer on this PC's wg0 without the user). Not
-  formally verified; not the Rosenpass wire format.
+- [x] `wg pq` on the real board against the .214 with Linux WireGuard
+  (2027-01-01, the user ran balasakha's pc/setup_tunnel.sh): the first
+  exchange 247 ms of ML-KEM on the Pi 1, then 140 ms; 21 exchanges at 120 s,
+  0 given up; the WireGuard handshake used the PQ PSK; `ping 10.77.0.1`
+  answered. Still: not formally verified; not the Rosenpass wire format.
+- [x] Watchdog health: a new task in a slot unused since boot was condemned
+  as LOCKUP (2027-01-01, real board): `wg pq on` 4.8 h after boot spawned
+  its task into slot 17, whose progress stamp was still health_arm's (boot),
+  so the first sweep that saw it ready gave "LOCKUP ... task 17, 17367001
+  ticks" and the board reset ~40 s later. core/health.vani now refreshes
+  free slots every sweep. `fault busy <ms>` (a task that computes without
+  sleeping) + qemu_watchdog_health_test: FAILS without the fix, passes with
+  it. Any task started late by a command had the same exposure (mqtt_ha,
+  `app start`, `fault` tasks) -- found through the balasakha robot.
 - [ ] NEEDS THE USER (2027-01-01 ~11:39): the board's SD card stopped
   answering (ACMD41 never ready, every read/write failed) on 321edc0; the
   watchdog reset it 10 min later, but a Pi 1 cannot cut the card's power, a

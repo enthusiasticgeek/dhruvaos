@@ -45,6 +45,24 @@ def main():
         check("healthy" in out, "healthy system reported healthy")
         check(sw is not None and int(sw.group(1)) >= 2 and int(sw.group(2)) < 2000,
               f"supervisor sweeps every 500 ms ({sw.group(1) + ' sweeps, last ' + sw.group(2) + ' ticks ago' if sw else '?'})")
+        # 2027-01-01 (real HW): a task spawned into a slot first used more than
+        # 120 s after boot was condemned as LOCKUP at the first sweep that saw
+        # it ready (the slot's progress stamp was still the boot's). Fresh
+        # a task that computes without sleeping, well after 120 s.
+        up = cmd("uptime", b"up ", 20)
+        m = re.search(r"up (\d+):(\d+):(\d+)", up)
+        secs = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) if m else 0
+        if secs < 130:
+            time.sleep(130 - secs)
+        out = cmd("fault busy 3000", b" rounds", 30)
+        bm = re.search(r"fault busy: task (\d+) computing.*?done, (\d+) rounds", out, re.S)
+        check(bm is not None and int(bm.group(2)) > 0,
+              f"a busy task spawned into a slot unused since boot, after 130 s uptime (task {bm.group(1) if bm else '?'}, {bm.group(2) if bm else '?'} rounds)"
+              + ("" if bm else f": {out[-300:]!r}"))
+        time.sleep(1)
+        out = cmd("watchdog", b"supervisor 10 s)", 20)
+        check("healthy" in out and "LOCKUP" not in out, "the new task is not condemned as LOCKUP"
+              + ("" if "healthy" in out else f": {out.strip()[-300:]!r}"))
         out = cmd("fault deadlock", b"within ~8 s", 20)
         t = re.search(r"fault deadlock: task (\d+)", out)
         check(t is not None, f"deadlocking task spawned ({t.group(1) if t else '?'})")

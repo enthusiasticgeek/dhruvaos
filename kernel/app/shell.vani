@@ -3311,6 +3311,32 @@ fn shell_dispatch_fault(line_buf: mut ref i64, cmd_end: i64, line_len: i64) -> i
     let _ = uart_puts(" ms\n");
     return 0;
   }
+  // 2027-01-01: `fault busy <ms>` -- a new priority-3 task computes without
+  // sleeping for <ms> (100..10000), then parks; the shell waits it out.
+  // The health supervisor must leave it alone: it is runnable, but it has
+  // made no progress for only <ms>. Real HW (`wg pq on`, 4.8 h after boot):
+  // a task spawned into a slot unused since boot was condemned as LOCKUP
+  // at the first sweep, its slot's progress stamp still the boot's
+  // (qemu_watchdog_health_test).
+  if shell_word_matches(line_buf, sub_start, sub_end, "busy") == 1 {
+    let ba: i64 = sub_end + 1;
+    let ms: i64 = if ba < line_len { shell_parse_decimal(line_buf, ba, shell_find_space(line_buf, ba, line_len)) } else { 0 };
+    if (ms < 100) || (ms > 10000) { let _ = uart_puts("usage: fault busy <100-10000 ms>\n"); return 0; }
+    let _ = mmio_write_u32(FAULT_BUSY, 1 as u32);
+    let _ = mmio_write_u32(FAULT_BUSY + 4, 0 as u32);
+    let tid: u32 = task_spawn_usr(fault_busy_body, 2048 as u32, 2048 as u32, 3 as u32);
+    if tid >= TASK_SLOTS_U { let _ = uart_puts("fault busy: no free task slot\n"); return 0; }
+    let _ = uart_puts("fault busy: task ");
+    let _ = uart_put_i64(tid as i64);
+    let _ = uart_puts(" computing without sleeping...\n");
+    let _ = task_sleep_ms(ms);
+    let _ = mmio_write_u32(FAULT_BUSY, 0 as u32);
+    let _ = task_sleep_ms(50);
+    let _ = uart_puts("fault busy: done, ");
+    let _ = uart_put_i64(mmio_read_u32(FAULT_BUSY + 4) as i64);
+    let _ = uart_puts(" rounds\n");
+    return 0;
+  }
   // 2026-12-27: `fault wakestorm [seconds]` (app/wakestorm.vani)
   if shell_word_matches(line_buf, sub_start, sub_end, "wakestorm") == 1 {
     let wa: i64 = sub_end + 1;
@@ -9197,6 +9223,16 @@ static FAULT_SPAWN: [u8; TASK_TABLE_BYTES];
 fn fault_deadlock_body() -> i64 {
   let _ = dhruva_mutex_lock(1 as u32);
   let _ = dhruva_mutex_lock(1 as u32);
+  while true { let _ = task_sleep_ms(1000); }
+  return 0;
+}
+
+// +0 run while 1, +4 rounds done (`fault busy`)
+static FAULT_BUSY: [u8; 8];
+fn fault_busy_body() -> i64 {
+  while mmio_read_u32(FAULT_BUSY) == (1 as u32) {
+    let _ = mmio_write_u32(FAULT_BUSY + 4, wrapping_add(mmio_read_u32(FAULT_BUSY + 4), 1 as u32));
+  }
   while true { let _ = task_sleep_ms(1000); }
   return 0;
 }

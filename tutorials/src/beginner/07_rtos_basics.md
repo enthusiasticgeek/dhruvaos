@@ -294,6 +294,27 @@ An RTOS has to stay correct when a task misbehaves:
   board reset itself 17 s later, and the next boot said why --
   `watchdog: the previous boot was reset for DEADLOCK: task 16, waiting for
   task 16`.
+- **A new task is not a hung task.** The health check remembers when each
+  task last made progress. Until 2027-01-01 a slot that had never been used
+  kept the time from boot, so a task started hours later in a fresh slot
+  looked stuck since boot the first time the check saw it waiting for the
+  CPU -- and the board reset. It happened on the real board: `wg pq on`,
+  4.8 h after boot, started its exchange task in slot 17 and the board reset
+  ~40 s later (`LOCKUP ... task 17, 17367001 ticks`, i.e. "no progress since
+  boot"). Free slots now get a fresh time at every sweep. `fault busy <ms>`
+  starts a task that computes without sleeping, to check it (QEMU, 156 s
+  after boot):
+
+  ```text
+  dhruva> fault busy 3000
+  fault busy: task 16 computing without sleeping...
+  fault busy: done, 481210543 rounds
+  dhruva> watchdog
+  watchdog: healthy -- fed by the timer interrupt; 315 sweeps, last 278 ticks ago (deadlock cycle, runnable without progress 120 s, lock wait 10 min, supervisor 10 s)
+  ```
+
+  Before the fix, the same commands gave `watchdog: LOCKUP (runnable, no
+  progress for 120 s)` (test/qemu_watchdog_health_test.py checks both).
 
 ## The checklist
 
