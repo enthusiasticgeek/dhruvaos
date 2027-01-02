@@ -148,6 +148,9 @@ SD -> P5-5 (GPIO 30, PCM_DIN), L/R -> GND, VDD -> 3.3 V, GND -> GND
   sleeping) + qemu_watchdog_health_test: FAILS without the fix, passes with
   it. Any task started late by a command had the same exposure (mqtt_ha,
   `app start`, `fault` tasks) -- found through the balasakha robot.
+  Real board (ed4005b, slot A, 2027-01-01 21:30 ET): `fault busy 3000` at
+  148 s uptime (task 18) -> `watchdog: healthy`, no reset (up 3:42 after);
+  wg pq re-keyed by itself after the reboot (260 ms ML-KEM).
 - [ ] NEEDS THE USER (2027-01-01 ~11:39): the board's SD card stopped
   answering (ACMD41 never ready, every read/write failed) on 321edc0; the
   watchdog reset it 10 min later, but a Pi 1 cannot cut the card's power, a
